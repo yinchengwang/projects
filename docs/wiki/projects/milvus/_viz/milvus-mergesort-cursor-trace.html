@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>多路游标推进轨迹</title>
+<!-- viz: project=milvus feature=mergesort-linear-merge
+     source: internal/storage/sort.go#MergeSort
+     kind: trace-path
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --vis:#c3e3d6;--cand:#fdf3e7;--candline:#d9b98a;--best:#176b55;
+    --skip:#eef1f0;--hot:#d0604f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  table{border-collapse:collapse;width:100%;font-size:11px}
+  th,td{border:1px solid var(--line);padding:4px 7px;text-align:left}
+  th{background:var(--paper);font-weight:600;font-size:10.5px;color:#3c5250}
+  td.num{font-family:Consolas,monospace;text-align:right}
+  tr.step-now{background:#fdf8f2}
+  tr.step-now td{font-weight:700}
+  tr.step-done td{color:#9aa8a5}
+  .tag{display:inline-block;padding:1px 6px;border-radius:3px;font-size:9.5px;font-family:Consolas,monospace}
+  .tag.pop{background:var(--vis);color:#14513f}
+  .tag.push{background:var(--cand);color:#7a5a2a}
+  .tag.filter{background:var(--skip);color:#8a9a98}
+  .tag.heap{background:var(--best);color:#fff}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>三路归并的真实推进轨迹</h2>
+<div class="sub">段1=[1,4,7]、段2=[2,5,8]、段3=[3,6]，主键 5 被删除；每步只弹最小键、只推进那一路。</div>
+
+<table>
+  <thead>
+    <tr><th>操作</th><th>弹出行</th><th class="num">键</th><th>堆状态 (ri:i=键)</th><th>动作</th><th>说明</th></tr>
+  </thead>
+  <tbody id="rows"></tbody>
+</table>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>关键观察</b>：段2 的主键 5 从未出现在堆里——<code>seedNext</code> 里 predicate 返回 false，
+  只做 <code>pos++</code>，再由同一个 seedNext 补入下一行 8。删除行在<b>入堆前</b>就被丢弃，不是写出时。
+</div>
+
+<script>
+var ROWS = [
+  { op: "seed", out: "—", key: "", heap: "0:0=1, 1:0=2, 2:0=3", act: "push", tag: "heap",
+    why: "advanceRecord 给三路各装一发，seedNext 把各路第一行合格记录推进小顶堆。" },
+  { op: "pop", out: "段1 行0", key: "1", heap: "1:0=2, 2:0=3, 0:1=4", act: "pop+补", tag: "pop",
+    why: "堆顶是段1 的 1。弹出后 pos[0]++，seedNext(0) 把段1 下一行 4 补入堆。" },
+  { op: "pop", out: "段2 行0", key: "2", heap: "2:0=3, 0:1=4, 1:1=8", act: "过滤", tag: "filter",
+    why: "段2 的 5 被删除标记覆盖，predicate 返回 false → 不进堆；同一 seedNext 继续把 8 推入。" },
+  { op: "pop", out: "段3 行0", key: "3", heap: "0:1=4, 1:1=8, 2:1=6", act: "pop", tag: "pop",
+    why: "堆顶是 3。段3 补入 6，输出批次攒到 3 行，触发一次 writeRecord。" },
+  { op: "pop", out: "段1 行1", key: "4", heap: "2:1=6, 0:2=7, 1:1=8", act: "pop", tag: "pop",
+    why: "输出键保持严格递增；段1 补入 7。compareWithLast 确认 4 ≥ 上次写出的 3。" },
+  { op: "pop", out: "段3 行1", key: "6", heap: "0:2=7, 1:1=8", act: "耗尽", tag: "push",
+    why: "段3 的 Next 返回 EOF，recs[2]=nil，这一路不再补发；堆只剩段1 与段2。" },
+  { op: "pop", out: "段1 行2", key: "7", heap: "1:1=8", act: "pop", tag: "pop",
+    why: "段1 也耗尽，补不出新行；堆里只剩段2 的 8。" },
+  { op: "pop", out: "段2 行2", key: "8", heap: "空", act: "收尾", tag: "pop",
+    why: "堆空，主循环结束；builder 里剩余的 8 由最后一批 writeRecord 写出。" }
+];
+
+// 每步高亮到第几条
+var CUT = [1, 2, 3, 4, 8];
+var STEPS = [
+  { title: "① 三路各装一发", body: "advanceRecord 为每段取当前 Record，extractKeys 抽出归按键列；seedNext 把各路第一行合格记录推进小顶堆。", sym: "advanceRecord(ri) → seedNext(ri) → h.push", cut: 1 },
+  { title: "② 弹出最小键并补位", body: "h.pop() 取出段1 的 1，appendColumns 把这行各列追加进 RecordBuilder；pos[0]++ 后 seedNext(0) 把 4 补入。", sym: "idx := h.pop(); rb.appendColumns(...)", cut: 2 },
+  { title: "③ 删除行在入堆前被挡住", body: "段2 的 5 被 EntityFilter 判为已删除，predicate 返回 false，只做 pos++；同一 seedNext 继续看下一行 8 并推入。", sym: "if predicate(r, ri, i) { h.push(...) } else { pos[ri]++ }", cut: 3 },
+  { title: "④ 攒够一批写出", body: "输出键保持 1,2,3 严格递增；RecordBuilder 达到 batchSize 后 Build→rw.Write→Release，堆里仍有每路一个候选。", sym: "if rb.GetSize() >= batchSize { writeRecord() }", cut: 4 },
+  { title: "⑤ 路耗尽到收尾", body: "段3、段1 依次 EOF，recs[ri]=nil 不再补发；堆空后主循环结束，最后一批由 writeRecord 收尾。", sym: "recs[ri] == nil 是唯一耗尽哨兵", cut: 8 }
+];
+
+var cur = 0;
+function render() {
+  var s = STEPS[cur];
+  var cut = s.cut;
+  document.getElementById("rows").innerHTML = ROWS.slice(0, cut).map(function (r, i) {
+    var cls = i === cut - 1 ? "step-now" : "step-done";
+    return '<tr class="' + cls + '">' +
+      "<td>" + r.op + "</td><td>" + r.out + "</td>" +
+      '<td class="num">' + r.key + "</td>" +
+      "<td><code>" + r.heap + "</code></td>" +
+      '<td><span class="tag ' + r.tag + '">' + r.act + "</span></td>" +
+      "<td>" + r.why + "</td></tr>";
+  }).join("");
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    '<div class="sym">' + s.sym + "</div>";
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+render();
+window.__viz = {
+  rows: ROWS, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>

@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>一次查询的布隆轨迹</title>
+<!-- viz: project=chroma feature=bloom-filter-manager
+     source: rust/segment/src/blockfile_record.rs#get_offset_id_for_user_id
+     source: rust/segment/src/bloom_filter.rs#contains
+     kind: trace-path
+     steps: 5 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+ --vis:#c3e3d6;--cand:#fdf3e7;--candline:#d9b98a;--hot:#d0604f;--accent:#176b55}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+ font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}
+.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+table{border-collapse:collapse;width:100%;font-size:11px}
+th,td{border:1px solid var(--line);padding:4px 7px;text-align:left}
+th{background:var(--paper);font-weight:600;font-size:10.5px;color:#3c5250}
+td.mono{font-family:Consolas,monospace}
+tr.now{background:#fdf8f2}
+tr.now td{font-weight:700}
+.tag{display:inline-block;padding:1px 6px;border-radius:3px;font-size:9.5px;font-family:Consolas,monospace}
+.tag.skip{background:#eef1f0;color:#8a9a98}
+.tag.read{background:var(--vis);color:#14513f}
+.tag.fp{background:var(--cand);color:#7a5a2a;border:1px solid var(--candline)}
+.controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+ border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+.controls button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+.stepno b{color:#14705a;font-size:13px}
+.explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+ background:var(--paper);padding:10px 12px;min-height:72px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+.explain .body{font-size:11.5px;line-height:1.7}
+.explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+ font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);
+ border-radius:5px;padding:4px 7px;display:inline-block}
+.note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>一次真实查询：哪些 key 被提前否掉</h2>
+<div class="sub">段里有 u1/u2/u3，一批查 u2、u9、u3、u7。u9 是真阴性（省下一次 blockfile 读），u7 是假阳性（仍要走完整查询）。</div>
+<table>
+ <thead><tr><th>#</th><th>访问点</th><th>contains</th><th>blockfile 点查</th><th>结果</th></tr></thead>
+ <tbody id="tb"></tbody>
+</table>
+<div class="controls">
+ <button id="prev">上一步</button><button id="next" class="primary">下一步</button>
+ <button id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="tot">5</span> 步</span>
+</div>
+<div class="explain" id="ex"></div>
+<div class="note">真阴性：contains=false 时一定不存在，直接返回。假阳性：contains=true 但 blockfile 仍可能返回 None——这是布隆过滤器必须付出的代价。</div>
+<script>
+var R=[
+ {k:"u2",c:"true",read:"是",res:"命中",cls:"read"},
+ {k:"u9",c:"false",read:"否",res:"None（提前返回）",cls:"skip"},
+ {k:"u3",c:"true",read:"是",res:"命中",cls:"read"},
+ {k:"u7",c:"true（假阳性）",read:"是",res:"None（白查一次）",cls:"fp"}
+];
+var S=[
+ {i:-1,t:"查询前的状态",b:"段里有 u1/u2/u3 三个 user_id。commit 已把过滤器深拷贝进 manager cache，并把 bincode 字节写到 bloom_filter/{uuid}。reader 的 OnceCell 尚未装入。",s:"load_bloom_filter(plan.use_bloom_filter)"},
+ {i:0,t:"u2：布隆命中，继续查",b:"contains(u2)=true 表示「可能存在」，于是走 user_id_to_id.get(\"\", u2)，命中 offset_id。这一次预检没有省下 IO，但也没有带来额外成本。",s:"if !bf.contains(user_id) { return Ok(None) }"},
+ {i:1,t:"u9：真阴性，提前返回",b:"contains(u9)=false 是确定答案：u9 一定不在集合里。get_offset_id_for_user_id 直接 Ok(None)，连 user_id_to_id.get 都不调——整段 blockfile 读取被省下。",s:"return Ok(None)"},
+ {i:2,t:"u3：再次命中",b:"OnceCell 已装入过滤器，u3 的 contains 直接读内存位向量，不再查 manager。true 之后仍需 blockfile 验证，结果命中。",s:"self.bloom_filter.get()"},
+ {i:3,t:"u7：假阳性，仍要读",b:"contains(u7)=true 但 blockfile 查完返回 None。这是 0.1% 假阳性率在起作用——预检只能挡掉真阴性，不能挡住所有不存在的 key。",s:"bf.contains → true, user_id_to_id.get → None"}
+];
+var tb=document.getElementById("tb"),cur=0;
+R.forEach(function(r,i){var tr=document.createElement("tr");tr.id="r"+i;
+ tr.innerHTML="<td class='mono'>"+(i+1)+"</td><td class='mono'>"+r.k+"</td><td class='mono'>"+r.c+"</td><td>"+r.read+"</td><td><span class='tag "+r.cls+"'>"+r.res+"</span></td>";
+ tb.appendChild(tr)});
+function render(){
+ R.forEach(function(r,i){document.getElementById("r"+i).className=i===S[cur].i?"now":""});
+ var s=S[cur];
+ document.getElementById("ex").innerHTML='<div class="title">'+s.t+'</div><div class="body">'+s.b+'</div><div class="sym">'+s.s+'</div>';
+ document.getElementById("cur").textContent=cur+1;
+ document.getElementById("prev").disabled=cur===0;
+ document.getElementById("next").disabled=cur===S.length-1;
+}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render()}};
+document.getElementById("next").onclick=function(){if(cur<S.length-1){cur++;render()}};
+document.getElementById("reset").onclick=function(){cur=0;render()};
+document.getElementById("tot").textContent=S.length;
+render();
+window.__viz={rows:R,steps:S,set:function(i){cur=Math.max(0,Math.min(S.length-1,i));render()},get:function(){return cur}};
+</script>
+</body>
+</html>

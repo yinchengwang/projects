@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>归并缓冲的按路布局</title>
+<!-- viz: project=milvus feature=mergesort-linear-merge
+     source: internal/storage/sort.go#rowIndex
+     kind: struct-layout
+     steps: 1 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --field:#cfe8de;--field-alt:#b8dcce;--pad:#f0d9a8;--hole:#f2f4f3;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 4px;letter-spacing:.01em}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:14px}
+  .row{position:relative;min-height:52px;border:1px solid #c9dcd6;border-radius:6px;
+       background:var(--paper);overflow:hidden;display:flex;margin-bottom:10px}
+  .cell{position:relative;min-height:52px;border-right:1px solid #b8ccc6;
+        display:flex;flex-direction:column;justify-content:center;padding:0 8px;
+        overflow:hidden;flex:1;cursor:default;transition:background .12s}
+  .cell:last-child{border-right:0}
+  .cell .name{font-weight:600;font-size:11.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .cell .type{font-size:10px;color:#5d716e;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .cell.field{background:var(--field)}
+  .cell.field-alt{background:var(--field-alt)}
+  .cell:hover{outline:2px solid #3ba17f;outline-offset:-2px;z-index:2}
+  .detail{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:11px 13px;min-height:62px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}
+  .detail .meta{color:var(--muted);font-size:11px;margin-top:3px}
+  .legend{display:flex;gap:14px;margin-top:12px;font-size:11px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:5px}
+  .swatch{width:13px;height:13px;border-radius:3px;border:1px solid #c9dcd6}
+  .swatch.field{background:var(--field)}
+  .note{margin-top:12px;font-size:11px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>MergeSort 按 reader 索引的状态数组</h2>
+<div class="sub">点任一格看它存什么。每一组数组都按 reader 编号 ri 下标——内存随路数增长，不随段内总行数增长。</div>
+
+<div class="row" id="recs"></div>
+<div class="row" id="keys"></div>
+<div class="row" id="heap"></div>
+<div class="row" id="aux"></div>
+
+<div class="detail" id="detail"><span class="k">选一个字段</span></div>
+<div class="legend">
+  <span><i class="swatch field"></i>每路一份（随路数 k 增长）</span>
+  <span><i class="swatch field-alt"></i>每路一个当前行</span>
+</div>
+<div class="note">
+  骨架说明：<code>recs[ri] == nil</code> 是唯一的路耗尽哨兵；<code>advanceRecord</code> 推进时会 clear 该路的
+  <code>keys</code> 与 <code>outputColumns</code>，避免借来的 arrow 缓冲被覆盖后仍被引用。
+</div>
+
+<script>
+var GROUPS = [
+  { id: "recs", items: [
+    { name: "recs[0]", type: "Record（段1 当前记录）", note: "reader 借出的当前 arrow Record，含多行；只在下次 Next/Close 前有效。" },
+    { name: "recs[1]", type: "Record（段2 当前记录）", note: "段2 的当前记录，含 [2,5,8]；被删除的 5 仍在列里，由 predicate 挡住。" },
+    { name: "recs[2]", type: "Record（段3 当前记录）", note: "段3 的当前记录 [3,6]；EOF 后 recs[2]=nil。" },
+    { name: "…", type: "recs[k-1]", note: "第 k 路的当前记录；k 受 MaxSegmentMergeSort 限制。" }
+  ]},
+  { id: "keys", items: [
+    { name: "keys[0][fp]", type: "sortKeyCol", note: "段1 当前记录的归按键列：int64 直接引用 arrow Int64Values，varchar 持有 array 指针。" },
+    { name: "keys[1][fp]", type: "sortKeyCol", note: "extractKeys 在 advanceRecord 后刷新一次，比较时不再查列。" },
+    { name: "keys[2][fp]", type: "sortKeyCol", note: "advanceRecord 推进该路时 clear 旧键，避免悬空引用。" },
+    { name: "…", type: "keys[k-1][fp]", note: "每路一组，大小为 k × 归按键字段数。" }
+  ]},
+  { id: "heap", items: [
+    { name: "rowHeap.items", type: "[]rowIndex", note: "小顶堆，每路最多一个元素（ri,i 坐标）。手写以避开 container/heap 的 any boxing。" },
+    { name: "pos[ri]", type: "int32", note: "当前记录在读行号；每行判定一次，换记录才归零。" },
+    { name: "recNo[ri]", type: "int32", note: "该路读过的 Record 数，把 pos 合成 (record,row) 坐标供报错使用。" },
+    { name: "outputColumns[ri]", type: "[]arrow.Array", note: "当前记录每列的引用；appendColumns 按行号从这些列取各字段。" }
+  ]},
+  { id: "aux", items: [
+    { name: "lastI64[fp]", type: "int64", note: "上次写出的 int64 键，compareWithLast 用它检测键倒退。" },
+    { name: "lastStrBuf[fp]", type: "[]byte", note: "上次写出的 varchar 键的可复用缓冲，append(buf[:0], …) 避免每行 clone。" },
+    { name: "hasLast", type: "bool", note: "是否已有上次键；首行不比较。" },
+    { name: "rb", type: "RecordBuilder", note: "攒批 builder，大小受 batchSize 限制，是唯一随输出量波动的结构。" }
+  ]}
+];
+
+var detail = document.getElementById("detail");
+function show(f) {
+  detail.innerHTML = '<span class="k">' + f.name + "</span>" +
+    '<div class="meta">' + f.type + "</div><div>" + f.note + "</div>";
+}
+GROUPS.forEach(function (grp) {
+  var row = document.getElementById(grp.id);
+  grp.items.forEach(function (f, idx) {
+    var cell = document.createElement("div");
+    cell.className = "cell " + (idx % 2 ? "field-alt" : "field");
+    cell.innerHTML = '<span class="name">' + f.name + '</span><span class="type">' + f.type + "</span>";
+    cell.addEventListener("mouseenter", function () { show(f); });
+    cell.addEventListener("click", function () { show(f); });
+    row.appendChild(cell);
+  });
+});
+show(GROUPS[0].items[0]);
+window.__viz = { groups: GROUPS };
+</script>
+</body>
+</html>

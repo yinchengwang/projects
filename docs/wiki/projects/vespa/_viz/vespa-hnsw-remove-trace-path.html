@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>remove_node 逐层拆边轨迹</title>
+<!-- viz: project=vespa feature=hnsw-remove-reconnect
+     source: searchlib/src/vespa/searchlib/tensor/hnsw_index.cpp#remove_node
+     kind: trace-path
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --entry:#f6d9a8;--entryline:#d9a441;--node:#eef4f2;--nodeline:#b8ccc6;
+    --removed:#eadfe2;--hot:#d0604f;--best:#176b55;--dim:#c7d2cf}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .n-node rect{fill:var(--node);stroke:var(--nodeline);stroke-width:1.4}
+  .n-node text{font-size:11px;fill:#173d37}
+  .n-entry rect{fill:var(--entry);stroke:var(--entryline);stroke-width:1.8}
+  .n-entry text{font-weight:700;fill:#7a5314}
+  .n-removed rect{fill:var(--removed);stroke:#b98a93;stroke-width:1.4;stroke-dasharray:4 3}
+  .n-removed text{text-decoration:line-through;fill:#9a6b73}
+  .n-dim rect{fill:#f2f5f4;stroke:var(--dim);stroke-width:1}
+  .n-dim text{fill:#aebbb7}
+  .n-cur rect{stroke:var(--hot);stroke-width:2.6;filter:drop-shadow(0 0 3px #f0c4b8)}
+  .edge{fill:none;stroke:#b3c8c2;stroke-width:1.3}
+  .edge.gone{stroke:var(--dim);stroke-dasharray:3 3}
+  .edge.hot{stroke:var(--hot);stroke-width:2.5}
+  .edge-lab{font-size:9.5px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .controls{display:flex;gap:8px;align-items:center;margin-top:10px;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;
+         background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:var(--best);border-color:var(--best);color:#fff}
+  .stepno{margin-left:auto;font-size:11px;color:var(--muted)}
+  .stepno b{color:var(--best);font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:80px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.72}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:9px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>删入口点：从最高层往下拆，同层换入口</h2>
+<div class="sub">节点 X 是入口，层数 2。点下一步看逐层下降、边被拆掉、入口被替换的轨迹。</div>
+
+<svg id="svg" viewBox="0 0 760 400" xmlns="http://www.w3.org/2000/svg"></svg>
+<div class="explain" id="explain"></div>
+<div class="controls">
+  <button id="prev">上一步</button><button id="next" class="primary">下一步</button>
+  <button id="auto">自动播放</button>
+  <span class="stepno">步 <b id="stepno">1</b>/6</span>
+</div>
+<div class="note">入口替换取当前拆到的那层里的第一个邻居，并同时给出 nodeid / levels_ref / level 三者，保证自洽。</div>
+
+<script>
+var NS="http://www.w3.org/2000/svg";
+var NODES=[
+  {id:"L2",x:14,y:36,w:120,h:34,cls:"n-dim",t:"第 2 层"},
+  {id:"L1",x:14,y:172,w:120,h:34,cls:"n-dim",t:"第 1 层"},
+  {id:"L0",x:14,y:308,w:120,h:34,cls:"n-dim",t:"第 0 层"},
+  {id:"x2",x:300,y:36,w:120,h:34,cls:"n-node",t:"X（入口）"},
+  {id:"x1",x:300,y:172,w:120,h:34,cls:"n-node",t:"X（入口）"},
+  {id:"x0",x:300,y:308,w:120,h:34,cls:"n-node",t:"X（入口）"},
+  {id:"a",x:590,y:130,w:120,h:34,cls:"n-node",t:"A"},
+  {id:"b",x:590,y:186,w:120,h:34,cls:"n-node",t:"B"},
+  {id:"c",x:590,y:242,w:120,h:34,cls:"n-node",t:"C"}
+];
+var EDGES=[
+  {a:"x2",b:"L2",lab:"",layer:2},
+  {a:"x1",b:"a",lab:"换入口",layer:1},
+  {a:"x1",b:"b",lab:"拆边",layer:1},
+  {a:"x1",b:"c",lab:"拆边",layer:1},
+  {a:"x0",b:"a",lab:"拆边",layer:0},
+  {a:"x0",b:"b",lab:"拆边",layer:0},
+  {a:"x0",b:"c",lab:"拆边",layer:0}
+];
+var STEPS=[
+  {cur:["x2","x1","x0"],entry:["x2","x1","x0"],gone:[],hotEdge:[],
+   t:"起点：X 是三层入口",
+   b:"remove_node 进来先判断 need_new_entrypoint = (nodeid == get_entry_nodeid())。X 确实是入口，所以接下来第一次遇到邻居时就要换入口。X 有第 0、1、2 三层。",
+   m:"bool need_new_entrypoint = (nodeid == get_entry_nodeid())"},
+  {cur:["x2"],entry:["x2"],gone:[],hotEdge:[0],
+   t:"第 1 步：先拆最高层（第 2 层）",
+   b:"循环从 node_levels.size() 开始往下，level-- > 0。第 2 层里 X 没有邻居，my_links 为空，什么都不做——也不触发入口替换。X 在该层的存在感就此消失。",
+   m:"for (int level = node_levels.size(); level-- > 0;)"},
+  {cur:["x1","a"],entry:["a"],gone:[],hotEdge:[1],
+   t:"第 2 步：第 1 层拆边，顺手换入口",
+   b:"取 my_links 后遍历邻居。第一个邻居是 A，need_new_entrypoint 为真：取 A 的 levels_ref，用 {A.nodeid, ref, 1} 更新入口——层数 1 就是当前拆的这一层，三者必须自洽。随后清掉标志，并删掉 A 指向 X 的边。",
+   m:"set_entry_node({neighbor_id, entry_levels_ref, level})"},
+  {cur:["x1","b","c"],entry:["a"],gone:[2,3],hotEdge:[2,3],
+   t:"第 3 步：拆掉 B、C 的反向边",
+   b:"need_new_entrypoint 已为 false，后面两个邻居只做拆边：remove_link_to(B, X, 1) 与 remove_link_to(C, X, 1) 把各自数组里指向 X 的编号过滤掉。X 在第 1 层的出边也随循环结束全部拆除。",
+   m:"remove_link_to(neighbor_id, nodeid, level)"},
+  {cur:["x1","a","b","c"],entry:["a"],gone:[1,2,3],hotEdge:[],
+   t:"第 4 步：同层补连",
+   b:"拆完 my_links 后立即 mutual_reconnect(my_links={A,B,C}, 1)。它枚举 A−B、A−C、B−C 中尚未相连的对，按距离排序后有预算地补边。补边只在当前层进行，不跨层。",
+   m:"mutual_reconnect(my_links, level)"},
+  {cur:["x0","a","b","c"],entry:["a"],gone:[4,5,6],hotEdge:[4,5,6],
+   t:"第 5 步：降到第 0 层，最后回收 X",
+   b:"第 0 层同样逐邻居拆边并补连。循环结束后 _graph.remove_node(X) 把 X 的 levels_ref 置无效、回收层数组与邻接表引用、活跃数减一；若 X 是尾部节点还会回缩 nodes_size。入口已指向 A，图保持一致。",
+   m:"_graph.remove_node(nodeid)  // 引用回收 + trim_nodes_size"}
+];
+var step=0,timer=null;
+function el(tag,attrs){var e=document.createElementNS(NS,tag);Object.keys(attrs).forEach(function(k){e.setAttribute(k,attrs[k]);});return e;}
+function ctr(n){return{x:n.x+n.w/2,y:n.y+n.h/2,left:n.x,right:n.x+n.w,top:n.y,bot:n.y+n.h};}
+function render(){
+  var svg=document.getElementById("svg");svg.innerHTML="";var s=STEPS[step];
+  EDGES.forEach(function(e,ei){
+    var a=ctr(NODES.filter(function(n){return n.id===e.a;})[0]);
+    var b=ctr(NODES.filter(function(n){return n.id===e.b;})[0]);
+    var gone=s.gone.indexOf(ei)>=0;
+    var hot=s.hotEdge.indexOf(ei)>=0;
+    var cls="edge"+(gone?" gone":"")+(hot?" hot":"");
+    svg.appendChild(el("path",{d:"M "+a.right+" "+a.y+" L "+b.left+" "+b.y,class:cls}));
+    if(e.lab){var lab=el("text",{x:(a.right+b.left)/2,y:a.y-5,"text-anchor":"middle",class:"edge-lab"});
+      lab.textContent=e.lab+(gone?"（已拆）":"");svg.appendChild(lab);}
+  });
+  NODES.forEach(function(n){
+    var cls=n.cls;
+    if(n.id==="x2"||n.id==="x1"||n.id==="x0"){cls=s.cur.indexOf(n.id)>=0?"n-node n-cur":"n-dim";}
+    if(s.entry.indexOf(n.id)>=0 && n.id!=="x2"&&n.id!=="x1"&&n.id!=="x0") cls="n-entry";
+    var g=el("g",{class:cls});
+    g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:6}));
+    var t=el("text",{x:n.x+n.w/2,y:n.y+n.h/2+4,"text-anchor":"middle"});t.textContent=n.t;g.appendChild(t);
+    svg.appendChild(g);
+  });
+  document.getElementById("explain").innerHTML=
+    '<div class="title">'+s.t+'</div><div class="body">'+s.b+'</div><div class="sym">'+s.m+'</div>';
+  document.getElementById("stepno").textContent=(step+1);
+}
+function stop(){if(timer){clearInterval(timer);timer=null;}document.getElementById("auto").textContent="自动播放";}
+document.getElementById("prev").addEventListener("click",function(){stop();step=(step+STEPS.length-1)%STEPS.length;render();});
+document.getElementById("next").addEventListener("click",function(){stop();step=(step+1)%STEPS.length;render();});
+document.getElementById("auto").addEventListener("click",function(){if(timer){stop();return;}this.textContent="暂停";
+  timer=setInterval(function(){step=(step+1)%STEPS.length;render();},2100);});
+render();
+window.__viz={kind:"trace-path",nodes:NODES,edges:EDGES,steps:STEPS,step:step};
+</script>
+</body>
+</html>

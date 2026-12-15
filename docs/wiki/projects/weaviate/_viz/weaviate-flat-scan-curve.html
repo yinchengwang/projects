@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>分片规模与全扫描代价：耗时线性上升、召回恒定</title>
+<!-- viz: project=weaviate feature=flat-exact-scan
+     source: adapters/repos/db/vector/flat/index.go#findTopVectors
+     kind: curve-plot
+     steps: 3 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --c1:#176b55;--c2:#c8705c;--c3:#7b8f8b;--grid:#eef3f1;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .grid{stroke:var(--grid);stroke-width:1}
+  .axis{stroke:#b8ccc6;stroke-width:1.2}
+  .axis-lab{font-size:9.5px;fill:#8a9a98;font-family:Consolas,monospace}
+  .line1{stroke:var(--c1);stroke-width:2.2;fill:none}
+  .line2{stroke:var(--c2);stroke-width:2.2;fill:none;stroke-dasharray:5 3}
+  .marker{fill:var(--c1)}
+  .marker2{fill:var(--c2)}
+  .marker-lab{font-size:9.5px;fill:var(--c1);font-weight:700}
+  .legend{display:flex;gap:16px;font-size:10.5px;color:#5d716e;margin-top:6px;flex-wrap:wrap}
+  .legend i{display:inline-block;width:18px;height:2px;vertical-align:middle;margin-right:4px}
+  .legend .l1 i{background:var(--c1)}
+  .legend .l2 i{background:var(--c2)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>分片越大，Flat 越慢；召回始终是满的</h2>
+<div class="sub">横轴是分片内向量数，纵轴左边是相对查询耗时、右边是召回率。曲线是示意形状，用来呈现线性关系而非实测数值。</div>
+<svg id="plot" viewBox="0 0 700 300"></svg>
+<div class="legend">
+  <span class="l1"><i></i>每次查询的距离计算次数（线性）</span>
+  <span class="l2"><i></i>召回率（恒为满格）</span>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>为什么这张图必须画</b>：Flat 的代价不是"稍微慢一点"，而是严格 O(n)。曲线交叉处就是该换 HNSW 的分界——文字写「数据大了会慢」看不出这个斜率。
+</div>
+<script>
+var XS = [1000, 5000, 10000, 20000, 50000, 100000];
+var NDIS = [1000, 5000, 10000, 20000, 50000, 100000];      // 与 n 成正比
+var RECALL = [1, 1, 1, 1, 1, 1];                              // 未压缩路径恒满
+var STEPS = [
+  { title: "小分片：几千条，全扫描仍然便宜",
+    body: "5000 条向量意味着每次查询 5000 次 SingleDist——现代 CPU 上只是毫秒级。此时召回是算法意义的 100%，没有任何近似损失，Flat 是默认好选择。",
+    sym: "findTopVectors(heap, allow, k, cursor, distCalc)", mark: 1 },
+  { title: "两万条：线性斜率开始看得见",
+    body: "记录数翻倍，游标.Next() 与距离计算也翻倍；堆始终只有 k 大，内存不涨，但 CPU 时间涨了一倍。这就是「成本随分片大小线性涨」的字面含义。",
+    sym: "for ; key != nil; key, v = cursor.Next()", mark: 3 },
+  { title: "十万条：该换索引了",
+    body: "十万次距离计算已经不是毫秒级。注意召回那条虚线始终是平的——慢换来的不是更准，只是"仍然精确"。超过这个规模，用 HNSW 拿一点召回换数量级的延迟下降更划算。",
+    sym: "ShouldUpgrade() / Upgrade()", mark: 5 }
+];
+var W = 700, H = 300, L = 58, R = 44, T = 18, B = 40;
+var svg = document.getElementById("plot");
+var NS = "http://www.w3.org/2000/svg";
+function el(tag, attrs, text) {
+  var e = document.createElementNS(NS, tag);
+  for (var k in attrs) e.setAttribute(k, attrs[k]);
+  if (text != null) e.textContent = text;
+  return e;
+}
+var maxX = XS[XS.length - 1], maxY = NDIS[NDIS.length - 1];
+function px(i) { return L + i * (W - L - R) / (XS.length - 1); }
+function pyDis(v) { return H - B - v / maxY * (H - T - B); }
+function pyRec(v) { return T + (1 - v) * 28 + 6; }
+var cur = 0;
+function render() {
+  while (svg.lastChild) svg.removeChild(svg.lastChild);
+  for (var g = 0; g <= 4; g++) {
+    var y = T + g * (H - T - B) / 4;
+    svg.appendChild(el("line", { x1: L, y1: y, x2: W - R, y2: y, "class": "grid" }));
+    svg.appendChild(el("text", { x: L - 6, y: y + 3, "text-anchor": "end", "class": "axis-lab" }, String(Math.round(maxY * (1 - g / 4) / 1000)) + "k"));
+  }
+  svg.appendChild(el("line", { x1: L, y1: T, x2: L, y2: H - B, "class": "axis" }));
+  svg.appendChild(el("line", { x1: L, y1: H - B, x2: W - R, y2: H - B, "class": "axis" }));
+  XS.forEach(function (v, i) {
+    svg.appendChild(el("text", { x: px(i), y: H - B + 15, "text-anchor": "middle", "class": "axis-lab" }, String(v / 1000) + "k"));
+  });
+  svg.appendChild(el("text", { x: W - R + 6, y: pyRec(1) + 3, "class": "axis-lab" }, "100%"));
+  var pts1 = XS.map(function (_, i) { return px(i) + "," + pyDis(NDIS[i]); }).join(" ");
+  var pts2 = XS.map(function (_, i) { return px(i) + "," + pyRec(RECALL[i]); }).join(" ");
+  svg.appendChild(el("polyline", { points: pts1, "class": "line1" }));
+  svg.appendChild(el("polyline", { points: pts2, "class": "line2" }));
+  var i = STEPS[cur].mark;
+  svg.appendChild(el("circle", { cx: px(i), cy: pyDis(NDIS[i]), r: 5, "class": "marker" }));
+  svg.appendChild(el("circle", { cx: px(i), cy: pyRec(RECALL[i]), r: 4, "class": "marker2" }));
+  svg.appendChild(el("text", { x: px(i) + 8, y: pyDis(NDIS[i]) - 8, "class": "marker-lab" }, String(NDIS[i])));
+  var s = STEPS[cur];
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    '<div class="sym">' + s.sym + "</div>";
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+render();
+window.__viz = { steps: STEPS, xs: XS, dis: NDIS, recall: RECALL,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; } };
+</script>
+</body>
+</html>

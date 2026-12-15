@@ -98,6 +98,8 @@ Vespa 是大规模实时搜索与向量检索平台：把文档建模、查询�
 
 - **v2 新增**：[`f28-hnsw-insert-connect-prune.md`](f28-hnsw-insert-connect-prune.md) —— 插入建图：逐层探索候选、启发式选边、connect_new_node 三段式双向连边与邻居收缩
 
+- **v2 新增**：[`f29-hnsw-remove-reconnect.md`](f29-hnsw-remove-reconnect.md) —— 图移除与连通修复：remove_node 逐层拆边、换入口，mutual_reconnect 有预算补边
+
 ## 关键取舍
 
 **Vespa 最重要的取舍是「规划与执行分层」。** `Blueprint` 把代价决策放在昂贵迭代器创建之前；`RankProgram` 把依赖图编译成惰性程序；`TensorFunction` 把 AST 编译成指令——**三层都遵循「先规划、后执行」**。

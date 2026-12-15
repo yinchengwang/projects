@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Flat 向量桶布局：编号键与向量值</title>
+<!-- viz: project=weaviate feature=flat-exact-scan
+     source: adapters/repos/db/vector/flat/index.go#storeGenericVector
+     kind: struct-layout
+     steps: 1 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --key:#cfe8de;--val:#b8dcce;--key2:#e4f1ec;--val2:#d0e9df;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 4px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:14px}
+  .ruler{position:relative;height:18px;border-bottom:1px solid var(--line);margin-bottom:2px}
+  .tick{position:absolute;top:0;bottom:0;border-left:1px solid #cdd9d6;font-size:9px;
+        color:#8a9a98;padding-left:3px;line-height:16px;transform:translateX(-1px)}
+  .row{position:relative;height:50px;border:1px solid #c9dcd6;border-radius:6px;
+       background:var(--paper);overflow:hidden;display:flex;margin-bottom:7px}
+  .cell{position:relative;height:100%;border-right:1px solid #b8ccc6;
+        display:flex;flex-direction:column;justify-content:center;padding:0 7px;overflow:hidden}
+  .cell:last-child{border-right:0}
+  .cell .name{font-weight:600;font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .cell .type{font-size:9.5px;color:#5d716e;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .cell.key{background:var(--key)}.cell.val{background:var(--val)}
+  .cell.key2{background:var(--key2)}.cell.val2{background:var(--val2)}
+  .detail{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:11px 13px;min-height:66px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}
+  .detail .meta{color:var(--muted);font-size:11px;margin-top:3px;font-family:Consolas,monospace}
+  .legend{display:flex;gap:14px;margin-top:11px;font-size:11px;color:#5d716e;flex-wrap:wrap}
+  .sw{width:13px;height:13px;border-radius:3px;border:1px solid #c9dcd6}
+  .sw.key{background:var(--key)}.sw.val{background:var(--val)}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>Flat 向量桶：编号作键、向量字节作值</h2>
+<div class="sub">点任一格看它装什么。桶是 LSMKV Replace 策略，键大端序升序，值就是归一化后的 float32 向量字节流。</div>
+<div class="ruler" id="ruler"></div>
+<div class="row" id="row"></div>
+<div class="row" id="row2"></div>
+<div class="detail" id="detail"><span class="k">选一个格子</span></div>
+<div class="legend">
+  <span><i class="sw key"></i>键：id 的 8 字节</span>
+  <span><i class="sw val"></i>值：向量字节流</span>
+</div>
+<div class="note">
+  <b>没有独立的向量数组</b>：<code>findTopVectors</code> 拿 <code>CursorReplace</code> 顺序遍历键值对，
+  <code>binary.BigEndian.Uint64(key)</code> 解出编号，值直接交给距离闭包——这正是全扫描不需要额外结构的原因。
+</div>
+<script>
+var FIELDS = [
+  { name: "id = 0x07", type: "8 字节大端键", size: 8, note: "storeGenericVector 里 binary.BigEndian.PutUint64(idBytes, id)。键升序排列，allow 列表靠 Seek(allow.Min()) 定位、靠 id > allowMax 提前收工。" },
+  { name: "vec[0..767]", type: "768 × float32 = 3072 字节", size: 56, note: "byteSliceFromFloat32Slice 把归一化后的 float32 切片按内存布局拷成字节。查询时 findTopVectors 把它交给 createDistanceCalc，借临时切片还原后算 SingleDist。" }
+];
+var FIELDS2 = [
+  { name: "id = 0x0C", type: "8 字节大端键", size: 8, note: "下一条记录。键升序是 LSMKV 桶给的顺序，findTopVectors 一次游标.Next() 就跨到它。" },
+  { name: "vec[0..767]", type: "768 × float32 = 3072 字节", size: 56, note: "每条向量定长，dimensions 由第一次 Add 时的 len(vector) 决定并 setDimensions 持久化。全扫描的成本 = 记录数 × 这个定长距离计算。" }
+];
+var TOTAL = 64;
+function buildRuler() {
+  var r = document.getElementById("ruler");
+  [0, 8, 32, 64].forEach(function (v) {
+    var t = document.createElement("div");
+    t.className = "tick";
+    t.style.left = (v / TOTAL * 100) + "%";
+    t.textContent = v === 0 ? "0B" : (v === 8 ? "8B" : (v === 32 ? "1.5KB" : "3KB"));
+    r.appendChild(t);
+  });
+}
+function buildRow(id, fields, cls1, cls2) {
+  var row = document.getElementById(id);
+  fields.forEach(function (f, i) {
+    var cell = document.createElement("div");
+    cell.className = "cell " + (i === 0 ? cls1 : cls2);
+    cell.style.width = (f.size / TOTAL * 100) + "%";
+    cell.innerHTML = '<span class="name">' + f.name + '</span><span class="type">' + f.type + "</span>";
+    cell.addEventListener("click", function () { show(f); });
+    row.appendChild(cell);
+  });
+}
+function show(f) {
+  document.getElementById("detail").innerHTML =
+    '<span class="k">' + f.name + "</span><div>" + f.note + "</div>" +
+    '<div class="meta">' + f.type + "</div>";
+}
+buildRuler();
+buildRow("row", FIELDS, "key", "val");
+buildRow("row2", FIELDS2, "key2", "val2");
+window.__viz = { fields: FIELDS.concat(FIELDS2), set: function () {}, get: function () { return 0; } };
+</script>
+</body>
+</html>

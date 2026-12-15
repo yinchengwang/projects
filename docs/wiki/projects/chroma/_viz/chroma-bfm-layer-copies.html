@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>布隆过滤器的三层副本</title>
+<!-- viz: project=chroma feature=bloom-filter-manager
+     source: rust/segment/src/bloom_filter.rs#BloomFilterManagerInner
+     source: rust/segment/src/blockfile_record.rs#load_bloom_filter
+     kind: layer-graph
+     steps: 5 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+ --l1:#c3e3d6;--l2:#a8d5c3;--l3:#8cc7b0;--edge:#9ab8b1;--hot:#d0604f;--accent:#176b55}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+ font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}
+.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+svg{display:block;width:100%;height:auto}
+.band{fill:#f7faf9;stroke:#e4ece9;stroke-width:1}
+.blab{font-size:10px;fill:#8a9a98;font-family:Consolas,monospace}
+.edge{stroke:var(--edge);stroke-width:1.4;fill:none}
+.edge.hot{stroke:var(--hot);stroke-width:2.6}
+.node rect{fill:var(--l1);stroke:#8fbfa8;stroke-width:1.4;rx:6}
+.node.s2 rect{fill:var(--l2)}.node.s3 rect{fill:var(--l3)}
+.node.hot rect{fill:#f6cdbe;stroke:var(--hot);stroke-width:2.6}
+.node text{font-size:10.5px;fill:#173d37;text-anchor:middle}
+.node .meta{font-size:9px;fill:#5d716e;font-family:Consolas,monospace}
+.controls{display:flex;align-items:center;gap:8px;margin-top:9px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+ padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+.controls button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+.stepno b{color:#14705a;font-size:13px}
+.explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+ background:var(--paper);padding:10px 12px;min-height:72px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+.explain .body{font-size:11.5px;line-height:1.7}
+.explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+ font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);
+ border-radius:5px;padding:4px 7px;display:inline-block}
+.note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>同一份布隆过滤器的三层副本</h2>
+<div class="sub">不是三个 Manager 实例，而是同一个 id 的过滤器在三个载体上各有一份表示。按「下一步」看一次查询如何逐层命中。</div>
+<svg id="g" viewBox="0 0 720 360"></svg>
+<div class="controls">
+ <button id="prev">上一步</button><button id="next" class="primary">下一步</button>
+ <button id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="tot">5</span> 步</span>
+</div>
+<div class="explain" id="ex"></div>
+<div class="note">三层副本共享同一个过滤语义，但表示形态不同：深拷贝 / bincode 字节 / clone。UUID 是它们唯一的关联键。</div>
+<script>
+var N=[
+ {id:"cache",layer:0,x:120,y:80,w:190,h:56,t:"Manager cache",m:"BloomFilter<str> 深拷贝",key:"UUID 末段"},
+ {id:"storage",layer:1,x:120,y:180,w:190,h:56,t:"对象存储",m:"bincode 字节",key:"bloom_filter/{uuid}"},
+ {id:"once",layer:2,x:120,y:280,w:190,h:56,t:"Reader OnceCell",m:"BloomFilter clone",key:"每 reader 一份"}
+];
+var E=[
+ {f:"storage",t:"cache",lab:"get: fetch + from_bytes"},
+ {f:"cache",t:"once",lab:"get: clone 返回"}
+];
+var S=[
+ {t:"三层载体",b:"Manager 的 cache 存深拷贝、对象存储存 bincode 字节、reader 的 OnceCell 存 clone。同一个 UUID 把它们关联起来；Manager 自身只有一个 Arc<Inner>，所有组件共享。",s:"BloomFilterManagerInner { cache, storage, scope, threshold }",hot:[],edges:[]},
+ {t:"查询先问 reader 的 OnceCell",b:"load_bloom_filter 用 get_or_try_init：若 OnceCell 已装入，500 个 user_id 的 contains 全部打在这一份上，不再查 manager。",s:"Arc<OnceCell<Option<BloomFilter<str>>>>",hot:["once"],edges:[]},
+ {t:"OnceCell 未装入 → 找 manager cache",b:"闭包里 manager.get(path, allow_storage_fetch) 先查 cache，命中就 clone 返回。缓存键是路径末段 UUID，不含前缀。",s:"cache_key_from_path(path) → cache.get(key)",hot:["cache"],edges:["storage>cache"]},
+ {t:"cache 未命中 → 降级到存储",b:"allow_storage_fetch=true 时 storage.fetch(path, P0, with_parallelism)，回调里 from_bytes 反序列化并把深拷贝插回 cache。为 false 时直接 CacheMiss。",s:"BloomFilter::<str>::from_bytes(&bytes)",hot:["storage"],edges:["storage>cache"]},
+ {t:"刷盘时三层同步",b:"commit(bf, prefix_path) 把 bf 的深拷贝插进 cache，再把 bf 消费成 BloomFilterFlusher.save() 写字节到存储。reader 下次加载时得到同一份内容。",s:"commit → cache.insert + bf.into_bytes",hot:["cache","storage"],edges:["storage>cache","cache>once"]}
+];
+var g=document.getElementById("g"),NS="http://www.w3.org/2000/svg",cur=0;
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e}
+function nd(id){for(var i=0;i<N.length;i++)if(N[i].id===id)return N[i]}
+function render(){
+ while(g.firstChild)g.removeChild(g.firstChild);
+ [0,1,2].forEach(function(i){g.appendChild(el("rect",{x:40,y:34+i*100,width:440,height:78,rx:8,"class":"band"}));g.appendChild(el("text",{x:50,y:50+i*100,"class":"blab"},["L1 进程内缓存","L2 对象存储","L3 单次查询"][i]))});
+ var s=S[cur];
+ E.forEach(function(e,i){
+  var a=nd(e.f),b=nd(e.t),hot=(s.edges||[]).indexOf(e.f+">"+e.t)>=0;
+  g.appendChild(el("path",{d:"M"+(a.x+a.w)+","+(a.y+a.h/2)+" Q"+(a.x+a.w+35)+","+(a.y+a.h/2)+" "+(a.x+a.w+35)+","+(b.y+b.h/2)+" L"+b.x+","+(b.y+b.h/2),
+   "class":"edge"+(hot?" hot":"")}));
+  g.appendChild(el("text",{x:a.x+a.w+38,y:(a.y+b.y)/2+30,"class":"blab"},e.lab));
+ });
+ N.forEach(function(n){
+  var hot=s.hot.indexOf(n.id)>=0;
+  var gr=el("g",{"class":"node s"+(n.layer+1)+(hot?" hot":"")});
+  gr.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h}));
+  gr.appendChild(el("text",{x:n.x+n.w/2,y:n.y+22},n.t));
+  gr.appendChild(el("text",{x:n.x+n.w/2,y:n.y+38,"class":"meta"},n.m));
+  gr.appendChild(el("text",{x:n.x+n.w/2,y:n.y+50,"class":"meta"},n.key));
+  g.appendChild(gr);
+ });
+ document.getElementById("ex").innerHTML='<div class="title">'+s.t+'</div><div class="body">'+s.b+'</div><div class="sym">'+s.s+'</div>';
+ document.getElementById("cur").textContent=cur+1;
+ document.getElementById("prev").disabled=cur===0;
+ document.getElementById("next").disabled=cur===S.length-1;
+}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render()}};
+document.getElementById("next").onclick=function(){if(cur<S.length-1){cur++;render()}};
+document.getElementById("reset").onclick=function(){cur=0;render()};
+document.getElementById("tot").textContent=S.length;
+render();
+window.__viz={nodes:N,edges:E,steps:S,set:function(i){cur=Math.max(0,Math.min(S.length-1,i));render()},get:function(){return cur}};
+</script>
+</body>
+</html>

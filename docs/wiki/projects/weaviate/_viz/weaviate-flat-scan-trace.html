@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>一次查询扫遍全表的实际轨迹</title>
+<!-- viz: project=weaviate feature=flat-exact-scan
+     source: adapters/repos/db/vector/flat/index.go#findTopVectors
+     kind: trace-path
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --vis:#c3e3d6;--cand:#fdf3e7;--candline:#d9b98a;--best:#176b55;
+    --skip:#eef1f0;--hot:#d0604f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  table{border-collapse:collapse;width:100%;font-size:11px}
+  th,td{border:1px solid var(--line);padding:4px 7px;text-align:left}
+  th{background:var(--paper);font-weight:600;font-size:10.5px;color:#3c5250}
+  td.num{font-family:Consolas,monospace;text-align:right}
+  tr.step-now{background:#fdf8f2}
+  tr.step-now td{font-weight:700}
+  tr.step-done td{color:#9aa8a5}
+  .tag{display:inline-block;padding:1px 6px;border-radius:3px;font-size:9.5px;font-family:Consolas,monospace}
+  .tag.push{background:var(--cand);color:#7a5a2a}
+  .tag.skip{background:var(--skip);color:#8a9a98}
+  .tag.best{background:var(--best);color:#fff}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>一次查询的游标轨迹：每条候选都要算距</h2>
+<div class="sub">假设 allow = {3,7,9,11}，只展示被游标真正访问到的编号。距离是示意值，堆大小上限 k=2。</div>
+<table>
+  <thead>
+    <tr><th>步</th><th>访问点</th><th class="num">距离</th><th>动作</th><th>说明</th></tr>
+  </thead>
+  <tbody id="rows"></tbody>
+</table>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>这个骨架专治「算法我懂了但不知道它实际怎么跑」</b>：<code>Seek(allow.Min())</code> 起扫、<code>id &gt; allowMax</code> 提前收工，
+  不在允许集中的 ID 只被读键、不算距离——这就是过滤路径省下的那部分工作。
+</div>
+<script>
+// 访问的键序列、对应的距离与动作；堆上限 k=2
+var VISITS = [
+  { id: 3, d: 0.71, action: "push", note: "Seek(3) 起扫，allow.Contains(3) 成立，算 SingleDist 并入堆。" },
+  { id: 5, d: null, action: "skip", note: "5 不在 allow 里：只读键、不算距离，游标继续 Next()。" },
+  { id: 7, d: 0.42, action: "best", note: "距离比堆内最差项更小，替换堆顶；当前最优变成 7。" },
+  { id: 9, d: 0.88, action: "skip", note: "距离 0.88 大于堆顶且堆已满，insertToHeap 直接丢弃。" },
+  { id: 12, d: null, action: "skip", note: "id=12 > allowMax=11，循环条件失败，整次搜索提前终止。" }
+];
+var STEPS = [
+  { title: "① Seek 到最小允许编号", body: "allow 非空时游标不从头开始，而是 Seek(allow.Min())。id=3 在允许集中，算一次距离入堆——堆里现在只有它。", sym: "cursor.Seek(allow.Min())" },
+  { title: "② 不在允许集：只读键不算距", body: "id=5 被 allow.Contains 判否，distanceCalc 根本没被调用。过滤严格时，这一步省下的 SingleDist 很可观，但游标仍要走过这个键。", sym: "if allow == nil || allow.Contains(id)" },
+  { title: "③ 更近的候选替换堆顶", body: "id=7 距离 0.42 优于当前堆内最差项，insertToHeap 弹出旧顶、插入新候选。堆始终保持不超过 k。", sym: "heap.Top().Dist > distance" },
+  { title: "④ 堆已满且更差：直接丢弃", body: "id=9 距离 0.88，比堆顶还差；heap.Len() 已达 k 且 Top().Dist <= distance，insertToHeap 什么都不做。一次距离计算仍然发生了。", sym: "insertToHeap(heap, limit, id, distance)" },
+  { title: "⑤ 越过 allowMax，提前收工", body: "id=12 已超过允许集最大值 11，循环条件 id <= allowMax 失败，游标不再往后。extractHeap 逆序弹出堆元素，返回按距离升序的 Top-k。", sym: "for ; key != nil && id <= allowMax; key, v = cursor.Next()" }
+];
+var cur = 0;
+function render() {
+  var rows = document.getElementById("rows");
+  rows.innerHTML = VISITS.map(function (v, i) {
+    var cls = i < cur ? "step-done" : (i === cur ? "step-now" : "");
+    var tagCls = v.action === "best" ? "best" : (v.action === "skip" ? "skip" : "push");
+    var tagTxt = v.action === "best" ? "BEST" : (v.action === "skip" ? "SKIP" : "PUSH");
+    return '<tr class="' + cls + '"><td>' + (i + 1) + "</td><td>id=" + v.id + "</td>" +
+      '<td class="num">' + (v.d === null ? "—" : v.d.toFixed(2)) + "</td>" +
+      '<td><span class="tag ' + tagCls + '">' + tagTxt + "</span></td><td>" + v.note + "</td></tr>";
+  }).join("");
+  var s = STEPS[cur];
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    '<div class="sym">' + s.sym + "</div>";
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+render();
+window.__viz = { visits: VISITS, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; } };
+</script>
+</body>
+</html>

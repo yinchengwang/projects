@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>BloomFilterRepr 与 ManagerInner 字段排布</title>
+<!-- viz: project=chroma feature=bloom-filter-manager
+     source: rust/segment/src/bloom_filter.rs#BloomFilterRepr
+     source: rust/segment/src/bloom_filter.rs#BloomFilterManagerInner
+     kind: struct-layout
+     steps: 5 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+ --f1:#cfe8de;--f2:#b8dcce;--f3:#f0d9a8;--f4:#dce8f4;--hot:#e0a020}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+ font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}
+.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+.row{display:flex;height:46px;border:1px solid #c9dcd6;border-radius:6px;overflow:hidden;margin-bottom:4px}
+.seg{border-right:1px solid #b8ccc6;display:flex;flex-direction:column;justify-content:center;
+ padding:0 8px;cursor:pointer;overflow:hidden}
+.seg:last-child{border-right:0}
+.seg:hover{outline:2px solid var(--hot);outline-offset:-2px}
+.seg .n{font-weight:600;font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.seg .t{font-size:9.5px;color:#5d716e;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.c1{background:var(--f1)}.c2{background:var(--f2)}.c3{background:var(--f3)}.c4{background:var(--f4)}
+.lab{font-size:10.5px;color:var(--muted);margin:10px 0 3px;font-family:Consolas,monospace}
+.detail{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+ padding:10px 13px;min-height:66px;font-size:11.5px;line-height:1.7}
+.detail b{color:#14705a}
+.controls{display:flex;align-items:center;gap:8px;margin-top:11px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+ padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+.controls button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+.stepno b{color:#14705a;font-size:13px}
+.note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>两个结构的字段排布</h2>
+<div class="sub">上排是 bincode 序列化的 BloomFilterRepr（六字段），下排是进程内共享的 BloomFilterManagerInner（四字段）。点字段看作用。</div>
+
+<div class="lab">BloomFilterRepr（bincode 序列化 → 对象存储）</div>
+<div class="row" id="repr"></div>
+<div class="lab">BloomFilterManagerInner（Arc 共享 → 进程内）</div>
+<div class="row" id="inner"></div>
+
+<div class="controls">
+ <button id="prev">上一步</button><button id="next" class="primary">下一步</button>
+ <button id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="tot">5</span> 步</span>
+</div>
+<div class="detail" id="detail"><b>点字段</b>查看含义。</div>
+<div class="note">固定 seed（BLOOM_FILTER_SEED）不在 Repr 里，而是硬编码常量——少一个序列化字段，代价是换新 seed 会让旧文件全部失效。</div>
+<script>
+var REPR=[
+ {n:"id",t:"uuid::Uuid",d:"过滤器实例标识，决定存储路径末段 bloom_filter/{uuid}。fork 时换新 id 写新路径。"},
+ {n:"bits",t:"Vec<u64>",d:"位向量，num_bits()/64 个 u64。from_bytes 用 from_vec 恢复，是过滤器的主体。"},
+ {n:"num_hashes",t:"u32",d:"哈希函数个数，反序列化时回填到 AtomicBloomFilter::hashes，必须与写入时一致。"},
+ {n:"live_count",t:"u64",d:"序列化时的有效条目数快照，反序列化后作为 needs_rebuild 的起点。"},
+ {n:"stale_count",t:"u64",d:"幽灵条目数快照。stale/(live+stale)>0.3 时触发重建。"},
+ {n:"capacity",t:"u64",d:"原始定容，total>capacity 时触发重建。"}
+];
+var INNER=[
+ {n:"cache",t:"Box<dyn Cache<String, BloomFilter<str>>>",d:"进程内过滤器缓存，键是路径末段 UUID，值是深拷贝。默认 CacheConfig::Nop。"},
+ {n:"storage",t:"Arc<Storage>",d:"存储后端，get 未命中时 fetch，commit 时 put_bytes。"},
+ {n:"scope",t:"BloomFilterScope",d:"启用范围三态：None（全禁）/ All（全开）/ Some(HashSet<Uuid>)（白名单）。"},
+ {n:"storage_fetch_threshold",t:"usize",d:"批大小阈值（默认 100），决定一次调用是否值得去存储取过滤器。"}
+];
+var STEPS=[{r:0,i:"repr",p:0,c:"c1"},{r:0,i:"repr",p:1,c:"c2"},{r:0,i:"repr",p:2,c:"c3"},{r:1,i:"inner",p:0,c:"c4"},{r:1,i:"inner",p:2,c:"c1"}];
+var cur=0;
+function row(id,arr,cls){
+ var e=document.getElementById(id);
+ arr.forEach(function(f){
+  var d=document.createElement("div");d.className="seg "+cls;d.style.width=(100/arr.length)+"%";
+  d.innerHTML='<span class="n">'+f.n+'</span><span class="t">'+f.t+'</span>';
+  d.onclick=function(){show(f)};e.appendChild(d);
+ });
+}
+function show(f){document.getElementById("detail").innerHTML="<b>"+f.n+"</b> · "+f.t+"<br>"+f.d}
+function lit(){
+ ["repr","inner"].forEach(function(id){document.querySelectorAll("#"+id+" .seg").forEach(function(x){x.style.background=""})});
+ var s=STEPS[cur];var arr=s.i==="repr"?REPR:INNER;
+ document.querySelectorAll("#"+s.i+" .seg")[s.p].style.background="var(--hot)";
+ show(arr[s.p]);
+ document.getElementById("cur").textContent=cur+1;
+ document.getElementById("prev").disabled=cur===0;
+ document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+row("repr",REPR,"c1");row("inner",INNER,"c4");
+document.getElementById("tot").textContent=STEPS.length;
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;lit()}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;lit()}};
+document.getElementById("reset").onclick=function(){cur=0;lit()};
+lit();
+window.__viz={repr:REPR,inner:INNER,steps:STEPS,
+ set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));lit()},get:function(){return cur}};
+</script>
+</body>
+</html>

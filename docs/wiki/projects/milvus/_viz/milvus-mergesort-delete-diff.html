@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>删除行的前后对比</title>
+<!-- viz: project=milvus feature=mergesort-linear-merge
+     source: internal/storage/sort.go#seedNext
+     kind: state-diff
+     steps: 3 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --cell:#eef4f2;--cell-line:#c9dcd6;--chg:#f8dfd7;--chg-line:#d0604f;
+    --add:#d8ecdf;--add-line:#4f9d78;--del:#e8e5e2;--del-line:#9aaba7;
+    --accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .pair{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  @media (max-width:720px){.pair{grid-template-columns:1fr}}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 10px}
+  .panel h3{margin:0 0 7px;font-size:11.5px;color:#3c5250;font-weight:700}
+  .panel .when{font-size:9.5px;color:#9aa8a5;font-family:Consolas,monospace;margin-bottom:6px}
+  .rows{display:flex;flex-direction:column;gap:3px}
+  .r{display:flex;align-items:center;gap:6px;border:1px solid var(--cell-line);border-radius:5px;
+     background:#fff;padding:3px 6px;font:10.5px/1.4 Consolas,monospace;color:#3d5a55}
+  .r .pk{font-weight:700;width:34px}
+  .r .flag{margin-left:auto;font-size:9px;padding:1px 5px;border-radius:3px;background:var(--cell)}
+  .r.kept .flag{background:var(--add);color:#215c42}
+  .r.dropped{background:var(--del);color:#8f9f9b;text-decoration:line-through}
+  .r.dropped .flag{background:var(--chg);color:#8a3a28}
+  .legend{display:flex;gap:11px;margin-top:9px;font-size:9.5px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--cell-line)}
+  .sw.chg{background:var(--chg);border-color:var(--chg-line)}
+  .sw.add{background:var(--add);border-color:var(--add-line)}
+  .sw.del{background:var(--del);border-color:var(--del-line)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .stat{margin-top:6px;font-size:10.5px;color:#5d716e;font-family:Consolas,monospace}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>归并前后：删除行被顺手回收</h2>
+<div class="sub">左右逐行对照。删除行在 predicate 处被挡住，从未进堆、从未写出；存活行顺序不变。</div>
+
+<div class="pair">
+  <div class="panel">
+    <h3>输入段（存活 + 已删除）</h3>
+    <div class="when" id="beforeWhen"></div>
+    <div class="rows" id="before"></div>
+  </div>
+  <div class="panel">
+    <h3>归并输出</h3>
+    <div class="when" id="afterWhen"></div>
+    <div class="rows" id="after"></div>
+  </div>
+</div>
+
+<div class="legend">
+  <span><i class="sw add"></i>写出（存活）</span>
+  <span><i class="sw del"></i>丢弃（删除/过期）</span>
+  <span><i class="sw chg"></i>predicate 判定点</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>不是写出时丢弃</b>：<code>seedNext</code> 在 push 前调 <code>predicate</code>，
+  为 false 的行只做 <code>pos++</code>。输出中看不到它，是因为它从来没进过堆。
+</div>
+
+<script>
+var STEPS = [
+  {
+    title: "删除标记覆盖主键 5",
+    before: [
+      { pk: 1, flag: "存活", cls: "kept" },
+      { pk: 2, flag: "存活", cls: "kept" },
+      { pk: 5, flag: "已删除", cls: "dropped" },
+      { pk: 8, flag: "存活", cls: "kept" }
+    ],
+    after: [
+      { pk: 1, flag: "写出", cls: "kept" },
+      { pk: 2, flag: "写出", cls: "kept" },
+      { pk: 8, flag: "写出", cls: "kept" }
+    ],
+    body: "段2 的主键 5 被 deltalog 删除标记覆盖。EntityFilter.Filtered 同时检查删除表与 TTL 过期时间，一次判定就能决定这一行能不能进堆。",
+    stat: "输入 4 行 · 删除 1 行 · 输出 3 行"
+  },
+  {
+    title: "predicate 在入堆前拦下它",
+    before: [
+      { pk: 5, flag: "predicate=false", cls: "dropped" },
+      { pk: 8, flag: "predicate=true", cls: "kept" }
+    ],
+    after: [
+      { pk: 8, flag: "push 入堆", cls: "kept" }
+    ],
+    body: "seedNext 逐行判定：5 返回 false，只做 pos++；同一循环继续看下一行 8，返回 true 后 h.push。每个 (record,row) 坐标恰好被判定一次。",
+    stat: "pos 前移 1 · 无堆元素为 5 · 段2 仍只占一个堆位"
+  },
+  {
+    title: "存活行顺序不变、空间被回收",
+    before: [
+      { pk: 1, flag: "段1", cls: "kept" },
+      { pk: 2, flag: "段2", cls: "kept" },
+      { pk: 5, flag: "段2 删除", cls: "dropped" },
+      { pk: 8, flag: "段2", cls: "kept" }
+    ],
+    after: [
+      { pk: 1, flag: "写出", cls: "kept" },
+      { pk: 2, flag: "写出", cls: "kept" },
+      { pk: 8, flag: "写出", cls: "kept" }
+    ],
+    body: "输出键序列 1,2,8 单调递增，compareWithLast 不会报错。归并顺手回收了删除行占据的空间：输出段比输入段总行数少一行，而存活行的相对顺序完全保留。",
+    stat: "输出键 [1,2,8] 严格递增 · compareWithLast 通过 · 行数 4 → 3"
+  }
+];
+
+var cur = 0;
+function renderRows(el, items) {
+  el.innerHTML = items.map(function (it) {
+    return '<div class="r ' + it.cls + '"><span class="pk">' + it.pk + "</span>" +
+      "<span>row pk=" + it.pk + "</span><span class=\"flag\">" + it.flag + "</span></div>";
+  }).join("");
+}
+function render() {
+  var s = STEPS[cur];
+  renderRows(document.getElementById("before"), s.before);
+  renderRows(document.getElementById("after"), s.after);
+  document.getElementById("beforeWhen").textContent = "step " + (cur + 1) + " · 输入";
+  document.getElementById("afterWhen").textContent = "step " + (cur + 1) + " · 输出";
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    '<div class="stat">' + s.stat + "</div>";
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+render();
+window.__viz = {
+  steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>

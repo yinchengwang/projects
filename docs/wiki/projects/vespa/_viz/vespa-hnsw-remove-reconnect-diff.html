@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>mutual_reconnect 前后邻居簇对比</title>
+<!-- viz: project=vespa feature=hnsw-remove-reconnect
+     source: searchlib/src/vespa/searchlib/tensor/hnsw_index.cpp#mutual_reconnect
+     kind: state-diff
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --before:#f6ecee;--after:#e9f3ed;--node:#eef4f2;--full:#f0d7d7;--edge:#9db9b1;
+    --new:#176b55;--hot:#d0604f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .panels{display:flex;gap:12px;flex-wrap:wrap}
+  .panel{flex:1;min-width:320px;border:1px solid var(--line);border-radius:9px;padding:10px 12px}
+  .panel.before{background:var(--before)}.panel.after{background:var(--after)}
+  .panel .hd{font-size:12px;font-weight:700;margin-bottom:6px}
+  .panel.before .hd{color:#9a5a5f}.panel.after .hd{color:#166b55}
+  svg{display:block;width:100%;height:auto}
+  .n-node circle{fill:var(--node);stroke:#8fbfa8;stroke-width:1.5}
+  .n-node.full circle{fill:var(--full);stroke:#c48b8b;stroke-width:1.6}
+  .n-node text{font-size:11px;fill:#14513f;font-weight:600}
+  .n-node.full text{fill:#9a5a5a}
+  .n-hold circle{stroke:var(--hot);stroke-width:2.6;filter:drop-shadow(0 0 3px #f0c4b8)}
+  .edge{stroke:var(--edge);stroke-width:1.6}
+  .edge.new{stroke:var(--new);stroke-width:2.6}
+  .edge-lab{font-size:9px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .controls{display:flex;gap:8px;align-items:center;margin-top:10px;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;
+         background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:var(--new);border-color:var(--new);color:#fff}
+  .stepno{margin-left:auto;font-size:11px;color:var(--muted)}
+  .stepno b{color:var(--new);font-size:13px}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+           padding:10px 12px;min-height:76px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .legend{margin-top:8px;font-size:10px;color:#7b8f8b}
+  .legend b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>补边有预算：不是把邻居簇全连一遍</h2>
+<div class="sub">删除节点 X 后，第 1 层邻居簇 A（满度）、B、C 失去公共邻居。点下一步看有预算的修复。</div>
+
+<div class="panels">
+  <div class="panel before"><div class="hd">拆边后 · 未补连</div><svg id="before" viewBox="0 0 300 210" xmlns="http://www.w3.org/2000/svg"></svg></div>
+  <div class="panel after"><div class="hd">mutual_reconnect 后</div><svg id="after" viewBox="0 0 300 210" xmlns="http://www.w3.org/2000/svg"></svg></div>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="controls">
+  <button id="prev">上一步</button><button id="next" class="primary">下一步</button>
+  <button id="auto">自动播放</button>
+  <span class="stepno">步 <b id="stepno">1</b>/5</span>
+</div>
+<div class="legend"><b>红色描边</b>：邻接表已满（≥ max_links_for_level） · <b>绿色粗线</b>：本次补的边 · A 满度被跳过，B−C 因最近且有余量先补。</div>
+
+<script>
+var NS="http://www.w3.org/2000/svg";
+var POS={A:[150,40],B:[60,160],C:[240,160]};
+var STEPS=[
+  {t:"起点：簇里丢了公共邻居",b:"被删节点 X 原本把 A、B、C 连在一起。拆掉 X 的边之后，三者之间没有直接边，图在这一层出现了断口。mutual_reconnect 就是把这类断口补起来的。",
+   m:"mutual_reconnect(my_links, level)",edges:[],newEdges:[],hold:"",full:[]},
+  {t:"第 1 步：枚举未连边的节点对",b:"双重循环只枚举 i<j：A−B、A−C、B−C。has_link_to 检查两端是否已有边；三对都没连，全部进入候选。每对用距离函数算出距离，装进 PairDist。",
+   m:"if (!has_link_to(n_list_1, n_id_2)) pairs.emplace_back(...)",edges:[],newEdges:[],hold:"",full:[]},
+  {t:"第 2 步：按距离排序",b:"std::sort(pairs.begin(), pairs.end()) 按 PairDist 的距离升序排。假设 B−C 最近排在最前，A−C 次之，A−B 最远——修复会优先补最近的边。",
+   m:"std::sort(pairs.begin(), pairs.end())",edges:[],newEdges:[],hold:"",full:[]},
+  {t:"第 3 步：B−C 补边，A 因满度被跳过",b:"处理 B−C：两端度数都未满、都不在 already_added 里，补上双向边。处理 A−C 与 A−B 时，A 的邻接表已达上界，两个候选对都被 continue 跳过——这就是「有预算」的含义。",
+   m:"if (old_links_1.size() >= max_links_for_level(level)) continue;",edges:["BC"],newEdges:["BC"],hold:"",full:["A"]},
+  {t:"第 4 步：每节点最多一条边",b:"already_added 保证一个节点在这次修复里最多被加一条边；若某端邻接表为空还会优先补。结果是 B−C 重新连上，A 仍孤立——修复尽力而为，不保证整簇完全连通。",
+   m:"already_added.insert(id_first); already_added.insert(id_second);",edges:["BC"],newEdges:["BC"],hold:"A",full:["A"]}
+];
+function el(tag,attrs){var e=document.createElementNS(NS,tag);Object.keys(attrs).forEach(function(k){e.setAttribute(k,attrs[k]);});return e;}
+function draw(svgId,edges,newEdges,hold,full){
+  var svg=document.getElementById(svgId);svg.innerHTML="";
+  [["A","B"],["A","C"],["B","C"]].forEach(function(p){
+    var key=p[0]+p[1];var on=edges.indexOf(key)>=0;
+    if(!on)return;
+    svg.appendChild(el("line",{x1:POS[p[0]][0],y1:POS[p[0]][1],x2:POS[p[1]][0],y2:POS[p[1]][1],
+      class:"edge"+(newEdges.indexOf(key)>=0?" new":"")}));
+  });
+  Object.keys(POS).forEach(function(k){
+    var cls="n-node"+(full.indexOf(k)>=0?" full":"")+(hold===k?" n-hold":"");
+    var g=el("g",{class:cls});
+    g.appendChild(el("circle",{cx:POS[k][0],cy:POS[k][1],r:20}));
+    var t=el("text",{x:POS[k][0],y:POS[k][1]+4,"text-anchor":"middle"});t.textContent=k;g.appendChild(t);
+    svg.appendChild(g);
+  });
+}
+var step=0,timer=null;
+function render(){
+  var s=STEPS[step];
+  draw("before",[],"","","A");
+  draw("after",s.edges,s.newEdges,s.hold,s.full);
+  document.getElementById("explain").innerHTML=
+    '<div class="title">'+s.t+'</div><div class="body">'+s.b+'</div><div class="sym">'+s.m+'</div>';
+  document.getElementById("stepno").textContent=(step+1);
+}
+function stop(){if(timer){clearInterval(timer);timer=null;}document.getElementById("auto").textContent="自动播放";}
+document.getElementById("prev").addEventListener("click",function(){stop();step=(step+STEPS.length-1)%STEPS.length;render();});
+document.getElementById("next").addEventListener("click",function(){stop();step=(step+1)%STEPS.length;render();});
+document.getElementById("auto").addEventListener("click",function(){if(timer){stop();return;}this.textContent="暂停";
+  timer=setInterval(function(){step=(step+1)%STEPS.length;render();},2100);});
+render();
+window.__viz={kind:"state-diff",steps:STEPS,step:step};
+</script>
+</body>
+</html>

@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>mutual_reconnect 的两个跳过分叉</title>
+<!-- viz: project=vespa feature=hnsw-remove-reconnect
+     source: searchlib/src/vespa/searchlib/tensor/hnsw_index.cpp#mutual_reconnect
+     kind: flow-chart
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --box:#eef4f2;--boxline:#b8ccc6;--dec:#fdf3e7;--decline:#d9b98a;--term:#dcebe4;
+    --yes:#3ba17f;--no:#c8705c;--hot:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:var(--boxline);stroke-width:1.4}
+  .n-box text{font-size:10.5px;fill:#173d37}
+  .n-dec rect{fill:var(--dec);stroke:var(--decline);stroke-width:1.4}
+  .n-dec text{font-size:10px;fill:#6b4f28}
+  .n-term rect{fill:var(--term);stroke:#8fbfa8;stroke-width:1.4}
+  .n-term text{font-size:10.5px;fill:#14513f;font-weight:600}
+  .n-cur rect{stroke:var(--hot);stroke-width:2.6;filter:drop-shadow(0 0 3px #9fd8c4)}
+  .n-cur text{font-weight:700}
+  .edge{fill:none;stroke:#9db9b1;stroke-width:1.4}
+  .edge.hot{stroke:var(--hot);stroke-width:2.6}
+  .edge-lab{font-size:9px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .edge-lab.yes{fill:var(--yes)}.edge-lab.no{fill:var(--no)}
+  .controls{display:flex;gap:8px;align-items:center;margin-top:11px;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;
+         background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:var(--hot);border-color:var(--hot);color:#fff}
+  .stepno{margin-left:auto;font-size:11px;color:var(--muted)}
+  .stepno b{color:var(--hot);font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:80px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:9px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>补边只在真有断口时发生</h2>
+<div class="sub">三个跳过条件层层过滤：簇太小、已连边、度数已满。点下一步走一遍分叉。</div>
+
+<svg id="svg" viewBox="0 0 760 430" xmlns="http://www.w3.org/2000/svg"></svg>
+<div class="explain" id="explain"></div>
+<div class="controls">
+  <button id="prev">上一步</button><button id="next" class="primary">下一步</button>
+  <button id="auto">自动播放</button>
+  <span class="stepno">步 <b id="stepno">1</b>/6</span>
+</div>
+<div class="note">簇里只有一个节点或两两已连边时，pairs 为空——补边完全空转。这是有预算修复的最外层短路。</div>
+
+<script>
+var NS="http://www.w3.org/2000/svg";
+var NODES=[
+  {id:"entry",x:290,y:12,w:190,h:40,cls:"n-box",t:"邻居簇 cluster"},
+  {id:"size", x:280,y:80,w:210,h:44,cls:"n-dec",t:"i + 1 < cluster.size() ?"},
+  {id:"empty",x:20,y:170,w:200,h:48,cls:"n-term",t:"pairs 为空 · 直接返回"},
+  {id:"linked",x:280,y:170,w:210,h:48,cls:"n-dec",t:"has_link_to ?"},
+  {id:"skip1",x:20,y:262,w:200,h:46,cls:"n-term",t:"已连边 · 跳过该对"},
+  {id:"pair", x:280,y:262,w:210,h:46,cls:"n-box",t:"存入 PairDist 并排序"},
+  {id:"full", x:540,y:262,w:200,h:46,cls:"n-dec",t:"两端度数已满 ?"},
+  {id:"skip2",x:540,y:350,w:200,h:44,cls:"n-term",t:"continue · 跳过"},
+  {id:"add",  x:280,y:350,w:210,h:44,cls:"n-term",t:"双向补边（有预算）"}
+];
+var EDGES=[
+  {a:"entry",b:"size",lab:"",kind:"edge"},
+  {a:"size",b:"empty",lab:"no",kind:"no"},
+  {a:"size",b:"linked",lab:"yes",kind:"yes"},
+  {a:"linked",b:"skip1",lab:"yes",kind:"yes"},
+  {a:"linked",b:"pair",lab:"no",kind:"no"},
+  {a:"pair",b:"full",lab:"",kind:"edge"},
+  {a:"full",b:"skip2",lab:"yes",kind:"yes"},
+  {a:"full",b:"add",lab:"no",kind:"no"}
+];
+var STEPS=[
+  {cur:["entry","size"],edge:[0],t:"起点：拆解后的邻居簇",
+   b:"mutual_reconnect(cluster, level) 收到的是被删节点在某层的邻居快照。第一道判断是簇里至少要有两个节点，否则 i+1 < cluster.size() 不成立。",
+   m:"for (i = 0; i + 1 < cluster.size(); ++i)"},
+  {cur:["size","empty"],edge:[1],t:"分叉一：簇里只有一个节点",
+   b:"若簇里只有一个或零个节点，循环体根本不执行，pairs 为空。没有断口，不需要补边——删除一个叶子节点时走的就是这条最短路。",
+   m:"pairs.empty() → 无候选对"},
+  {cur:["size","linked"],edge:[2],t:"分叉二：逐对检查是否已连边",
+   b:"簇足够大时进入内层循环，对每对 i<j 用 has_link_to(n_list_1, n_id_2) 检查：A 的邻接表里有没有 B。这是避免重复加边的第一道过滤。",
+   m:"has_link_to(std::span<const uint32_t> links, uint32_t id)"},
+  {cur:["linked","skip1"],edge:[3],t:"已连边就跳过",
+   b:"如果两端本来就有边，这个对不产生候选——补边只针对真正的断口。簇内两两已连满时所有对都被跳过，pairs 仍然为空，函数空转返回。",
+   m:"if (!has_link_to(...)) { ... }"},
+  {cur:["linked","pair","full"],edge:[4,5],t:"未连边的对排序后再过滤度数",
+   b:"未连边的对带上距离装进 PairDist，按距离升序排序。之后逐对检查两端度数是否已达 max_links_for_level(level)——这是「有预算」的第二道过滤。",
+   m:"std::sort(pairs.begin(), pairs.end())"},
+  {cur:["full","skip2","add"],edge:[6,7],t:"满度跳过，其余补边",
+   b:"任一端度数已满就 continue；否则若有一端邻接表为空，或两端都不在 already_added 里，就双向补边并登记。每节点最多一条边，修复轻量且可控。",
+   m:"already_added + add_link_to(两端互指)"}
+];
+var step=0,timer=null;
+function el(tag,attrs){var e=document.createElementNS(NS,tag);Object.keys(attrs).forEach(function(k){e.setAttribute(k,attrs[k]);});return e;}
+function ctr(n){return{x:n.x+n.w/2,y:n.y+n.h/2,left:n.x,right:n.x+n.w,top:n.y,bot:n.y+n.h};}
+function render(){
+  var svg=document.getElementById("svg");svg.innerHTML="";var s=STEPS[step];
+  EDGES.forEach(function(e,ei){
+    var a=ctr(NODES.filter(function(n){return n.id===e.a;})[0]);
+    var b=ctr(NODES.filter(function(n){return n.id===e.b;})[0]);
+    var d;
+    if(e.b==="empty"||e.b==="skip1") d="M "+a.left+" "+a.y+" C "+(a.left-50)+" "+a.y+" "+b.x+" "+b.y+" "+b.right+" "+b.y;
+    else if(e.b==="pair"||e.b==="skip2"||e.b==="add") d="M "+a.x+" "+a.bot+" C "+a.x+" "+((a.bot+b.top)/2)+" "+b.x+" "+((a.bot+b.top)/2)+" "+b.x+" "+b.top;
+    else d="M "+a.right+" "+a.y+" C "+(a.right+50)+" "+a.y+" "+b.x+" "+b.y+" "+b.left+" "+b.y;
+    svg.appendChild(el("path",{d:d,class:"edge"+(s.edge.indexOf(ei)>=0?" hot":"")}));
+    var lx=(e.b==="empty"||e.b==="skip1")?a.left-30:(e.b==="pair"||e.b==="skip2"||e.b==="add")?((a.x+b.x)/2+8):a.right+28;
+    var ly=(e.b==="pair"||e.b==="skip2"||e.b==="add")?(a.bot+b.top)/2:a.y-7;
+    var lab=el("text",{x:lx,y:ly,class:"edge-lab "+(e.kind==="yes"?"yes":e.kind==="no"?"no":"")});
+    lab.textContent=e.lab;svg.appendChild(lab);
+  });
+  NODES.forEach(function(n){
+    var g=el("g",{class:n.cls+(s.cur.indexOf(n.id)>=0?" n-cur":"")});
+    g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:6}));
+    var t=el("text",{x:n.x+n.w/2,y:n.y+n.h/2+4,"text-anchor":"middle"});t.textContent=n.t;g.appendChild(t);
+    svg.appendChild(g);
+  });
+  document.getElementById("explain").innerHTML=
+    '<div class="title">'+s.t+'</div><div class="body">'+s.b+'</div><div class="sym">'+s.m+'</div>';
+  document.getElementById("stepno").textContent=(step+1);
+}
+function stop(){if(timer){clearInterval(timer);timer=null;}document.getElementById("auto").textContent="自动播放";}
+document.getElementById("prev").addEventListener("click",function(){stop();step=(step+STEPS.length-1)%STEPS.length;render();});
+document.getElementById("next").addEventListener("click",function(){stop();step=(step+1)%STEPS.length;render();});
+document.getElementById("auto").addEventListener("click",function(){if(timer){stop();return;}this.textContent="暂停";
+  timer=setInterval(function(){step=(step+1)%STEPS.length;render();},2100);});
+render();
+window.__viz={kind:"flow-chart",nodes:NODES,edges:EDGES,steps:STEPS,step:step};
+</script>
+</body>
+</html>
