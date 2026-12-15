@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>FullText 位图构建逐步状态</title>
+<!-- viz: project=chroma feature=fulltext-bitmap-tokenizer
+     source: rust/index/src/fulltext/bitmap_index.rs#add_document
+     kind: step-machine
+     steps: 6 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#dde6e4;--bg:#fff;--paper:#f7faf9;--accent:#176b55;--hot:#d0604f;--hotbg:#fde2d6;--okbg:#e4f2ec}
+*{box-sizing:border-box}body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+.pipeline{display:flex;gap:8px;align-items:stretch;flex-wrap:wrap}
+.stage{flex:1 1 120px;min-width:120px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:8px 9px;transition:background .18s,box-shadow .18s}
+.stage.hot{background:var(--hotbg);box-shadow:inset 0 0 0 2px var(--hot)}
+.stage .cap{font-size:10px;color:var(--muted);font-family:Consolas,monospace;margin-bottom:5px}
+.stage .name{font-weight:700;font-size:12px;color:#123f39;margin-bottom:6px}
+.field{font:10.5px/1.7 Consolas,monospace;color:#3c5250;background:#fff;border:1px solid var(--line);border-radius:4px;padding:3px 6px;margin:3px 0;display:block}
+.field.on{background:var(--okbg);border-color:#8fbfa8;color:#14513f}
+.arrow{align-self:center;font-size:15px;color:#9ab8b1}
+.explain{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:74px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+.explain .body{font-size:11.5px;line-height:1.7}
+.sym{font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;margin-top:5px;display:inline-block;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px}
+.controls{display:flex;align-items:center;gap:8px;margin-top:9px;flex-wrap:wrap}
+button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+button.primary{background:var(--accent);border-color:var(--accent);color:#fff}button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+.dots{display:flex;gap:4px;margin-top:10px}.dot{height:3px;flex:1;border-radius:2px;background:#e2eae8}.dot.done{background:#b8dcce}.dot.cur{background:var(--ok)}
+</style></head><body>
+<h2>一篇文档从切词到三张位图，每步改了哪个字段</h2>
+<div class="sub">文档 id=7，正文 "hello world"，桶 H(hello)=100、H(world)=200、转移 H(llo|wor)=300。橙色 = 这一步动了的区域，绿色 = 已有数据。</div>
+<div class="pipeline" id="pipe"></div>
+<div class="controls"><button id="prev">上一步</button><button id="next" class="primary">下一步</button><button id="auto">自动播放</button><button id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span></div>
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+<script>
+var STAGES=[
+ {key:"tokens",cap:"tokenizer.rs",name:"DocumentTokens",fields:["buckets:[100,200]","trigrams:hel/ell/llo, wor/orl/rld","transitions:(300,100,200)"]},
+ {key:"td",cap:"bitmap_index.rs",name:"token_deltas",fields:["[100].adds:{7}","[100].deletes:{}","[200].adds:{7}"]},
+ {key:"gd",cap:"bitmap_index.rs",name:"trigram_deltas",fields:["hel.prefix:{100}","ell.infix:{100}","llo.suffix:{100}","wor.prefix:{200}"]},
+ {key:"xd",cap:"bitmap_index.rs",name:"transition_deltas",fields:["[300].doc_adds:{7}","[300].bucket_adds:{100,200}"]},
+ {key:"bf",cap:"blockfile",name:"u32 → RoaringBitmap",fields:["key 6400 → {7}","prefix=llo key2 → {100}","TRANS_DOC|300 → {7}","TRANS_BUCKET|300 → {100,200}"]}
+];
+var STEPS=[
+ {t:"① WordAnalyzer 切词",b:"词流水线 SimpleTokenizer→LowerCaser→RemoveShortFilter(3)→RemoveLongFilter(128) 产出 hello、world。hash_token 用 Murmur3 固定种子取模落到桶 100/200；相邻两词的末2字符与首2字符经 hash_transition 得到 300。",s:"WordAnalyzer::tokenize_document(text)",hot:["tokens"],on:[]},
+ {t:"② token_deltas 先清删除位再加插入位",b:"add_document 对每个桶先 deletes.remove(7) 再 adds.insert(7)。顺序保证同一 id 先删后加时最终状态是「存在」，不需要去旧 blockfile 查当前值。",s:"entry.deletes.remove(offset_id); entry.adds.insert(offset_id)",hot:["td"],on:["tokens"]},
+ {t:"③ trigram_deltas 按位置 key 归档",b:"hello 的三个 trigram 分别写 prefix(0)/infix(1)/suffix(2)，world 同理。单 trigram 词会同时写 key=0 与 key=2。桶位图只记桶 id，不记文档——它是候选过滤器。",s:"trigram_deltas.entry(trigram).or_default().prefix.insert(bucket_id)",hot:["gd"],on:["tokens","td"]},
+ {t:"④ transition_deltas 记文档与桶两张位图",b:"转移 300 的 doc_adds 插入 7，bucket_adds 插入前后两个桶。文档位图用于第二段求交，桶位图用于第一段提前收窄候选桶——两张位图分工不同。",s:"transition_deltas.entry(hash).or_default().doc_adds.insert(offset_id)",hot:["xd"],on:["tokens","td","gd"]},
+ {t:"⑤ write_to_blockfiles 按 key 顺序落四趟",b:"依次写 token 桶位图、转移文档位图、转移桶位图、trigram 桶位图，保证 (prefix,key) 有序。文档位图按 16M 区间切成 chunk，key 低 6 位是 chunk 号。",s:"FullTextBitmapWriter::write_to_blockfiles()",hot:["bf"],on:["td","gd","xd"]},
+ {t:"⑥ 删除只翻文档位，桶位留脏",b:"delete_document 把 token 与 transition 的 adds 去掉 7、deletes 加入 7，但 trigram 与 transition 桶位图不动。下次查询仍会读这两个桶，取回的文档位图已不含 7，交集为空。",s:"FullTextBitmapWriter::delete_document(offset_id, tokens)",hot:["td","xd"],on:["gd","bf"]}
+];
+var cur=0,pipe=document.getElementById("pipe");
+function render(){
+ var s=STEPS[cur];pipe.innerHTML=STAGES.map(function(g,i){
+  var arrow=i?"<span class=\"arrow\">→</span>":"";
+  var fs=g.fields.map(function(f){var hit=s.on.indexOf(g.key)>=0?" on":"";return "<span class=\"field"+hit+"\">"+f+"</span>";}).join("");
+  return arrow+"<div class=\"stage"+(s.hot.indexOf(g.key)>=0?" hot":"")+"\"><div class=\"cap\">"+g.cap+"</div><div class=\"name\">"+g.name+"</div>"+fs+"</div>";
+ }).join("");
+ document.getElementById("explain").innerHTML="<div class=\"title\">"+s.t+"</div><div class=\"body\">"+s.b+"</div><div class=\"sym\">"+s.s+"</div>";
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+ document.getElementById("dots").innerHTML=STEPS.map(function(_,i){return "<div class=\"dot "+(i<cur?"done":i===cur?"cur":"")+"\"></div>";}).join("");
+}
+var timer=null;function stop(){if(timer){clearInterval(timer);timer=null;}document.getElementById("auto").textContent="自动播放";}
+document.getElementById("prev").onclick=function(){stop();if(cur>0){cur--;render();}};
+document.getElementById("next").onclick=function(){stop();if(cur<STEPS.length-1){cur++;render();}};
+document.getElementById("reset").onclick=function(){stop();cur=0;render();};
+document.getElementById("auto").onclick=function(){if(timer){stop();return;}if(cur===STEPS.length-1){cur=0;render();}this.textContent="暂停";timer=setInterval(function(){if(cur>=STEPS.length-1){stop();return;}cur++;render();},1800);};
+render();window.__viz={stages:STAGES,steps:STEPS,go:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script></body></html>

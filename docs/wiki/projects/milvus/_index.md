@@ -133,6 +133,8 @@ Milvus 是分布式向量数据库：协调层管 DDL、段元数据与加载调
 
 - **v2 新增**：[`f41-querynode-segment-load.md`](f41-querynode-segment-load.md) —— QueryNode 段加载：按清单去重预留资源、段内状态机与失败回滚、视图 Ready 可见性
 
+- **v2 新增**：[`f42-growing-segment-insert.md`](f42-growing-segment-insert.md) —— Growing 段增量写入：追加缓冲、主键映射与删除位图
+
 ## 关键取舍
 
 **源码事实：** `internal/storage/binlog_writer.go`（313 行）定义 `BinlogType` 与 `MagicNumber int32 = 0xfffabc`，`Finish` 按事件循环 `SetOffset`/`Finish`/`Write`；`internal/querynodev2/segments/search_reduce.go`（522 行）的 `getSearchResultDedupKey` 在元素级结果中返回 `elementSearchResultKey{pk, elementIndex}`；`internal/datanode/compactor/l0_compactor.go`（567 行）注释写“batchSize controls the expansion ratio of deltadata in memory”；`internal/rootcoord/broker.go`（243 行）的 `UnwatchChannels` 只有 `TODO: release flowgraph on datanodes.` 与 `return nil`。

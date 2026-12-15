@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>局部 Top-k 汇成全局 Top-k</title>
+<!-- viz: project=weaviate feature=near-vector-query
+     source: adapters/repos/db/sortby_distances.go#newDistancesSorter
+     source: adapters/repos/db/index.go#objectVectorSearch
+     kind: collection-state
+     steps: 5 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#dbe6e3;--paper:#f5faf8;--slot:#eef4f2;--slotline:#c9dcd6;--used:#c3e3d6;--best:#146b55;--hot:#d0604f;--empty:#f8faf9}
+*{box-sizing:border-box}body{margin:0;padding:16px;color:var(--ink);background:#fff;font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:9px}
+.panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 11px;margin-bottom:7px}
+.hd{display:flex;align-items:baseline;gap:8px;margin-bottom:6px}.hd b{font-size:11.5px;color:#123f39}.hd span{font-size:10px;color:#8a9a98;font-family:Consolas,monospace}
+.slots{display:flex;gap:3px;flex-wrap:wrap}
+.slot{width:52px;height:40px;border:1px solid var(--slotline);border-radius:5px;background:var(--slot);display:flex;flex-direction:column;align-items:center;justify-content:center;font-size:9px;font-family:Consolas,monospace;color:#5d716e;position:relative}
+.slot .id{font-size:11px;font-weight:700;color:#14513f}.slot .d{font-size:8.5px;color:#7b8f8b}
+.slot.empty{background:var(--empty);color:#c0ccc9}.slot.hot{box-shadow:inset 0 0 0 2px var(--hot);background:#f8e3dd}.slot.pick{box-shadow:inset 0 0 0 2px var(--best);background:#d8ecdf}
+.meter{margin-top:5px;font-size:10px;color:#5d716e;font-family:Consolas,monospace}
+.ctl{display:flex;gap:8px;margin-top:8px;align-items:center;flex-wrap:wrap}.ctl button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:6px;padding:5px 10px;background:#fff;cursor:pointer;color:#3c5550}.ctl button.p{background:var(--best);border-color:var(--best);color:#fff}.ctl button:disabled{opacity:.4}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:var(--best);font-size:13px}
+.ex{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:66px;font-size:11.5px;line-height:1.7}.ex b{color:var(--best)}.sym{font-family:Consolas,monospace;font-size:10px;color:#516a64;background:#fff;border:1px solid var(--line);padding:3px 6px;border-radius:4px;display:inline-block;margin-top:5px}
+</style></head><body>
+<h2>每片局部 Top-k → 一份全局 Top-k</h2>
+<div class="sub">三个分片各交 3 条，协调侧累加、排序、截断。点“下一步”看容器里装了什么。</div>
+<div class="panel"><div class="hd"><b>分片 A 局部</b><span>capacity k=3，距离升序</span></div><div class="slots" id="a"></div><div class="meter" id="ma"></div></div>
+<div class="panel"><div class="hd"><b>分片 B / C 局部</b><span>各 capacity k=3</span></div><div class="slots" id="b"></div><div class="meter" id="mb"></div></div>
+<div class="panel"><div class="hd"><b>out 全局池</b><span>newDistancesSorter，距离升序 + docID 定序</span></div><div class="slots" id="g"></div><div class="meter" id="mg"></div></div>
+<div class="ctl"><button id="pv">上一步</button><button id="nx" class="p">下一步</button><button id="rs">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="tot">5</span> 步</span></div>
+<div class="ex" id="ex"></div>
+<script>
+var A=[{id:12,d:.07},{id:31,d:.15},{id:55,d:.28}],B=[{id:7,d:.09},{id:22,d:.19},{id:48,d:.31}],C=[{id:3,d:.05},{id:19,d:.22},{id:60,d:.35}];
+var ST=[
+ {h:"分片各自搜索",b:"每个分片在过滤位图内做近邻搜索，只返回自己的局部 Top-3。这些结果以 (ids, dists) 平行切片的形式向上传递。",s:"ids []uint64 / dists []float32"},
+ {h:"局部结果就绪",b:"分片 A/B/C 各交 3 条，全局池的容量预估是分片数 × k = 9——这正是 Index.objectVectorSearch 里 shardCap 的来历。",s:"shardCap = len(readPlan.Shards()) * limit"},
+ {h:"协调侧累加",b:"各分片结果并发回流，out 与 dists 两个切片在互斥锁保护下 append。全局池此刻是 9 条尚未排序的候选混在一起。",s:"out = append(out, localShardResult...)"},
+ {h:"全局排序",b:"newDistancesSorter().sort 按距离升序排这 9 条；距离相同则用对象 ID 定序，保证分页结果稳定。",s:"sortByDistances.Less: dist, 再 ID"},
+ {h:"截断返回",b:"取排序后的前 3 条作为全局 Top-3（本页 limit=10 时取前 10）。注意全局池里的后 6 条被丢弃——它们虽是各自分片的局部 Top-3，却不是全局 Top-3。",s:"out = out[:limit]; dists = dists[:limit]"}
+];
+var cur=0;
+function slot(o,cls){return '<div class="slot '+(cls||"")+'"><span class="id">'+o.id+'</span><span class="d">'+o.d.toFixed(2)+'</span></div>'}
+function render(){var a="",b="",g="";
+ if(cur>=0)a=A.map(function(o){return slot(o,cur>=2?"hot":"")}).join("");
+ if(cur>=0)b=B.map(function(o){return slot(o,cur>=2?"hot":"")}).join("")+C.map(function(o){return slot(o,cur>=2?"hot":"")}).join("");
+ var all=A.concat(B,C);
+ if(cur<2)g="";else if(cur===2)g=all.map(function(o){return slot(o)}).join("");
+ else{all.sort(function(x,y){return x.d-y.d||x.id-y.id});g=all.map(function(o,i){return slot(o,i<3?"pick":"")}).join("")}
+ document.getElementById("a").innerHTML=a;document.getElementById("b").innerHTML=b;document.getElementById("g").innerHTML=g;
+ document.getElementById("ma").textContent=cur>=1?"3 条 / 局部 Top-3":"等待分片返回";
+ document.getElementById("mb").textContent=cur>=1?"B+C 共 6 条 / 各 Top-3":"等待分片返回";
+ document.getElementById("mg").textContent=cur===2?"9 条待排序（未截断）":cur>=3?"9 条已排序，前 3 条入选":"空";
+ var s=ST[cur];document.getElementById("ex").innerHTML="<b>"+s.h+"：</b>"+s.b+'<div class="sym">'+s.s+"</div>";
+ document.getElementById("cur").textContent=cur+1;document.getElementById("pv").disabled=cur===0;document.getElementById("nx").disabled=cur===ST.length-1;}
+document.getElementById("pv").onclick=function(){if(cur>0){cur--;render()}};document.getElementById("nx").onclick=function(){if(cur<ST.length-1){cur++;render()}};document.getElementById("rs").onclick=function(){cur=0;render()};render();
+window.__viz={steps:ST,shards:{A:A,B:B,C:C},set:function(i){cur=Math.max(0,Math.min(ST.length-1,i));render()},get:function(){return cur}};
+</script></body></html>

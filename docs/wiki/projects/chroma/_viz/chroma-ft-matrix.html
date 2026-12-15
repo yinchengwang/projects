@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>FullText 查询判定矩阵</title>
+<!-- viz: project=chroma feature=fulltext-bitmap-tokenizer
+     source: rust/index/src/fulltext/bitmap_index.rs#trigram_resolve
+     kind: matrix-grid
+     steps: 4 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#dde6e4;--bg:#fff;--paper:#f7faf9;--yes:#d8ecdf;--no:#eef4f2;--hot:#d0604f}
+*{box-sizing:border-box}body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+.wrap{overflow-x:auto}table{border-collapse:collapse;font-size:10px}
+th{background:var(--paper);border:1px solid var(--line);padding:5px 6px;color:#3c5250;font-weight:600;white-space:nowrap}
+th.rowh{text-align:right;padding-right:8px}th.colh{height:90px;writing-mode:vertical-rl;transform:rotate(180deg);vertical-align:bottom}
+td{border:1px solid var(--line);width:78px;height:30px;text-align:center;font:10px/1.3 Consolas,monospace;color:#8a9a98}
+td.yes{background:var(--yes);color:#14513f}td.no{background:var(--no);color:#8a9a98}
+td.cell-hot{box-shadow:inset 0 0 0 2px var(--hot)}tr.row-hot th.rowh{color:var(--hot);font-weight:700}
+.legend{display:flex;gap:14px;margin-top:8px;font-size:10px;color:#5d716e;flex-wrap:wrap}
+.sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--line);display:inline-block}
+.explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:70px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+.sym{font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;margin-top:5px;display:inline-block;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px}
+.controls{display:flex;align-items:center;gap:8px;margin-top:9px;flex-wrap:wrap}
+button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+button.primary{background:var(--accent);border-color:var(--accent);color:#fff}button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+</style></head><body>
+<h2>查询边界 × trigram 位置 key：哪些格真、哪些格假</h2><div class="sub">行是 trigram 在词内的位置 × 查询边界，列是位置 key 0/1/2；绿色读、灰色不读。点「下一步」逐条核判定。</div>
+<div class="wrap"><table id="grid"></table></div>
+<div class="legend"><span><i class="sw" style="background:var(--yes)"></i>读取该 key</span><span><i class="sw" style="background:var(--no)"></i>忽略</span></div>
+<div class="controls"><button id="prev">上一步</button><button id="next" class="primary">下一步</button><button id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span></div>
+<div class="explain" id="explain"></div>
+<script>
+var ROWS=[
+ "首且尾 (singleton)",
+ "首 (is_suffix)",
+ "首 (非 suffix)",
+ "尾 (is_prefix)",
+ "尾 (非 prefix)",
+ "中间"
+];
+var COLS=["key 0 prefix","key 1 infix","key 2 suffix"];
+// 1=读，0=不读；源码 trigram_resolve 的四分支
+var M=[
+ [1,1,1],
+ [1,0,0],
+ [1,1,0],
+ [0,0,1],
+ [0,1,1],
+ [0,1,0]
+];
+var STEPS=[
+ {r:0,c:1,t:"① singleton：首尾同格，三个位置全读",b:"plan_query 的 singleton 只在单词且两端贴查询边界时为真。此时 is_prefix/is_suffix 都不置位，trigram_resolve 走 (true,true) 分支读 [0,1,2]——单 trigram 词在文档侧同时 emit 了 0 与 2，全读才不漏。",s:"match (i==0, i==last) { (true,true) => &[0,1,2] }"},
+ {r:2,c:2,t:"② 首词非 suffix：只读 prefix 与 infix",b:"词贴查询开头但不贴结尾时 is_suffix=false，首 trigram 读 [0,1]，key 2（末位）不读。这保证 hello* 的首 trigram 不会误用文档侧为末 trigram 建的位置桶。",s:"(true,false) + !is_suffix => &[0,1]"},
+ {r:3,c:0,t:"③ 尾词 is_prefix：只读 suffix",b:"词贴查询结尾且查询以它开头（多词场景的末词前缀匹配）时 is_prefix=true，尾 trigram 只读 [2]。key 0/1 是文档侧为首/中 trigram 建的位置桶，这里一律忽略。",s:"(false,true) + is_prefix => &[2]"},
+ {r:5,c:1,t:"④ 中间 trigram：只读 infix",b:"既不是首也不是尾的 trigram 只读 key 1。四个分支合起来覆盖所有位置组合，且不重叠——每个格子要么真要么假，没有「都行」的模糊态。",s:"(false,false) => &[1]"}
+];
+var cur=0,grid=document.getElementById("grid");
+function render(){var s=STEPS[cur];var head="<thead><tr><th></th>"+COLS.map(function(c,j){return "<th class=\"colh"+(s.c===j?" col-hot":"")+"\">"+c+"</th>";}).join("")+"</tr></thead>";
+ var body="<tbody>"+ROWS.map(function(r,i){var cells=M[i].map(function(v,j){var cls=v?"yes":"no";if(s.r===i&&s.c===j)cls+=" cell-hot";return "<td class=\""+cls+"\">"+(v?"读":"—")+"</td>";}).join("");return "<tr"+(s.r===i?" class=\"row-hot\"":"")+"><th class=\"rowh\">"+r+"</th>"+cells+"</tr>";}).join("")+"</tbody>";
+ grid.innerHTML=head+body;
+ document.getElementById("explain").innerHTML="<div class=\"title\">"+s.t+"</div><div class=\"body\">"+s.b+"</div><div class=\"sym\">"+s.s+"</div>";
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render();}};document.getElementById("reset").onclick=function(){cur=0;render();};
+render();window.__viz={rows:ROWS,cols:COLS,matrix:M,steps:STEPS,go:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script></body></html>

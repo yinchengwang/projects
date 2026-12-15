@@ -126,6 +126,8 @@ refs:
 
 - **v2 新增**：[`f43-maxscore-sparse-pruning.md`](f43-maxscore-sparse-pruning.md) —— MaxScore 按 4096 文档窗口重算每维块上界，前缀和把词切为 essential/non-essential，用位图累计候选并按剩余预算 filter_competitive 剪掉进不了前 k 的文档
 
+- **v2 新增**：[`f44-fulltext-bitmap-tokenizer.md`](f44-fulltext-bitmap-tokenizer.md) —— WordAnalyzer 把文本切成哈希桶、trigram 与相邻转移，FullTextBitmapWriter 攒三张 delta 写进 u32→RoaringBitmap blockfile，查询按词集合做位图交并、与向量检索完全分路
+
 ## 关键取舍
 
 **源码事实：** `rust/wal3/src/writer.rs`（2085 行）第 32-35 行注释「An epoch goes unused→used→discarded」；第 13 行 `DEFAULT_MAX_ELEMENTS = 100`（rust/index/src/hnsw.rs），注释解释小容量是为了减少 S3 拉取字节数、把搬移代价留给后台 compaction；`rust/worker/src/server.rs`（1490 行）第 258 行 `fn is_ready(&self) -> bool { self.log.is_ready() }`；`rust/types/src/collection.rs` 第 101-139 行 `Collection` 有 9 个 `#[serde(skip)]` 运行期字段；`chromadb/api/shared_system_client.py` 第 114 行 `_release_system` 在最后一个引用时 `system.stop()`。

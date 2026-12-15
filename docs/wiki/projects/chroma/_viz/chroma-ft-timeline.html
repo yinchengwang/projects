@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>FullText 写入与查询工作线时间重叠</title>
+<!-- viz: project=chroma feature=fulltext-bitmap-tokenizer
+     source: rust/index/src/fulltext/bitmap_index.rs#write_to_blockfiles
+     kind: timeline-gantt
+     steps: 4 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#dde6e4;--bg:#fff;--paper:#f7faf9;--accent:#176b55;--hot:#d0604f;--grid:#eef3f1}
+*{box-sizing:border-box}body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+svg{display:block;width:100%;height:auto}
+.grid{stroke:var(--grid);stroke-width:1}.lane{fill:#fbfdfc}
+.lab{font-size:10px;fill:#5d716e;font-family:Consolas,monospace}
+.task{stroke:#8fbfa8;stroke-width:1}.task.t1{fill:#c3e3d6}.task.t2{fill:#a8d5c3}.task.t3{fill:#8cc7b0}.task.t4{fill:#6fb69a}
+.task.wait{fill:#eef4f2;stroke-dasharray:3 2}.task.io{fill:#f6cdbe;stroke:#d0604f}.task.hot{stroke:var(--hot);stroke-width:2.4}
+.axis{font-size:9px;fill:#8a9a98;font-family:Consolas,monospace}
+.explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:72px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+.sym{font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;margin-top:5px;display:inline-block;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px}
+.controls{display:flex;align-items:center;gap:8px;margin-top:9px;flex-wrap:wrap}
+button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+button.primary{background:var(--accent);border-color:var(--accent);color:#fff}button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+</style></head><body>
+<h2>分词、攒 delta、落盘、查询四条线的时间重叠</h2><div class="sub">橙色斜块 = blockfile 读写（IO），绿色 = 纯内存计算；写入流水线与查询流水线共享同一份落盘数据。</div>
+<svg id="g" viewBox="0 0 720 300"></svg>
+<div class="controls"><button id="prev">上一步</button><button id="next" class="primary">下一步</button><button id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span></div>
+<div class="explain" id="explain"></div>
+<script>
+var LANES=[
+ {name:"tokenizer",tasks:[{s:0,e:3,c:"t1",l:"词流水线"},{s:3,e:6,c:"t2",l:"hash/三元组"}]},
+ {name:"writer-delta",tasks:[{s:6,e:9,c:"t3",l:"add_document"},{s:9,e:12,c:"t4",l:"三张 delta"}]},
+ {name:"blockfile",tasks:[{s:12,e:16,c:"io",l:"load_keys"},{s:16,e:20,c:"io",l:"四趟写盘"}]},
+ {name:"reader",tasks:[{s:21,e:24,c:"t1",l:"plan_query"},{s:24,e:27,c:"t2",l:"trigram解析"},{s:27,e:30,c:"t3",l:"位图求交"}]}
+];
+var STEPS=[
+ {t:"① 写入前段：分词与数字键纯内存",b:"词流水线与 trigram/transition 哈希都在 WordAnalyzer 内完成，产出 DocumentTokens。这一步不碰 blockfile，也不涉及任何文档位图。",s:"WordAnalyzer::tokenize_document(text)",hot:{0:[0,1]}},
+ {t:"② add_document 把三类信息攒进 delta",b:"token_deltas、trigram_deltas、transition_deltas 各按 key 累加，写入只改内存里的 RoaringBitmap，不立即落盘。同一文档的删除覆盖靠 adds/deletes 两张位图配合。",s:"FullTextBitmapWriter::add_document(offset_id, tokens)",hot:{1:[0,1]}},
+ {t:"③ 四趟写盘：唯一的下沉点",b:"commit 前 write_to_blockfiles 按 token 桶→转移文档→转移桶→trigram 的顺序写。每趟先 load_keys 预取旧值，再做 |=/-= 合并。橙色块是 IO，也是写入链上唯一需要等对象存储的地方。",s:"FullTextBitmapWriter::write_to_blockfiles()",hot:{2:[0,1]}},
+ {t:"④ 查询侧：先预加载再求交",b:"search 一次性预加载全部转移位图，再做两级过滤：桶集解析用转移桶位图收窄，文档位图加载后跨词求交。查询与写入不共享运行期状态，只共享落盘后的 blockfile。",s:"FullTextBitmapReader::search(&QueryPlan)",hot:{3:[0,1,2]}}
+];
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("g"),cur=0,W=720,H=300,T=31,P={l:88,r:14,t:24,b:26};
+function el(t,a,s){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(s!=null)e.textContent=s;return e;}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);var st=STEPS[cur],hot=st.hot||{},x=function(v){return P.l+v*(W-P.l-P.r)/T;},y=function(i){return P.t+i*((H-P.t-P.b)/LANES.length);},rh=(H-P.t-P.b)/LANES.length;
+ for(var v=0;v<=T;v+=5){svg.appendChild(el("line",{x1:x(v),y1:P.t-4,x2:x(v),y2:H-P.b,"class":"grid"}));svg.appendChild(el("text",{x:x(v),y:H-9,"class":"axis"},"t"+v));}
+ LANES.forEach(function(lane,i){svg.appendChild(el("rect",{x:P.l,y:y(i),width:W-P.l-P.r,height:rh-3,rx:4,"class":"lane"}));svg.appendChild(el("text",{x:4,y:y(i)+rh/2+3,"class":"lab"},lane.name));lane.tasks.forEach(function(tk,j){var on=(hot[i]||[]).indexOf(j)>=0;svg.appendChild(el("rect",{x:x(tk.s),y:y(i)+5,width:x(tk.e)-x(tk.s),height:rh-13,rx:4,"class":"task "+tk.c+(on?" hot":"")}));svg.appendChild(el("text",{x:x(tk.s)+4,y:y(i)+rh/2+2,"class":"lab"},tk.l));});});
+ document.getElementById("explain").innerHTML="<div class=\"title\">"+st.t+"</div><div class=\"body\">"+st.b+"</div><div class=\"sym\">"+st.s+"</div>";
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render();}};document.getElementById("reset").onclick=function(){cur=0;render();};
+render();window.__viz={lanes:LANES,steps:STEPS,go:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script></body></html>

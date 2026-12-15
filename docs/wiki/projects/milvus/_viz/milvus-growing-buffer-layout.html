@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Growing 段的列缓冲与删除位图布局</title>
+<!-- viz: project=milvus feature=growing-segment-insert
+     source: internal/core/src/segcore/SegmentGrowingImpl.cpp#Insert
+     kind: struct-layout
+     steps: 1 -->
+<style>
+  :root{--ink:#173a37;--muted:#718683;--line:#dbe8e4;--bg:#fff;--paper:#f6faf8;
+        --col:#cfe8de;--col2:#b8dcce;--new:#f6d98f;--del:#f0a58f;--ok:#8fd1b6}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{font-size:11.5px;color:var(--muted);margin-bottom:12px}
+  .row{display:flex;gap:4px;margin-bottom:7px;align-items:center}
+  .label{width:118px;font-size:10.5px;color:#4c625e;text-align:right;padding-right:7px;flex-shrink:0}
+  .cells{display:flex;gap:3px;flex:1}
+  .cell{height:34px;min-width:46px;flex:1;border:1px solid #9cc8b6;border-radius:5px;
+        background:var(--col);display:flex;align-items:center;justify-content:center;
+        font:10.5px/1 Consolas,monospace;color:#1c5142;position:relative;cursor:default;transition:.15s}
+  .cell.alt{background:var(--col2)}
+  .cell.new{background:var(--new);border-color:#c99b35;color:#6b4d12;font-weight:700}
+  .cell:hover{outline:2px solid #3ba17f;outline-offset:-2px;z-index:2}
+  .cell .tag{position:absolute;top:1px;left:3px;font-size:8px;color:#5c8b7d}
+  .delrow .cell{border-color:#d98f79}
+  .detail{border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:11px 13px;min-height:62px;font-size:11.5px;margin-top:10px}
+  .detail b{color:#14513f}
+  .legend{display:flex;gap:13px;margin-top:10px;font-size:10.5px;color:#5d716e;flex-wrap:wrap}
+  .sw{width:12px;height:12px;border-radius:3px;border:1px solid #9cc8b6;display:inline-block;vertical-align:-1px}
+  .sw.n{background:var(--new)}.sw.d{background:var(--del);border-color:#d98f79}
+  .note{font-size:10px;color:#899b98;margin-top:8px}
+</style>
+</head>
+<body>
+<h2>Growing 段的列缓冲与删除位图布局</h2>
+<div class="sub">同一逻辑行号横跨各列缓冲与删除位图；黄色是新追加的行，红色是位图为 1 的已删位。点格子看说明。</div>
+
+<div id="grid"></div>
+<div class="legend">
+  <span><i class="sw"></i>已有行</span>
+  <span><i class="sw n"></i>新追加行（列尾）</span>
+  <span><i class="sw d"></i>已删除位（位图=1）</span>
+</div>
+<div class="detail" id="detail"><b>选一个格子</b> —— 看这一列/这一位在追加与删除时怎么变。</div>
+<div class="note">列缓冲来自 ConcurrentVector 的分块布局；删除位图来自 DeletedRecord::deleted_mask_。两者按 reserved_offset 对齐到同一行号空间。</div>
+
+<script>
+var ROWS = [
+  {label:"行号 row_ids", cells:["0","1","2","3","4"]},
+  {label:"时间戳", cells:["t0","t1","t2","t3","t4"]},
+  {label:"字段A(标量)", cells:["a0","a1","a2","a3*","a4*"]},
+  {label:"字段B(向量)", cells:["v0","v1","v2","v3*","v4*"]},
+  {label:"主键映射", cells:["pk0","pk1","pk2","pk3","pk4"]}
+];
+var DEL = {label:"删除位图", cells:["0","0","1","0","0"], del:true};
+var INFO = {
+  "old":"已存在的行：各列按同一逻辑偏移存放，删除位图默认 0（未删）。",
+  "new":"新追加行：PreInsert 预留偏移 3、4，Insert 把各列值写到各列尾，主键映射同步登记。",
+  "del":"位图为 1：Delete 用 StreamPush 把 (删除时间戳, 行偏移) 插入跳表并把该位翻 1，列数据一个字节不动。",
+  "keymap":"主键映射把 pk 定位到行偏移，删除时先 contain 过滤不存在的主键，再反查要翻的位。"
+};
+function kind(r,c){
+  if(r.label==="删除位图") return c==="1"?"del":"old";
+  if(r.label==="主键映射") return "keymap";
+  return (c==="3"||c==="4"||c.indexOf("*")>=0)?"new":"old";
+}
+function render(){
+  var g=document.getElementById("grid");
+  g.innerHTML="";
+  ROWS.concat([DEL]).forEach(function(r){
+    var row=document.createElement("div");row.className="row"+(r.del?" delrow":"");
+    var lab=document.createElement("div");lab.className="label";lab.textContent=r.label;row.appendChild(lab);
+    var cells=document.createElement("div");cells.className="cells";
+    r.cells.forEach(function(c,i){
+      var el=document.createElement("div");
+      var k=kind(r,c);
+      el.className="cell"+(i%2&&k==="old"?" alt":"")+(k==="new"?" new":"")+(k==="del"?" del":"");
+      el.innerHTML='<span class="tag">'+i+'</span>'+c;
+      el.title=r.label+"["+i+"] = "+c;
+      el.addEventListener("click",function(){
+        var msg=k==="new"?INFO.new:k==="del"?INFO.del:k==="keymap"?INFO.keymap:INFO.old;
+        document.getElementById("detail").innerHTML="<b>"+r.label+"["+i+"]</b> —— "+msg;
+      });
+      cells.appendChild(el);
+    });
+    row.appendChild(cells);g.appendChild(row);
+  });
+}
+render();
+window.__viz={rows:ROWS.length+1, cols:5, deleted:[2]};
+</script>
+</body>
+</html>

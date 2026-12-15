@@ -112,6 +112,7 @@ refs:
 - **v2 新增**：[`f38-bm25-blockmax-skip-prune.md`](f38-bm25-blockmax-skip-prune.md) —— BM25 块搜索：块头存最大贡献、上限不够整块跳过、够门槛才逐条打分
 - **v2 新增**：[`f39-inverted-searcher-filter-score.md`](f39-inverted-searcher-filter-score.md) —— 倒排搜索器：过滤先出候选位图、BM25 只对候选打分、纯过滤跳过打分
 - **v2 新增**：[`f40-hybrid-alpha-fusion.md`](f40-hybrid-alpha-fusion.md) —— 混合检索：BM25 与向量两路按 alpha 加权，RRF/相对分两种融合与距离截断
+- **v2 新增**：[`f41-near-vector-query.md`](f41-near-vector-query.md) —— 近向量查询：过滤先求候选位图、分片局部 Top-k 全局归并、暴力与图搜索的路径分叉
 
 ## 关键取舍
 
