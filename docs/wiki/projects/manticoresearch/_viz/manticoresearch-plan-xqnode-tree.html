@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>XQNode_t 查询树：AND/OR/PHRASE 节点的双形态</title>
+<!-- viz: project=manticoresearch feature=query-plan-ranker-binding
+     source: src/sphinxquery/sphinxquery.h#XQNode_t
+     kind: tree-ops
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --op:#e8eef7;--op-line:#6a86b8;--word:#d8ecdf;--word-line:#4f9d78;
+    --hot:#176b55;--done:#9aa8a5;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  svg{display:block;width:100%;height:auto}
+  .edge{stroke:#a8c4be;stroke-width:1.5;fill:none}.edge.hot{stroke:var(--hot);stroke-width:2.6}
+  .box rect{stroke-width:1.5}.box.op rect{fill:var(--op);stroke:var(--op-line)}
+  .box.word rect{fill:var(--word);stroke:var(--word-line)}
+  .box.hot rect{stroke:var(--hot);stroke-width:2.8}.box.done rect{stroke-dasharray:4 3}
+  .box text{font-size:10.5px;fill:#173d37}.tag{font-size:9px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .ctrl{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .ctrl button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .ctrl button:hover{border-color:#bfe4d7;color:var(--hot)}.ctrl button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .ctrl button:disabled{opacity:.4;cursor:default}.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:76px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98}.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>XQNode_t 双形态节点：操作符带孩子，词节点带词</h2>
+<div class="sub">示例 (hello AND world) OR PHRASE(database systems)；示例查询里的字段限制挂在词节点 m_dSpec 上。</div>
+<svg id="tree" viewBox="0 0 720 360"></svg>
+<div class="ctrl">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>蓝色框</b>=操作符节点（m_dChildren 非空），<b>绿色框</b>=词节点（m_dWords 非空）。每步高亮本步访问的节点；词与子节点私有，改动走会 Rehash 的接口。</div>
+<script>
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("tree"),cur=0;
+var NODES=[
+  {id:"or",x:280,y:16,w:160,t:"OR",tag:"m_dChildren[2]",kind:"op"},
+  {id:"and",x:70,y:120,w:150,t:"AND",tag:"m_dChildren[2]",kind:"op"},
+  {id:"phrase",x:420,y:120,w:170,t:"PHRASE",tag:"m_iOpArg=1",kind:"op"},
+  {id:"hello",x:40,y:236,w:140,t:"hello",tag:"m_dWords[1]",kind:"word"},
+  {id:"world",x:200,y:236,w:140,t:"world",tag:"m_dWords[1]",kind:"word"},
+  {id:"database",x:390,y:236,w:150,t:"database",tag:"m_dSpec: title",kind:"word"},
+  {id:"systems",x:560,y:236,w:140,t:"systems",tag:"m_dWords[1]",kind:"word"}
+];
+var EDGES=[{f:"or",t:"and"},{f:"or",t:"phrase"},{f:"and",t:"hello"},{f:"and",t:"world"},{f:"phrase",t:"database"},{f:"phrase",t:"systems"}];
+var STEPS=[
+  {hot:[],done:[],title:"一棵树，两种节点",body:"操作符节点（OR/AND/PHRASE）持 m_dChildren；词节点（hello/world/database/systems）持 m_dWords。每个节点还挂 XQLimitSpec_t m_dSpec（字段/zone 限制）与两个哈希。",sym:"XQNode_t: m_dWords | m_dChildren | m_dSpec | m_iMagicHash"},
+  {hot:["or"],done:[],title:"根节点：OR 操作符",body:"根是一个 OR 节点，m_dChildren 有两个孩子：左边的 AND 子树与右边的 PHRASE 子树。m_iOpArg 对 OR 无意义，对 PHRASE 存接近距离。",sym:"sphXQNodeToStr ( pNode ) → \"OR\""},
+  {hot:["and","hello","world"],done:["or"],title:"AND 子树：递归求交",body:"AND 节点把 hello 与 world 两个词节点组合起来。求值时先分别召回两个词的命中，再按 AND 求交——复杂查询就是这样沿树递归求值的。",sym:"SPH_QUERY_AND → ExtNode_i 求交节点"},
+  {hot:["phrase","database","systems"],done:["or","and","hello","world"],title:"PHRASE 子树：位置约束",body:"PHRASE 节点带 m_iOpArg（接近距离），要求 database 与 systems 的命中位置相邻。database 词节点的 m_dSpec 里还挂着 title 字段限制。",sym:"SPH_QUERY_PHRASE + m_iOpArg"},
+  {hot:["database"],done:["or","and","hello","world","phrase","systems"],title:"词节点的字段限制与哈希",body:"database 的 m_dSpec 记录字段掩码；词与子节点都是私有的，只能通过 WithWord / WithChildren 修改并触发 Rehash()，保证 m_iMagicHash / m_iFuzzyHash 永不过期，公共子树才能安全复用。",sym:"WithWord ( ...) { ... Rehash(); }"}
+];
+function el(tag,attrs,text){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e;}
+function byId(id){for(var i=0;i<NODES.length;i++)if(NODES[i].id===id)return NODES[i];return null;}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);var s=STEPS[cur];
+  EDGES.forEach(function(e){var a=byId(e.f),b=byId(e.t);var hot=s.hot.indexOf(e.t)>=0;
+    svg.appendChild(el("path",{d:"M"+(a.x+a.w/2)+","+(a.y+40)+" C"+(a.x+a.w/2)+","+(a.y+75)+" "+(b.x+b.w/2)+","+(b.y-35)+" "+(b.x+b.w/2)+","+b.y,"class":"edge"+(hot?" hot":""),"stroke-dasharray":s.done.indexOf(e.t)>=0?"3 3":""}));});
+  NODES.forEach(function(n){
+    var hot=s.hot.indexOf(n.id)>=0,done=s.done.indexOf(n.id)>=0;
+    var g=el("g",{"class":"box "+n.kind+(hot?" hot":"")+(done?" done":"")});
+    g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:42,rx:5}));
+    g.appendChild(el("text",{x:n.x+8,y:n.y+18},n.t));
+    g.appendChild(el("text",{x:n.x+8,y:n.y+33,"class":"tag"},n.tag));
+    svg.appendChild(g);});
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();window.__viz={nodes:NODES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

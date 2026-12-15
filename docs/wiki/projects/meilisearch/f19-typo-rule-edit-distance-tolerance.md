@@ -71,6 +71,10 @@ refs:
 
 `score_details.rs` 的 `Typo { typo_count, max_typo_count }` 提供 `rank()` 与 `from_rank()` 互逆转换。`rank()` 把容错数反转为排名：`rank = (max_typo_count + 1) - typo_count`，于是零容错得到最高 rank、两容错得到较低 rank。`from_rank` 则从 rank 反推回容错数。这个反转让「用的容错越少排名越高」直接表达在 Rank 的语义里，和 Words 的「命中越多越高」同构。
 
+### 从派生槽到边条件的转换链
+
+把这几块数据结构串起来看，容错信息经历三次形态变化：解析阶段把它记成 `QueryTerm.max_levenshtein_distance` 这个预算数字；惰性展开阶段把它变成 `one_typo_subset`、`two_typo_subset` 里实际的候选词形；建边阶段再通过清空其他档，把每个子集裁成一条 `TypoCondition { term, nbr_typos }` 边。同一份派生数据因此既能回答「字典里有哪些错拼形」，也能回答「这一档命中带来多少代价」。理解这条转换链，就能看懂为什么 Typo 规则不需要自己扫描字典——它消费的是解析阶段已经备好的派生槽。
+
 <figure class="wiki-viz" data-viz="meilisearch-typo-rule-cost-gate" data-kind="flow-chart" data-title="按词长、总开关与精确词表决定一个词允许几容错的分支"></figure>
 
 ## 怎么实现的
@@ -166,6 +170,10 @@ ngram 边叠加 `base_cost`，让组合词的容错不会比拆分原词更宽�
 **误解六：以为 Typo 排在 Words 前面。** 恰好相反。默认顺序是 Words、Typo、Proximity，Typo 在 Words 切出的桶内部继续细分。
 
 **误解七：以为预算按字节算词长。** 不是。`number_of_typos_allowed` 用 `chars().count()` 按 Unicode 字符计数。
+
+**误解八：以为零容错边一定存在。** 不一定。零容错边要求词子集里有精确形（`zero_typo_subset`），而一个全是错拼的查询词在字典里没有精确形，这条边的位图为空，会被死端缓存标记并从图上删掉。
+
+**误解九：以为 Typo 规则和 Words 规则各算各的。** 它们共享同一张查询图与同一套派生槽，Words 先按命中词数切桶，Typo 只在桶内按容错数继续切。两者是串联的漏斗，不是并列的打分器。
 
 ## 源码落点
 

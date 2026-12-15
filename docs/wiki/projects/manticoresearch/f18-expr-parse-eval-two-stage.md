@@ -117,6 +117,62 @@ refs:
 
 解析期还会建 `AttrDependencyMap_c`。`FetchAttrDependencies(dAttrNames, tSchema)` 对列表里每个属性：用 `hProcessed` 去重避免环，若该属性在 schema 里且挂了 `m_pExpr`，就 `Command(SPH_EXPR_GET_DEPENDENT_COLS, &dAttrNames)` 把依赖列追加进来，去掉自引用，最后 `Uniq()`。`AttrDependencyMap_c` 构造时对每个计算属性跑一遍，建出反向哈希。**执行层用它判断哪些属性必须预先加载**——例如表达式 `alias*2` 依赖 `alias`，而 `alias` 又是 `a+b`，闭包会把 `a`、`b` 都找出来，避免只加载 `alias` 导致求值读到空列。
 
+### 词法层怎样把一个 token 变成节点
+
+`sphinxexpr.l` 的规则比「识别数字和名字」要细得多。每条规则靠 `pParser`（`ExprParser_t*`）回调解析器：数字走 `ProcessRawToken`，字符串在 `QSTR` / `DQSTR` 独占起始里靠 `STRING_BEGIN` / `STRING_END` 把「起始偏移 + 长度」打包进 `lvalp->iConst`，`.` 开头的字段名在 `DOT` 状态里用 `DOTBOUNDS` 记录边界。标识符规则有三条并列：`{ALPHA}{ALNUM}+` 设 `iTrailingBr=0`、`{ALPHA}{ALNUM}*/"("` 设 1、`{ALPHA}{ALNUM}*{SPACE}+/"("` 设 2——**iTrailingBr 记录函数名后有没有括号、有没有空格，让解析器能区分「字段名」「函数名」「函数名加空格」三种写法**。词法器遇到无法归类的 token 就调 `pParser->ErrLex(...)` 写出词法错误串；`%option reentrant` 与 `prefix="yy1"` 让每个 `ExprParser_t` 持有独立扫描器实例，互不干扰。
+
+### 语法动作怎样构造并收窄类型
+
+`sphinxexpr.y` 是每个产生式配一段动作，绝大多数都是一句 `pParser->AddNodeXxx(...)`：常量走 `AddNodeInt`，二元运算走 `AddNodeOp`，函数走 `AddNodeFunc` / `AddNodeFunc0`，属性走 `AddNodeAttr`（用 `uint64_t` 编码 locator）。`GetWidestRet(iLeft, iRight)` 在造二元节点时取左右孩子返回类型中较宽的那个作为 `m_eRetType`——**类型在解析期就定下来，不求值时现判**。`Parse` 末尾还有一处类型修正：MVA / string / float vector 这类池化属性在表达式里可以读，但写进 schema 要换成 `_PTR` 对应类型，`sphPlainAttrToPtrAttr(eAttrType)` 完成这次转写。结果类型通过 `pAttrType` 出参交回调用方。
+
+### Create 里的三遍遍历各管什么
+
+`Create` 在 `CreateTree` 之外还跑了三次 `WalkTree`：`TypeCheck_fn` 做语义检查（类型不匹配就写 `m_sError` 并返回 nullptr），`WeightCheck_fn` 回填 `pUsesWeight`（表达式有没有引用 relevance 权重），`HookCheck_fn` 校验自定义 hook 的使用是否合法。三次遍历都走同一棵树、同一套 `WalkTree` 模板，只是函子不同。**这是「一次解析、多处分析」的又一处体现**：优化、类型检查、依赖收集、权重检查各自一遍，都发生在编译段，热路径上一遍都不用重跑。`Create` 最终 `return pRes.Leak()` 把引用计数所有权交给调用方。
+
+### Command 接口把运行期上下文注入求值树
+
+`ISphExpr` 除了 `Eval` 系列，还有 `Command(ESphExprCommand, void*)` 一族命令：`SPH_EXPR_SET_BLOB_POOL` 注入 blob 内存池、`SPH_EXPR_SET_DOCSTORE_ROWID` / `SPH_EXPR_SET_DOCSTORE_DOCID` 注入按 RowID / DocID 回取原文的回调、`SPH_EXPR_SET_KNN_VEC` 注入查询向量、`SPH_EXPR_SET_COLUMNAR` / `SET_COLUMNAR_COL` 注入列存访问、`SPH_EXPR_GET_DEPENDENT_COLS` 提取依赖列、`SPH_EXPR_FORMAT_AS_TEXT` 让节点输出可读文本。这些命令在求值树建好之后、开始求值之前由执行层调用——**它们往不可变树里注入的是「外部能力」（去哪里取数据），不是改写树结构**。这与 `Eval` 的只读遍历并不矛盾：树结构是编译期定的，依赖的外部资源是运行期绑的。
+
+### UDF 节点构造期的 ABI 准备
+
+`Expr_Udf_c` 构造函数（`src/sphinxexpr.cpp`）不只是存函数指针：它按 `tArgs.arg_count` `new` 出 `arg_values`（`char*` 数组）与 `str_lengths`（`int` 数组），把 `m_dArgvals` 每项的地址填进 `tArgs.arg_values[i]`，让 UDF 的 `SPH_UDF_ARGS` 直接指向这些槽位。析构时若 `m_pUdf->m_fnDeinit` 存在就调它释放 UDF 自己的状态。求值时 `FillArgs` 按 `arg_types` 把每个孩子的求值结果写进这些槽位（整数写 `DWORD` / int64，浮点写 `float`，字符串写指针与长度，MVA 与 packed factors 另有分支）。**这套 ABI 适配全部在编译段备好**——热路径上只剩「按类型写槽位 + 调函数」，没有分配、没有查表。
+
+### 常量折叠的具体分支
+
+`ConstantFoldPass` 先递归折叠左右孩子，再对当前节点分类处理。一元运算：`TOK_NEG` 对整/浮点取负、`TOK_NOT` 取逻辑非，折叠后把父节点 token 改成孩子的常量类型、断开左孩子、把孩子 token 清零。二元算术：整常量的 `+ - *` 直接算整数，`/` 因为除零无法用整型表示而走浮点分支（`fRight!=0.0f ? fLeft/fRight : 0.0f`，源码注释坦言「We don't have NULL」）；混合类型统一转浮点算。函数层还有 `FUNC_CEIL` / `FUNC_FLOOR` 对常量实参直接算。NE 链另走 `MultiNEMatch` / `TransformNENE` / `TransformInNE`：把两个 `a!=b AND a!=c` 这样的比较合并成一次集合判断。**每一条折叠规则都在解析期跑一遍，把「每命中重算」变成「编译期算一次」。**
+
+### 深表达式的栈扩展与代理
+
+`Parse` 里有个 `TREE_SIZE_THRESH = 20`：节点数超过 20 才做栈估算。它用 `EvalMaxTreeHeight(m_dNodes, m_iParsed)` 算树高，构造 `StackSizeParams_t`（`iMaxDepth` 与解析/求值两组栈项大小），两次调 `EvalStackForExpr` 分别估算建树与求值的栈需求。若求值需要更多栈，`session::ExpandDesiredStack(iStackEval)` 扩展协程栈，并用 `Expr_ProxyFat_c`（继承 `Expr_Unary_c`）包住求值树——**代理节点的 `Eval` 只在扩好的栈上转发给真正的孩子**。`Create` 走 `Threads::Coro::Continue(iStackNeeded, ...)` 在足够栈上执行。源码注释明确说栈估算只是近似（不同编译器生成代码不同），所以走的是「宁可多给」的策略。
+
+### 六个出参各自驱动哪条决策
+
+`sphExprParse` 回填的六个出参不是摆设：`m_pAttrType` 决定结果列类型，`m_pUsesWeight` 决定 sorter 是否保留 relevance，`m_pEvalStage` 决定表达式在流水线的哪一级算，`m_pNeedDocIds` 决定是否要求 ranker 提供 DocID，`m_pZonespanlist` 决定要不要 zonespanlist 回调，`m_pPackedFactorsFlags` / `m_pStoredField` 决定 packed factors 与 stored 字段的取舍。`queuecreator.cpp` 里 `tExprParseArgs.m_pEvalStage = &tExprCol.m_eStage`、`m_pUsesWeight = &tExprCol.m_bWeight`、`m_pNeedDocIds = &bExprsNeedDocids` 逐一绑定。**这些决策全部在解析完成后一次性做出**——这正是「两段执行」的第二段之所以能保持纯粹的根本原因：它拿到的已经是一个配置完整、只待求值的对象。
+
+### 求值形态的选择在解析期定死
+
+`sphExprParse` 的 `m_pAttrType` 出参不只是给 schema 用，它决定求值树根节点该实现哪一种求值形态。若结果类型是 `SPH_ATTR_INTEGER` / `SPH_ATTR_BIGINT`，调用方倾向调 `IntEval` / `Int64Eval`；是字符串就走 `StringEval`；是 MVA / packed factors 就走 `MvaEval` / `FactorEval`。`ISphExpr` 默认实现里不支持的形态是 `assert(0)` 加降级到 `Eval`——**如果调用方选错形态，debug 构建会立即暴露**。这也是为什么「解析一次、多形态消费」说得通：一棵树里不同节点各自实现最适合的形态，但根节点的结果形态在编译期就由 `m_pAttrType` 固定，调用方据此选一条路径走到底。
+
+### 表达式缓存与跨查询复用
+
+`ISphExpr` 继承 `ISphRefcountedMT`（多线程引用计数），`Clone()` 让同一棵编译好的树能被复制到多个查询上下文。查询缓存 `QcacheEntry_c` 里可以存表达式结果，命中的查询不必重新求值；节点缓存也能缓存重复的表达式子树，避免反复解析同一段字符串。因为求值树是不可变的（除 `Command` 注入外部能力外结构不变），它被多个 `CSphMatch`、多个协程、甚至多个查询并发调用时不需要加锁——**只读结构 + 引用计数是它能安全复用的全部依据**。代价是任何运行期状态（如 UDF 的 init/deinit 状态）都得放在节点自己的成员里，由 `Expr_Udf_c` 构造期分配、析构期释放，不能靠改树来传递。
+
+### 解析失败的三类错误串
+
+`ExprParser_t` 有三个独立错误串：`m_sLexerError`、`m_sParserError`、`m_sCreateError`。词法层遇到未闭合字符串、非法数字、无法识别的 ID 时由 `ErrLex` 写 `m_sLexerError`；语法层归约失败写 `m_sParserError`；建树阶段（类型检查、函数参数不合法、UDF 未注册）写 `m_sCreateError`。`Create` 按「词法 → 语法 → 建树」优先级取第一个非空串写进 `sError`，全空才报 "general parsing error"。**三段各管一段错误**——这与三段式编译模型一致，也让用户看到的报错能定位到「是词写错了、语法错了、还是这个函数根本不存在」。
+
+### 优化遍之间为何有依赖顺序
+
+`Optimize` 的四遍不是随意排列的。`CanonizePass` 先把表达式归一成稳定形态（例如把 `2+aaa` 与 `aaa+2` 统一到一个顺序），后续遍才能用统一的模式匹配；`ConstantFoldPass` 接着把常量子树压成叶子，让 `VariousOptimizationsPass` 面对的是更简单的树；`VariousOptimizationsPass` 做完代数化简后，`MultiNEPass` 最后处理 `!=` 链——它需要比较左右子树的形态（`IsSupportedNEType` 检查操作数是常量还是列），如果前面的遍没把常量折叠好，NE 变换就会漏判。DOTEXPR profile 模式下每遍之间 `RenderAndAddWithName` 存快照，正是为了让人看到「每一遍把树改成了什么样」。**优化顺序是语义的一部分，不是实现细节**。
+
+### 为什么标量标志也算「解析产物」
+
+`m_eEvalStage` / `m_bNeedDocIds` / `m_pUsesWeight` 这几个看起来只是「布尔标志」的东西，实际上是解析段对求值段的「编译指令」。`GetEarliestStage` 在 `querycontext.cpp` 里遍历依赖列、取各列阶段的最小值，把这个最小值定成表达式的执行阶段；`m_bNeedDocIds` 让 ranker 知道这条查询必须在 match 里保留 DocID，否则表达式取不到文档号；`m_pUsesWeight` 让 sorter 知道要不要保留 relevance 字段。**这些决定只在解析期做一次，因为做决定所需的全部信息（引用了哪些列、列在哪个阶段可用、是否用到 weight）都只在解析树上有**。求值段拿到的是已经拍板的指令，不需要、也没有能力重新判断。
+
+### 从表达式到执行列的完整交接
+
+调用方（以 `queuecreator.cpp` 为例）拿到 `ISphExpr*` 后，把它连同类型与阶段写进一个 `CSphColumnInfo`：`tExprCol.m_pExpr = pExpr`、`m_eAttrType = *pAttrType`、`m_eStage = *m_pEvalStage`。这个列随后进入 sorter schema 或结果列集合。执行时，列按 `m_eStage` 被驱动的那一遍调用 `m_pExpr->Eval`（或 `IntEval` 等）——**解析段产出的树被「挂」到 schema 的一个列上，从此列的生命周期就是表达式的生命周期**。这也解释了为什么表达式能跨查询复用：`CSphColumnInfo` 可以被 clone，表达式树用引用计数共享，直到所有引用方都释放。
+
 ## 一次操作里数据怎么变
 
 以 `SELECT price*100 AS p FROM t WHERE price*100 > 500` 为例：
