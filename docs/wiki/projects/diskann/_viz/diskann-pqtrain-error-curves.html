@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>段数与码本体积/误差</title>
+<!-- viz: project=diskann feature=pq-codebook-training
+     source: diskann-quantization/src/product/train.rs#LightPQTrainingParameters
+     kind: curve-plot
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --c1:#176b55;--c2:#c8705c;--c3:#7b8f8b;--grid:#eef3f1;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .grid{stroke:var(--grid);stroke-width:1}
+  .axis{stroke:#b8ccc6;stroke-width:1.2}
+  .axis-lab{font-size:9.5px;fill:#8a9a98;font-family:Consolas,monospace}
+  .line1{stroke:var(--c1);stroke-width:2.2;fill:none}
+  .line2{stroke:var(--c2);stroke-width:2.2;fill:none;stroke-dasharray:5 3}
+  .marker{fill:var(--c1)}
+  .marker2{fill:var(--c2)}
+  .legend{display:flex;gap:16px;font-size:10.5px;color:#5d716e;margin-top:6px;flex-wrap:wrap}
+  .legend i{display:inline-block;width:18px;height:2px;vertical-align:middle;margin-right:4px}
+  .legend .l1 i{background:var(--c1)}
+  .legend .l2 i{background:var(--c2)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:76px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>段数这个旋钮：每条码长 vs 量化误差</h2>
+<div class="sub">横轴是段数（16 维均分），左轴是每条向量的码长（字节），右轴是相对量化误差（示意）。点下一步看权衡。</div>
+
+<svg id="plot" viewBox="0 0 700 300"></svg>
+<div class="legend">
+  <span class="l1"><i></i>每条向量的码长 = 段数（字节）</span>
+  <span class="l2"><i></i>相对量化误差（示意）</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>注意</b>：码本总内存 <code>ncenters × dim × 4</code> 与段数无关（各段维度之和恒为 dim），
+  所以这里涨的是<b>每条向量的码长</b>而不是码本体积。段数越多 → 每段越窄 → 误差越小，但每条码越长。
+  真实误差取决于数据分布，这里是示意曲线，不是实测值。
+</div>
+
+<script>
+var XS=[1,2,4,8,16,32];
+var CODELEN=[1,2,4,8,16,32];               // 字节，每段 1 字节
+var ERR=[1.00,0.72,0.48,0.31,0.20,0.14];   // 示意相对误差
+var STEPS=[
+  {title:"① 1 段：退化成整向量聚类",body:"把 16 维整体聚成 8 类，每条向量只存 1 个编号，但 8 个中心远远不够表示全部数据——误差最大。这是 PQ 的极端退化情形。",mark:0,sym:"schema = [0, 16]"},
+  {title:"② 4 段：误差降到约一半",body:"每段 4 维、8 个中心，码长 4 字节。误差从 1.00 降到 0.48（示意），这是压缩率与精度开始平衡的位置。",mark:2,sym:"schema = [0,4,8,12,16]"},
+  {title:"③ 8 段：常用配置",body:"每段 2 维，码长 8 字节。误差继续下降但边际收益变小——段数翻倍带来的误差下降越来越有限。",mark:4,sym:"schema = [0,2,4,...,16]"},
+  {title:"④ 16 段：每段 1 维",body:"每段只有一个标量、8 个中心，误差最低但码长 16 字节，已经接近标量量化的 16 字节。再分段就失去压缩意义了。",mark:5,sym:"schema = [0,1,2,...,16]"}
+];
+var W=700,H=300,L=58,R=56,T=26,B=44;
+var plot=document.getElementById("plot");
+function sx(i){return L+(W-L-R)*i/(XS.length-1);}
+function syCode(v){return T+(H-T-B)*(1-(v-1)/(32-1));}
+function syErr(v){return T+(H-T-B)*(1-(v-0.1)/(1.05-0.1));}
+var cur=0;
+
+function render(){
+  var s=STEPS[cur];
+  var g='';
+  // 网格
+  for(var k=0;k<=4;k++){
+    var y=T+(H-T-B)*k/4;
+    g+='<line class="grid" x1="'+L+'" y1="'+y+'" x2="'+(W-R)+'" y2="'+y+'"/>';
+    g+='<text class="axis-lab" x="'+(L-6)+'" y="'+(y+3)+'" text-anchor="end">'+(32-k*31/4).toFixed(0)+'</text>';
+    g+='<text class="axis-lab" x="'+(W-R+6)+'" y="'+(y+3)+'">'+(0.1+(4-k)*(0.95/4)).toFixed(2)+'</text>';
+  }
+  g+='<line class="axis" x1="'+L+'" y1="'+T+'" x2="'+L+'" y2="'+(H-B)+'"/>';
+  g+='<line class="axis" x1="'+L+'" y1="'+(H-B)+'" x2="'+(W-R)+'" y2="'+(H-B)+'"/>';
+  // 横轴标签
+  XS.forEach(function(x,i){g+='<text class="axis-lab" x="'+sx(i)+'" y="'+(H-B+16)+'" text-anchor="middle">'+x+'</text>';});
+  g+='<text class="axis-lab" x="'+((W)/2)+'" y="'+(H-6)+'" text-anchor="middle">段数</text>';
+  // 折线
+  var p1=CODELEN.map(function(v,i){return sx(i)+','+syCode(v);}).join(' ');
+  var p2=ERR.map(function(v,i){return sx(i)+','+syErr(v);}).join(' ');
+  g+='<polyline class="line1" points="'+p1+'"/>';
+  g+='<polyline class="line2" points="'+p2+'"/>';
+  // 当前标记
+  var m=s.mark;
+  g+='<circle class="marker" cx="'+sx(m)+'" cy="'+syCode(CODELEN[m])+'" r="5"/>';
+  g+='<circle class="marker2" cx="'+sx(m)+'" cy="'+syErr(ERR[m])+'" r="5"/>';
+  g+='<text class="axis-lab" x="'+sx(m)+'" y="'+(syCode(CODELEN[m])-11)+'" text-anchor="middle" fill="#176b55">'+CODELEN[m]+'B</text>';
+  plot.innerHTML=g;
+  explain.innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div>'+
+                    '<div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render();}};
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};
+document.getElementById("reset").onclick=function(){cur=0;render();};
+render();
+window.__viz={kind:"curve-plot",xs:XS,codeLengths:CODELEN,relativeError:ERR,steps:STEPS.length,
+              note:"误差曲线为示意，非实测"};
+</script>
+</body>
+</html>

@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>一次打包里清点、抽 tag、建 hotcache 与拼装的时序</title>
+<!-- viz: project=quickwit feature=packager-split-bundle
+     source: quickwit/quickwit-indexing/src/actors/packager.rs#create_packaged_split
+     kind: timeline-gantt
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#dfe8e6;--bg:#fff;--paper:#f7faf9;--accent:#176b55;--hot:#c2603f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .chart{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:12px;margin-bottom:8px}
+  .track{display:flex;align-items:center;margin-bottom:9px;gap:8px}
+  .track .lab{width:110px;font-size:10.5px;color:#456;text-align:right;flex-shrink:0}
+  .bar-area{position:relative;flex:1;height:26px;background:#fff;border:1px solid var(--line);border-radius:5px;overflow:hidden}
+  .bar{position:absolute;top:3px;height:18px;background:#9dc4b6;border-radius:4px;font-size:9px;color:#124336;display:flex;align-items:center;padding:0 6px;white-space:nowrap;transition:.2s}
+  .bar.on{background:var(--accent);color:#fff;box-shadow:0 0 0 2px rgba(23,107,85,.25)}
+  .bar.fail{background:var(--hot);color:#fff}
+  .marker{position:absolute;top:0;bottom:0;width:1px;background:var(--hot);opacity:.6}
+  .controls{display:flex;gap:9px;align-items:center;margin-top:10px;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:var(--accent);font-size:13px}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:10px 13px;min-height:66px;font-size:11.5px;line-height:1.7}
+  .explain .t{font-weight:700;color:#123f39;margin-bottom:3px}
+</style>
+</head>
+<body>
+<h2>一次打包里清点、抽 tag、建 hotcache 与拼装的时序</h2>
+<div class="sub">点「下一步」沿时间轴推进，看各步骤如何重叠与夹进度记录。</div>
+<div class="chart" id="chart"></div>
+<div class="controls">
+  <button id="prev">上一步</button><button id="next" class="primary">下一步</button><button id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var TRACKS=[
+ {lab:"清点文件",bars:[{s:0,e:12,t:"list_split_files"}]},
+ {lab:"抽 tag",bars:[{s:10,e:40,t:"try_extract_terms × tag_fields"}]},
+ {lab:"建 hotcache",bars:[{s:38,e:66,t:"write_hotcache + record_progress"}]},
+ {lab:"字段元数据",bars:[{s:64,e:76,t:"serialize_fields_metadata"}]},
+ {lab:"批次转发",bars:[{s:75,e:90,t:"PackagedSplitBatch → Uploader"}]}
+];
+var STEPS=[
+ {t:"① 清点与抽取",b:"list_split_files 先清点 meta.json 与存在的段文件并排序；紧接着开始逐字段抽 tag，两者略有重叠。"},
+ {t:"② tag 抽取与阈值",b:"每个字段先数总 term 数，超限就 bail 并 warn、整字段放弃；test_packager_simple 里 tag_many 因 9 个值超过测试阈值 6 而被放弃。"},
+ {t:"③ hotcache 记录必读集",b:"build_hotcache 打开 MmapDirectory，用 DebugProxyDirectory 记录首次读过的切片，写成静态缓存；前后各夹一次 record_progress。"},
+ {t:"④ 元数据与转发",b:"serialize_fields_metadata 把字段信息排序序列化；所有 split 齐备后 PackagedSplitBatch::new 做两条断言，通过才发 Uploader。"}
+];
+var cur=0,chart=document.getElementById("chart");
+function render(){
+  chart.innerHTML="";
+  TRACKS.forEach(function(tr,ti){
+    var row=document.createElement("div");row.className="track";
+    var l=document.createElement("div");l.className="lab";l.textContent=tr.lab;row.appendChild(l);
+    var area=document.createElement("div");area.className="bar-area";
+    tr.bars.forEach(function(b){
+      var d=document.createElement("div");d.className="bar"+(cur===ti?" on":"");
+      d.style.left=b.s+"%";d.style.width=(b.e-b.s)+"%";d.textContent=b.t;area.appendChild(d);
+    });
+    row.appendChild(area);chart.appendChild(row);
+  });
+  var e=STEPS[cur];
+  document.getElementById("explain").innerHTML='<div class="t">'+e.t+'</div>'+e.b;
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render();}};
+document.getElementById("reset").onclick=function(){cur=0;render();};
+render();
+window.__viz={tracks:TRACKS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

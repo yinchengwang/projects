@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>删除表的判定与清理分叉</title>
+<!-- viz: project=lancedb feature=clone-rename-drop
+     source: rust/lancedb/src/database/listing.rs#drop_tables
+     kind: flow-chart
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;
+    --yes:#3ba17f;--no:#c8705c;--accent:#176b55;--hot:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:var(--box-line);stroke-width:1.4;rx:6}
+  .n-box text{font-size:11px;fill:#173d37}
+  .n-dec rect{fill:var(--dec);stroke:var(--dec-line);stroke-width:1.4}
+  .n-dec text{font-size:10.5px;fill:#6b4f28}
+  .n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.4;rx:14}
+  .n-term text{font-size:11px;fill:#14513f;font-weight:600}
+  .n-cur rect{filter:drop-shadow(0 0 0 2px var(--hot));stroke:var(--hot);stroke-width:2.2}
+  .n-cur text{font-weight:700}
+  .edge{fill:none;stroke:#a8c4be;stroke-width:1.3}
+  .edge.hot{stroke:var(--hot);stroke-width:2.2}
+  .edge-lab{font-size:9.5px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .edge-lab.yes{fill:var(--yes)}.edge-lab.no{fill:var(--no)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:78px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>删除表：同步分叉与异步清理</h2>
+<div class="sub">点「下一步」沿判定走。删除先摘名让表不可见，物理清理可以同步做，也可以作为 Job 在后台跑。</div>
+<svg id="flow" viewBox="0 0 720 460"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>批量删除不短路</b>：某个名字失败会被记下但循环继续，最后统一返回第一个错误——删光所有表不会因一个坏名字半途而废。</div>
+<script>
+var NODES=[
+  {id:"start",kind:"term",x:255,y:12,w:210,h:38,text:"drop_table(name, ns)"},
+  {id:"ns",kind:"dec",x:250,y:76,w:220,h:54,text:"命名空间为空？"},
+  {id:"nsdb",kind:"box",x:15,y:150,w:195,h:54,text:"委托 namespace 后端",sub:"DropTableRequest{id}"},
+  {id:"commit",kind:"box",x:255,y:156,w:210,h:48,text:"commit_handler.delete",sub:"先摘名，表立刻不可见"},
+  {id:"rm",kind:"box",x:255,y:230,w:210,h:48,text:"remove_dir_all",sub:"再删物理目录"},
+  {id:"notfound",kind:"dec",x:250,y:304,w:220,h:54,text:"NotFound？"},
+  {id:"err",kind:"box",x:15,y:310,w:190,h:54,text:"TableNotFound",sub:"记下第一个错误"},
+  {id:"job",kind:"term",x:500,y:304,w:200,h:54,text:"远端：返回 Job",sub:"等物理清理完成"}
+];
+var EDGES=[
+  {from:"start",to:"ns",label:""},
+  {from:"ns",to:"nsdb",label:"否",kind:"no"},
+  {from:"ns",to:"commit",label:"是",kind:"yes"},
+  {from:"commit",to:"rm",label:""},
+  {from:"rm",to:"notfound",label:""},
+  {from:"notfound",to:"err",label:"是",kind:"no"},
+  {from:"notfound",to:"job",label:"否/远端",kind:"yes",curve:-25}
+];
+var STEPS=[
+  {node:"start",title:"库级删除入口",body:"Connection::drop_table 转发给数据库后端。drop_table_async 另有默认实现，支持后台清理的后端可返回 Job。",sym:"Connection::drop_table(name, namespace_path)"},
+  {node:"ns",title:"命名空间决定后端",body:"ListingDatabase 把非空命名空间的删除委托给 LanceNamespaceDatabase；根命名空间走目录列表逻辑。",sym:"if !namespace_path.is_empty()"},
+  {node:"commit",title:"先摘名",body:"commit_handler.delete(full_path) 从编目里移除表项。这一步成功后表立即不可见，即使后面物理删除失败也不影响编目一致性。",sym:"commit_handler.delete(&full_path).await?"},
+  {node:"rm",title:"再删物理目录",body:"object_store.remove_dir_all(full_path) 删除 {name}.{LANCE_EXTENSION} 目录。NotFound 映射成 TableNotFound，其他错误原样上抛。",sym:"remove_dir_all -> TableNotFound"},
+  {node:"job",title:"远端异步清理",body:"submit_drop_table POST drop 端点并从缓存移除表；drop_table_async 解析 job_id，返回可等待的 Job。返回时表已不可见，物理清理仍在后台。",sym:"Job::wait() 等清理完成"}
+];
+var svg=document.getElementById("flow"),NS="http://www.w3.org/2000/svg",cur=0;
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e;}
+function byId(id){for(var i=0;i<NODES.length;i++)if(NODES[i].id===id)return NODES[i];return null;}
+function anchor(n,s){if(s==='l')return{x:n.x,y:n.y+n.h/2};if(s==='r')return{x:n.x+n.w,y:n.y+n.h/2};if(s==='t')return{x:n.x+n.w/2,y:n.y};return{x:n.x+n.w/2,y:n.y+n.h};}
+function geom(a,b,c){var dx=(b.x+b.w/2)-(a.x+a.w/2),dy=(b.y+b.h/2)-(a.y+a.h/2),f,t;
+ if(Math.abs(dx)>=Math.abs(dy)){f=anchor(a,dx>=0?'r':'l');t=anchor(b,dx>=0?'l':'r');}
+ else{f=anchor(a,dy>=0?'b':'t');t=anchor(b,dy>=0?'t':'b');}
+ if(!c)return{d:'M'+f.x+','+f.y+' L'+t.x+','+t.y,mid:{x:(f.x+t.x)/2,y:(f.y+t.y)/2}};
+ var sg=c>0?1:-1,cx=(f.x+t.x)/2+Math.abs(c)*sg,cy=(f.y+t.y)/2;
+ return{d:'M'+f.x+','+f.y+' Q'+cx+','+cy+' '+t.x+','+t.y,mid:{x:(f.x+2*cx+t.x)/4,y:(f.y+2*cy+t.y)/4}};}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);
+ var cn=STEPS[cur].node,he={};EDGES.forEach(function(e,i){if(e.from===cn)he[i]=true;});
+ EDGES.forEach(function(e,i){var a=byId(e.from),b=byId(e.to);if(!a||!b)return;var g=geom(a,b,e.curve||0);
+  svg.appendChild(el('path',{d:g.d,'class':'edge'+(he[i]?' hot':'')}));
+  if(e.label)svg.appendChild(el('text',{x:g.mid.x,y:g.mid.y-4,'class':'edge-lab'+(e.kind==='yes'?' yes':e.kind==='no'?' no':''),'text-anchor':'middle'},e.label));});
+ NODES.forEach(function(n){var g=el('g',{'class':'n-'+n.kind+(n.id===cn?' n-cur':'')});
+  if(n.kind==='dec'){g.appendChild(el('rect',{x:n.x+14,y:n.y,width:n.w-28,height:n.h,rx:8}));g.appendChild(el('text',{x:n.x+n.w/2,y:n.y+n.h/2+4,'text-anchor':'middle'},n.text));}
+  else{g.appendChild(el('rect',{x:n.x,y:n.y,width:n.w,height:n.h,rx:n.kind==='term'?14:6}));var ty=n.y+(n.sub?n.h/2-4:n.h/2+4);
+   g.appendChild(el('text',{x:n.x+n.w/2,y:ty,'text-anchor':'middle'},n.text));
+   if(n.sub)g.appendChild(el('text',{x:n.x+n.w/2,y:ty+15,'text-anchor':'middle','font-size':9,fill:'#5d716e','font-family':'Consolas,monospace'},n.sub));}
+  svg.appendChild(g);});
+ var s=STEPS[cur];document.getElementById('explain').innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById('cur').textContent=cur+1;document.getElementById('total').textContent=STEPS.length;
+ document.getElementById('prev').disabled=cur===0;document.getElementById('next').disabled=cur===STEPS.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(cur>0){cur--;render();}});
+document.getElementById('next').addEventListener('click',function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById('reset').addEventListener('click',function(){cur=0;render();});
+render();
+window.__viz={nodes:NODES,edges:EDGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

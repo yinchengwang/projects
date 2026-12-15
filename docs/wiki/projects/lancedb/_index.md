@@ -87,6 +87,10 @@ refs:
 
 - **v2 新增**：[`f22-schema-evolution.md`](f22-schema-evolution.md) —— 加列/改列/删列：提交前拦下悬空绑定，各变更独立成版本，删列解绑先于投影两步提交
 
+- **v2 新增**：[`f23-table-overrides.md`](f23-table-overrides.md) —— 表级覆盖：企业版单表后台参数按名字定位、读快照递归合并、空 patch 只读、reset 整体清空幂等
+
+- **v2 新增**：[`f24-clone-rename-drop.md`](f24-clone-rename-drop.md) —— 表级管理：浅克隆共享文件独立 manifest、改名按后端能力分发、删除先摘名再区分同步与异步清理
+
 ## 关键取舍
 
 **LanceDB 最重要的取舍是「不可变分片 + 版本指针」**。每次写入产生新版本，时间旅行只需换 manifest 指针；代价是查询句柄必须处理「看到哪个版本」的一致性策略。

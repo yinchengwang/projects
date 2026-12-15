@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>IndexedSplit 与 SplitAttrs 的字段排布</title>
+<!-- viz: project=quickwit feature=index-serializer-finalize
+     source: quickwit/quickwit-indexing/src/models/indexed_split.rs#IndexedSplit
+     kind: struct-layout
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#dfe8e6;--bg:#fff;--paper:#f7faf9;--accent:#176b55;--hot:#c2603f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .box{border:1.5px solid var(--line);border-radius:9px;background:var(--paper);padding:12px 14px;margin-bottom:10px;transition:.2s}
+  .box.on{border-color:var(--accent);box-shadow:0 2px 10px rgba(23,107,85,.1)}
+  .box h3{font-size:12px;margin:0 0 8px;color:#154a41}
+  table{width:100%;border-collapse:collapse;font-size:11px}
+  td{padding:4px 8px;border-bottom:1px solid #eef3f1;vertical-align:top}
+  td.k{font-family:Consolas,monospace;color:#176b55;width:40%;font-weight:600}
+  td.d{color:#456}.box.on td{background:#fbfdfc}
+  .hot td{background:#fbeee9!important}
+  .controls{display:flex;gap:9px;align-items:center;margin-top:8px;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:var(--accent);font-size:13px}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:10px 13px;min-height:66px;font-size:11.5px;line-height:1.7}
+  .explain .t{font-weight:700;color:#123f39;margin-bottom:3px}
+  .note{margin-top:9px;font-size:10.5px;color:#8a9a98;line-height:1.6}.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>IndexedSplit 与 SplitAttrs 的字段排布</h2>
+<div class="sub">切换高亮看统计如何随数据一起打包：builder 累加 → finalize 定型 → SplitMetadata 搬运 → 搜索侧按字段估代价。</div>
+<div id="b1" class="box">
+  <h3>IndexedSplit（finalize 后，四个字段）</h3>
+  <table>
+    <tr><td class="k">split_attrs</td><td class="d">SplitAttrs：统计与身份</td></tr>
+    <tr><td class="k">index</td><td class="d">已封口的 tantivy::Index</td></tr>
+    <tr><td class="k">split_scratch_directory</td><td class="d">split 级临时目录</td></tr>
+    <tr><td class="k">controlled_directory</td><td class="d">带写控的 tantivy Directory</td></tr>
+  </table>
+</div>
+<div id="b2" class="box">
+  <h3>SplitAttrs（十二个字段，节选关键统计）</h3>
+  <table>
+    <tr><td class="k">num_docs</td><td class="d">有效文档数 → 搜索作业成本</td></tr>
+    <tr><td class="k">uncompressed_docs_size_in_bytes</td><td class="d">原始文档字节和（含无效文档）</td></tr>
+    <tr><td class="k">time_range</td><td class="d">可选时间闭区间 → 时间剪枝</td></tr>
+    <tr><td class="k">delete_opstamp</td><td class="d">出生即带 source 删除水位</td></tr>
+    <tr><td class="k">replaced_split_ids / num_merge_ops</td><td class="d">合并与删除血缘</td></tr>
+  </table>
+</div>
+<div class="controls">
+  <button id="prev">上一步</button><button id="next" class="primary">下一步</button><button id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">统计<b>只算一次</b>：builder 阶段累加，finalize 后定型，<code>create_split_metadata</code> 原样搬到 SplitMetadata，搜索侧估算代价无需打开 split。</div>
+<script>
+var STEPS=[
+ {t:"① 只读四个字段",b:"IndexedSplit 相比 builder 丢掉了 index_writer 与两个可选目录句柄，封口后没人能再写文档。",focus:"b1"},
+ {t:"② 统计在 SplitAttrs",b:"num_docs、uncompressed_docs_size_in_bytes、time_range 是搜索成本估算的输入；delete_opstamp 让删除无需回头改 split。",focus:"b2"},
+ {t:"③ 原样搬进元数据",b:"create_split_metadata 把这三个字段直接复制到 SplitMetadata，并对时间戳向下取整、向上取整，避免边界文档被漏搜。",focus:"b2"},
+ {t:"④ 搜索只读元数据",b:"root 规划作业时的成本公式只依赖这些数字，不需要读取 split 正文——这就是元数据与字节分离的回报。",focus:"b1"}
+];
+var cur=0;
+function render(){
+  document.getElementById("b1").className="box"+(STEPS[cur].focus==="b1"?" on":"");
+  document.getElementById("b2").className="box"+(STEPS[cur].focus==="b2"?" on":"");
+  var s=STEPS[cur];
+  document.getElementById("explain").innerHTML='<div class="t">'+s.t+'</div>'+s.b;
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render();}};
+document.getElementById("reset").onclick=function(){cur=0;render();};
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

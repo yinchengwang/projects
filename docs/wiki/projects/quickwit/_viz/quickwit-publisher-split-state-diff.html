@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>提交成功与失败两条路径下 split 列表的差别</title>
+<!-- viz: project=quickwit feature=publisher-commit-loop
+     source: quickwit/quickwit-metastore/src/metastore/file_backed/file_backed_index/mod.rs#publish_splits
+     kind: state-diff
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#dfe8e6;--bg:#fff;--paper:#f7faf9;--accent:#176b55;--hot:#c2603f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .panels{display:flex;gap:12px;flex-wrap:wrap}
+  .panel{flex:1;min-width:300px;border:1.5px solid var(--line);border-radius:9px;background:var(--paper);padding:12px 14px;transition:.2s}
+  .panel.on{border-color:var(--accent);box-shadow:0 2px 10px rgba(23,107,85,.1)}
+  .panel.fail.on{border-color:var(--hot);box-shadow:0 2px 10px rgba(194,96,63,.1)}
+  .panel h3{font-size:12px;margin:0 0 8px;color:#154a41}
+  .panel.fail h3{color:#8a3d25}
+  table{width:100%;border-collapse:collapse;font-size:11px}
+  td{padding:4px 6px;border-bottom:1px solid #e8efec}
+  td.k{font-family:Consolas,monospace;color:#456;width:44%}
+  .tag{display:inline-block;padding:1px 6px;border-radius:4px;font-size:10px}
+  .tag.pub{background:#dcefe7;color:#14624e}.tag.stg{background:#f6e8c8;color:#8a6300}.tag.del{background:#f4e0da;color:#8a3d25}
+  .controls{display:flex;gap:9px;align-items:center;margin-top:12px;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:var(--accent);font-size:13px}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:10px 13px;min-height:66px;font-size:11.5px;line-height:1.7}
+  .explain .t{font-weight:700;color:#123f39;margin-bottom:3px}
+</style>
+</head>
+<body>
+<h2>提交成功与失败两条路径下 split 列表的差别</h2>
+<div class="sub">点「下一步」对照两条路径：成功时新 split 可见；失败回滚时它仍是 Staged，留在 metastore 里供下次重试。</div>
+<div class="panels">
+  <div class="panel" id="ok">
+    <h3>事务成功提交</h3>
+    <table>
+      <tr><td class="k">split-new-1</td><td><span class="tag pub">Published</span></td></tr>
+      <tr><td class="k">split-new-2</td><td><span class="tag pub">Published</span></td></tr>
+      <tr><td class="k">split-old-1</td><td><span class="tag del">MarkedForDeletion</span></td></tr>
+      <tr><td class="k">checkpoint</td><td>已前进到新位置</td></tr>
+    </table>
+  </div>
+  <div class="panel fail" id="fail">
+    <h3>事务失败回滚</h3>
+    <table>
+      <tr><td class="k">split-new-1</td><td><span class="tag stg">Staged</span></td></tr>
+      <tr><td class="k">split-new-2</td><td><span class="tag stg">Staged</span></td></tr>
+      <tr><td class="k">split-old-1</td><td><span class="tag pub">Published</span></td></tr>
+      <tr><td class="k">checkpoint</td><td>未推进</td></tr>
+    </table>
+  </div>
+</div>
+<div class="controls">
+  <button id="prev">上一步</button><button id="next" class="primary">下一步</button><button id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var STEPS=[
+ {t:"① 提交前：全部 Staged",b:"上传完成后，新 split 在 metastore 里是 Staged，搜索看不到；旧 split 仍是 Published；checkpoint 停在旧位置。",focus:"fail"},
+ {t:"② 成功：一次事务三件事",b:"Postgres 的一条 UPDATE 配合 CASE 把新 split 改 Published、旧 split 改 MarkedForDeletion，同一事务里位点前进。文件后端用一次 mutate 闭包做同样的三件事。",focus:"ok"},
+ {t:"③ 失败：整体回滚",b:"事务中任何一步失败（状态不符、token 不匹配、位点不兼容），三件事全部回滚：新 split 仍是 Staged、旧 split 仍 Published、位点未动。",focus:"fail"},
+ {t:"④ 幂等让重试安全",b:"失败后 split 留在 Staged，下次重试可复用同样的 id。若上次其实已提交只是响应丢失，重试会遇到 FailedPrecondition（已非 Staged）——这个「失败」代表已成功，不会重复发布。",focus:"ok"}
+];
+var cur=0;
+function render(){
+  document.getElementById("ok").className="panel"+(STEPS[cur].focus==="ok"?" on":"");
+  document.getElementById("fail").className="panel fail"+(STEPS[cur].focus==="fail"?" on":"");
+  var s=STEPS[cur];
+  document.getElementById("explain").innerHTML='<div class="t">'+s.t+'</div>'+s.b;
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render();}};
+document.getElementById("reset").onclick=function(){cur=0;render();};
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Publisher 与 metastore 之间的一次提交往返</title>
+<!-- viz: project=quickwit feature=publisher-commit-loop
+     source: quickwit/quickwit-indexing/src/actors/publisher.rs#publish_with_retry
+     kind: sequence-diagram
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--accent:#176b55;--hot:#c2603f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .life{stroke:#c9dcd6;stroke-width:1.2;stroke-dasharray:4 4;fill:none}
+  .actor rect{fill:#eef4f2;stroke:#b8ccc6;stroke-width:1.3;rx:5}
+  .actor text{font-size:9px;fill:#173d37;font-weight:600}
+  .actor.dim{opacity:.34}
+  .msg{stroke:#8aa8a2;stroke-width:1.3;fill:none;marker-end:url(#arrow)}
+  .msg.hot{stroke:var(--accent);stroke-width:2.4}
+  .msg-lab{font-size:9px;fill:#456863}
+  .num{font-size:9px;fill:#fff}.num-bg{fill:#7b8f8b}.num-bg.hot{fill:var(--accent)}
+  .focus-band{fill:rgba(23,107,85,.055)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:var(--accent);font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:74px}
+  .explain .t{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .b{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:#456;font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>Publisher 与 metastore 之间的一次提交往返</h2>
+<div class="sub">点「下一步」看发布与位点推进如何是同一条消息，紧接着才是给 source 的截断建议这条独立消息。</div>
+<svg id="seq" viewBox="0 0 720 340">
+  <defs><marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#8aa8a2"/></marker></defs>
+</svg>
+<div class="controls">
+  <button id="prev">上一步</button><button id="next" class="primary">下一步</button><button id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var ACTORS=[{id:"up",label:"Uploader"},{id:"pub",label:"Publisher"},{id:"meta",label:"Metastore"},{id:"src",label:"Source"},{id:"merge",label:"MergePlanner"}];
+var MSGS=[
+ {from:"up",to:"pub",label:"SplitsUpdate",step:0},
+ {from:"pub",to:"pub",label:"acquire publish lock + 序列化 checkpoint",kind:"self",step:1},
+ {from:"pub",to:"meta",label:"PublishSplitsRequest(新 split, 旧 split, delta, token)",step:2},
+ {from:"meta",to:"pub",label:"Ok：Staged→Published / 旧→Marked / 位点前进",step:3},
+ {from:"pub",to:"src",label:"SuggestTruncate(checkpoint)",step:4},
+ {from:"pub",to:"merge",label:"NewSplits",step:4}
+];
+var STEPS=[
+ {t:"① 收到提交载荷",b:"Uploader 把 SplitsUpdate 发给 Publisher：新 split 元数据、要替换的旧 id、checkpoint delta 与 publish lock 全在这一条消息里。",s:"Handler<SplitsUpdate>"},
+ {t:"② 拿锁并序列化位点",b:"先 publish_lock.acquire() 确认这一代有权发布，再在循环外把 checkpoint delta 序列化成 JSON 字符串（只做一次）。",s:"serialize_checkpoint_delta(&delta)"},
+ {t:"③ 发一次发布请求",b:"PublishSplitsRequest 同时携带 staged_split_ids、replaced_split_ids、checkpoint JSON 与 publish_token_opt——发布与位点推进是同一条消息。",s:"publish_with_retry(ctx, \"publish splits\", ...)"},
+ {t:"④ metastore 原子提交",b:"一个事务里：新 split 从 Staged 变 Published、旧 split 标 MarkedForDeletion、位点前进。三件事要么全成要么全回滚。",s:"metastore.publish_splits(request)"},
+ {t:"⑤ 两条后续消息",b:"成功后先向 source 发 SuggestTruncate（尽力而为的清理，失败只记日志），再向 merge planner 发 NewSplits 让新 split 进入合并候选池。两条都不阻塞提交。",s:"suggest_truncate(...) · send_message(NewSplits)"}
+];
+var X0=72,DX=144,TOP=16,H=30,Y0=62,DY=46;
+var svg=document.getElementById("seq"),NS="http://www.w3.org/2000/svg",cur=0;
+function el(t,a,txt){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(txt!=null)e.textContent=txt;return e;}
+function x(i){return X0+i*DX;}
+function render(){
+  var defs=svg.querySelector("defs");while(svg.lastChild&&svg.lastChild!==defs)svg.removeChild(svg.lastChild);
+  var H2=Y0+MSGS.length*DY+44;svg.setAttribute("viewBox","0 0 720 "+H2);
+  var rows=MSGS.map(function(m,i){return {m:m,y:Y0+i*DY};}).filter(function(r){return r.m.step===cur;});
+  rows.forEach(function(r){svg.appendChild(el("rect",{x:20,y:r.y-19,width:680,height:36,"class":"focus-band"}));});
+  ACTORS.forEach(function(a,i){svg.appendChild(el("line",{x1:x(i),y1:TOP+H,x2:x(i),y2:H2-20,"class":"life"}));});
+  ACTORS.forEach(function(a,i){
+    var involved=rows.some(function(r){return r.m.from===a.id||r.m.to===a.id;});
+    var g=el("g",{"class":"actor"+(rows.length&&!involved?" dim":"")});
+    g.appendChild(el("rect",{x:x(i)-46,y:TOP,width:92,height:H}));
+    g.appendChild(el("text",{x:x(i),y:TOP+19,"text-anchor":"middle"},a.label));
+    svg.appendChild(g);
+  });
+  MSGS.forEach(function(m,i){
+    var y=Y0+i*DY,hot=m.step===cur;
+    var ia=ACTORS.findIndex(function(a){return a.id===m.from;}),ib=ACTORS.findIndex(function(a){return a.id===m.to;});
+    if(m.kind==="self"){
+      var xa=x(ia);svg.appendChild(el("path",{d:"M"+xa+","+(y-10)+" h34 v20 h-34","class":"msg"+(hot?" hot":"")}));
+      svg.appendChild(el("text",{x:xa+40,y:y+2,"class":"msg-lab"},m.label));
+    }else{
+      var xa=x(ia),xb=x(ib);svg.appendChild(el("line",{x1:xa,y1:y,x2:xb,y2:y,"class":"msg"+(hot?" hot":"")}));
+      svg.appendChild(el("text",{x:(xa+xb)/2,y:y-5,"text-anchor":"middle","class":"msg-lab"},m.label));
+    }
+    var dotX=m.kind==="self"?x(ia)-34:x(ia)+16;
+    svg.appendChild(el("circle",{cx:dotX,cy:y,r:7,"class":"num-bg"+(hot?" hot":"")}));
+    svg.appendChild(el("text",{x:dotX,y:y+3,"text-anchor":"middle","class":"num"},String(i+1)));
+  });
+  var s=STEPS[cur];
+  document.getElementById("explain").innerHTML='<div class="t">'+s.t+'</div><div class="b">'+s.b+'</div><div class="sym">'+s.s+'</div>';
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render();}};
+document.getElementById("reset").onclick=function(){cur=0;render();};
+render();
+window.__viz={actors:ACTORS,msgs:MSGS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

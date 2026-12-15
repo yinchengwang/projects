@@ -73,6 +73,10 @@ refs:
 
 - **v2 新增**：[`f20-dtype-scalar-ladder.md`](f20-dtype-scalar-ladder.md) —— dtype_t 标量阶梯：从 f64 到 u1x8，dtype_bits 占位、packed_bytes 行宽与构造期 unsupported 拒绝分叉
 
+- **v2 新增**：[`f21-nk-dtype-of.md`](f21-nk-dtype-of.md) —— nk_dtype_of：dtype_t 与 nk_dtype_t 双向 switch 映射，unknown 回落与 import_row 取数一次转换
+
+- **v2 新增**：[`f22-quads-ladder.md`](f22-quads-ladder.md) —— 量化阶梯 quads_ladder：floor 加有序候选清单，highest_kit 编译期筛第一个命中，未编译档留空壳
+
 ## 关键取舍
 
 **最重要的取舍是「模板矩阵替代单一实现」。** 模态 × 驻留层 × CPU/GPU 能力全部在编译期展开，热路径零虚调用；代价是代码量与编译时间巨大（`ram_index.hpp` 单文件 6849 行）。

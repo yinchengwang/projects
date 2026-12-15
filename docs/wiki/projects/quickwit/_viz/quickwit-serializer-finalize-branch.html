@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>finalize 的两条写入路径与失败分支</title>
+<!-- viz: project=quickwit feature=index-serializer-finalize
+     source: quickwit/quickwit-indexing/src/models/indexed_split.rs#finalize
+     kind: flow-chart
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#dfe8e6;--bg:#fff;--paper:#f7faf9;--accent:#176b55;--hot:#c2603f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto;max-width:760px}
+  .node rect{fill:var(--paper);stroke:var(--line);stroke-width:1.4;rx:7}
+  .node text{font-size:10px;fill:#334a48}
+  .node.on rect{fill:#eaf5f0;stroke:var(--accent);stroke-width:2}
+  .node.on text{fill:#123f39;font-weight:700}
+  .node.fail rect{fill:#fbeee9;stroke:var(--hot)}
+  .edge{stroke:#9db3af;stroke-width:1.3;fill:none;marker-end:url(#a)}
+  .edge.on{stroke:var(--accent);stroke-width:2}
+  .edge.fail{stroke:var(--hot);stroke-dasharray:4 3}
+  .lab{font-size:9px;fill:#6b8280}
+  .controls{display:flex;gap:9px;align-items:center;margin-top:10px;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:var(--accent);font-size:13px}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:10px 13px;min-height:66px;font-size:11.5px;line-height:1.7}
+  .explain .t{font-weight:700;color:#123f39;margin-bottom:3px}
+</style>
+</head>
+<body>
+<h2>finalize 的两条写入路径与失败分支</h2>
+<div class="sub">点「下一步」沿调用链走：普通封口 / 带 doc-id mapping 封口 / 内存索引 persist，再看失败如何整批截断。</div>
+<svg id="svg" viewBox="0 0 760 380">
+  <defs><marker id="a" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#9db3af"/></marker></defs>
+</svg>
+<div class="controls">
+  <button id="prev">上一步</button><button id="next" class="primary">下一步</button><button id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var NODES=[
+ {id:"start",x:320,y:14,w:120,h:38,t:"finalize() 入口"},
+ {id:"clust",x:320,y:86,w:150,h:38,t:"doc_id_clusterer?"},
+ {id:"plain",x:80,y:160,w:170,h:40,t:"index_writer.finalize()"},
+ {id:"mapped",x:310,y:160,w:170,h:40,t:"finalize_with_doc_id_mapping"},
+ {id:"ram",x:310,y:234,w:170,h:40,t:"persist + Index::open"},
+ {id:"batch",x:320,y:310,w:150,h:40,t:"IndexedSplitBatch"},
+ {id:"fail",x:560,y:234,w:150,h:40,t:"Err → 整批丢弃"}
+];
+var EDGES=[
+ {from:"start",to:"clust",lab:"",step:0},
+ {from:"clust",to:"plain",lab:"None",step:1},
+ {from:"clust",to:"mapped",lab:"Some",step:1},
+ {from:"mapped",to:"ram",lab:"内存索引开启",step:2},
+ {from:"plain",to:"batch",lab:"成功",step:3},
+ {from:"ram",to:"batch",lab:"成功",step:3},
+ {from:"mapped",to:"fail",lab:"Err",step:3,fail:true},
+ {from:"plain",to:"fail",lab:"Err",step:3,fail:true}
+];
+var STEPS=[
+ {t:"① 入口",b:"finalize() 先取出 split_attrs 与两个可选字段。doc_id_clusterer 决定是否走带映射的封口路径。"},
+ {t:"② 两条封口路径",b:"没有聚类器时直接 index_writer.finalize()；有聚类器时先 observe_cluster_group_sizes、into_doc_id_mapping，再 finalize_with_doc_id_mapping。"},
+ {t:"③ 内存索引另外 persist",b:"若开了 QW_ENABLE_IN_MEMORY_INDEXING，RamDirectory 要 persist 到 controlled_directory，再用 Index::open 重开成磁盘索引，避免打包阶段持有 RAM。"},
+ {t:"④ 成功汇聚 / 失败截断",b:"成功路径才组装 IndexedSplitBatch 并转发；任何 finalize 返回 Err，? 直接向上，整批都不进入下游——这就是无半可用 split 的原因。"}
+];
+var cur=0,svg=document.getElementById("svg"),NS="http://www.w3.org/2000/svg";
+function el(t,a,txt){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(txt!=null)e.textContent=txt;return e;}
+function center(id){var n=NODES.filter(function(x){return x.id===id;})[0];return {x:n.x+n.w/2,y:n.y+n.h/2,n:n};}
+function render(){
+  while(svg.lastChild&&svg.lastChild.tagName!=="defs")svg.removeChild(svg.lastChild);
+  EDGES.forEach(function(e){
+    var a=center(e.from),b=center(e.to);
+    var on=e.step===cur;
+    var dy=b.y-a.y,dx=b.x-a.x;
+    var x1=a.x+(dx>0?a.n.w/2:-a.n.w/2),y1=a.y;
+    var x2=b.x-(dx>0?b.n.w/2:-b.n.w/2),y2=b.y;
+    svg.appendChild(el("path",{d:"M"+x1+","+y1+" L"+x2+","+y2,"class":"edge"+(e.fail?" fail":"")+(on?" on":"")}));
+    if(e.lab)svg.appendChild(el("text",{x:(x1+x2)/2+4,y:(y1+y2)/2-4,"class":"lab"},e.lab));
+  });
+  NODES.forEach(function(n){
+    var on=STEPS[cur].focus===n.id|| (cur===0&&n.id==="start") || (cur===1&&(n.id==="plain"||n.id==="mapped")) || (cur===2&&n.id==="ram") || (cur===3&&(n.id==="batch"||n.id==="fail"));
+    var g=el("g",{"class":"node"+(on?" on":"")+(n.id==="fail"&&cur===3?" fail":"")});
+    g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:7}));
+    g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+n.h/2+3,"text-anchor":"middle"},n.t));
+    svg.appendChild(g);
+  });
+  var s=STEPS[cur];
+  document.getElementById("explain").innerHTML='<div class="t">'+s.t+'</div>'+s.b;
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render();}};
+document.getElementById("reset").onclick=function(){cur=0;render();};
+render();
+window.__viz={nodes:NODES,edges:EDGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>serialize_split_batch 的五步推进</title>
+<!-- viz: project=quickwit feature=index-serializer-finalize
+     source: quickwit/quickwit-indexing/src/actors/index_serializer.rs#IndexSerializer
+     kind: step-machine
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#dfe8e6;--bg:#fff;--paper:#f7faf9;--accent:#176b55;--hot:#c2603f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .row{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px}
+  .cell{border:1.5px solid var(--line);background:var(--paper);border-radius:8px;padding:9px 11px;min-width:118px;flex:1;transition:.2s}
+  .cell.on{border-color:var(--accent);background:#eaf5f0;box-shadow:0 2px 8px rgba(23,107,85,.12)}
+  .cell.done{border-color:#9dc4b6;background:#f3f8f6}
+  .cell .k{font-size:10px;color:var(--muted);letter-spacing:.5px}
+  .cell .v{font-size:12px;font-weight:700;color:#154a41;margin-top:2px}
+  .arrow{color:var(--muted);align-self:center;font-size:16px}
+  .controls{display:flex;gap:9px;align-items:center;margin-top:12px;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:var(--accent);font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:76px}
+  .explain .t{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .b{font-size:11.5px;line-height:1.7}
+  .explain .sym{display:inline-block;margin-top:7px;font-size:10.5px;color:#456;font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>serialize_split_batch 的五步推进</h2>
+<div class="sub">点「下一步」看一批 builder 如何被逐个封口；任何一步失败，整批都不会发给 Packager。</div>
+<div class="row" id="row"></div>
+<div class="controls">
+  <button id="prev">上一步</button><button id="next" class="primary">下一步</button><button id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">失败边界：<b>整批转发</b>。一个 <code>finalize()?</code> 返回 Err，<code>IndexedSplitBatch</code> 就不会被构造，更不会上传与发布。</div>
+<script>
+var CELLS=[
+ {k:"01 接手",v:"Bounded(0)"},
+ {k:"02 保护区",v:"protect_zone"},
+ {k:"03 注入",v:"set_io_controls"},
+ {k:"04 封口",v:"finalize()"},
+ {k:"05 转发",v:"→ Packager"}
+];
+var STEPS=[
+ {t:"① 零容量邮箱接手",b:"handle 收到 IndexedSplitBatchBuilder。queue_capacity 为 Bounded(0)，上游 Indexer 必须等序列化器空出来才能投递，背压直接顶回上游。",s:"queue_capacity() → QueueCapacity::Bounded(0)"},
+ {t:"② 拿一个保护区",b:"循环第一行取 ctx.protect_zone()，让封口处于 actor 保护区。源码 TODO 说受控目录已足够，也许可以去掉这个额外保护，但代码选择保守。",s:"let _protect_guard = ctx.protect_zone();"},
+ {t:"③ 注入 IoControls",b:"把吞吐限流器、进度、kill switch 与组件名 index_serializer 装进 IoControls，热替换到 controlled_directory。此后每次写都先 check_if_alive。",s:"controlled_directory.set_io_controls(io_controls)"},
+ {t:"④ finalize 封口",b:"按 doc_id_clusterer 是否为空，走 finalize_with_doc_id_mapping 或普通 finalize；若开内存索引还要 persist 后重新 open。失败由 ? 直接返回，整批终止。",s:"split_builder.finalize()?"},
+ {t:"⑤ 整批转发",b:"所有 split 成功后才组装 IndexedSplitBatch（含 checkpoint delta 与 publish_lock，merge_task_opt 为 None），发给 Packager。批次即原子边界。",s:"ctx.send_message(&packager_mailbox, batch)"}
+];
+var cur=0,row=document.getElementById("row");
+function render(){
+  row.innerHTML="";
+  CELLS.forEach(function(c,i){
+    if(i){var a=document.createElement("span");a.className="arrow";a.textContent="→";row.appendChild(a);}
+    var d=document.createElement("div");d.className="cell"+(i===cur?" on":(i<cur?" done":""));
+    d.innerHTML='<div class="k">'+c.k+'</div><div class="v">'+c.v+'</div>';row.appendChild(d);
+  });
+  var s=STEPS[cur];
+  document.getElementById("explain").innerHTML='<div class="t">'+s.t+'</div><div class="b">'+s.b+'</div><div class="sym">'+s.s+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render();}};
+document.getElementById("reset").onclick=function(){cur=0;render();};
+render();
+window.__viz={cells:CELLS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

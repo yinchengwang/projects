@@ -57,6 +57,8 @@ refs:
 
 文档反复强调 `update_table_overrides` 的读—改—写不是原子操作：两个并发写者各自读到同一份当前值、各自合并、各自整体 PUT，后一个可能覆盖前一个的改动，甚至是无关字段的改动。接口给出的建议是「coordinate writers when concurrent edits must be preserved」。空 patch 只读不写这条捷径让「读回当前值」成为一个安全操作。要整体清空必须用 reset，不能用一次空的 merge。
 
+<figure class="wiki-viz" data-viz="lancedb-table-overrides-scope-matrix" data-kind="matrix-grid" data-title="表级覆盖项与各自生效范围的矩阵"></figure>
+
 ## 数据结构长什么样
 
 ### 查询参数向量
@@ -79,11 +81,19 @@ Python 侧 `AsyncTable.update_table_overrides(**overrides)` 把关键字参数 `
 
 三道接口都返回 `Result<serde_json::Value>`：GET 返回当前对象、PUT 返回合并后的完整对象（测试里的 mock 直接把 body 里的 overrides 回显）、reset 返回清空后的对象。Rust 的 `TableOverrides` 别名与 Python 的 `dict[str, Any]` 一一对应，中间只有 JSON 文本转换，没有结构校验。
 
+### 请求定位与数据载体的分离
+
+把上面几块拼起来看，一次覆盖写实际上有两条独立的信息通道：定位走 URL 查询参数与 body 头部的 db/namespace/table/branch 字段，内容走 body 的 overrides 子对象。前者决定「改哪张表的哪个分支」，后者决定「改成什么」。两条通道用同一个 `table_overrides_set_body` 构造，确保不会出现在查询串里写 A 表、body 里写 B 表这种错位。GET 与 reset 没有 overrides 内容，只有定位通道，所以它们复用同一个 `table_overrides_query` 就够了。这种分离让客户端代码保持简单：定位逻辑只写一次，读写三条路径共享。
+
+### 不透明类型的代价与收益
+
+`TableOverrides = serde_json::Value` 这个别名看似偷懒，实际是一个明确的设计选择。若定义成强类型结构，服务端每加一种后台任务参数就要发新版客户端；不透明 JSON 让客户端与服务端在这套协议上解耦。代价是客户端无法在本地拒绝拼错的键名，只能在测试中靠 mock 断言请求体形状来守住行为。`unknown.keep` 这个刻意放进测试的字段正是这条设计原则的见证——陌生字段不仅要被容忍，还必须被完整带到下一次 PUT 里。
+
 ## 怎么实现的
 
 ### 本地表：默认拒绝
 
-`BaseTable` 的默认实现返回 `NotSupported`，消息里点明「supported only on remote Enterprise tables」。`Table` 的公开方法只是 `self.inner.xxx()` 的薄转发，不做任何本地逻辑。因此嵌入式连接上调用三道接口会在 trait 层就被拒，不会发出任何网络请求。
+`BaseTable` 的默认实现返回 `NotSupported`，消息里点明「supported only on remote Enterprise tables」。`Table` 的公开方法只是对内层 trait 方法的薄转发，不做任何本地逻辑。因此嵌入式连接上调用三道接口会在 trait 层就被拒，不会发出任何网络请求。
 
 ### 远端读：GET 加查询参数
 
@@ -123,6 +133,14 @@ Python 侧 `AsyncTable.update_table_overrides(**overrides)` 把关键字参数 `
 
 两个写者同时读到 `{compaction.enabled=true}`，甲合并 `{cleanup.enabled=false}` 后 PUT，乙合并 `{reindex_vector.table.num_workers=3}` 后 PUT。乙的整体替换会把甲的 cleanup 覆盖掉，因为乙读快照里没有甲刚写的键。文档明确要求协调写者，这不是 bug 而是「读—改—写整体替换」模型的固有性质。
 
+### 一次更新的完整往返
+
+把五步串起来看：句柄先 `check_mutable` 确认可写；GET 读回当前对象作为基线；本地按 patch 递归合并出完整对象；PUT 整体替换；服务端把新对象回显为返回值。调用方拿到的返回值就是下一次更新的基线，因此串行调用可以连续 patch 不同子键而互不丢失。反过来，跳过 GET 直接构造一个只含目标键的对象去 PUT，会抹掉所有其他后台参数——这正是 SDK 的 update 与裸 REST PUT 的关键差别。
+
+### 为什么重置不需要读
+
+reset 不读当前对象、不做合并，直接 POST 到独立端点。服务端每次把覆盖整体清空，与当前内容无关，所以调用方不需要知道自己现在设了什么。这与 update 形成对称：update 必须先读才能保住无关字段，reset 靠「整体清空」这一语义把读步骤完全消掉。测试里的重置返回 `{}`，第二次调用仍返回 `{}`，前后状态一致，这就是幂等的实际含义。
+
 ## 关键取舍
 
 ### 不透明 JSON vs 强类型覆盖结构
@@ -135,7 +153,7 @@ Python 侧 `AsyncTable.update_table_overrides(**overrides)` 把关键字参数 `
 
 ### 三接口分工 vs 单接口多模式
 
-get/update/reset 各自独立，而不是一个 `set_overrides(mode)`。好处是语义清晰：读不要求可写、更新必须合并、重置必须整体清空；代价是多一个管理端点。reset 的幂等性来自「整体清空」而非「逐键删除」，这让重复调用不需要额外的存在性检查。
+get/update/reset 各自独立，而不是合成一个带模式参数的写入口。好处是语义清晰：读不要求可写、更新必须合并、重置必须整体清空；代价是多一个管理端点。reset 的幂等性来自「整体清空」而非「逐键删除」，这让重复调用不需要额外的存在性检查。
 
 ## 边界与常见误解
 

@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>PQ 训练推进</title>
+<!-- viz: project=diskann feature=pq-codebook-training
+     source: diskann-quantization/src/product/train.rs#train
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --seg:#cfe8de;--seg2:#b8dcce;--center:#8fc9b6;--idle:#eef4f2;
+    --hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .stage{display:flex;gap:6px;align-items:stretch;margin-bottom:6px}
+  .seg{flex:1;min-height:56px;border:1px solid #c9dcd6;border-radius:6px;
+       display:flex;flex-direction:column;justify-content:center;align-items:center;
+       background:var(--idle);font-size:10.5px;padding:4px;transition:background .18s,transform .18s}
+  .seg .n{font-weight:700;font-size:12px}
+  .seg .d{color:#5d716e;font-size:9.5px}
+  .seg.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line);transform:translateY(-2px)}
+  .seg.done{background:var(--seg2)}
+  .centers{display:flex;gap:3px;height:46px;align-items:flex-end;
+           border:1px solid var(--line);border-radius:6px;background:var(--paper);
+           padding:6px;margin-bottom:6px}
+  .bar{flex:1;background:var(--center);border-radius:2px 2px 0 0;min-height:2px;
+       transition:height .25s ease,background .18s}
+  .bar.hot{background:var(--hot-line)}
+  .bar.idle{background:#e3ece9}
+  .cap{font-size:10px;color:var(--muted);margin-bottom:12px}
+  .controls{display:flex;align-items:center;gap:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:12px 14px;min-height:96px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}.dot.cur{background:var(--ok)}
+  .note{margin-top:13px;font-size:11px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>PQ 码本训练：一段一段独立聚类</h2>
+<div class="sub">5 段共 16 维，每段各训 8 个中心。橙色标出这一步正在处理的段，柱状是那一段的中心向量。</div>
+
+<div class="stage" id="stage"></div>
+<div class="centers" id="centers"></div>
+<div class="cap" id="cap"></div>
+
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="auto">自动播放</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+<div class="note">
+  <b>看懂这张图</b>：<code>schema = [0,2,3,8,12,16]</code> 把 16 维切成 5 段（宽度 2/1/5/4/4）。
+  每段只在本段子空间里跑 kmeans++ 与 Lloyd's，段间数据互不混用——所以训练成本按段数线性增长，
+  而每段的中心数 <code>ncenters</code> 恒为 8。最后一步把所有段的中心按各自列区间拼回一张 8×16 的 <code>BasicTable</code>。
+</div>
+
+<script>
+var SEGS = [
+  {name:"chunk 0", dim:"维 [0,2)", w:2},
+  {name:"chunk 1", dim:"维 [2,3)", w:1},
+  {name:"chunk 2", dim:"维 [3,8)", w:5},
+  {name:"chunk 3", dim:"维 [8,12)", w:4},
+  {name:"chunk 4", dim:"维 [12,16)", w:4}
+];
+// 每步 active 表示正在处理的段（-1 = 全部/拼表阶段），trained 表示已训完的段
+var STEPS = [
+  {title:"① 切段：ChunkOffsetsView 钉死边界",
+   body:"训练拿到的不只是数据矩阵，还有 schema = [0,2,3,8,12,16]。它把 16 维切成 5 段，宽度 2/1/5/4/4。assert_eq!(data.ncols(), schema.dim()) 保证数据列数与边界一致。各段数据由 Strided 视图按 stride=16 交错切出，逻辑上互不重叠。",
+   sym:"assert_eq!(data.ncols(), schema.dim())", active:-1, trained:[], phase:"split"},
+  {title:"② 段 0：kmeans++ 初始化 8 个中心",
+   body:"先按段号 i 派生独立 RNG（build_boxed_rng(i)），再调 kmeans_plusplus_into_inner：按距离加权采样，避免多个中心挤进同一个簇。可恢复的数值退化会被吞掉，训练继续。",
+   sym:"kmeans_plusplus_into_inner(centers, view, transpose, &norms, &mut rng)", active:0, trained:[], phase:"init"},
+  {title:"③ 段 0→1：Lloyd's 迭代 lloyds_reps 轮",
+   body:"lloyds_inner 用预算好的 norms 与转置视图加速，重复「分给最近中心→更新成均值」。轮数固定，不早退，训练时间完全可预测。段 1 只有 1 维，段 2 有 5 维，各段维度不同但中心数都是 8。",
+   sym:"lloyds_inner(view, &norms, transpose.as_view(), centers.as_view_mut(), lloyds_reps)", active:1, trained:[0], phase:"lloyds"},
+  {title:"④ 段 2→3：段间并行，互不共享状态",
+   body:"Parallelism::Rayon 下各段用 into_par_iter 并行跑。每段只读自己的数据切片、只写自己的 centers，没有共享可变状态；RNG 按段号派生，并行不改变随机语义。取消令牌在每段开头与 kmeans++ 之后各查一次。",
+   sym:"(0..schema.len()).into_par_iter().map(thunk).collect()", active:2, trained:[0,1], phase:"parallel"},
+  {title:"⑤ 段 4：收集所有段的中心矩阵",
+   body:"pivots: Vec<rowmajor::Owned<f32>> 收齐 5 段的结果，每段是一张 8×段维度 的中心矩阵。Result<Vec<_>,_> 的 collect 语义是遇错即停，任一段失败（取消/初始化错误/无穷NaN）整个训练返回该错误。",
+   sym:"let pivots: Result<Vec<_>, _> = ...collect()", active:4, trained:[0,1,2,3], phase:"collect"},
+  {title:"⑥ 拼表：拷进 ncenters×dim 的 BasicTable",
+   body:"对第 i 段，把每个中心拷进 packed 对应行的 offsets 区间。结果是一张 8×16 行主序矩阵，行号是中心编号、列按段分组。这张表就是后续压缩与查表求距的唯一权威，段边界存在 offsets 里。",
+   sym:"BasicTable::new(packed, schema.to_owned())", active:-1, trained:[0,1,2,3,4], phase:"pack"}
+];
+
+// 每步的中心柱高（确定性伪随机，代表该段中心的范数大小）
+function barHeights(segIdx, phase){
+  var arr=[];
+  for(var c=0;c<8;c++){
+    var base=20+((segIdx*13+c*29)%60);
+    if(phase==="split"||phase==="pack") base=14+((segIdx*7+c*11)%70);
+    arr.push(base);
+  }
+  return arr;
+}
+
+var cur=0, timer=null;
+var stage=document.getElementById("stage"), centers=document.getElementById("centers");
+var cap=document.getElementById("cap"), explain=document.getElementById("explain");
+var dots=document.getElementById("dots");
+document.getElementById("total").textContent=STEPS.length;
+
+SEGS.forEach(function(s){
+  var d=document.createElement("div");d.className="seg";d.dataset.name=s.name;
+  d.innerHTML='<span class="n">'+s.name+'</span><span class="d">'+s.dim+'</span>';
+  stage.appendChild(d);
+});
+for(var i=0;i<STEPS.length;i++){
+  var dot=document.createElement("div");dot.className="dot";
+  (function(k){dot.addEventListener("click",function(){stop();cur=k;render();});})(i);
+  dots.appendChild(dot);
+}
+
+function render(){
+  var s=STEPS[cur];
+  // 段状态
+  var segEls=stage.querySelectorAll(".seg");
+  segEls.forEach(function(el,i){
+    el.className="seg";
+    if(s.trained.indexOf(i)>=0) el.classList.add("done");
+    if(s.active===i) el.classList.add("hot");
+  });
+  // 中心柱：展示当前 active 段；拼表阶段展示段 0 的 8 个中心作为代表
+  var showSeg = s.active>=0 ? s.active : 0;
+  var hs=barHeights(showSeg,s.phase);
+  centers.innerHTML="";
+  hs.forEach(function(h){
+    var b=document.createElement("div");b.className="bar";
+    b.style.height=h+"%";
+    if(s.phase==="init"||s.phase==="lloyds") b.classList.add("hot");
+    else if(s.phase==="split") b.classList.add("idle");
+    centers.appendChild(b);
+  });
+  cap.textContent = s.phase==="pack" ? "BasicTable：8 行（中心）× 16 列（维），按段着色" :
+                    (s.active>=0 ? SEGS[showSeg].name+" 的 8 个中心向量（柱高示意范数）" : "按 schema 切出的 5 段");
+  explain.innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div>'+
+                    '<div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+  var ds=dots.querySelectorAll(".dot");
+  ds.forEach(function(d,i){d.className="dot"+(i<cur?" done":"")+(i===cur?" cur":"");});
+}
+function stop(){if(timer){clearInterval(timer);timer=null;document.getElementById("auto").textContent="自动播放";}}
+document.getElementById("next").onclick=function(){stop();if(cur<STEPS.length-1){cur++;render();}};
+document.getElementById("prev").onclick=function(){stop();if(cur>0){cur--;render();}};
+document.getElementById("reset").onclick=function(){stop();cur=0;render();};
+document.getElementById("auto").onclick=function(){
+  if(timer){stop();return;}
+  document.getElementById("auto").textContent="暂停";
+  timer=setInterval(function(){if(cur<STEPS.length-1){cur++;render();}else{stop();}},1400);
+};
+render();
+window.__viz={kind:"step-machine",steps:STEPS.length,segments:SEGS,current:function(){return cur;}};
+</script>
+</body>
+</html>
