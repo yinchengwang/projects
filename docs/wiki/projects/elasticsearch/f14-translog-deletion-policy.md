@@ -119,6 +119,14 @@ flush 产生新提交点后，`CombinedDeletionPolicy` 选出安全提交，调�
 
 没有后台清理线程定时扫描，删除由两个事件触发：快照关闭时 `acquireTranslogGenFromDeletionPolicy` 的回调，以及 `trimUnreferencedReaders` 被恢复/flush 路径显式调用。好处是删除时机与"锁刚好释放"对齐，不需要额外的调度与取消逻辑；代价是若没有任何快照打开过、也没有显式调用，老代可能暂时滞留——但下一次恢复或提交路径会触发，最终仍会回收。
 
+### 一次提交到底改了几个量
+
+把五步再看一遍，一次提交对删除策略只改两个量：`localCheckpointOfSafeCommit`（单调前进）与各快照的 `Counter`（增/减）。由这两个量派生出的 `minGenerationForSeqNo`、`getMinTranslogGenRequiredByLocks`、`minReferencedGen` 都不存储，每次查询时现算——这是"策略只维护原始事实、不缓存派生结论"的设计。好处是快照关闭时计数一减，新的下界立即生效，不会出现缓存与计数不一致；代价是每次查询要遍历快照列表求最小值，快照多时略有开销，但相比文件删除的 IO 可以忽略。
+
+### 计数归零的那个瞬间
+
+考虑两个快照同时持有第 5 代：计数是 2。第一个快照关闭，计数降到 1，第 5 代仍不可删——此时若只看"有没有快照引用"的布尔值就会误判为可删。第二个快照关闭，计数降到 0，`acquireTranslogGenFromDeletionPolicy` 释放锁，删除回调被触发，`minReferencedGen` 重新计算后第 5 代才进入可删区间。这一进一出的边界正是引用计数相对布尔标记的必要性：它把"最后一个持有者"这个状态显式编码为计数归零，而不是靠遍历快照列表猜测。
+
 ## 关键取舍
 
 ### 策略与执行分离 vs. 合在一起
@@ -146,6 +154,12 @@ flush 产生新提交点后，`CombinedDeletionPolicy` 选出安全提交，调�
 **误解五：以为删除由后台线程定时做。** 它由快照释放与显式调用事件驱动，没有独立清理线程。
 
 **误解六：以为先删文件再更新检查点。** 顺序相反——先 `current.sync()` 推进检查点，再 `deleteReaderFiles`。
+
+**误解七：以为 `minGenerationForSeqNo` 直接返回提交位置。** 它返回的是"某个序号落在哪一代"的映射：安全提交点先由 `localCheckpointOfSafeCommit` 记录，再经 `minGenerationForSeqNo` 翻译成代号，最后与锁约束取最小值。序号与代号是两套坐标，混用会把"位置"当"文件号"删错代。
+
+**误解八：以为删除失败会无限重试。** `trimUnreferencedReaders` 没有重试循环；删除是幂等的，失败的代会保留到下次快照释放或显式调用再试。若失败源于 translog 已处悲剧状态，则由 `closeOnTragicEvent` 关闭，不再继续删——继续在不一致状态下删除比暂留老文件更危险。
+
+**误解九：以为 `minReferencedGen` 会被缓存。** 它每次由两条约束现算，不落字段。快照关闭、安全提交前进都会改变下界，缓存反而会读到过期值。
 
 **误解七：以为所有 reader 都会被检查一遍。** 删除循环遇到第一个不该删的代就 `break`，依赖 reader 列表按代号升序。
 
