@@ -166,6 +166,10 @@ BQ 粗排的分数与精确距离只是近似同序，位压缩越狠误差越�
 
 `encoded_vectors_binary.rs` 的测试覆盖了各编码位宽的往返、查询形态与打分方向。其中一个典型断言是"同号向量点积为正、异号为负"——用 ±0.5 的四个组合钉住 `xor_metric` 的符号语义；若哪天有人把 `invert` 的判断方向写反，这类测试会立刻失败。另一个不变量是 `validate_storage_vector_size`：加载期确认码文件每条长度与 `get_quantized_vector_size_from_params` 一致，热路径才敢假设"位串与查询等长"而逐字异或。把这两类不变量放在加载期与测试里，而不是散在打分数百万次的循环内，是 BQ 能在保持极简内核的同时不牺牲正确性的关键。
 
+### 第十九步：矩阵批量打分路径
+
+除了逐条的 `score_bytes`，BQ 还有面向多条候选批量打分的矩阵路径。`BinaryOperands` 把库内位串包装成 `MatrixOperands`，`depth` 用 `get_quantized_vector_size_from_params` 算出；`BinaryCombine` 持有 `VectorParameters`，把每个点积结果交给同一个 `xor_metric` 换算。这条路径让 `score_internal` 与批量候选打分共享同一套分数语义——无论是一次算一对库内向量，还是一批向量对一批向量，最终的方向判断（NXOR 还是 XOR）都收敛到 `xor_metric` 一处。`HwMetric::VectorIoRead` 只在冷存储时记账（`mul = usize::from(is_cold())`），内存读取不计 IO——这个细节让批量打分的性能统计不会把内存访问误算成磁盘 IO。
+
 <figure class="wiki-viz" data-viz="qdrant-bq-code-size-scale" data-kind="space-scale" data-title="不同码长下的体积占比：一位码长只有标量的八分之一"></figure>
 
 ## 一次操作里数据怎么变

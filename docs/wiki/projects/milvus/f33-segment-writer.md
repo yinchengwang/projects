@@ -178,7 +178,7 @@ refs:
 
 ## 关键取舍
 
-**源码事实：** `Write` 在每轮写之前调 `rotateWriterOrGrowCurrent`，所以"写满"不会当场切段；`setSegmentMaxRows` 用 `max(maxRows, 0)` 钳位，0 表示只按字节切；预算耗尽时 writer 降级为继续写当前段，只记 Warn；`closeWriter` 先把 `w.writer` 置 nil 再 Close，结果里的 `Stats` 由 `buildCompactionOutputStats` 生成且接收方不重算；单段 `SegmentWriter` 已标记 deprecated，但仍在 `index/task_stats.go` 的写入路径里使用。
+**源码事实：** `Write` 在每轮写之前调 `rotateWriterOrGrowCurrent`，所以"写满"不会当场切段；`SetSegmentMaxRows` 用 `max(maxRows, 0)` 钳位，0 表示只按字节切；预算耗尽时 writer 降级为继续写当前段，只记 Warn；`closeWriter` 先把 `w.writer` 置 nil 再 Close，结果里的 `Stats` 由 `buildCompactionOutputStats` 生成且接收方不重算；单段 `SegmentWriter` 已标记 deprecated，但仍在 `index/task_stats.go` 的写入路径里使用。
 
 **架构推论：**
 

@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>变换流水线逐级输出的层级图</title>
+<!-- viz: project=faiss feature=vector-transform-family
+     source: faiss/VectorTransform.cpp#ITQTransform
+     kind: layer-graph -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --l0:#c3e3d6;--l1:#a8d5c3;--l2:#8cc7b0;--edge:#9ab8b1;
+    --hot:#d0604f;--hit:#176b55;--dim:#dfe8e5;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .band{fill:#f7faf9;stroke:#e4ece9;stroke-width:1}
+  .band-lab{font-size:10px;fill:#8a9a98;font-family:Consolas,monospace}
+  .edge{stroke:var(--edge);stroke-width:1.4;fill:none}
+  .edge.hot{stroke:var(--hot);stroke-width:2.6}
+  .edge.dim{stroke:var(--dim);stroke-width:1}
+  .node rect{fill:var(--l0);stroke:#8fbfa8;stroke-width:1.3;rx:7}
+  .node.l1 rect{fill:var(--l1)}
+  .node.l2 rect{fill:var(--l2)}
+  .node.l3 rect{fill:var(--l0)}
+  .node.dim rect{fill:var(--dim);stroke:#c8d4d1}
+  .node.hot rect{fill:#f6cdbe;stroke:var(--hot);stroke-width:2.4}
+  .node text{font-size:10px;fill:#14513f;font-family:Consolas,monospace;text-anchor:middle;dominant-baseline:middle;pointer-events:none}
+  .node .sub{font-size:9px;fill:#5d716e}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>ITQTransform 变换流水线：每级吃上一级的输出</h2>
+<div class="sub">推进每一步，看向量从 d_in 维逐级变成 d_out 维；顺序写死在 train 里不能颠倒。</div>
+
+<svg id="cg" viewBox="0 0 720 300"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>顺序敏感</b>：先减均值并 L2 归一化 → PCA 降维 → ITQ 旋转 → 预合并成一段线性变换。<code>do_pca=false</code> 时强制 d_in == d_out；归一化必须在中心化之后。</div>
+
+<script>
+var STAGES = [
+  { id: "s0", lv: 0, label: "原始 x", sub: "d_in 维", x: 360, y: 34 },
+  { id: "s1", lv: 1, label: "去均值+L2", sub: "d_in 维", x: 360, y: 96 },
+  { id: "s2", lv: 2, label: "PCA 投影", sub: "d_out 维", x: 360, y: 158 },
+  { id: "s3", lv: 3, label: "ITQ 旋转", sub: "d_out 维", x: 360, y: 220 },
+  { id: "s4", lv: 0, label: "pca_then_itq", sub: "合并 A,b", x: 360, y: 274 }
+];
+var EDGES = [
+  { a: "s0", b: "s1" }, { a: "s1", b: "s2" }, { a: "s2", b: "s3" }, { a: "s3", b: "s4" }
+];
+var STEPS = [
+  { title: "原始输入", body: "一批 d_in 维向量。ITQTransform 构造时若 do_pca 为真，d_out 可小于 d_in；否则要求两者相等，因为不降维。", sym: "ITQTransform(d_in, d_out, do_pca)", hot: ["s0"], edges: [] },
+  { title: "去均值并归一化", body: "先在训练期算出 mean，逐维减掉，再调 fvec_renorm_L2 把每条向量缩到 L2 范数为 2。apply_noalloc 里重复同样的两步，保证推理与训练一致。", sym: "mean[j]; fvec_renorm_L2(d_in, n, x_norm)", hot: ["s1"], edges: [0] },
+  { title: "PCA 降维", body: "do_pca 为真时构造 PCAMatrix(d_in,d_out)，显式设 have_bias=false（外层已去均值），训练后 apply 出 d_out 维向量。否则直接把归一化结果往下传。", sym: "pca.have_bias=false; pca.train(n,x_norm); pca.apply(...)", hot: ["s2"], edges: [1] },
+  { title: "ITQ 旋转", body: "在 PCA 输出的 d_out 维向量上学正交旋转：交替二值化、算协方差、SVD、更新旋转，最多 max_iter 轮。旋转不改维度，只让各维方差更利于符号量化。", sym: "itq.train(n, x_pca)", hot: ["s3"], edges: [2] },
+  { title: "预合并成一次线性变换", body: "训练末尾把 pca.A 与 itq.A 相乘写进 pca_then_itq.A，之后 apply_noalloc 只走一次矩阵乘。is_trained 置 true，两个中间结果不再保留。", sym: "sgemm_(pca.A, itq.A) → pca_then_itq.A", hot: ["s4"], edges: [3] }
+];
+var svg = document.getElementById("cg");
+var NS = "http://www.w3.org/2000/svg";
+var cur = 0;
+function el(tag, attrs, text) {
+  var e = document.createElementNS(NS, tag);
+  for (var k in attrs) e.setAttribute(k, attrs[k]);
+  if (text != null) e.textContent = text;
+  return e;
+}
+function byId(id) { for (var i = 0; i < STAGES.length; i++) if (STAGES[i].id === id) return STAGES[i]; return null; }
+function render() {
+  while (svg.firstChild) svg.removeChild(svg.firstChild);
+  var s = STEPS[cur];
+  STAGES.forEach(function (n, i) {
+    svg.appendChild(el("rect", { x: 200, y: n.y - 20, width: 320, height: 40, rx: 6, "class": "band" }));
+    svg.appendChild(el("text", { x: 12, y: n.y, "class": "band-lab" }, "stage " + i));
+  });
+  EDGES.forEach(function (e, i) {
+    var a = byId(e.a), b = byId(e.b);
+    var hot = s.edges.indexOf(i) >= 0;
+    svg.appendChild(el("path", { d: "M" + a.x + "," + (a.y + 16) + " L" + b.x + "," + (b.y - 16),
+      "class": "edge" + (hot ? " hot" : " dim") }));
+  });
+  STAGES.forEach(function (n) {
+    var hot = s.hot.indexOf(n.id) >= 0;
+    var g = el("g", { "class": "node l" + n.lv + (hot ? " hot" : "") });
+    g.appendChild(el("rect", { x: n.x - 90, y: n.y - 16, width: 180, height: 32 }));
+    g.appendChild(el("text", { x: n.x, y: n.y - 4 }, n.label));
+    g.appendChild(el("text", { x: n.x, y: n.y + 9, "class": "sub" }, n.sub));
+    svg.appendChild(g);
+  });
+  document.getElementById("explain").innerHTML = '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    '<div class="sym">' + s.sym + "</div>";
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+render();
+window.__viz = {
+  stages: STAGES, edges: EDGES, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>

@@ -166,6 +166,10 @@ TQ+ 的 1/1.5 位在 Euclid 距离下有一条专门的补全路径。码里存�
 
 `Query{N}bitSimd` 对每个位宽预制了 x64 与 arm 两套实现：x86 路径在运行时依次探测 AVX-512（VNNI / VPOPCNTDQ）、AVX2、SSE4.1+SSSE3，aarch64 用 NEON，无匹配指令集时退回各模块内的标量参考 `score_*_internal_scalar`。测试用同一份输入分别跑标量与 SIMD 版本、断言结果一致，把"快路径不能改变语义"钉成回归门禁。值得注意 TQ+ 的 2/4 位在 x86 分块内核下启用 `folded_factors`：码值先按 Q15 因子折叠再点积，`pmulhrsw`/`vqrdmulh` 的舍入乘加让缩放后的值保持在 i8 范围。没有这种折叠，EC 的逐坐标 `D'_i` 就会把中间值推出向量寄存器能表示的范围——SIMD 分派与 TQ+ 校正是耦合设计的，不是两层独立优化。
 
+### 第十九步：L1 距离的反旋转慢路径
+
+非对称打分对 Dot/Cosine/L2 只需码域点积加 extra 还原，但 L1 例外：绝对距离要求先把库内码反量化回旋转空间，再逆旋转到原坐标，才能与查询逐维取绝对差。`AsymmetricQueryTQ` 为此保留 `query: Option<Vec<f32>>`——原始查询的预旋转副本，`score_precomputed_l1` 用它配合反量化向量算 L1。注释明确这条路径比 Dot/L2 慢，因为 `dequantize` 与 `apply_inverse` 都躲不开。代价换来的是 L1 语义的正确性：若在码域直接算绝对差，旋转打乱了坐标，绝对差不再对应原空间的 L1。这个例外提醒我们：TQ 的"码域打分"只在旋转不变的度量（点积类、由点积导出的 L2）上成立，L1 必须退回原空间。
+
 <figure class="wiki-viz" data-viz="qdrant-tq-energy-spread-curve" data-kind="curve-plot" data-title="旋转维度与重构误差：能量越集中，旋转摊匀带来的误差下降越明显"></figure>
 
 ## 一次操作里数据怎么变

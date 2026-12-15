@@ -110,6 +110,8 @@ Meta 开源的向量相似性检索库：把「高维向量 → 近似最近邻�
 
 - **v2 新增**：[`f32-indexhnsw-storage-adapter.md`](f32-indexhnsw-storage-adapter.md) —— IndexHNSW 适配层：hnsw 按值持图、storage 按指针持向量，换 PQ/SQ 存储不动图算法，own_fields 决定释放
 
+- **v2 新增**：[`f33-vector-transform-family.md`](f33-vector-transform-family.md) —— VectorTransform 变换家族：PCA 降维/白化、ITQ 交替 SVD 旋转、L2 归一化三种预处理的训练与组合
+
 ## 关键取舍
 
 **faiss 最重要的取舍是「精度/速度旋钮全部显式暴露」。** `nprobe`、`k_factor`、`efSearch`、`nbits`、`M` 都是调用方可调参数，库不替你决定——**把权衡交给使用者，是 faiss 的灵魂**。
