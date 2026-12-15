@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Sort 按值分桶的步骤</title>
+<!-- viz: project=meilisearch feature=sort-rule-custom-sorting
+     source: crates/milli/src/search/new/sort.rs#next_bucket
+     kind: step-machine
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --head:#cfe8de;--slot:#b8dcce;--data:#8fc9b6;--free:#eef4f2;
+    --hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .track{position:relative;height:86px;border:1px solid #c9dcd6;border-radius:8px;
+         background:var(--paper);display:flex;overflow:hidden}
+  .seg{position:relative;height:100%;display:flex;flex-direction:column;justify-content:center;
+       align-items:center;font-size:10.5px;color:#2c4a44;border-right:1px solid #b8ccc6;
+       transition:flex-basis .22s ease,background .18s;overflow:hidden;padding:0 3px}
+  .seg:last-child{border-right:0}
+  .seg .lbl{font-weight:600;white-space:nowrap}
+  .seg .num{font-size:9.5px;color:#5d716e;white-space:nowrap;font-family:Consolas,monospace}
+  .seg.head{background:var(--head)}.seg.data{background:var(--data)}
+  .seg.free{background:repeating-linear-gradient(45deg,#f4f8f7,#f4f8f7 6px,#e9f1ef 6px,#e9f1ef 12px)}
+  .seg.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:12px 14px;min-height:96px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;
+                display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}
+  .dot.cur{background:var(--ok)}
+</style>
+</head>
+<body>
+<h2>Sort 规则：从父候选到按价格排好的桶</h2>
+<div class="sub">橙色标出这一步动的区域。query=耳机，sort=price:asc，候选 {1,2,3,4}。</div>
+
+<div class="track" id="track"></div>
+
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+
+<script>
+var STEPS = [
+  {
+    title: "起点：Words 切出的父候选",
+    body: "四篇文档都命中「耳机」，Words 把它们放进同一个桶。Sort 收到的 universe 是 {1,2,3,4}，universe 之外的文档与它无关。",
+    sym: "start_iteration(parent_candidates)", hot: "free", label: "父候选", num: "{1,2,3,4}", w: 100
+  },
+  {
+    title: "第 1 步：按字段号取列建迭代器",
+    body: "field_id=price 查到后，start_iteration 对 facet_id_f64_docids 建升序迭代器，起点是 (price, highest_level, first_bound)。字符串列没值，迭代器为空。",
+    sym: "ascending_facet_sort(txn, db, field_id, parent_candidates)", hot: "head", label: "数值列", num: "price 列", w: 34
+  },
+  {
+    title: "第 2 步：吐出值 10 的桶",
+    body: "next_bucket 取第一个 (bitmap={2}, bytes=10.0)，解成 JSON 数字 10，与 universe 求交后还是 {2}。桶附 ScoreDetails::Sort{value:10}，id=2 排第一。",
+    sym: "bucket.candidates &= universe", hot: "data", label: "值 10", num: "{2} → 第 1", w: 25
+  },
+  {
+    title: "第 3 步：吐出值 30 的桶",
+    body: "第二个桶值 30、位图 {1,3}。两篇同价文档的顺序由位图里的文档号决定；后续 Proximity 规则可以在这个桶内再按邻近度细分。",
+    sym: "number_iter.chain(string_iter).map(...Sort)", hot: "data", label: "值 30", num: "{1,3} → 第 2", w: 34
+  },
+  {
+    title: "第 4 步：兜底 Null 桶收下无值文档",
+    body: "迭代器耗尽后返回 value=Null、candidates=universe 的兜底桶。id=4 没有 price 字段，被收进这里，排在所有有值桶之后但不会消失。",
+    sym: "ScoreDetails::Sort{value: Value::Null}", hot: "free", label: "Null 桶", num: "{4} → 第 3", w: 25
+  }
+];
+
+var index = 0;
+var track = document.getElementById("track");
+var explain = document.getElementById("explain");
+var dots = document.getElementById("dots");
+document.getElementById("total").textContent = String(STEPS.length);
+
+function render() {
+  var s = STEPS[index];
+  var hot = s.hot;
+  var segs = [
+    { cls: "head", label: "price=10", num: "{2}", key: "head", w: 22 },
+    { cls: "data", label: "price=30", num: "{1,3}", key: "data", w: 30 },
+    { cls: "free", label: "无 price", num: "{4}", key: "free", w: 24 },
+    { cls: "slot", label: "当前步", num: s.label, key: "step", w: 24 }
+  ];
+  track.innerHTML = segs.map(function (seg) {
+    var on = hot === seg.key ? " hot" : "";
+    var lbl = seg.key === "step" ? s.label : seg.label;
+    var num = seg.key === "step" ? s.num : seg.num;
+    return '<div class="seg ' + seg.cls + on + '" style="flex:0 0 ' + seg.w + '%">' +
+      '<span class="lbl">' + lbl + '</span><span class="num">' + num + "</span></div>";
+  }).join("");
+  explain.innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    '<div class="sym">' + s.sym + "</div>";
+  document.getElementById("cur").textContent = String(index + 1);
+  document.getElementById("prev").disabled = index === 0;
+  document.getElementById("next").disabled = index >= STEPS.length - 1;
+  dots.innerHTML = STEPS.map(function (_, i) {
+    var cls = i < index ? "dot done" : (i === index ? "dot cur" : "dot");
+    return '<div class="' + cls + '" data-go="' + i + '" title="第 ' + (i + 1) + ' 步"></div>';
+  }).join("");
+}
+
+document.getElementById("prev").addEventListener("click", function () { if (index > 0) { index--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (index < STEPS.length - 1) { index++; render(); } });
+dots.addEventListener("click", function (e) {
+  var go = e.target.dataset.go;
+  if (go === undefined) return;
+  index = parseInt(go, 10); render();
+});
+
+render();
+window.__viz = { steps: STEPS, go: function (i) { index = i; render(); } };
+</script>
+</body>
+</html>

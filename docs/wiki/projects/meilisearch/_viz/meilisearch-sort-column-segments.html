@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>可排序字段的列式值排布</title>
+<!-- viz: project=meilisearch feature=sort-rule-custom-sorting
+     source: crates/milli/src/search/facet/facet_sort_ascending.rs#ascending_facet_sort
+     kind: array-segments
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --lv0:#c3e3d6;--lv1:#a8d5c3;--lv2:#8cc7b0;--gap:#f0f4f2;
+    --idx:#fdf3e7;--idx-line:#d9b98a;--hot:#d0604f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .row{margin-bottom:11px}
+  .row .lbl{font-size:10.5px;color:#5d716e;margin-bottom:3px;font-family:Consolas,monospace}
+  .strip{display:flex;gap:1px;height:38px;border:1px solid var(--line);
+         border-radius:5px;overflow:hidden;background:#fff}
+  .cell{display:flex;align-items:center;justify-content:center;
+        font:9.5px/1.2 Consolas,monospace;color:#2c4a44;position:relative;
+        overflow:hidden;white-space:nowrap;padding:0 3px;text-align:center}
+  .cell.lv0{background:var(--lv0)}.cell.lv1{background:var(--lv1)}
+  .cell.lv2{background:var(--lv2)}.cell.idx{background:var(--idx);color:#7a5a2a;font-weight:700}
+  .cell.hot{box-shadow:inset 0 0 0 2px var(--hot);font-weight:700;color:#8a3a28;z-index:2}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+</style>
+</head>
+<body>
+<h2>可排序字段的值在 facet 库里怎么躺</h2>
+<div class="sub">键 = 字段号 + 层级 + 值，值 = 文档位图。点「下一步」看各段。</div>
+
+<div class="row" id="r0"></div>
+<div class="row" id="r1"></div>
+<div class="row" id="r2"></div>
+
+<div class="explain" id="explain"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+
+<script>
+var STEPS=[
+  {hot:null,title:"两张列式库，一个字段号",
+   body:"facet_id_f64_docids 存数值、facet_id_string_docids 存字符串。排序时按字段号取列，值按字节序排好，文档位图作为值。",
+   sym:"FacetGroupKeyCodec<BytesRefCodec>"},
+  {hot:0,title:"字段号在最前：先圈定字段",
+   body:"key 的第一段是 field_id。db.range 从 (field_id, highest_level, first_bound) 起扫，遇到别的字段号就停——所以一个字段的值是一段连续区间。",
+   sym:"get_first_facet_value() / get_highest_level()"},
+  {hot:1,title:"层级把值域切成多段",
+   body:"level 是分组层级：最高层覆盖大段值域，下层细分。AscendingFacetSort 用栈逐层推进，先把父层候选扣掉再吐子层。",
+   sym:"stack: Vec<(RoaringBitmap, iter)>"},
+  {hot:2,title:"值 + 位图：排序的最小单元",
+   body:"left_bound 是值本身（OrderedF64Codec 编码数值，保证浮点可比），value 是共用该值的文档位图。迭代器一次吐一组 (bitmap, 值字节)。",
+   sym:"(docids, bytes) → serde_json::Value"}
+];
+var cur=0;
+function strip(id,label,cells,hot){
+  var row=document.getElementById(id);row.innerHTML="";
+  var lab=document.createElement("div");lab.className="lbl";lab.textContent=label;row.appendChild(lab);
+  var s=document.createElement("div");s.className="strip";
+  cells.forEach(function(c){
+    var d=document.createElement("div");
+    d.className="cell "+c.cls+(c.hot===hot?" hot":"");
+    d.style.flex=c.w;d.innerHTML=c.text+"<br>"+c.sub;s.appendChild(d);});
+  row.appendChild(s);
+}
+function render(){
+  strip("r0","facet_id_f64_docids 的 key（数值列）",[
+    {text:"fid",sub:"BE u16",w:1,cls:"lv0",hot:0},
+    {text:"level",sub:"层级 u8",w:1,cls:"lv1",hot:1},
+    {text:"OrderedF64",sub:"值字节",w:2,cls:"lv2",hot:2},
+    {text:"value",sub:"Roaring 位图",w:2,cls:"idx",hot:3}],0);
+  strip("r1","facet_id_string_docids 的 key（字符串列）",[
+    {text:"fid",sub:"BE u16",w:1,cls:"lv0",hot:0},
+    {text:"level",sub:"层级 u8",w:1,cls:"lv1",hot:1},
+    {text:"left_bound",sub:"UTF-8 值",w:2,cls:"lv2",hot:2},
+    {text:"value",sub:"Roaring 位图",w:2,cls:"idx",hot:3}],-1);
+  strip("r2","示例：(price=30) → {1,3}",[
+    {text:"fid=price",sub:"字段号",w:2,cls:"lv0",hot:0},
+    {text:"level=0",sub:"最高层",w:1,cls:"lv1",hot:1},
+    {text:"30.0",sub:"值",w:1,cls:"lv2",hot:2},
+    {text:"{1,3}",sub:"文档位图",w:2,cls:"idx",hot:3}],-1);
+  var s=STEPS[cur];
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div>'+
+    '<div class="body">'+s.body+'</div>'+(s.sym?'<div class="sym">'+s.sym+'</div>':'');
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>
