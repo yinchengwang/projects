@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>三形态是否可写可排序对照矩阵格图谱</title>
+<!-- viz: project=qdrant feature=sparse-storage-formats
+     source: lib/segment/src/vector_storage/vector_storage_base.rs#VectorStorageEnum
+     kind: matrix-grid -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --ok:#d8ecdf;--okline:#8fbfa8;--conflict:#f8dfd7;--confline:#d0604f;
+    --hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .grid-wrap{overflow-x:auto}
+  table{border-collapse:collapse;font-size:10px}
+  th{background:var(--paper);border:1px solid var(--line);padding:6px 8px;
+     font-weight:600;color:#3c5250;white-space:nowrap}
+  th.rowh{text-align:right;padding-right:9px}
+  td{border:1px solid var(--line);min-width:88px;height:32px;text-align:center;
+     font:10px/1.3 Consolas,"Microsoft YaHei",monospace;color:#8a9a98}
+  td.ok{background:var(--ok);color:#14513f}
+  td.conflict{background:var(--conflict);color:#8a3a28;font-weight:700}
+  td.cell-hot{box-shadow:inset 0 0 0 2px var(--hot)}
+  tr.row-hot th.rowh{color:var(--hot);font-weight:700}
+  th.col-hot{color:var(--hot)}
+  .legend{display:flex;gap:14px;margin-top:8px;font-size:10px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--line)}
+  .sw.ok{background:var(--ok);border-color:var(--okline)}
+  .sw.conflict{background:var(--conflict);border-color:var(--confline)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:66px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:8px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>三形态是否可写可排序对照矩阵格图谱</h2>
+<div class="sub">每一格是"某形态 × 某能力"的判定。绿色=支持，红色=不支持。三形态的能力面不同，正是编排优化按形态分派的原因。</div>
+
+<div class="grid-wrap"><table id="grid"></table></div>
+<div class="legend">
+  <span><i class="sw ok"></i>支持</span>
+  <span><i class="sw conflict"></i>不支持 / 会报错</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>注意</b>：这是能力矩阵，不是冲突矩阵，所以不必对称。每行的判断来自源码：<code>update_from</code>/<code>insert_vector</code> 是否可用、是否落盘、<code>is_cold</code> 的返回值。
+</div>
+
+<script>
+var FORMS = ["MmapSparse", "SparseVolatile", "EmptySparse"];
+var ABILITIES = ["可写入", "下标已排序", "数据落盘", "is_cold", "读取返回向量"];
+// 1 = 支持
+var GRID = [
+  [1,1,1,1,1],   // MmapSparse: update_from/insert_vector 可写; is_sorted 断言; 落 store/; cold=true; get_value
+  [1,1,0,0,1],   // SparseVolatile: update_stored 可写; 预处理排序; 纯内存; cold=false; Vec clone
+  [0,1,0,1,0]    // EmptySparse: update_from 返回错误; 无向量需排序; 无文件; cold=true; get_sparse_opt=None
+];
+// 单元格显示文字
+var LABEL = [
+  ["update_from", "debug_assert", "store/ + deleted/", "true", "get_value"],
+  ["update_stored", "preprocess", "仅内存", "false", "Vec::clone"],
+  ["返回 Err", "无需排序", "无文件", "true", "返回 None"]
+];
+var STEPS = [
+  { title: "① MmapSparse：全能力的主力落盘形态",
+    body: "可追加（update_from）、要求下标已排序、数据落进 store/ 与 deleted/ 两个目录、is_cold 返回 true、读取走 get_value 反序列化。段可写时的默认稀疏存储就是它。",
+    row: 0, col: 0 },
+  { title: "② SparseVolatile：可写但不落盘",
+    body: "vectors 是 Vec<Option<SparseVector>>，update_stored 可写；排序由上游 preprocess 保证。它纯内存、进程重启即失，is_cold=false，读取直接 clone。测试夹具与构建期中间结构用它。",
+    row: 1, col: 2 },
+  { title: "③ EmptySparse：不可写、无数据",
+    body: "update_from 直接返回错误，get_sparse_opt 恒为 None，没有向量文件，只有全 1 的 deleted_bitvec。它唯一的作用是让不可写段的新稀疏列结构完整、点数对齐。",
+    row: 2, col: 0 },
+  { title: "④ 能力面不同 → 编排优化按形态分派",
+    body: "正因为三形态的可写性与落盘方式各不相同，段在可写/只读之间推进时必须重选后端：可写装 MmapSparse，只读新列装 EmptySparse，优化搬迁再换回 MmapSparse。上层读取接口却始终不变。",
+    row: 0, col: 3 }
+];
+function render() {
+  var s = STEPS[cur];
+  var head = '<thead><tr><th></th>' + ABILITIES.map(function(a,j){
+    return '<th class="' + (s.col===j?'col-hot':'') + '">' + a + '</th>';
+  }).join('') + '</tr></thead>';
+  var body = '<tbody>' + FORMS.map(function(f,i){
+    var rowCls = s.row===i ? ' class="row-hot"' : '';
+    var cells = ABILITIES.map(function(_,j){
+      var cls = GRID[i][j] ? 'ok' : 'conflict';
+      var hot = (i===s.row && j===s.col) ? ' cell-hot' : '';
+      return '<td class="' + cls + hot + '">' + LABEL[i][j] + '</td>';
+    }).join('');
+    return '<tr' + rowCls + '><th class="rowh">' + f + '</th>' + cells + '</tr>';
+  }).join('') + '</tbody>';
+  document.getElementById('grid').innerHTML = head + body;
+  document.getElementById('explain').innerHTML =
+    '<div class="title">' + s.title + '</div><div class="body">' + s.body + '</div>';
+  document.getElementById('cur').textContent = cur + 1;
+  document.getElementById('total').textContent = STEPS.length;
+  document.getElementById('prev').disabled = cur===0;
+  document.getElementById('next').disabled = cur===STEPS.length-1;
+}
+var cur = 0;
+document.getElementById('prev').addEventListener('click', function(){ if(cur>0){cur--;render();} });
+document.getElementById('next').addEventListener('click', function(){ if(cur<STEPS.length-1){cur++;render();} });
+document.getElementById('reset').addEventListener('click', function(){ cur=0;render(); });
+render();
+window.__viz = { forms:FORMS, abilities:ABILITIES, grid:GRID, steps:STEPS,
+  set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();}, get:function(){return cur;} };
+</script>
+</body>
+</html>

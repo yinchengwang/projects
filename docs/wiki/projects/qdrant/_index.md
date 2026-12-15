@@ -157,6 +157,10 @@ Qdrant 的价值在于**把一条向量查询从 API 入口到磁盘的全链路
 - **v2 新增**：[`f57-search-context.md`](f57-search-context.md) —— SearchContext 按 ADVANCE_BATCH_SIZE 扫倒排、同一分数数组累加与 TopK 门槛筛选、单表单表与剪枝收尾
 - **v2 新增**：[`f58-compressed-posting-list.md`](f58-compressed-posting-list.md) —— CompressedPostingList 位打包差分编码与权重量化、分块按需解压边扫边累分
 
+- **v2 新增**：[`f59-sparse-storage-formats.md`](f59-sparse-storage-formats.md) —— 稀疏向量在段里的 mmap、内存、空三种形态与共用分派
+
+- **v2 新增**：[`f60-modifier-idf-reweight.md`](f60-modifier-idf-reweight.md) —— 稀疏向量Modifier开关与查询期IDF词权再加权
+
 ## 关键取舍
 
 **Qdrant 最重要的取舍是「分层可替换而非单体索引」。** 图结构、向量介质、量化编码、payload 索引各有独立 trait/枚举，HNSW 只是其中一种组装方式。

@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>文本到BM25稀疏向量到倒排的转换关系图</title>
+<!-- viz: project=qdrant feature=bm25-sparse-interop
+     source: lib/bm25/src/lib.rs#token_id
+     kind: graph-relate
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --node:#cfe8de;--node-alt:#b8dcce;--edge:#8aa8a2;--hot:#e8b3a6;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .canvas{position:relative;border:1px solid var(--line);border-radius:10px;background:var(--paper);
+          overflow:auto;min-height:300px}
+  svg{display:block}
+  .node-rect{cursor:pointer;transition:filter .12s}
+  .node-rect:hover{filter:brightness(1.06)}
+  .node-label{font-size:11.5px;font-weight:600;pointer-events:none;fill:#1b3f39}
+  .node-sub{font-size:9.5px;pointer-events:none;fill:#5d716e}
+  .edge-line{stroke:var(--edge);stroke-width:1.4;fill:none;transition:stroke .15s,stroke-width .15s}
+  .edge-label{font-size:9.5px;fill:#7b8f8b;pointer-events:none}
+  .edge-line.hot{stroke:#d0604f;stroke-width:2.4}
+  .node-rect.hot{stroke:#d0604f;stroke-width:2}
+  .detail{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:10px 12px;min-height:70px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}
+  .detail .meta{color:var(--muted);font-size:10.5px;margin-top:2px;font-family:Consolas,monospace}
+  .detail ul{margin:5px 0 0;padding-left:18px}
+  .detail li{margin:2px 0}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>文本 → BM25 稀疏向量 → 倒排：两条入路</h2>
+<div class="sub">点节点看它做什么。同一段文本有"预存"与"现算"两条入路，最终都汇到 SparseVector 与倒排索引——BM25 没有专属索引。</div>
+
+<div class="canvas" id="canvas"></div>
+<div class="detail" id="detail"><span class="k">点一个节点</span></div>
+
+<div class="note">
+  <b>边的标签</b>只能是真实方法名或数据结构名：<code>token_id</code>、<code>embed_document</code>、<code>embed_query</code>、<code>to_sparse_vector</code>。
+  预存路走 <code>embed_document</code>（带 TF 权重），现算路走 <code>embed_query</code>（单位权重），两者共享同一个 tokenizer 与 token 映射。
+</div>
+
+<script>
+var W = 720, H = 330;
+var NODES = [
+  { id: "text", label: "文本", sub: "\"轻便运动鞋\"", x: 20, y: 140, w: 120, h: 48,
+    detail: { title: "文本输入", meta: "InferenceInput.data", lines: ["写入时或查询时进入 qdrant/bm25 本地模型", "非文本输入会被 infer_local 拒绝"] } },
+  { id: "tok", label: "Tokenizer", sub: "分词/停用词/词干化", x: 190, y: 140, w: 150, h: 48,
+    detail: { title: "文本预处理", meta: "Tokenizer::tokenize_doc / tokenize_ranking_query", lines: ["与全文索引共用同一套预处理管线", "保证同一词映射到同一 token"] } },
+  { id: "doc", label: "embed_document", sub: "TF 权重", x: 390, y: 60, w: 160, h: 48,
+    detail: { title: "文档嵌入（预存路）", meta: "Bm25::embed_document", lines: ["每个词按 k1/b/avg_doc_len 算 TF 权重", "avg_doc_len 来自配置，不依赖集合实测"] } },
+  { id: "query", label: "embed_query", sub: "单位权重 1.0", x: 390, y: 220, w: 160, h: 48,
+    detail: { title: "查询嵌入（现算路）", meta: "Bm25::embed_query", lines: ["每个唯一词权重恒为 1.0", "哈希后排序去重"] } },
+  { id: "sparse", label: "SparseVector", sub: "indices + values", x: 590, y: 140, w: 110, h: 48,
+    detail: { title: "同构的稀疏向量", meta: "SparseEmbedding -> to_sparse_vector", lines: ["下标是 token_id（murmur3 哈希）", "字段原样搬运，无额外变换"] } },
+  { id: "index", label: "倒排索引", sub: "InvertedIndex", x: 590, y: 250, w: 110, h: 48,
+    detail: { title: "复用稀疏基础设施", meta: "IndicesTracker / InvertedIndex", lines: ["全局词哈希下标映射成段内 offset", "SearchContext 按批次累分"] } }
+];
+var EDGES = [
+  { from: "text", to: "tok", label: "本地模型", curve: 0 },
+  { from: "tok", to: "doc", label: "embed_document", curve: 25 },
+  { from: "tok", to: "query", label: "embed_query", curve: -25 },
+  { from: "doc", to: "sparse", label: "to_sparse_vector", curve: -20 },
+  { from: "query", to: "sparse", label: "to_sparse_vector", curve: 20 },
+  { from: "sparse", to: "index", label: "建倒排", curve: 0 }
+];
+function nodeById(id){ return NODES.filter(function(n){return n.id===id;})[0]; }
+function center(n,s){ if(s==="l")return{x:n.x,y:n.y+n.h/2}; if(s==="r")return{x:n.x+n.w,y:n.y+n.h/2}; if(s==="t")return{x:n.x+n.w/2,y:n.y}; return{x:n.x+n.w/2,y:n.y+n.h}; }
+function edgePath(a,b,curve){
+  var dx=(b.x+b.w/2)-(a.x+a.w/2),dy=(b.y+b.h/2)-(a.y+a.h/2),from,to;
+  if(Math.abs(dx)>=Math.abs(dy)){from=center(a,dx>=0?"r":"l");to=center(b,dx>=0?"l":"r");}
+  else{from=center(a,dy>=0?"b":"t");to=center(b,dy>=0?"t":"b");}
+  if(!curve)return{d:"M"+from.x+","+from.y+" L"+to.x+","+to.y,mid:{x:(from.x+to.x)/2,y:(from.y+to.y)/2}};
+  var cx=(from.x+to.x)/2+curve,cy=(from.y+to.y)/2-Math.abs(curve)*0.4;
+  return{d:"M"+from.x+","+from.y+" Q"+cx+","+cy+" "+to.x+","+to.y,mid:{x:(from.x+2*cx+to.x)/4,y:(from.y+2*cy+to.y)/4}};
+}
+function render(){
+  var out=['<svg viewBox="0 0 '+W+' '+H+'" width="100%" height="'+H+'" xmlns="http://www.w3.org/2000/svg">'];
+  EDGES.forEach(function(e,i){ var a=nodeById(e.from),b=nodeById(e.to); if(!a||!b)return;
+    var p=edgePath(a,b,e.curve);
+    out.push('<path class="edge-line" data-edge="'+i+'" d="'+p.d+'"></path>');
+    out.push('<text class="edge-label" x="'+p.mid.x+'" y="'+(p.mid.y-5)+'" text-anchor="middle">'+e.label+'</text>');
+  });
+  NODES.forEach(function(n){
+    out.push('<g data-node="'+n.id+'">');
+    out.push('<rect class="node-rect" x="'+n.x+'" y="'+n.y+'" width="'+n.w+'" height="'+n.h+'" rx="7"></rect>');
+    out.push('<text class="node-label" x="'+(n.x+n.w/2)+'" y="'+(n.y+19)+'" text-anchor="middle">'+n.label+'</text>');
+    out.push('<text class="node-sub" x="'+(n.x+n.w/2)+'" y="'+(n.y+35)+'" text-anchor="middle">'+n.sub+'</text>');
+    out.push('</g>');
+  });
+  out.push('</svg>');
+  document.getElementById("canvas").innerHTML=out.join("");
+  Array.prototype.forEach.call(document.querySelectorAll("[data-node]"),function(g){
+    g.addEventListener("click",function(){ show(g.getAttribute("data-node")); });
+  });
+}
+function show(id){
+  var n=nodeById(id); if(!n)return;
+  Array.prototype.forEach.call(document.querySelectorAll(".node-rect"),function(r){r.classList.remove("hot");});
+  Array.prototype.forEach.call(document.querySelectorAll("[data-node='"+id+"'] .node-rect"),function(r){r.classList.add("hot");});
+  document.getElementById("detail").innerHTML='<span class="k">'+n.detail.title+'</span>'+
+    '<div class="meta">'+n.detail.meta+'</div><ul>'+n.detail.lines.map(function(l){return"<li>"+l+"</li>";}).join("")+'</ul>';
+}
+render();
+window.__viz={nodes:NODES,edges:EDGES,show:show,steps:4};
+</script>
+</body>
+</html>

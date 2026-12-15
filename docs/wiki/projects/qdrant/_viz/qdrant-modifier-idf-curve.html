@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>文档频率升高时IDF权值衰减曲线图谱</title>
+<!-- viz: project=qdrant feature=modifier-idf-reweight
+     source: lib/segment/src/data_types/query_context.rs#fancy_idf
+     kind: curve-plot
+     steps: 3 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --c1:#176b55;--c2:#c8705c;--c3:#7b8f8b;--grid:#eef3f1;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .grid{stroke:var(--grid);stroke-width:1}
+  .axis{stroke:#b8ccc6;stroke-width:1.2}
+  .axis-lab{font-size:9.5px;fill:#8a9a98;font-family:Consolas,monospace}
+  .line1{stroke:var(--c1);stroke-width:2.2;fill:none}
+  .line2{stroke:var(--c2);stroke-width:2.2;fill:none;stroke-dasharray:5 3}
+  .marker{fill:var(--c1)}
+  .marker-lab{font-size:9.5px;fill:var(--c1);font-weight:700}
+  .legend{display:flex;gap:16px;font-size:10.5px;color:#5d716e;margin-top:6px;flex-wrap:wrap}
+  .legend i{display:inline-block;width:18px;height:2px;vertical-align:middle;margin-right:4px}
+  .legend .l1 i{background:var(--c1)}
+  .legend .l2 i{background:var(--c2)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>文档频率升高时 IDF 权值衰减曲线</h2>
+<div class="sub">N=1000。横轴是文档频率 df，纵轴是 fancy_idf(n, df)。越往右（词越常见）权值越低——这就是"越常见的词越不值分"。</div>
+
+<svg id="plot" viewBox="0 0 700 300"></svg>
+<div class="legend">
+  <span class="l1"><i></i>fancy_idf(1000, df)</span>
+  <span class="l2"><i></i>朴素 ln(N/df)（对照）</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>与朴素公式的差别</b>：<code>fancy_idf = ln((n−df+0.5)/(df+0.5)+1)</code> 带 0.5 平滑，df=0 时也不会除零；朴素 <code>ln(N/df)</code> 在 df→0 时发散。稀疏 IDF 路径直接用 fancy_idf，没有 <code>.max(0.0)</code> 钳位。
+</div>
+
+<script>
+var N = 1000;
+var LEFT = 56, RIGHT = 680, TOP = 20, BOTTOM = 258;
+var MAXDF = 1000, MAXY = 7.5;
+function fancyIdf(df){ return Math.log((N - df + 0.5) / (df + 0.5) + 1.0); }
+function naiveIdf(df){ return df <= 0 ? MAXY : Math.log(N / df); }
+function xOf(df){ return LEFT + (df / MAXDF) * (RIGHT - LEFT); }
+function yOf(v){ return BOTTOM - (v / MAXY) * (BOTTOM - TOP); }
+var NS = "http://www.w3.org/2000/svg";
+var svg = document.getElementById("plot");
+function el(tag, attrs, text){
+  var e = document.createElementNS(NS, tag);
+  for (var k in attrs) e.setAttribute(k, attrs[k]);
+  if (text != null) e.textContent = text;
+  return e;
+}
+function pathFor(fn){
+  var pts = [];
+  for (var df = 1; df <= MAXDF; df += 2) {
+    var v = Math.min(fn(df), MAXY);
+    pts.push((pts.length ? "L" : "M") + xOf(df).toFixed(1) + "," + yOf(v).toFixed(1));
+  }
+  return pts.join(" ");
+}
+var STEPS = [
+  { title: "① 罕见词：df 很小，权值很高", body: "df=4 时 fancy_idf≈5.5，df=1 时≈6.5。曲线在左端高高扬起——罕见词被放大，判别力被强调。这也是它能压住「计算」这类满地都是的词的原因。", df: 4, cls: "line1" },
+  { title: "② 中等词：平滑下降", body: "df=120 时≈2.1。曲线在中段平缓下降，频率每翻一倍，权值大约减一档。对数形状让常见词与罕见词的差距被压缩到可打分的范围，而不是线性爆炸。", df: 120, cls: "line1" },
+  { title: "③ 常见词：df 接近 N，权值趋零", body: "df=850 时≈0.16，df→N 时 fancy_idf→0。"+ "几乎出现在每篇文档里的词拿不到什么权重，正是停用词该被摘掉的那类。虚线是朴素 ln(N/df)，在 df→0 处发散，fancy_idf 用 0.5 平滑把它按住。", df: 900, cls: "line1" }
+];
+var cur = 0;
+function render(){
+  while (svg.firstChild) svg.removeChild(svg.firstChild);
+  // 网格与坐标
+  for (var gy = 0; gy <= MAXY; gy += 1) {
+    svg.appendChild(el("line", {x1:LEFT,y1:yOf(gy),x2:RIGHT,y2:yOf(gy),"class":"grid"}));
+    svg.appendChild(el("text", {x:LEFT-8,y:yOf(gy)+3,"class":"axis-lab","text-anchor":"end"}, gy.toFixed(0)));
+  }
+  [0,250,500,750,1000].forEach(function(df){
+    svg.appendChild(el("line", {x1:xOf(df),y1:TOP,x2:xOf(df),y2:BOTTOM,"class":"grid"}));
+    svg.appendChild(el("text", {x:xOf(df),y:BOTTOM+16,"class":"axis-lab","text-anchor":"middle"}, String(df)));
+  });
+  svg.appendChild(el("line", {x1:LEFT,y1:TOP,x2:LEFT,y2:BOTTOM,"class":"axis"}));
+  svg.appendChild(el("line", {x1:LEFT,y1:BOTTOM,x2:RIGHT,y2:BOTTOM,"class":"axis"}));
+  svg.appendChild(el("text", {x:RIGHT,y:BOTTOM+30,"class":"axis-lab","text-anchor":"end"}, "df（文档频率）"));
+  svg.appendChild(el("text", {x:LEFT-40,y:TOP+8,"class":"axis-lab"}, "IDF"));
+  // 曲线
+  svg.appendChild(el("path", {d:pathFor(naiveIdf),"class":"line2"}));
+  svg.appendChild(el("path", {d:pathFor(fancyIdf),"class":"line1"}));
+  // 当前点
+  var s = STEPS[cur];
+  var v = fancyIdf(s.df);
+  svg.appendChild(el("line", {x1:xOf(s.df),y1:TOP,x2:xOf(s.df),y2:BOTTOM,"class":"grid"}));
+  svg.appendChild(el("circle", {cx:xOf(s.df),cy:yOf(v),r:5,"class":"marker"}));
+  svg.appendChild(el("text", {x:xOf(s.df)+8,y:yOf(v)+4,"class":"marker-lab"}, "df="+s.df+" → "+v.toFixed(2)));
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + '</div><div class="body">' + s.body + '</div>' +
+    '<div class="sym">fancy_idf(' + N + ', ' + s.df + ') = ' + v.toFixed(3) + '</div>';
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function(){ if(cur>0){cur--;render();} });
+document.getElementById("next").addEventListener("click", function(){ if(cur<STEPS.length-1){cur++;render();} });
+document.getElementById("reset").addEventListener("click", function(){ cur=0;render(); });
+render();
+window.__viz = { steps:STEPS, set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();}, get:function(){return cur;} };
+</script>
+</body>
+</html>

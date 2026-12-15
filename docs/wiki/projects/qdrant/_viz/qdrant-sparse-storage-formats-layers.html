@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>稀疏三形态按段生命周期切换分层图</title>
+<!-- viz: project=qdrant feature=sparse-storage-formats
+     source: lib/segment/src/vector_storage/vector_storage_base.rs#VectorStorageEnum
+     kind: layer-graph
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --l0:#c3e3d6;--l1:#a8d5c3;--l2:#8cc7b0;--edge:#9ab8b1;
+    --hot:#d0604f;--hit:#176b55;--dim:#dfe8e5;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .band{fill:#f7faf9;stroke:#e4ece9;stroke-width:1}
+  .band-lab{font-size:10px;fill:#8a9a98;font-family:Consolas,monospace}
+  .edge{stroke:var(--edge);stroke-width:1.2;fill:none}
+  .edge.hot{stroke:var(--hot);stroke-width:2.4}
+  .edge.dim{stroke:var(--dim);stroke-width:1}
+  .node circle{fill:var(--l0);stroke:#8fbfa8;stroke-width:1.3}
+  .node.l1 circle{fill:var(--l1)}
+  .node.l2 circle{fill:var(--l2)}
+  .node.dim circle{fill:var(--dim);stroke:#c8d4d1}
+  .node.hot circle{fill:#f6cdbe;stroke:var(--hot);stroke-width:2.6}
+  .node.hit circle{fill:var(--hit);stroke:var(--hit);stroke-width:2.6}
+  .node.hit text{fill:#fff}
+  .node text{font-size:9px;fill:#14513f;font-family:Consolas,monospace;
+             text-anchor:middle;dominant-baseline:middle;pointer-events:none}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>稀疏三形态按段生命周期切换分层图</h2>
+<div class="sub">同一个段上新增稀疏列：可写段装 MmapSparse，固化段装 EmptySparse 占位，优化搬迁时 MmapSparse 从旧段换到新段。三层表示三种形态，替换链落在同一套读取接口上。</div>
+
+<svg id="cg" viewBox="0 0 720 340"></svg>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>实心圆</b> = 当前段实际装着的形态。<b>灰色虚线圆</b> = 这个形态在别的阶段的段里存在、当前段没有。
+  三种形态都实现同一个 <code>SparseVectorStorageRead</code>，替换时上层读取接口不变。
+</div>
+
+<script>
+var NODES = [
+  { id: "mmap",   lv: 2, x: 200, y: 48,  label: "MmapSparse" },
+  { id: "vol",    lv: 2, x: 500, y: 48,  label: "SparseVolatile" },
+  { id: "empty",  lv: 1, x: 480, y: 156, label: "EmptySparse" },
+  { id: "mmap",   lv: 0, x: 200, y: 268, label: "MmapSparse" }
+];
+// 真实存在的形态：可写段装 mmap，固化新列装 empty，优化后新段装 mmap；volatile 仅在中间结构出现
+var REAL = { "2:mmap": true, "2:vol": false, "1:empty": true, "0:mmap": true };
+// 替换链：可写 -> 固化（empty 占位）-> 优化搬迁后新段（mmap）
+var EDGES = [
+  { a: "2:mmap", b: "1:empty" },
+  { a: "1:empty", b: "0:mmap" }
+];
+var STEPS = [
+  { title: "① 可写段加稀疏列：装 MmapSparse",
+    body: "create_sparse_vector 看到 appendable_flag=true，索引选 MutableRam，存储走 create_sparse_vector_storage。SparseVectorStorageType 只有 Mmap 一个变体，于是 open_or_create 出一个 SparseMmap。注意实际段构造不走 volatile——它是测试与中间结构的内存形态（灰色）。",
+    sym: "create_sparse_vector_storage(path, &Mmap) -> VectorStorageEnum::SparseMmap",
+    hot: ["2:mmap"], edges: [] },
+  { title: "② 补齐老点：全部标记为删除",
+    body: "新列加进已有点数的段时，prefill_deleted_entries 把存储条目补齐到 num_points，新增条目全部置删除。磁盘上此时有 store 与 deleted 两块目录，但几乎没有向量数据。老点在稀疏列里是「存在但已删除」。",
+    sym: "vector_storage.prefill_deleted_entries(num_points)",
+    hot: ["2:mmap"], edges: [] },
+  { title: "③ 段固化：不可写段装 EmptySparse 占位",
+    body: "不可写段不能用 MutableRam 索引，升级为 Mmap；若这是新加的稀疏列，存储直接换成 EmptySparse 占位——没有向量文件，只有一个全 1 的 deleted_bitvec。结构完整、接口可用，但不可写入。",
+    sym: "new_empty_sparse_vector_storage(num_points) -> VectorStorageEnum::EmptySparse",
+    hot: ["1:empty"], edges: [0] },
+  { title: "④ 优化搬迁：MmapSparse 换到新段",
+    body: "合并出的新段重新 open_or_create 一份 MmapSparse，用 update_from 从 next_point_offset 顺序追加旧段向量。形态换了、位置换了，但上层仍持有 VectorStorageEnum，打分入口仍是 new_raw_scorer——这就是切换不改接口。",
+    sym: "MmapSparseVectorStorage::update_from(...) -> start_index..next_point_offset",
+    hot: ["0:mmap"], edges: [1] }
+];
+var NS = "http://www.w3.org/2000/svg";
+var svg = document.getElementById("cg");
+var cur = 0;
+function el(tag, attrs, text) {
+  var e = document.createElementNS(NS, tag);
+  for (var k in attrs) e.setAttribute(k, attrs[k]);
+  if (text != null) e.textContent = text;
+  return e;
+}
+function key(n) { return n.lv + ":" + n.id; }
+function findNode(k) { return NODES.filter(function(n){ return key(n) === k; })[0]; }
+function render() {
+  while (svg.firstChild) svg.removeChild(svg.firstChild);
+  var s = STEPS[cur];
+  var hotSet = {}; (s.hot || []).forEach(function(k){ hotSet[k] = true; });
+  var hotEdges = {}; (s.edges || []).forEach(function(i){ hotEdges[i] = true; });
+  [[2,16,96,"可写段（appendable）"], [1,120,96,"固化段（immutable）"], [0,230,86,"优化后新段"]].forEach(function(b){
+    svg.appendChild(el("rect", {x:20,y:b[1],width:680,height:b[2],rx:8,"class":"band"}));
+    svg.appendChild(el("text", {x:28,y:b[1]+14,"class":"band-lab"}, b[3]));
+  });
+  EDGES.forEach(function(e,i){
+    var a = findNode(e.a), b = findNode(e.b);
+    if (!a || !b) return;
+    var cls = "edge" + (hotEdges[i] ? " hot" : (!REAL[e.a] || !REAL[e.b] ? " dim" : ""));
+    svg.appendChild(el("line", {x1:a.x,y1:a.y,x2:b.x,y2:b.y,"class":cls}));
+  });
+  NODES.forEach(function(n){
+    var k = key(n), real = REAL[k];
+    var cls = "node lv" + n.lv + (real ? "" : " dim") + (hotSet[k] ? " hot" : "");
+    var g = el("g", {"class":cls});
+    g.appendChild(el("circle", {cx:n.x,cy:n.y,r:11}));
+    g.appendChild(el("text", {x:n.x,y:n.y+18}, n.label));
+    svg.appendChild(g);
+  });
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + '</div><div class="body">' + s.body + '</div>' +
+    (s.sym ? '<div class="sym">' + s.sym + '</div>' : '');
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function(){ if(cur>0){cur--;render();} });
+document.getElementById("next").addEventListener("click", function(){ if(cur<STEPS.length-1){cur++;render();} });
+document.getElementById("reset").addEventListener("click", function(){ cur=0;render(); });
+render();
+window.__viz = { nodes:NODES, edges:EDGES, real:REAL, steps:STEPS,
+  set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();}, get:function(){return cur;} };
+</script>
+</body>
+</html>

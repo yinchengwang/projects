@@ -138,6 +138,10 @@ Vespa 是大规模实时搜索与向量检索平台：把文档建模、查询�
 
 - **v2 新增**：[`f48-paging-hits-offset.md`](f48-paging-hits-offset.md) —— hits/offset 窗口字段与上限校验、protobuf 下发、HitGroup.trim 切页、深分页代价与短页空页
 
+- **v2 新增**：[`f49-shard-hit-merge.md`](f49-shard-hit-merge.md) —— 两层并行的分片结果归并、TopK 概率截断、双指针按序合并去重与全局窗口切页
+
+- **v2 新增**：[`f50-search-chain-execution.md`](f50-search-chain-execution.md) —— 链规格的继承/排除/版本求交、依赖拓扑排序与 Execution 的游标推进、短路的语义与性能
+
 ## 关键取舍
 
 **Vespa 最重要的取舍是「规划与执行分层」。** `Blueprint` 把代价决策放在昂贵迭代器创建之前；`RankProgram` 把依赖图编译成惰性程序；`TensorFunction` 把 AST 编译成指令——**三层都遵循「先规划、后执行」**。

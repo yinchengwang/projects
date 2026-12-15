@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>分片返回数与全局页截断矩阵</title>
+<!-- viz: project=vespa feature=shard-hit-merge
+     source: container-search/src/main/java/com/yahoo/search/dispatch/TopKEstimator.java#estimateK
+     kind: matrix-grid -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --ok:#d8ecdf;--okline:#8fbfa8;--conflict:#f8dfd7;--confline:#d0604f;--hot:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .grid-wrap{overflow-x:auto}
+  table{border-collapse:collapse;font-size:9.5px}
+  th{background:var(--paper);border:1px solid var(--line);padding:4px 5px;font-weight:600;color:#3c5250;white-space:nowrap}
+  th.rowh{text-align:right;padding-right:7px}
+  td{border:1px solid var(--line);width:60px;height:24px;text-align:center;font:9px/1 Consolas,monospace;color:#8a9a98}
+  td.ok{background:var(--ok);color:#14513f}
+  td.conflict{background:var(--conflict);color:#8a3a28;font-weight:700}
+  td.cell-hot{box-shadow:inset 0 0 0 2px var(--hot)}
+  tr.row-hot th.rowh{color:var(--hot);font-weight:700}
+  .legend{display:flex;gap:14px;margin-top:8px;font-size:10px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--line)}
+  .sw.ok{background:var(--ok);border-color:var(--okline)}
+  .sw.conflict{background:var(--conflict);border-color:var(--confline)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:66px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:8px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>分片返回数 × 全局页大小的截断关系</h2>
+<div class="sub">每格是一次判定：q ≥ needed 才不会因分片分数倾斜而漏掉全局 Top-k；q &lt; needed 是概率换传输，可能漏召回。</div>
+<div class="grid-wrap"><table id="grid"></table></div>
+<div class="legend">
+  <span><i class="sw ok"></i>q ≥ needed：不漏召回</span>
+  <span><i class="sw conflict"></i>q &lt; needed：可能漏召回</span>
+  <span>格子 = 每节点请求数 q / 全局窗口 needed</span>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>读图要点</b>：<code>estimateK</code> 返回 <code>min(k, ceil(k/n + t·sqrt(variance)))</code>，所以 q 永远不会超过 needed；想要"不漏召回"那一行，得把置信概率设为 1 关掉估算。高亮格是每一步讨论的具体组合。</div>
+<script>
+var rows=[10,20,40,100],cols=[1,3,6,12];
+var STEPS=[
+ {title:"① 单节点：q 必定等于 needed",row:0,col:0,
+  body:"estimateNodes=1 时 MIN_N=2 的条件不成立，estimateK 直接返回 k=q=needed。没有跨分片比较，也就不存在漏召回问题。",
+  sym:"if (estimate && (n >= MIN_N)) ... else return k;"},
+ {title:"② 3 节点、页大小 10：概率估算生效",row:0,col:1,
+  body:"needed=10、n=3，估算给出 q≈6 < 10。三个节点各回 6 条，靠概率模型保证全局 Top-10 几乎不漏；若分数全集中在一个节点上，就有小概率漏召回。",
+  sym:"q = min(k, ceil(k/n + t*sqrt(variance)))"},
+ {title:"③ 6 节点、页大小 40：偏斜折算",row:2,col:2,
+  body:"均衡组按 invoker 数算 estimateNodes；数据偏斜时用 1/maxContentShare 折算，避免热点节点数据远超平均时 q 被低估。页越大，q 的绝对值也越大。",
+  sym:"estimateNodes = group.isBalanced() ? invokers.size() : min(invokers.size(), (int)(1/group.maxContentShare()))"},
+ {title:"④ 12 节点、页大小 100：封顶保证",row:3,col:3,
+  body:"无论节点多少、方差多大，estimateK 的 Math.min(k, ...) 保证 q ≤ needed=100。每个节点至多回 100 条，归并窗口也压在 100 条——传输量有硬上界。",
+  sym:"Math.min(k, (int)Math.ceil(estimateExactK(k, n, defaultP)))"}
+];
+var cur=0;
+function q(row,col){var k=rows[row],n=cols[col];if(n<2)return k;return Math.max(1,Math.round(k/n+Math.sqrt(k*(1/n)*(1-1/n))*1.7));}
+function drawGrid(){
+  var s=STEPS[cur],html="<tr><th class='rowh'>hits \\ 节点数</th>"+cols.map(function(c){return '<th>'+c+'</th>';}).join("")+"</tr>";
+  rows.forEach(function(k,r){
+    html+="<tr"+(r===s.row?" class='row-hot'":"")+"><th class='rowh'>"+k+"</th>";
+    cols.forEach(function(n,c){
+      var v=q(r,c),safe=v>=k,hot=(r===s.row&&c===s.col);
+      html+='<td class="'+(safe?"ok":"conflict")+(hot?" cell-hot":"")+'" title="q='+v+', needed='+k+'">'+v+"</td>";
+    });
+    html+="</tr>";
+  });
+  document.getElementById("grid").innerHTML=html;
+}
+function render(){
+  drawGrid();
+  var s=STEPS[cur];
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

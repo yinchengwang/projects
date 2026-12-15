@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>稠密路与稀疏路在同段并存的架构分层图</title>
+<!-- viz: project=qdrant feature=bm25-sparse-interop
+     source: lib/segment/src/segment/mod.rs#VectorData
+     kind: arch-layers -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --l0:#c3e3d6;--l1:#d8ecdf;--l2:#e6f2ea;--l3:#f2f7f4;
+    --up:#3ba17f;--down:#c8705c;--accent:#176b55;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .layers{display:flex;flex-direction:column;gap:5px}
+  .layer{border:1px solid var(--line);border-radius:7px;padding:7px 9px;background:var(--paper);
+         transition:background .15s,box-shadow .15s}
+  .layer.L0{background:var(--l0)}.layer.L1{background:var(--l1)}
+  .layer.L2{background:var(--l2)}.layer.L3{background:var(--l3)}
+  .layer.hot{box-shadow:0 0 0 2px var(--hot) inset}
+  .layer .hd{display:flex;align-items:baseline;gap:7px;margin-bottom:4px}
+  .layer .tag{font:9.5px/1 Consolas,monospace;color:#5d716e;background:#fff;
+              border:1px solid var(--line);border-radius:3px;padding:2px 5px}
+  .layer .name{font-size:11.5px;font-weight:700;color:#123f39}
+  .layer .desc{font-size:9.5px;color:#7b8f8b}
+  .boxes{display:flex;gap:5px;flex-wrap:wrap}
+  .bx{border:1px solid #a8c4be;border-radius:5px;background:#fff;padding:4px 8px;
+      font-size:10.5px;color:#2c4a44;cursor:pointer;transition:all .12s}
+  .bx:hover{border-color:var(--accent);color:var(--accent)}
+  .bx.hot{background:#176b55;border-color:#176b55;color:#fff;font-weight:700}
+  .bx .sm{font-size:8.5px;color:#8a9a98;display:block}
+  .bx.hot .sm{color:#c9e6db}
+  .arrows{display:flex;justify-content:center;gap:26px;margin:4px 0;font-size:10px;color:#8a9a98}
+  .arrows .up{color:var(--up)}.arrows .down{color:var(--down)}
+  .detail{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:10px 12px;min-height:78px}
+  .detail .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .detail .body{font-size:11.5px;line-height:1.7}
+  .detail .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+               background:#fff;border:1px solid var(--line);border-radius:5px;
+               padding:4px 7px;display:inline-block}
+  .detail .empty{color:#9aa8a5;font-size:11px}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>稠密路与稀疏路在同一段里并存</h2>
+<div class="sub">点任一模块看它的职责。两层各存各的数据、各走各的打分路径——融合只在最上层发生。</div>
+
+<div class="layers" id="layers"></div>
+<div class="arrows">
+  <span class="up">↑ 上层只调用下层接口</span>
+  <span class="down">↓ 两路互不依赖</span>
+</div>
+<div class="detail" id="detail"><div class="empty">点上方任一模块</div></div>
+<div class="note">
+  <b>关键点</b>：<code>vector_data</code> 是按向量名索引的 HashMap，稠密名与稀疏名是两个 key。
+  所以两路的存储、索引、打分完全分开——这是混合查询必须"两路召回再融合"的结构根因。
+</div>
+
+<script>
+var LAYERS = [
+  { tag: "L2", name: "融合层（集合级）", desc: "两路结果在这里合并", boxes: [
+    { id: "rrf", label: "RRF / DBSF", sub: "名次或分布融合",
+      title: "融合层", meta: "L2 · collection_level rescore",
+      body: "集合层拿到两路的中间结果，按名次（RRF）或分布归一化（DBSF）融合。只有集合层才有跨分片的完整结果，所以 Fusion 归在这里。",
+      sym: "rrf_scoring(...) / score_fusion(...)" }
+  ]},
+  { tag: "L1", name: "索引与打分（各路独立）", desc: "稠密走图，稀疏走倒排", boxes: [
+    { id: "hnsw", label: "稠密路 HNSW/Plain", sub: "几何近邻搜索",
+      title: "稠密索引", meta: "L1 · vector_index（稠密名）",
+      body: "稠密向量按几何距离建 HNSW 图或小段 Plain 索引，查询返回按余弦/点积相似度排的候选。它不知道词项倒排的存在。",
+      sym: "HnswIndex / PlainVectorIndex" },
+    { id: "inverted", label: "稀疏路 InvertedIndex", sub: "词项精确匹配",
+      title: "稀疏索引", meta: "L1 · vector_index（稀疏名）",
+      body: "BM25 翻译成的 SparseVector 登记进词项倒排表，SearchContext 按批次累分、TopK 阈值筛选。它与 HNSW 没有共享任何数据结构。",
+      sym: "SparseVectorIndex / SearchContext" }
+  ]},
+  { tag: "L0", name: "存储（各路独立）", desc: "同一段内两份数据", boxes: [
+    { id: "dense-store", label: "稠密存储", sub: "DenseMemmap 等",
+      title: "稠密存储", meta: "L0 · VectorStorageEnum（稠密变体）",
+      body: "稠密向量存在自己的 VectorStorage 里（Memmap / AppendableMemmap / GraphInline 等），与稀疏列不共用字节。",
+      sym: "VectorStorageEnum::DenseMemmap" },
+    { id: "sparse-store", label: "稀疏存储", sub: "SparseMmap 等",
+      title: "稀疏存储", meta: "L0 · VectorStorageEnum（稀疏变体）",
+      body: "BM25 稀疏向量走 SparseMmap / SparseVolatile / EmptySparse，落盘用 StoredSparseVector 差分打包。它和稠密存储只是枚举里的不同变体。",
+      sym: "VectorStorageEnum::SparseMmap" }
+  ]}
+];
+function render(){
+  document.getElementById("layers").innerHTML=LAYERS.map(function(l){
+    return '<div class="layer '+l.tag+'"><div class="hd"><span class="tag">'+l.tag+'</span>'+
+      '<span class="name">'+l.name+'</span><span class="desc">'+l.desc+'</span></div><div class="boxes">'+
+      l.boxes.map(function(b){return '<div class="bx" data-id="'+b.id+'">'+b.label+'<span class="sm">'+b.sub+'</span></div>';}).join("")+
+      '</div></div>';
+  }).join("");
+  Array.prototype.forEach.call(document.querySelectorAll(".bx"),function(b){
+    b.addEventListener("click",function(){show(b.getAttribute("data-id"));});
+  });
+}
+function show(id){
+  var found=null;
+  LAYERS.forEach(function(l){l.boxes.forEach(function(b){if(b.id===id)found=b;});});
+  if(!found)return;
+  Array.prototype.forEach.call(document.querySelectorAll(".bx"),function(b){b.classList.remove("hot");});
+  Array.prototype.forEach.call(document.querySelectorAll('[data-id="'+id+'"]'),function(b){b.classList.add("hot");});
+  document.getElementById("detail").innerHTML='<div class="title">'+found.title+'</div>'+
+    '<div class="body">'+found.body+'</div><div class="sym">'+found.sym+'</div>';
+}
+render();
+window.__viz={layers:LAYERS,show:show,steps:3};
+</script>
+</body>
+</html>

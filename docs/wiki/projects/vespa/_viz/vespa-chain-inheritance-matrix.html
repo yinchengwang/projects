@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>链继承排除版本矩阵</title>
+<!-- viz: project=vespa feature=search-chain-execution
+     source: container-disc/src/main/java/com/yahoo/component/chain/model/ChainSpecification.java#flatten
+     kind: matrix-grid -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --ok:#d8ecdf;--okline:#8fbfa8;--conflict:#f8dfd7;--confline:#d0604f;--hot:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .grid-wrap{overflow-x:auto}
+  table{border-collapse:collapse;font-size:10px}
+  th{background:var(--paper);border:1px solid var(--line);padding:5px 6px;font-weight:600;color:#3c5250;white-space:nowrap}
+  th.rowh{text-align:right;padding-right:8px}
+  td{border:1px solid var(--line);padding:4px 6px;text-align:center;font:10px/1.2 Consolas,monospace;color:#8a9a98}
+  td.ok{background:var(--ok);color:#14513f}
+  td.conflict{background:var(--conflict);color:#8a3a28;font-weight:700}
+  td.cell-hot{box-shadow:inset 0 0 0 2px var(--hot)}
+  tr.row-hot th.rowh{color:var(--hot);font-weight:700}
+  .legend{display:flex;gap:14px;margin-top:8px;font-size:10px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--line)}
+  .sw.ok{background:var(--ok);border-color:var(--okline)}
+  .sw.conflict{background:var(--conflict);border-color:var(--confline)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:66px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:8px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>继承、排除与版本选择的优先级矩阵</h2>
+<div class="sub">每一格是一次合并判定：本地声明覆盖继承，排除名单优先于两者，同名组件取版本规格的交集。</div>
+<div class="grid-wrap"><table id="grid"></table></div>
+<div class="legend">
+  <span><i class="sw ok"></i>进入最终链</span>
+  <span><i class="sw conflict"></i>被本地覆盖或排除</span>
+  <span>格子 = 组件来源 × 处理规则</span>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>读图要点</b>：<code>flatten</code> 先按名字收本地组件，再对每条继承链先 <code>filterByName</code>（去同名）再 <code>filterByComponentSpecification</code>（去排除），最后 <code>mergeInto</code> 用 <code>intersect</code> 求版本交。排除对本地与继承一视同仁。</div>
+<script>
+var cols=["本地声明","继承链 default","排除名单 excludes"];
+var rows=[
+ {n:"A@1",cells:["—","保留","—"]},
+ {n:"Legacy@1",cells:["—","被排除","命中→剔除"]},
+ {n:"B@2",cells:["—","保留","—"]},
+ {n:"C@1",cells:["保留","（同名则被覆盖）","—"]},
+ {n:"B@3（另一链）",cells:["—","同名→版本求交","—"]}
+];
+var STEPS=[
+ {title:"① 本地声明优先",row:3,col:0,
+  body:"flatten 先把 componentReferences 按名字放进 map。若继承链里也有同名组件，filterByName 会把继承的那份剔掉——本链声明的 C@1 胜出。",
+  sym:"filterByName(inheritedChain.componentReferences, names(componentReferences))"},
+ {title:"② 排除名单优先于继承",row:1,col:2,
+  body:"Legacy 在 excludes 名单里，matches 把它从继承结果中剔除。注意构造 ChainSpecification 时对本地组件也做同样过滤——排除对所有来源生效。",
+  sym:"filterByComponentSpecification(..., inheritance.excludedComponents)"},
+ {title:"③ 同名组件版本求交",row:4,col:1,
+  body:"两条继承链都提供 B 时，mergeInto 调 intersect 把版本规格求交。若分别要求 [1,3) 与 [2,4)，合并后收敛为 [2,3)——不是简单取最高版本，而是取交集。",
+  sym:"resultingComponents.put(name, component.intersect(resultingComponents.get(name)));"},
+ {title:"④ 最终进入排序",row:0,col:1,
+  body:"过滤合并后剩下 A@1、B（交集）、C@1 三个组件引用，交给 ChainBuilder.orderNodes 按 before/after 边拓扑排序成可执行链。成环则在构造期抛异常。",
+  sym:"ChainBuilder.buildChain(...) → orderNodes()"}
+];
+var cur=0;
+function draw(){
+  var s=STEPS[cur],html="<tr><th class='rowh'>组件 / 规则</th>"+cols.map(function(c){return "<th>"+c+"</th>";}).join("")+"</tr>";
+  rows.forEach(function(r,i){
+    html+="<tr"+(i===s.row?" class='row-hot'":"")+"><th class='rowh'>"+r.n+"</th>";
+    r.cells.forEach(function(v,j){
+      var bad=(v.indexOf("排除")>=0||v.indexOf("剔除")>=0||v.indexOf("覆盖")>=0);
+      var cls=(v==="—"?"":(bad?"conflict":"ok"))+((i===s.row&&j===s.col)?" cell-hot":"");
+      html+='<td class="'+cls+'">'+v+"</td>";
+    });
+    html+="</tr>";
+  });
+  document.getElementById("grid").innerHTML=html;
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+"</div>";
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;draw();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;draw();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;draw();});
+draw();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));draw();},get:function(){return cur;}};
+</script>
+</body>
+</html>

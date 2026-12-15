@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>分片归并窗口状态</title>
+<!-- viz: project=vespa feature=shard-hit-merge
+     source: container-search/src/main/java/com/yahoo/search/dispatch/InterleavedSearchInvoker.java#mergeResult
+     kind: collection-state
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --slot:#eef4f2;--slotline:#c9dcd6;--used:#c3e3d6;--a:#176b55;--b:#c98a2e;--c:#5a6fb0;
+    --hot:#d0604f;--empty:#f8faf9}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 11px;margin-bottom:8px}
+  .panel .hd{display:flex;align-items:baseline;gap:8px;margin-bottom:6px;flex-wrap:wrap}
+  .panel .hd b{font-size:11.5px;color:#123f39}
+  .panel .hd span{font-size:10px;color:#8a9a98;font-family:Consolas,monospace}
+  .slots{display:flex;gap:3px;flex-wrap:wrap}
+  .slot{width:44px;height:40px;border:1px solid var(--slotline);border-radius:5px;background:var(--slot);
+    display:flex;flex-direction:column;align-items:center;justify-content:center;font-size:9px;
+    font-family:Consolas,monospace;color:#5d716e;position:relative}
+  .slot .id{font-size:11px;font-weight:700}
+  .slot.a{background:#dceee5;border-color:#8fbfa8}
+  .slot.b{background:#f6e7c8;border-color:#d9b678}
+  .slot.c{background:#e2e7f6;border-color:#a8b6dd}
+  .slot.used{background:var(--used)}
+  .slot.empty{background:var(--empty);color:#c0ccc9}
+  .slot.hot{box-shadow:inset 0 0 0 2px var(--hot)}
+  .slot .tag{position:absolute;top:-1px;right:2px;font-size:7.5px;color:var(--hot)}
+  .meter{margin-top:5px;font-size:10px;color:#5d716e;font-family:Consolas,monospace}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+  .lg{display:flex;gap:12px;font-size:10px;color:#5d716e;margin-top:4px;flex-wrap:wrap}
+  .lg i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:3px;vertical-align:middle}
+</style>
+</head>
+<body>
+<h2>分片候选在容器归并窗口里的状态</h2>
+<div class="sub">每节点只回 q 条（示例 q=6、全局 needed=10），双指针按分数归并，窗口里只留全局最优那 10 条。</div>
+<div class="lg"><span><i style="background:#8fbfa8"></i>节点 A</span><span><i style="background:#d9b678"></i>节点 B</span><span><i style="background:#a8b6dd"></i>节点 C</span><span><i style="background:#d0604f"></i>本步新入</span></div>
+
+<div class="panel">
+  <div class="hd"><b>节点 A 回传窗口</b><span>q=6 · 本地已按分数截断</span></div>
+  <div class="slots" id="a"></div>
+</div>
+<div class="panel">
+  <div class="hd"><b>节点 B 回传窗口</b><span>q=6</span></div>
+  <div class="slots" id="b"></div>
+</div>
+<div class="panel">
+  <div class="hd"><b>节点 C 回传窗口</b><span>q=6</span></div>
+  <div class="slots" id="c"></div>
+</div>
+<div class="panel">
+  <div class="hd"><b>merged（容器归并窗口）</b><span>needed = offset + hits = 10 · 到 10 就停</span></div>
+  <div class="slots" id="m"></div>
+  <div class="meter" id="mMeter"></div>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>为什么分片不能只回自己最小的几条</b>：全局 Top-10 可能全在某一个节点上；那个节点若只回 6 条，剩下的 4 个位置就会被别节点的低分命中填上，造成漏召回。q 由 <code>TopKEstimator.estimateK</code> 按概率模型算出，且始终 ≤ needed。</div>
+
+<script>
+var STEPS=[
+ {title:"① 只有节点 A 回答",a:[98,95,93,90,88,86],b:[],c:[],merged:[98,95,93,90,88,86],hot:6,
+  body:"第一个 invoker 返回 6 条，current 为空，mergeResult 直接把这批 lean hit 作为 merged。分数降序排列，此时窗口只填了 6 / 10。",
+  sym:"if (current.isEmpty()) return partialResult.getLeanHits();"},
+ {title:"② 节点 B 到达：双指针归并到 10",a:[98,95,93,90,88,86],b:[97,94,92,89,85,83],c:[],merged:[98,97,95,94,93,92,90,89,88,86],hot:1,
+  body:"两个指针分别读 A、B 批次，compareTo 比分数：小的进 merged、指针前移。凑到 needed=10 循环就停，B 剩下的 85/83 与 A 的尾部不再进入窗口。",
+  sym:"while (indexCurrent < current.size() && indexPartial < partial.size() && merged.size() < needed)"},
+ {title:"③ 节点 C 到达：同分去重",a:[98,95,93,90,88,86],b:[97,94,92,89,85,83],c:[96,95,91,84,82,80],merged:[98,97,96,95,94,93,92,91,90,89],hot:3,
+  body:"C 的分数的 95 与已在窗口里的 A-95 相等：compareTo 返回 0 视为重复，只保留一条、两指针同时前移。去重后窗口依旧是 10 条全局最优。",
+  sym:"else { // Duplicates\\n  merged.add(currentHit); indexCurrent++; indexPartial++; }"},
+ {title:"④ 最终切页：只留请求那一页",a:[98,95,93,90,88,86],b:[97,94,92,89,85,83],c:[96,95,91,84,82,80],merged:[98,97,96,95,94,93,92,91,90,89],hot:0,
+  body:"offset=0、hits=10，merged 的前 10 条就是最终页，setOffset(0) 保持不变。若 offset>0，则按 [offset, offset+hits) 切片；q 越小，跨分片分数倾斜导致的漏召回概率越高。",
+  sym:"for (int i=offset; i<merged.size() && i<needed; i++) result.getLeanHits().add(merged.get(i));"}
+];
+var cur=0;
+function slots(el,items,hot,color){
+  var html="",cap=6;
+  for(var i=0;i<cap;i++){
+    var v=items[i],cls="slot"+(v===undefined?" empty":" "+color);
+    if(hot&&i===hot)cls+=" hot";
+    html+='<div class="'+cls+'">'+(v===undefined?"<span>空</span>":'<span class="id">'+v+"</span>")+(hot&&i===hot?'<span class="tag">new</span>':"")+"</div>";
+  }
+  el.innerHTML=html;
+}
+function render(){
+  var s=STEPS[cur];
+  slots(document.getElementById("a"),s.a,s.hot===6?6:-1,"a");
+  slots(document.getElementById("b"),s.b,cur===1?s.hot:-1,"b");
+  slots(document.getElementById("c"),s.c,cur===2?s.hot:-1,"c");
+  slots(document.getElementById("m"),s.merged,-1,"used");
+  document.getElementById("mMeter").textContent="占用 "+s.merged.length+" / 10 · 全部分数降序";
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+"</div>";
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

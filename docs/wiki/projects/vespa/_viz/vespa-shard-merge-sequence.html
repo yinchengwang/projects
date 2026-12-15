@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>分片归并时序</title>
+<!-- viz: project=vespa feature=shard-hit-merge
+     source: container-search/src/main/java/com/yahoo/search/dispatch/InterleavedSearchInvoker.java#getSearchResult
+     kind: sequence-diagram
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --life:#c9dcd6;--act:#eef4f2;--act-line:#b8ccc6;--accent:#176b55;--hot:#176b55;--back:#d0604f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .life{stroke:var(--life);stroke-width:1.2;stroke-dasharray:4 4;fill:none}
+  .actor rect{fill:var(--act);stroke:var(--act-line);stroke-width:1.3;rx:5}
+  .actor text{font-size:10px;fill:#173d37;font-weight:600}
+  .msg{stroke:#8aa8a2;stroke-width:1.3;fill:none;marker-end:url(#arrow)}
+  .msg.back{stroke:var(--back);stroke-dasharray:5 3;marker-end:url(#arrow-back)}
+  .msg.hot{stroke:var(--hot);stroke-width:2.4}
+  .msg.dim{opacity:.22}
+  .msg-lab{font-size:9px;fill:#456863}
+  .msg-lab.back{fill:var(--back)}
+  .num{font-size:8px;fill:#fff}
+  .num-bg{fill:#7b8f8b}
+  .num-bg.hot{fill:var(--hot)}
+  .focus-band{fill:rgba(23,107,85,.055)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:10px 13px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:9px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>分片回结果到容器归并的往返时序</h2>
+<div class="sub">分片先本地截断再回传（红色虚线），容器只做按序合并与切页；归并的 CPU/传输代价随分片数线性增长。</div>
+<svg viewBox="0 0 760 300" role="img">
+  <defs>
+    <marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#8aa8a2"/></marker>
+    <marker id="arrow-back" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#d0604f"/></marker>
+  </defs>
+  <g id="bands"></g>
+  <g id="lives"></g>
+  <g id="actors"></g>
+  <g id="msgs"></g>
+</svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>读图要点</b>：下发是并行的（同一时刻 fan-out 到三个节点），回收是逐个的（<code>availableForProcessing.poll</code> 谁先到先并）；红色虚线是回传方向。节点先按 q 截断，所以容器看到的是"每片最好的一批"，而不是全量命中。</div>
+<script>
+var actors=[{x:80,n:"调用方"},{x:250,n:"容器 InterleavedSearchInvoker"},{x:470,n:"内容节点 A"},{x:600,n:"内容节点 B"},{x:720,n:"内容节点 C"}];
+var msgs=[
+ {from:0,to:1,y:78,label:"hits=10,offset=0",type:"fwd"},
+ {from:1,to:2,y:104,label:"topKOptimize: q=6,offset=0",type:"fwd"},
+ {from:1,to:3,y:118,label:"同一份改写后 Query",type:"fwd"},
+ {from:1,to:4,y:132,label:"并发下发",type:"fwd"},
+ {from:2,to:1,y:168,label:"A 回 6 条（本地截断）",type:"back"},
+ {from:3,to:1,y:196,label:"B 回 6 条 · 双指针归并",type:"back"},
+ {from:4,to:1,y:224,label:"C 回 6 条 · 同分去重",type:"back"},
+ {from:1,to:0,y:262,label:"mergeWith + trim → 一页 10 条",type:"back"}
+];
+var STEPS=[
+ {title:"① 请求进入容器",upto:1,body:"调用方发来 hits=10、offset=0。容器解析出要搜的 schema，进入节点级分发器，此时还没改写窗口。",sym:"ClusterSearcher.doSearch(query)"},
+ {title:"② 估算 q 并改写下发窗口",upto:4,body:"topKOptimize 按 needed=10、estimateNodes=3 估出 q=6，把 Query 改成 hits=6、offset=0 后并发下发到三个节点。原始窗口先记在局部变量里。",sym:"query.setHits(q); query.setOffset(0);"},
+ {title:"③ 节点本地截断后回传",upto:5,body:"内容节点按改写后的窗口各回 6 条。第一份结果到达时 current 为空，mergeResult 直接把它当作 merged。",sym:"merged = partialResult.getLeanHits();"},
+ {title:"④ 陆续回收、双指针归并",upto:7,body:"B、C 的结果按到达顺序进入 mergeResult：两条有序列表双指针比对，同分去重，merged.size() 到 needed=10 就停。",sym:"int cmpRes = currentHit.compareTo(incomingHit);"},
+ {title:"⑤ 元信息合并与切页返回",upto:8,body:"Result.mergeWith 累加命中总数与覆盖度，再按 offset/hits 切片，把全局最优的 10 条返回调用方；容器持有的 Query 已恢复原始窗口。",sym:"mergedResult.hits().trim(offset, hits);"}
+];
+var cur=0;
+function esc(s){return s.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");}
+function draw(){
+  document.getElementById("actors").innerHTML=actors.map(function(a){return '<g class="actor"><rect x="'+(a.x-58)+'" y="16" width="116" height="30" rx="5"/><text x="'+a.x+'" y="35" text-anchor="middle">'+a.n+"</text></g>";}).join("");
+  document.getElementById("lives").innerHTML=actors.map(function(a){return '<line class="life" x1="'+a.x+'" y1="46" x2="'+a.x+'" y2="286"/>';}).join("");
+  document.getElementById("bands").innerHTML='<rect class="focus-band" x="0" y="150" width="760" height="90"/>';
+  document.getElementById("msgs").innerHTML=msgs.map(function(m,i){
+    var x1=actors[m.from].x,x2=actors[m.to].x,cls="msg"+(m.type==="back"?" back":"")+(i>=STEPS[cur].upto?" dim":(i===STEPS[cur].upto-1?" hot":""));
+    var lx=(x1+x2)/2;
+    return '<line class="'+cls+'" x1="'+x1+'" y1="'+m.y+'" x2="'+x2+'" y2="'+m.y+'"/>'+
+      '<rect class="num-bg'+(i===STEPS[cur].upto-1?" hot":"")+'" x="'+(x1-7)+'" y="'+(m.y-7)+'" width="14" height="14" rx="7"/>'+
+      '<text class="num" x="'+x1+'" y="'+(m.y+3)+'" text-anchor="middle">'+(i+1)+"</text>"+
+      '<text class="msg-lab'+(m.type==="back"?" back":"")+'" x="'+lx+'" y="'+(m.y-5)+'" text-anchor="middle">'+esc(m.label)+"</text>";
+  }).join("");
+  var s=STEPS[cur];
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+"</div>";
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;draw();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;draw();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;draw();});
+draw();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));draw();},get:function(){return cur;}};
+</script>
+</body>
+</html>

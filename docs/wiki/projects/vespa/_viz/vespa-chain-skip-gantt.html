@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>搜索器链时间轴</title>
+<!-- viz: project=vespa feature=search-chain-execution
+     source: container-disc/src/main/java/com/yahoo/processing/execution/Execution.java#process
+     kind: timeline-gantt
+     steps: 3 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--hot:#d0604f;--ok:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .bar-run{fill:#8fbfa8;stroke:#176b55;stroke-width:1.2;rx:3}
+  .bar-skip{fill:#f8dfd7;stroke:#d0604f;stroke-width:1.2;stroke-dasharray:4 3;rx:3}
+  .label{font-size:11px;fill:#173d37;font-weight:600}
+  .dim{font-size:10px;fill:#728182}
+  .hot-text{fill:#d0604f;font-weight:700}
+  .tick{stroke:#e0e9e7;stroke-width:1}
+  .ticklab{font-size:9px;fill:#8a9a98}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:10px 13px;min-height:66px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .note{margin-top:9px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>各站搜索器的执行时间轴</h2>
+<div class="sub">同一条链 [A, B, C]：全通过时三站都执行；B 短路时 C 不执行，总时长从约 9ms 降到约 5ms。</div>
+<svg viewBox="0 0 760 260" role="img">
+  <g id="ticks"></g>
+  <g id="gantt"></g>
+</svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>读图要点</b>：虚线红条代表"被跳过"——不是执行得快，而是从未被调用。链的顺序既是语义（后面的搜索器不生效）也是性能（省掉后续每一站的耗时）。</div>
+<script>
+var rows=[
+ {name:"A（前置处理）",run:[0,3],skip:[]},
+ {name:"B（短路判定）",run:[3,5],skip:[]},
+ {name:"C（后置处理）",run:[5,9],skip:[]}
+];
+var STEPS=[
+ {title:"① 全通过：A → B → C 都执行",skipC:false,total:9,
+  body:"每站都调 execution.search(query)，游标逐格前进。A 花 3ms、B 花 2ms、C 花 4ms，总时长约 9ms——三站串行累加，接近最慢路径之和。",
+  sym:"A → B → C 全部 next() 取出并执行"},
+ {title:"② B 短路：C 被跳过",skipC:true,total:5,
+  body:"B 直接返回结果，不再调 execution.search。C 的条变成虚线红框：不是快，是根本没执行。总时长降到约 5ms，省掉 C 的 4ms。",
+  sym:"B: return cachedResult;  // 不调下一站"},
+ {title:"③ 顺序 = 语义 + 性能",skipC:true,total:5,
+  body:"若 C 是「加排序特征」的搜索器，短路后它的副作用也不发生——调用方拿到的结果少了一类特征。所以调整链顺序会同时改变结果与延迟，不能只按性能排。",
+  sym:"短路搜索器应放在会依赖其后处理的搜索器之前"}
+];
+var cur=0;
+function render(){
+  var s=STEPS[cur],svg="";
+  for(var t=0;t<=10;t++){
+    var x=70+t*65;
+    svg+='<line class="tick" x1="'+x+'" y1="30" x2="'+x+'" y2="195"/><text class="ticklab" x="'+x+'" y="22" text-anchor="middle">'+t+"ms</text>";
+  }
+  rows.forEach(function(r,i){
+    var y=45+i*48;
+    svg+='<text class="label" x="65" y="'+(y+18)+'" text-anchor="end">'+r.name+"</text>";
+    var x1=70+r.run[0]*65,w=(r.run[1]-r.run[0])*65;
+    svg+='<rect class="bar-run" x="'+x1+'" y="'+y+'" width="'+w+'" height="30"/>';
+    svg+='<text class="dim" x="'+(x1+6)+'" y="'+(y+19)+'">'+(r.run[1]-r.run[0])+"ms</text>";
+    if(s.skipC&&i===2){
+      svg+='<rect class="bar-skip" x="'+x1+'" y="'+y+'" width="'+w+'" height="30"/>';
+      svg+='<text class="hot-text" x="'+(x1+6)+'" y="'+(y+19)+'">跳过，0ms</text>';
+    }
+  });
+  svg+='<text class="label" x="70" y="222">总时长 ≈ '+s.total+"ms</text>";
+  document.getElementById("gantt").innerHTML=svg;
+  document.getElementById("ticks").innerHTML="";
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+"</div>";
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>
