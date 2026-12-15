@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>提交后计算可删除的 translog 代</title>
+<!-- viz: project=opensearch feature=translog-deletion-policy
+     source: server/src/main/java/org/opensearch/index/translog/DefaultTranslogDeletionPolicy.java#minTranslogGenRequired
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#dde7e4;--bg:#fff;--paper:#f6faf8;
+    --keep:#bfe3d1;--keep2:#8fc9ae;--del:#f3c1b4;--del-line:#cf604b;--hot:#ffe0a8;
+    --accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+    font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .track{display:flex;height:66px;border:1px solid #c9dcd6;border-radius:8px;
+    background:var(--paper);overflow:hidden}
+  .seg{flex:1;display:flex;flex-direction:column;justify-content:center;align-items:center;
+    border-right:1px solid #c2d5cf;font-size:11px;color:#2c4a44;transition:background .2s,transform .2s}
+  .seg:last-child{border-right:0}
+  .seg .g{font-weight:700;font-size:12px}
+  .seg .t{font-size:9.5px;color:#5d716e}
+  .seg.del{background:var(--del);color:#8a3a28;box-shadow:inset 0 0 0 2px var(--del-line)}
+  .seg.keep{background:var(--keep)}
+  .seg.writer{background:var(--keep2)}
+  .seg.hot{background:var(--hot);transform:translateY(-4px)}
+  .controls{display:flex;gap:9px;align-items:center;margin-top:14px;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+    padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  button:hover{border-color:#bfe4d7;color:var(--accent)}
+  button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+    padding:12px 14px;min-height:96px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;
+    background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{height:3px;flex:1;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:var(--keep2)} .dot.cur{background:var(--accent)}
+</style>
+</head>
+<body>
+<h2>一次 flush 后，可删除范围是怎么算出来的</h2>
+<div class="sub">橙色是当前这一步新动到的代；红色会被删，绿色保留。每步只推进一个决定。</div>
+<div class="track" id="track"></div>
+<div class="controls">
+  <button id="prev">← 上一步</button>
+  <button id="next" class="primary">下一步 →</button>
+  <button id="auto">自动播放</button>
+  <button id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+<script>
+var GENS=[3,4,5,6,7,8,9];
+var STEPS=[
+ {title:"起点：七个代都在磁盘上",body:"第 3~8 代是只读 reader，第 9 代是当前 writer。writer 每 roll 一次，reader 列表末尾就多一个元素；若没有清理，这条队列只会越来越长。",sym:"rollGeneration() → readers.add(reader)",keepFrom:3,hot:null},
+ {title:"第 1 步：safe commit 推进",body:"flush 产生新提交点，CombinedDeletionPolicy.updateRetentionPolicy 从 safe commit 的 userData 读出 local checkpoint（这里推进到 1000），写进策略的 localCheckpointOfSafeCommit。这一步只改一个 long 字段，不动文件。",sym:"setLocalCheckpointOfSafeCommit(1000)",keepFrom:3,hot:9},
+ {title:"第 2 步：size 维度算出下界 6",body:"getMinTranslogGenBySize 从 writer 往旧方向累加字节，直到累计达到保留上限 512MB，落在第 6 代。它给出一个候选下界：小于 6 的都可以删。",sym:"getMinTranslogGenBySize(readers, writer, 512MB)",keepFrom:6,hot:6},
+ {title:"第 3 步：age 维度算出下界 7",body:"getMinTranslogGenByAge 从最旧 reader 往前扫，第一个仍在 12 小时内的文件是第 7 代。年龄维度更保守，要求从第 7 代起保留。",sym:"getMinTranslogGenByAge(readers, writer, 12h, now)",keepFrom:7,hot:7},
+ {title:"第 4 步：合并——保留取 max，锁取 min",body:"size=6 与 age=7 先取 max 得 7（谁要求多留听谁的）；再和 totalFiles 取 max 仍是 7；最后与锁下界取 min——此刻无活跃快照，锁下界为 Long.MAX_VALUE，最终 minReferencedGen=7。",sym:"minTranslogGenRequired(...)",keepFrom:7,hot:7},
+ {title:"第 5 步：执行删除第 3~5 代",body:"trimUnreferencedReaders 拿 writeLock，逐个关闭 reader、先 current.sync() 同步 checkpoint、再 deleteReaderFiles。磁盘最终只剩第 6~9 代；第 6 代虽被 size 放过，却因 age 的 max 合并被留下。",sym:"trimUnreferencedReaders()",keepFrom:7,hot:5}
+];
+var i=0,track=document.getElementById("track");
+function render(){
+  track.innerHTML=GENS.map(function(g){
+    var cls="seg "+(g<STEPS[i].keepFrom?"del":"keep")+(g===STEPS[i].hot?" hot":"")+(g===9?" writer":"");
+    return '<div class="'+cls+'"><span class="g">g'+g+'</span><span class="t">'+(g===9?"writer":(g<STEPS[i].keepFrom?"删除":"保留"))+'</span></div>';
+  }).join("");
+  var s=STEPS[i];
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=i+1;
+  document.getElementById("prev").disabled=i===0;
+  document.getElementById("next").disabled=i===STEPS.length-1;
+  document.getElementById("dots").innerHTML=STEPS.map(function(_,k){
+    return '<div class="dot '+(k<i?"done":(k===i?"cur":""))+'" data-go="'+k+'"></div>';}).join("");
+}
+var timer=null;function stop(){if(timer){clearInterval(timer);timer=null;}document.getElementById("auto").textContent="自动播放";}
+document.getElementById("prev").onclick=function(){stop();if(i>0){i--;render();}};
+document.getElementById("next").onclick=function(){stop();if(i<STEPS.length-1){i++;render();}};
+document.getElementById("reset").onclick=function(){stop();i=0;render();};
+document.getElementById("auto").onclick=function(){if(timer){stop();return;}if(i===STEPS.length-1){i=0;render();}this.textContent="暂停";timer=setInterval(function(){if(i>=STEPS.length-1){stop();return;}i++;render();},1600);};
+document.getElementById("dots").onclick=function(e){var g=e.target.getAttribute("data-go");if(g===null)return;stop();i=parseInt(g,10);render();};
+document.getElementById("total").textContent=STEPS.length;
+render();
+window.__viz={steps:STEPS,go:function(k){i=k;render();}};
+</script>
+</body>
+</html>

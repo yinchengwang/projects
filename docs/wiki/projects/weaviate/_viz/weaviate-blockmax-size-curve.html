@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>块大小权衡曲线</title>
+<!-- viz: project=weaviate feature=blockmax-pruning
+     source: adapters/repos/db/inverted/terms/terms_block.go#BLOCK_SIZE
+     kind: curve-plot
+     steps: 3 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--c1:#176b55;--c2:#c8705c;--grid:#eef3f1}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .grid{stroke:var(--grid);stroke-width:1}
+  .axis{stroke:#b8ccc6;stroke-width:1.2}
+  .axis-lab{font-size:9.5px;fill:#8a9a98;font-family:Consolas,monospace}
+  .line1{stroke:var(--c1);stroke-width:2.2;fill:none}
+  .line2{stroke:var(--c2);stroke-width:2.2;fill:none;stroke-dasharray:5 3}
+  .marker{fill:var(--c1)}
+  .marker-lab{font-size:9.5px;fill:var(--c1);font-weight:700}
+  .legend{display:flex;gap:16px;font-size:10.5px;color:#5d716e;margin-top:6px;flex-wrap:wrap}
+  .legend i{display:inline-block;width:18px;height:2px;vertical-align:middle;margin-right:4px}
+  .legend .l1 i{background:var(--c1)}.legend .l2 i{background:var(--c2)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+</style>
+</head>
+<body>
+<h2>块大小权衡 —— 剪枝力度与块头开销反向</h2>
+<div class="sub">横轴是 BLOCK_SIZE；绿线为跳块力度（块越小越紧），红线为块头相对开销（块越小越大）。Weaviate 取 128。</div>
+<svg id="plot" viewBox="0 0 700 300"></svg>
+<div class="legend">
+  <span class="l1"><i></i>剪枝力度（块上限紧密度，左轴）</span>
+  <span class="l2"><i></i>块头相对开销（右轴）</span>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var XS=[16,32,64,128,256,512,1024];
+var PRUNE=[0.97,0.92,0.82,0.62,0.40,0.23,0.12];
+var OVER=[8,4,2,1,0.5,0.25,0.125];
+var STEPS=[
+ {title:"① 块很小：上限紧，跳块强，但块头成灾",body:"16 条一块时上限非常贴近真实分数，几乎每个不符的块都能跳过；代价是每 16 条帖子就多一条 20 字节块头，块头体积接近帖子数据。",sym:"blockCount = (docCount+127)/128 → 块越小块数越多",mark:0},
+ {title:"② BLOCK_SIZE=128：折中点",body:"Weaviate 的常量：块上限足够紧，能跳过大量低分块；块头每 128 条帖子才 20 字节。解码缓冲与末块特殊处理都围绕这个固定值设计。",sym:"var BLOCK_SIZE = 128",mark:3},
+ {title:"③ 块很大：块头省了，剪枝基本失效",body:"1024 条一块时块头开销只有 128 时的八分之一，但块里只要有一条高分词频就抬高整块上限，几乎每块都要逐条打分——省下的块头换来更多 Score 调用。",sym:"MaxImpactTf 取块内最大 → 块越大上界越松",mark:6}
+];
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("plot"),cur=0,PAD={l:56,r:52,t:22,b:46},W=700,H=300;
+function el(tag,attrs,text){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e;}
+function cx(i){return PAD.l+i*((W-PAD.l-PAD.r)/(XS.length-1));}
+function cyP(v){return H-PAD.b-v*(H-PAD.t-PAD.b);}
+function cyO(v){return H-PAD.b-(v/8)*(H-PAD.t-PAD.b);}
+function render(){
+ while(svg.firstChild)svg.removeChild(svg.firstChild);
+ var s=STEPS[cur];
+ for(var g=0;g<=5;g++)svg.appendChild(el("line",{x1:PAD.l,y1:PAD.t+g*(H-PAD.t-PAD.b)/5,x2:W-PAD.r,y2:PAD.t+g*(H-PAD.t-PAD.b)/5,"class":"grid"}));
+ XS.forEach(function(x,i){svg.appendChild(el("text",{x:cx(i),y:H-PAD.b+15,"class":"axis-lab","text-anchor":"middle"},String(x)));});
+ svg.appendChild(el("line",{x1:PAD.l,y1:H-PAD.b,x2:W-PAD.r,y2:H-PAD.b,"class":"axis"}));
+ svg.appendChild(el("line",{x1:PAD.l,y1:PAD.t,x2:PAD.l,y2:H-PAD.b,"class":"axis"}));
+ svg.appendChild(el("text",{x:W/2,y:H-8,"class":"axis-lab","text-anchor":"middle"},"BLOCK_SIZE（条/块）"));
+ svg.appendChild(el("text",{x:8,y:PAD.t+8,"class":"axis-lab"},"1.0"));svg.appendChild(el("text",{x:8,y:H-PAD.b,"class":"axis-lab"},"0"));
+ svg.appendChild(el("text",{x:W-PAD.r+8,y:PAD.t+8,"class":"axis-lab"},"8×"));svg.appendChild(el("text",{x:W-PAD.r+8,y:H-PAD.b,"class":"axis-lab"},"0×"));
+ function path(vals,map,cls){svg.appendChild(el("path",{d:vals.map(function(v,i){return(i?"L":"M")+cx(i)+","+map(v);}).join(" "),"class":cls}));}
+ path(PRUNE,cyP,"line1");path(OVER,cyO,"line2");
+ var mi=s.mark,mx=cx(mi),my=cyP(PRUNE[mi]);
+ svg.appendChild(el("circle",{cx:mx,cy:my,r:5,"class":"marker"}));
+ svg.appendChild(el("text",{x:mx+8,y:my-6,"class":"marker-lab"},"块="+XS[mi]+" 力度="+(PRUNE[mi]*100).toFixed(0)+"%"));
+ svg.appendChild(el("line",{x1:mx,y1:PAD.t,x2:mx,y2:H-PAD.b,stroke:"#d0604f","stroke-width":1,"stroke-dasharray":"3 3"}));
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div><div class=\"sym\">"+s.sym+"</div>";
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={xs:XS,prune:PRUNE,over:OVER,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

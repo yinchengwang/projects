@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>fsync 频率与吞吐、数据安全的关系</title>
+<!-- viz: project=opensearch feature=translog-fsync-policy
+     source: server/src/main/java/org/opensearch/index/translog/TranslogWriter.java#syncUpTo
+     kind: curve-plot
+     steps: 3 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#dde7e4;--bg:#fff;--paper:#f6faf8;
+    --c1:#176b55;--c2:#c8705c;--c3:#7b8f8b;--grid:#eef3f1}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+    font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .grid{stroke:var(--grid);stroke-width:1}
+  .axis{stroke:#b8ccc6;stroke-width:1.2}
+  .axis-lab{font-size:9.5px;fill:#8a9a98;font-family:Consolas,monospace}
+  .line1{stroke:var(--c1);stroke-width:2.4;fill:none}
+  .line2{stroke:var(--c2);stroke-width:2.4;fill:none;stroke-dasharray:6 4}
+  .marker{fill:var(--c1)}
+  .vline{stroke:#9db5ae;stroke-width:1;stroke-dasharray:3 3}
+  .legend{display:flex;gap:16px;font-size:10.5px;color:#5d716e;margin-top:6px;flex-wrap:wrap}
+  .legend i{display:inline-block;width:18px;height:2px;vertical-align:middle;margin-right:4px}
+  .legend .l1 i{background:var(--c1)} .legend .l2 i{background:var(--c2)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+    background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+    font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);
+    border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+    padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+</style>
+</head>
+<body>
+<h2>fsync 越频繁，吞吐越低、丢写窗口越小</h2>
+<div class="sub">横轴是同步频率（从按间隔到每请求），两条曲线一升一降，标出当前模式所在位置。纵轴为示意刻度，不对应真实基准数字。</div>
+<svg id="plot" viewBox="0 0 700 300"></svg>
+<div class="legend">
+  <span class="l1"><i></i>写入吞吐（相对值）</span>
+  <span class="l2"><i></i>数据安全度（1 − 丢写窗口）</span>
+</div>
+<div class="controls">
+  <button id="prev">← 上一步</button><button id="next" class="primary">下一步 →</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var STEPS=[
+ {title:"ASYNC：低频同步，吞吐高、窗口大",
+  body:"durability=ASYNC 时，写只进缓冲，sync_interval 默认 5 秒才 fsync 一次。吞吐接近峰值，但最多 5 秒内已 ACK 的写暴露在断电风险里。图中标在左侧低频区。",
+  sym:"INDEX_TRANSLOG_SYNC_INTERVAL_SETTING = 5s",x:0.18},
+ {title:"缩小 sync_interval：向安全端滑动",
+  body:"把 sync_interval 调小（最小 100ms），同步更频繁，丢写窗口随之缩短，但每次 fsync 的磁盘开销开始拖累吞吐。曲线中段是两者的拉锯区。",
+  sym:"addSettingsUpdateConsumer(...setTranslogSyncInterval)",x:0.5},
+ {title:"REQUEST：每请求同步，安全最强、吞吐受限于磁盘",
+  body:"durability=REQUEST 时，ACK 前必须 sync 到 location。数据最安全，但吞吐被 fsync 的 IOPS 上限压住——好在 translogSyncProcessor 会把并发请求的 location 合并成一批摊薄。",
+  sym:"Durability.REQUEST → indexShard.sync(location, listener)",x:0.9}
+];
+var svg=document.getElementById("plot"),i=0;
+function path(fn){var d="";for(var k=0;k<=40;k++){var x=40+k*15;var v=fn(k/40);var y=260-v*200;d+=(k?" L ":"M ")+x.toFixed(1)+" "+y.toFixed(1);}return d;}
+function render(){
+  var st=STEPS[i],mx=40+st.x*600;
+  var g='';
+  for(var r=0;r<=4;r++){var y=260-r*50;g+='<line class="grid" x1="40" y1="'+y+'" x2="640" y2="'+y+'"/>';}
+  g+='<line class="axis" x1="40" y1="260" x2="640" y2="260"/>';
+  g+='<line class="axis" x1="40" y1="60" x2="40" y2="260"/>';
+  g+='<text class="axis-lab" x="42" y="55">高</text><text class="axis-lab" x="42" y="272">低</text>';
+  g+='<text class="axis-lab" x="40" y="292">低频/ASYNC</text><text class="axis-lab" x="560" y="292">每请求/REQUEST</text>';
+  g+='<path class="line1" d="'+path(function(t){return 0.9-0.55*t*t;})+'"/>';
+  g+='<path class="line2" d="'+path(function(t){return 0.15+0.8*t;})+'"/>';
+  g+='<line class="vline" x1="'+mx+'" y1="60" x2="'+mx+'" y2="260"/>';
+  g+='<circle class="marker" cx="'+mx+'" cy="'+(260-(0.9-0.55*st.x*st.x)*200).toFixed(1)+'" r="5"/>';
+  svg.innerHTML=g;
+  document.getElementById("explain").innerHTML='<div class="title">'+st.title+'</div><div class="body">'+st.body+'</div><div class="sym">'+st.sym+'</div>';
+  document.getElementById("cur").textContent=i+1;
+  document.getElementById("prev").disabled=i===0;
+  document.getElementById("next").disabled=i===STEPS.length-1;
+}
+document.getElementById("prev").onclick=function(){if(i>0){i--;render();}};
+document.getElementById("next").onclick=function(){if(i<STEPS.length-1){i++;render();}};
+document.getElementById("total").textContent=STEPS.length;
+render();
+window.__viz={steps:STEPS,go:function(k){i=k;render();}};
+</script>
+</body>
+</html>

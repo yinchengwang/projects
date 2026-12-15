@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>HNSW 下降轨迹</title>
+<!-- viz: project=weaviate feature=hnsw-layered-entrypoint
+     source: adapters/repos/db/vector/hnsw/search.go#knnSearchByVector
+     source: adapters/repos/db/vector/hnsw/search.go#searchLayerByVectorWithDistancer
+     kind: trace-path
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--hit:#d8ecdf;--skip:#eef4f2;--hot:#d0604f;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .track{display:flex;gap:8px;align-items:stretch;flex-wrap:wrap}
+  .stage{border:1px solid var(--line);border-radius:9px;padding:10px 12px;min-width:150px;background:var(--paper);flex:1}
+  .stage.cur{box-shadow:inset 0 0 0 2px var(--hot);background:#fff}
+  .stage .tag{font-size:10.5px;color:var(--muted);font-family:Consolas,monospace}
+  .stage .ep{font-size:13px;font-weight:700;color:#123f39;margin:6px 0}
+  .stage .ep b{color:var(--hot)}
+  .stage .desc{font-size:10.5px;color:#5d716e;line-height:1.6}
+  .stage .ef{display:inline-block;margin-top:6px;font:10px Consolas,monospace;background:var(--hit);padding:2px 7px;border-radius:4px;color:#0f5138}
+  .stat{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:8px;margin-top:12px}
+  .box{background:var(--paper);border:1px solid var(--line);border-radius:8px;padding:8px 10px}
+  .box b{display:block;font-size:14px;color:#14705a}.box span{font-size:10px;color:var(--muted)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:var(--accent);font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:64px;font-size:11.5px;line-height:1.7}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .sym{font-size:10.5px;color:var(--muted);font-family:Consolas,monospace}
+</style>
+</head>
+<body>
+<h2>查询下降轨迹 —— 每层只换入口，不留候选集</h2>
+<div class="sub">高层 ef=1 贪心挪入口，候选全部丢弃；第 0 层 ef=N 才保留候选集精搜。红色数字是当前入口。</div>
+<div class="track" id="track"></div>
+<div class="stat" id="stat"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var STAGES=[
+ {tag:"起点",ep:"E",ef:"读标量",desc:"读 entryPointID 与 currentMaximumLayer；先修入口点（若已删）"},
+ {tag:"Layer 2",ep:"E→A",ef:"ef = 1",desc:"贪心一层，候选丢弃；A 成为下一层入口"},
+ {tag:"Layer 1",ep:"A→B",ef:"ef = 1",desc:"再次贪心，候选丢弃；B 成为零层入口"},
+ {tag:"Layer 0",ep:"B",ef:"ef = N",desc:"保留 N 个候选精搜，返回 Top-k"}
+];
+var STEPS=[
+ {title:"① 读入口，必要时修复",body:"knnSearchByVector 在 RLock 下读 entryPointID 与 currentMaximumLayer。若入口点已被删除，entrypointDistWithRepair 打墓碑并 repairGlobalEntrypoint 找新入口重试。",sym:"entryPointID, currentMaximumLayer := h.entryPointID, h.currentMaximumLayer",upto:0},
+ {title:"② Layer 2：ef=1 贪心",body:"eps.Reset 后只塞当前入口 E，以 ef=1 调 searchLayer...；res.Pop 取第一个非 nil、非维护中的节点 A，更新入口后 break。本层见过的其他候选全部丢弃。",sym:"for level := maxLayer; level >= 1; level-- { eps.Reset(); ... }",upto:1},
+ {title:"③ Layer 1：同样只换入口",body:"把 A 当入口重复贪心，得到 B。注意第 0 层不在这个循环里——注释写明 stop at layer 1, not 0，否则 Top-k 会被贪心剪掉。",sym:"// stop at layer 1, not 0!",upto:2},
+ {title:"④ Layer 0：ef=N 精搜出结果",body:"进入带 FilterStrategy 的完整搜索路径，候选与结果双堆宽度是 ef（如 64）。高层只负责把入口挪到目标附近，真正的结果在第 0 层算。",sym:"eps.Insert(entryPointID, entryPointDistance) // 然后第 0 层搜索",upto:3}
+];
+var cur=0;
+function render(){
+ var s=STEPS[cur];
+ document.getElementById("track").innerHTML=STAGES.map(function(g,i){
+   var ep=g.ep.split("→");
+   var epi=ep.length>1?ep[0]+'→<b>'+ep[1]+'</b>':(i===cur?'<b>'+ep[0]+'</b>':ep[0]);
+   return '<div class="stage'+(i===cur?" cur":"")+'"><div class="tag">'+g.tag+'</div><div class="ep">'+epi+'</div><div class="ef">'+g.ef+'</div><div class="desc">'+g.desc+'</div></div>';
+ }).join("");
+ document.getElementById("stat").innerHTML='<div class="box"><b>'+cur+' / 3</b><span>当前下降步</span></div><div class="box"><b>'+(cur<3?"丢弃":"保留 N")+'</b><span>候选集</span></div><div class="box"><b>'+(cur<3?"粗定位":"精搜")+'</b><span>本层职责</span></div>';
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div>'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={stages:STAGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

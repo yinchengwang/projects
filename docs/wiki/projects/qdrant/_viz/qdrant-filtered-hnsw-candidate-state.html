@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>过滤后的候选集与两跳缓冲</title>
+<!-- viz: project=qdrant feature=hnsw-filtered-search
+     source: lib/segment/src/index/hnsw_index/search_context.rs#SearchContext
+     kind: collection-state
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --slot:#eef4f2;--slotline:#c9dcd6;--used:#c3e3d6;--match:#d8ecdf;--filter:#f8dfd7;
+    --best:#176b55;--hot:#d0604f;--empty:#f8faf9;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);
+         padding:9px 11px;margin-bottom:8px}
+  .panel .hd{display:flex;align-items:baseline;gap:8px;margin-bottom:6px;flex-wrap:wrap}
+  .panel .hd b{font-size:11.5px;color:#123f39}
+  .panel .hd span{font-size:10px;color:#8a9a98;font-family:Consolas,monospace}
+  .slots{display:flex;gap:3px;flex-wrap:wrap}
+  .slot{width:50px;height:40px;border:1px solid var(--slotline);border-radius:5px;
+        background:var(--slot);display:flex;flex-direction:column;
+        align-items:center;justify-content:center;font-size:9px;
+        font-family:Consolas,monospace;color:#5d716e;position:relative}
+  .slot .id{font-size:11px;font-weight:700;color:#14513f}
+  .slot.match{background:var(--match)}
+  .slot.filter{background:var(--filter);color:#8a3a28}
+  .slot.empty{background:var(--empty);color:#c0ccc9}
+  .slot.hot{box-shadow:inset 0 0 0 2px var(--hot)}
+  .slot.top::after{content:"top";position:absolute;top:-1px;right:2px;
+                   font-size:7.5px;color:var(--hot);letter-spacing:.5px}
+  .meter{margin-top:5px;font-size:10px;color:#5d716e;font-family:Consolas,monospace}
+  .legend{display:flex;gap:12px;font-size:10px;color:#5d716e;margin:4px 0 8px;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--slotline)}
+  .sw.match{background:var(--match)}.sw.filter{background:var(--filter)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>过滤后的候选集此刻装了什么</h2>
+<div class="sub">ef=4 的 nearest 只装匹配点；ACORN 多出两张缓冲，让不匹配点当桥而不当结果。</div>
+
+<div class="legend">
+  <span><i class="sw match"></i>命中过滤</span>
+  <span><i class="sw filter"></i>未命中（桥/丢弃）</span>
+</div>
+
+<div class="panel">
+  <div class="hd"><b>nearest</b><span>定长最小堆，容量 ef=4，堆顶是"最差的最优"</span></div>
+  <div class="slots" id="near"></div>
+  <div class="meter" id="nearMeter"></div>
+</div>
+
+<div class="panel">
+  <div class="hd"><b>to_score</b><span>本轮待打分：匹配邻居 + 经 2-hop 找到的匹配点</span></div>
+  <div class="slots" id="score"></div>
+</div>
+
+<div class="panel">
+  <div class="hd"><b>to_explore</b><span>不匹配的头部邻居，安排走 2-hop（ACORN 独有）</span></div>
+  <div class="slots" id="explore"></div>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>不变量</b>：<code>nearest</code> 严格保留最优 ef 个，<code>lower_bound()</code> 取堆顶分。
+  普通搜索邻居被过滤就丢；ACORN 把不匹配邻居暂存到 <code>to_explore</code> 走 2-hop，桥点永不进结果。
+</div>
+
+<script>
+// 每步：nearest / to_score / to_explore 的槽位快照（m:匹配 f:不匹配 -:空）
+var STEPS=[
+  { title:"① 初始：入口点入候选", near:[{id:1,t:"m"}], score:[], explore:[],
+    body:"SearchContext::with_entries 把入口点标记 visited 后送进 process_candidate，nearest 与 candidates 各装一份。此时还没有邻居被过滤。",
+    sym:"SearchContext::with_entries(ef, level_entries, visited)" },
+  { title:"② 普通搜索：不匹配邻居直接丢弃", near:[{id:1,t:"m"},{id:5,t:"m"}], score:[], explore:[],
+    body:"弹入口点后收集邻居 2、3、7。check_batched 判定 2、7 匹配进 to_score，3 不匹配直接丢弃——它不会进候选、也不会继续扩散。",
+    sym:"score_points → check_batched(Matches, Discard)" },
+  { title:"③ ACORN：不匹配邻居暂存为桥", near:[{id:1,t:"m"}], score:[{id:2,t:"m"},{id:7,t:"m"}], explore:[{id:3,t:"f"}],
+    body:"同一批邻居，ACORN 把不匹配的头部邻居 3 推进 to_explore 而不是丢弃。匹配点 2、7 进 to_score。桥点 3 占了位置但不在结果里。",
+    sym:"is_head → to_explore.push(hop1)" },
+  { title:"④ 2-hop 穿越后回流候选", near:[{id:1,t:"m"},{id:5,t:"m"},{id:9,t:"m"}], score:[{id:9,t:"m"}], explore:[],
+    body:"从桥点 3 的邻居里找到匹配点 9，标记进 hop1 表并推入 to_score。打分后 process_candidate 把 9 送进 nearest/candidates，它下一轮像普通匹配点一样扩散。",
+    sym:"score_points_unfiltered(&to_score) → process_candidate" }
+];
+var cur=0;
+function renderSlots(id,items,hot){
+  document.getElementById(id).innerHTML=items.length? items.map(function(it,i){
+    var cls="slot "+(it.t==="m"?"match":"filter")+((hot&&hot.indexOf(i)>=0)?" hot":"");
+    return '<div class="'+cls+'"><span class="id">'+it.id+'</span>'+(it.t==="m"?"匹配":"桥")+"</div>";
+  }).join("") : '<div class="slot empty">∅</div>';
+}
+function render(){
+  var s=STEPS[cur];
+  renderSlots("near",s.near,s.nearHot);
+  renderSlots("score",s.score,s.scoreHot);
+  renderSlots("explore",s.explore,s.exploreHot);
+  document.getElementById("nearMeter").textContent="size="+s.near.length+" / ef=4 · lower_bound="+ (s.near.length?s.near[s.near.length-1].id:"-");
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div>"+'<div class="body">'+s.body+"</div>"+'<div class="sym">'+s.sym+"</div>";
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>段元数据统计状态</title>
+<!-- viz: project=milvus feature=event-stats-rowcount-check
+     source: internal/datacoord/meta/meta.go#segmentLoadNormalizer
+     kind: collection-state
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --slot:#eef4f2;--slotline:#c9dcd6;--used:#c3e3d6;--best:#176b55;
+    --hot:#d0604f;--empty:#f8faf9;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);
+         padding:9px 11px;margin-bottom:8px}
+  .panel .hd{display:flex;align-items:baseline;gap:8px;margin-bottom:6px}
+  .panel .hd b{font-size:11.5px;color:#123f39}
+  .panel .hd span{font-size:10px;color:#8a9a98;font-family:Consolas,monospace}
+  .slots{display:flex;gap:3px;flex-wrap:wrap}
+  .slot{width:64px;height:44px;border:1px solid var(--slotline);border-radius:5px;
+        background:var(--slot);display:flex;flex-direction:column;
+        align-items:center;justify-content:center;font-size:9px;
+        font-family:Consolas,monospace;color:#5d716e;position:relative}
+  .slot .id{font-size:11.5px;font-weight:700;color:#14513f}
+  .slot.used{background:var(--used)}
+  .slot.empty{background:var(--empty);color:#c0ccc9}
+  .slot.hot{box-shadow:inset 0 0 0 2px var(--hot);background:#f8e3dd}
+  .slot.pick{box-shadow:inset 0 0 0 2px var(--best);background:#d8ecdf}
+  .meter{margin-top:5px;font-size:10px;color:#5d716e;font-family:Consolas,monospace}
+
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>段元数据统计状态</h2>
+<div class="sub">写入数、事件数、binlog 反算数成对登记；哪项不符先照哪格排查。</div>
+
+<div class="panel">
+  <div class="hd"><b>段元数据 NumOfRows</b><span>segment.NumOfRows · 写入侧登记的账</span></div>
+  <div class="slots" id="meta"></div>
+  <div class="meter" id="metaMeter"></div>
+</div>
+
+<div class="panel">
+  <div class="hd"><b>binlog 反算 NumRows</b><span>CalcRowCountFromBinLog · 首字段 EntriesNum 之和</span></div>
+  <div class="slots" id="calc"></div>
+  <div class="meter" id="calcMeter"></div>
+</div>
+
+<div class="panel">
+  <div class="hd"><b>统计槽</b><span>Statistics · 事件数与行数累计</span></div>
+  <div class="slots" id="stats"></div>
+  <div class="meter" id="statsMeter"></div>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>为什么只亮首字段</b>：同一批写入在每个字段 binlog 里都记一次行数，
+  <code>CalcRowCountFromBinLog</code> 只取第一段，避免重复计数。
+</div>
+
+<script>
+var STEPS = [
+  {
+    title: "① 写入登记：元数据先记 100 行",
+    meta: [{label:"NumOfRows", v:"100"}],
+    calc: [{label:"Entries", v:"—"}],
+    stats: [{label:"numRows", v:"100"},{label:"binlog数", v:"2"}],
+    body: "一批写入结束，段元数据 NumOfRows 记为 100；StatisticsCollector 累计 numRows 也到 100。此时还没有复核。",
+    sym: "DigestWithFieldSizes: c.numRows += rows"
+  },
+  {
+    title: "② binlog 落盘：两个文件各记 40 与 55",
+    meta: [{label:"NumOfRows", v:"100"}],
+    calc: [{label:"log1", v:"40"},{label:"log2", v:"55"}],
+    stats: [{label:"numRows", v:"100"},{label:"binlog数", v:"2"}],
+    body: "写入侧把每个事件的 payload 行数固化进 EntriesNum：40 与 55。两份统计来自不同路径，暂未对齐。",
+    sym: "baseBinlogWriter.Finish: writer.length += rows"
+  },
+  {
+    title: "③ 加载对账：反算得到 95",
+    meta: [{label:"NumOfRows", v:"100", hot:1}],
+    calc: [{label:"log1", v:"40"},{label:"log2", v:"55"},{label:"合计", v:"95", pick:1}],
+    stats: [{label:"numRows", v:"100"},{label:"binlog数", v:"2"}],
+    body: "CalcRowCountFromBinLog 只扫首字段的 FieldBinlog，把 40 与 55 相加得 95。与元数据 100 不符，且 95 大于 0，触发修正。",
+    sym: "newCount := CalcRowCountFromBinLog(seg) // 95 != 100"
+  },
+  {
+    title: "④ 克隆修正：副本 NumOfRows 改为 95",
+    meta: [{label:"原段 100", v:"100", hot:1},{label:"克隆 95", v:"95", pick:1}],
+    calc: [{label:"合计", v:"95"}],
+    stats: [{label:"numRows", v:"100"},{label:"binlog数", v:"2"}],
+    body: "ReCalcRowCount 先 clone() 再改副本的 NumOfRows 为 95，原段指针保持不变，并打一条 warning。",
+    sym: "segCloned.NumOfRows = newCount"
+  },
+  {
+    title: "⑤ 恢复信息：下游拿到修正后的 95",
+    meta: [{label:"NumOfRows", v:"95", pick:1}],
+    calc: [{label:"合计", v:"95"}],
+    stats: [{label:"numRows", v:"100"},{label:"binlog数", v:"2"}],
+    body: "GetRecoveryInfo 在组装恢复信息时再次对账，把 segmentsNumOfRows 填成 95。加载方按 95 行分配与读取，不再按错误的 100 切列。",
+    sym: "segmentsNumOfRows[id] = binlogCount"
+  }
+];
+
+var cur = 0;
+function renderSlots(el, items, meterEl, label) {
+  var html = "";
+  items.forEach(function(it){
+    var cls = "slot";
+    if (it.hot) cls += " hot";
+    if (it.pick) cls += " pick";
+    if (!it.hot && !it.pick) cls += " used";
+    html += '<div class="' + cls + '"><span class="id">' + it.label + '</span><span>' + it.v + '</span></div>';
+  });
+  el.innerHTML = html;
+  meterEl.textContent = label + "：" + items.map(function(i){return i.label + "=" + i.v;}).join(" · ");
+}
+function render() {
+  var s = STEPS[cur];
+  renderSlots(document.getElementById("meta"), s.meta, document.getElementById("metaMeter"), "元数据");
+  renderSlots(document.getElementById("calc"), s.calc, document.getElementById("calcMeter"), "反算");
+  renderSlots(document.getElementById("stats"), s.stats, document.getElementById("statsMeter"), "统计");
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + '</div><div class="body">' + s.body + '</div>' +
+    '<div class="sym">' + s.sym + '</div>';
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function(){ if(cur>0){cur--;render();} });
+document.getElementById("next").addEventListener("click", function(){ if(cur<STEPS.length-1){cur++;render();} });
+document.getElementById("reset").addEventListener("click", function(){ cur=0;render(); });
+render();
+window.__viz = { steps: STEPS, set: function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();}, get: function(){return cur;} };
+</script>
+</body>
+</html>

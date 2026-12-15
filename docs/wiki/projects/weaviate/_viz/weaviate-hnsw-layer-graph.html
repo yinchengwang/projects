@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>HNSW 分层图</title>
+<!-- viz: project=weaviate feature=hnsw-layered-entrypoint
+     source: adapters/repos/db/vector/hnsw/insert.go#generateLevel
+     source: adapters/repos/db/vector/hnsw/vertex.go#connections
+     kind: layer-graph
+     steps: 3 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--l2:#f0d9a8;--l1:#cfe8de;--l0:#b8dcce;--hot:#d0604f;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .layer{border:1px solid var(--line);border-radius:9px;margin-bottom:10px;padding:8px 12px 12px;background:var(--paper)}
+  .layer.l2{background:#fdf7e9}.layer.l1{background:#f1f8f5}.layer.l0{background:#eef6f2}
+  .layer .lab{font-weight:700;font-size:11.5px;color:#123f39;margin-bottom:8px}
+  .layer .lab span{font-weight:400;color:var(--muted);font-size:10.5px;margin-left:8px}
+  .nodes{display:flex;gap:12px;flex-wrap:wrap;align-items:center}
+  .node{width:36px;height:36px;border-radius:50%;border:2px solid #6bb195;background:#fff;display:flex;align-items:center;justify-content:center;font:11px Consolas,monospace;color:#0f5138;position:relative;transition:transform .15s,box-shadow .15s}
+  .node.hot{background:var(--hot);color:#fff;border-color:var(--hot);font-weight:700;box-shadow:0 0 0 4px #f8e3dd}
+  .node.ep::after{content:"EP";position:absolute;top:-9px;font-size:8px;color:var(--hot);font-weight:700}
+  .node.small{width:26px;height:26px;font-size:9px}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:var(--accent);font-size:13px}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:66px;font-size:11.5px;line-height:1.7}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .sym{font-size:10.5px;color:var(--muted);font-family:Consolas,monospace}
+</style>
+</head>
+<body>
+<h2>HNSW 分层图 —— 层数随机抽，越往上越稀疏</h2>
+<div class="sub">第三层通常只有一个节点（全局入口点）；每个节点在它达到的每一层各存一份邻居表。红色 EP 是当前入口。</div>
+<div id="graph"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var LAYERS=[
+ {name:"Layer 2（最稀疏，通常 1 个节点）",nodes:[{id:"E",ep:true}],note:"全局入口点始终处于 currentMaximumLayer"},
+ {name:"Layer 1（稀疏子集）",nodes:[{id:"E"},{id:"A"},{id:"C"}],note:"高层节点各存一份该层邻居表"},
+ {name:"Layer 0（完整稠密图）",nodes:[{id:"E"},{id:"A"},{id:"B"},{id:"C"},{id:"D"},{id:"F"},{id:"G"},{id:"H"}],note:"所有节点都在第 0 层，ef=N 精搜出结果"}
+];
+var STEPS=[
+ {title:"① 层数由随机抽决定",body:"generateLevel 用 -ln(rand)·(1/ln M) 取整：绝大多数节点落在层 0，越往上节点越少。层数与向量内容无关，一次抽定终身。",sym:"generateLevel() → uint8(floor(-ln(rand)*levelNormalizer))",focus:2},
+ {title:"② 多层 = 每节点多份邻居表，不是多份向量",body:"一个 vertex 的 connections 用 GrowLayersTo 扩到目标层，每层各存一份邻居 ID（变长打包）。向量只有一份，从 cache 或压缩器按 docID 取。",sym:"node.connections.GrowLayersTo(targetLevel)",focus:1},
+ {title:"③ 最高层节点就是入口点",body:"层数最高的节点经 SetEntryPointWithMaxLayer 成为 entryPointID；新节点层数更高就晋升。查询从这里起步，逐层用 ef=1 贪心下降到层 0。",sym:"entryPointID / currentMaximumLayer",focus:0}
+];
+var cur=0;
+function render(){
+ var s=STEPS[cur];
+ document.getElementById("graph").innerHTML=LAYERS.map(function(L,li){
+   var ns=L.nodes.map(function(n){
+     var cls="node"+(li<=s.focus&&n.ep&&cur===2?" hot":"")+(cur===2&&n.ep?" ep":"")+(li===2?" small":"");
+     return '<div class="'+cls+'">'+n.id+'</div>';
+   }).join("");
+   return '<div class="layer l'+(2-li)+'"><div class="lab">'+L.name+'<span>'+L.note+'</span></div><div class="nodes">'+ns+'</div></div>';
+ }).join("");
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div>'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={layers:LAYERS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

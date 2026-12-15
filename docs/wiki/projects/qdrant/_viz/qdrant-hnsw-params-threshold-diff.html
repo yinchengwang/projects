@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>段规模跨阈值：全扫与图搜索</title>
+<!-- viz: project=qdrant feature=hnsw-params
+     source: lib/segment/src/index/hnsw_index/hnsw.rs#derive_config
+     kind: state-diff
+     steps: 3 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --cell:#eef4f2;--cell-line:#c9dcd6;--chg:#f8dfd7;--chg-line:#d0604f;
+    --add:#d8ecdf;--add-line:#4f9d78;--del:#e8e5e2;--del-line:#9aaba7;
+    --accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .pair{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  @media (max-width:720px){.pair{grid-template-columns:1fr}}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 10px}
+  .panel h3{margin:0 0 7px;font-size:11.5px;color:#3c5250;font-weight:700}
+  .panel .when{font-size:9.5px;color:#9aa8a5;font-family:Consolas,monospace;margin-bottom:6px}
+  .rows{display:flex;flex-direction:column;gap:4px}
+  .row{display:flex;align-items:center;gap:6px;border:1px solid var(--cell-line);border-radius:5px;
+       background:#fff;padding:4px 7px;font:10.5px/1.4 Consolas,monospace;color:#3d5a55;min-height:26px}
+  .row.chg{background:var(--chg);box-shadow:inset 0 -2px 0 var(--chg-line);color:#8a3a28;font-weight:700}
+  .row.add{background:var(--add);box-shadow:inset 0 -2px 0 var(--add-line);color:#215c42}
+  .row.del{background:var(--del);color:#8f9f9b;text-decoration:line-through}
+  .row .k{color:#7b8f8b;min-width:88px}
+  .legend{display:flex;gap:11px;margin-top:9px;font-size:9.5px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--cell-line)}
+  .sw.chg{background:var(--chg);border-color:var(--chg-line)}
+  .sw.add{background:var(--add);border-color:var(--add-line)}
+  .sw.del{background:var(--del);border-color:var(--del-line)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .stat{margin-top:6px;font-size:10.5px;color:#5d716e;font-family:Consolas,monospace}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>段规模跨过阈值：两条搜索路径</h2>
+<div class="sub">左右并排看同一段在阈值两侧的搜索路径与物理结构差异。</div>
+
+<div class="pair">
+  <div class="panel">
+    <h3>阈值以下：小段</h3>
+    <div class="when" id="beforeWhen"></div>
+    <div class="rows" id="before"></div>
+  </div>
+  <div class="panel">
+    <h3>阈值以上：大段</h3>
+    <div class="when" id="afterWhen"></div>
+    <div class="rows" id="after"></div>
+  </div>
+</div>
+
+<div class="legend">
+  <span><i class="sw"></i>相同</span>
+  <span><i class="sw chg"></i>路径改变</span>
+  <span><i class="sw add"></i>新增结构</span>
+  <span><i class="sw del"></i>不再需要</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>阈值换算</b>：<code>derive_config</code> 用 <code>full_scan_threshold * BYTES_IN_KB / avg_vector_size</code>
+  把集合的 KB 阈值换成段内向量条数；<code>BYTES_IN_KB=1024</code>。
+</div>
+
+<script>
+var STEPS = [
+  {
+    title: "① 段规模：5,000 条 vs 100 万条（256 维 f32）",
+    before: [
+      { k:"vector bytes", v:"≈ 5 MB", cls:"" },
+      { k:"threshold", v:"10000 KB = 10 MB", cls:"" },
+      { k:"比较", v:"5MB < 10MB → 全扫", cls:"chg" }
+    ],
+    after: [
+      { k:"vector bytes", v:"≈ 1000 MB", cls:"" },
+      { k:"threshold", v:"10000 KB = 10 MB", cls:"" },
+      { k:"比较", v:"1000MB ≥ 10MB → 建图", cls:"chg" }
+    ],
+    body: "平均向量约 1 KB（256 维 f32），阈值 10000 KB 换算成约 10000 条向量。5000 条的小段不值得建图，100 万条的大段必须建图。",
+    stat: "threshold_vectors = 10000 KB * 1024 / 1024 ≈ 10000"
+  },
+  {
+    title: "② 搜索路径：逐点扫 vs 贪心下降",
+    before: [
+      { k:"入口", v:"PlainVectorIndex", cls:"" },
+      { k:"扫描", v:"按可见掩码逐点算距", cls:"" },
+      { k:"结果", v:"精确、O(n)", cls:"chg" },
+      { k:"图链接", v:"不存在", cls:"del" }
+    ],
+    after: [
+      { k:"入口", v:"GraphLayers / HnswIndex", cls:"add" },
+      { k:"扫描", v:"search_entry 下降 + 零层宽束", cls:"add" },
+      { k:"结果", v:"近似、耗时趋平", cls:"chg" },
+      { k:"图链接", v:"hnsw_config.json + links", cls:"add" }
+    ],
+    body: "小段走全扫拿精确结果，大段走图搜索换亚线性耗时。阈值就是把这两条成本曲线的交点固定成可配置的数字。",
+    stat: "小段：精确 O(n)  ·  大段：近似 O(log n) 量级"
+  },
+  {
+    title: "③ 配置落盘：只有大段有出生证明",
+    before: [
+      { k:"hnsw_config.json", v:"无（不需建图）", cls:"del" },
+      { k:"m0 / ef", v:"不派生", cls:"del" }
+    ],
+    after: [
+      { k:"hnsw_config.json", v:"atomic_save_json 落盘", cls:"add" },
+      { k:"m0 / ef", v:"m0=m*2, ef=ef_construct", cls:"add" }
+    ],
+    body: "建图时 HnswGraphConfig 落进 hnsw_config.json，记下建图当时的 m、m0、ef 与换算后的阈值。小段没有这份文件，重启时也不需要。",
+    stat: "load_or_derive_config：有文件读文件，无文件才 derive"
+  }
+];
+var cur = 0;
+function renderRows(container, items){
+  container.innerHTML = items.map(function(it){
+    return '<div class="row '+(it.cls||"")+'"><span class="k">'+it.k+"</span><span>"+it.v+"</span></div>";
+  }).join("");
+}
+function render(){
+  var s=STEPS[cur];
+  renderRows(document.getElementById("before"),s.before);
+  renderRows(document.getElementById("after"),s.after);
+  document.getElementById("beforeWhen").textContent="step "+(cur+1)+" · below threshold";
+  document.getElementById("afterWhen").textContent="step "+(cur+1)+" · above threshold";
+  document.getElementById("explain").innerHTML =
+    '<div class="title">'+s.title+"</div>"+'<div class="body">'+s.body+"</div>"+
+    (s.stat?'<div class="stat">'+s.stat+"</div>":"");
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz = { steps:STEPS,
+  set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();}, get:function(){return cur;} };
+</script>
+</body>
+</html>

@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>不同 durability 配置的落盘分支</title>
+<!-- viz: project=opensearch feature=translog-fsync-policy
+     source: server/src/main/java/org/opensearch/index/translog/TranslogWriter.java#syncUpTo
+     kind: flow-chart
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#dde7e4;--bg:#fff;--paper:#f6faf8;
+    --node:#eef4f2;--hot:#ffe0a8;--safe:#bfe3d1;--risk:#f3c1b4;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+    font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .canvas{display:flex;flex-direction:column;align-items:center;gap:6px}
+  .row{display:flex;gap:14px;align-items:center;justify-content:center;flex-wrap:wrap}
+  .node{border:1px solid #c2d5cf;border-radius:8px;background:var(--node);
+    padding:8px 12px;font-size:11px;color:#2c4a44;min-width:120px;text-align:center;
+    transition:background .2s,box-shadow .2s}
+  .node .sym{display:block;font:9.5px/1.4 Consolas,monospace;color:#5d716e;margin-top:3px}
+  .node.hot{background:var(--hot);box-shadow:0 0 0 2px #d99b3f}
+  .node.safe{background:var(--safe)}
+  .node.risk{background:var(--risk)}
+  .arrow{color:#9bb3ad;font-size:14px}
+  .branch{font-size:10px;color:#8a9a98;border:1px dashed #c2d5cf;border-radius:5px;padding:2px 6px}
+  .controls{display:flex;gap:9px;align-items:center;margin-top:12px;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+    padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+    padding:11px 13px;min-height:66px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+</style>
+</head>
+<body>
+<h2>一次写请求的落盘分叉：REQUEST 还是 ASYNC</h2>
+<div class="sub">四步走完同一条写入链；橙色是当前步骤高亮的节点，绿色表示已持久化，红色表示仍在暴露窗口。</div>
+<div class="canvas">
+  <div class="row">
+    <div class="node" id="n-add">① add 写缓冲<span class="sym">TranslogWriter.add</span></div>
+    <span class="arrow">→</span>
+    <div class="node" id="n-buf">② 缓冲累积<span class="sym">bufferedBytes &lt; threshold</span></div>
+  </div>
+  <div class="row">
+    <span class="branch" id="br"> durability 分支 </span>
+  </div>
+  <div class="row">
+    <div class="node" id="n-req">③a REQUEST：ACK 前 sync 到 location<span class="sym">indexShard.sync(location, cb)</span></div>
+    <div class="node" id="n-async">③b ASYNC：等定时器<span class="sym">AsyncTranslogFSync.runInternal()</span></div>
+  </div>
+  <div class="row">
+    <div class="node" id="n-force">④ syncUpTo → force + checkpoint<span class="sym">channel.force(false)</span></div>
+  </div>
+</div>
+<div class="controls">
+  <button id="prev">上一步</button><button id="next" class="primary">下一步</button><button id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var STEPS=[
+ {title:"写进内存缓冲",body:"add 分配偏移、把字节写进 ReleasableBytesStreamOutput、把 seqNo 记进 nonFsyncedSequenceNumbers。此刻磁盘上一个字节都没动，两种 durability 完全一样。",hi:["n-add"]},
+ {title:"阈值刷盘 ≠ fsync",body:"缓冲超过 forceWriteThreshold 时 writeBufferedOps 把字节写进 FileChannel，但没有 channel.force。数据到了页缓存，还没真正落盘。",hi:["n-buf"]},
+ {title:"durability 分叉",body:"REQUEST 把最大 location 交给 translogSyncProcessor，ACK 前必须等回调；ASYNC 则由后台 AsyncTranslogFSync 按 sync_interval 触发，请求先返回成功。",hi:["br","n-req","n-async"]},
+ {title:"殊途同归：syncUpTo",body:"两条分支最终都进 syncUpTo：取缓冲、写 FileChannel、退出 writeLock 后 channel.force(false)、写 checkpoint、逐条回执。REQUEST 在 ACK 前走完，ASYNC 在窗口后走完。",hi:["n-force"]}
+];
+var i=0,ids=["n-add","n-buf","br","n-req","n-async","n-force"];
+function render(){
+  ids.forEach(function(id){document.getElementById(id).className=document.getElementById(id).className.replace(/ hot| safe| risk/g,"");});
+  STEPS[i].hi.forEach(function(id){var el=document.getElementById(id);el.className+=(id==="n-force"?" safe":" hot");});
+  if(i>=2){document.getElementById("n-async").className+=" risk";}
+  document.getElementById("explain").innerHTML='<div class="title">'+STEPS[i].title+'</div><div class="body">'+STEPS[i].body+'</div>';
+  document.getElementById("cur").textContent=i+1;
+  document.getElementById("prev").disabled=i===0;
+  document.getElementById("next").disabled=i===STEPS.length-1;
+}
+document.getElementById("prev").onclick=function(){if(i>0){i--;render();}};
+document.getElementById("next").onclick=function(){if(i<STEPS.length-1){i++;render();}};
+document.getElementById("reset").onclick=function(){i=0;render();};
+document.getElementById("total").textContent=STEPS.length;
+render();
+window.__viz={steps:STEPS,go:function(k){i=k;render();}};
+</script>
+</body>
+</html>

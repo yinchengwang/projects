@@ -95,6 +95,10 @@ Milvus 是分布式向量数据库：协调层管 DDL、段元数据与加载调
 
 - **v2 新增**：[`f23-data-sorter.md`](f23-data-sorter.md) —— 写入期排序：DataSorter 按 row_id 比较、全字段同步交换与 nullable 紧凑向量的 Fenwick 换算
 
+- **v2 新增**：[`f24-event-stats-rowcount-check.md`](f24-event-stats-rowcount-check.md) —— 写后自检：写入侧累计统计、加载侧按 binlog 反算行数与 V3 短路的修正分支
+
+- **v2 新增**：[`f25-object-storage-abstraction.md`](f25-object-storage-abstraction.md) —— 对象存储抽象：ChunkManager 统一接口、工厂选后端、原子发布与 SDK 错误翻译
+
 - **v2 新增**：[`f22-fielddata-column-encoding.md`](f22-fielddata-column-encoding.md) —— FieldData 列编码：类型决定 Arrow 布局、定长紧排、变长偏移与 nullable 向量紧凑字节
 
 ## 关键取舍

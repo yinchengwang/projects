@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>重复 seqno 被跳过的判定</title>
+<!-- viz: project=opensearch feature=translog-seqno
+     source: server/src/main/java/org/opensearch/index/translog/MultiSnapshot.java#next
+     kind: flow-chart
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#dde7e4;--bg:#fff;--paper:#f6faf8;
+    --node:#eef4f2;--hot:#ffe0a8;--ok:#bfe3d1;--skip:#f3c1b4}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+    font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .canvas{display:flex;flex-direction:column;align-items:center;gap:7px}
+  .node{border:1px solid #c2d5cf;border-radius:8px;background:var(--node);
+    padding:8px 12px;font-size:11px;color:#2c4a44;min-width:260px;text-align:center;transition:background .2s}
+  .node .sym{display:block;font:9.5px/1.4 Consolas,monospace;color:#5d716e;margin-top:3px}
+  .node.hot{background:var(--hot);box-shadow:0 0 0 2px #d99b3f}
+  .node.ok{background:var(--ok)} .node.skip{background:var(--skip)}
+  .arrow{color:#9bb3ad;font-size:13px}
+  .branch{font-size:10px;color:#6b8a84}
+  .row2{display:flex;gap:18px;flex-wrap:wrap;justify-content:center}
+  .controls{display:flex;gap:9px;align-items:center;margin-top:12px;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+    padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+    padding:11px 13px;min-height:66px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace}
+</style>
+</head>
+<body>
+<h2>MultiSnapshot.next()：一条操作要不要重放</h2>
+<div class="sub">四步判定；默认从最新代往最旧代读，所以先见到的一定是同一 seqno 的最新版本。</div>
+<div class="canvas">
+  <div class="node" id="n1">① 取一条操作<span class="sym">current.next()</span></div><span class="arrow">↓</span>
+  <div class="node" id="n2">② seqNo 是 UNASSIGNED？<span class="sym">seqNo() == UNASSIGNED_SEQ_NO</span></div><span class="arrow">↓</span>
+  <div class="row2">
+    <div class="node" id="n3a">③a 是 → 直接放行<span class="sym">return op（不登记）</span></div>
+    <div class="node" id="n3b">③b 否 → getAndSet 查重<span class="sym">seenSeqNo.getAndSet(seqNo)</span></div>
+  </div><span class="arrow">↓</span>
+  <div class="row2">
+    <div class="node" id="n4a">④a 返回 false（首次）→ 返回<span class="sym">seenSeqNo 记住它</span></div>
+    <div class="node" id="n4b">④b 返回 true（重复）→ 跳过<span class="sym">overriddenOperations++</span></div>
+  </div>
+</div>
+<div class="controls">
+  <button id="prev">上一步</button><button id="next" class="primary">下一步</button><button id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var STEPS=[
+ {title:"从当前快照取一条",body:"next() 外层遍历代（默认反向：最新代先读），内层对当前 TranslogSnapshot 逐条 next() 取出反序列化后的操作。",hi:["n1"]},
+ {title:"先看是不是无序号操作",body:"UNASSIGNED_SEQ_NO 是特殊值，不参与去重——直接放行，也不登记进 seenSeqNo。这是第一道分流。",hi:["n2","n3a"]},
+ {title:"有序号：查 seenSeqNo",body:"SeqNoSet.getAndSet 原子地返回旧值并设置新值。返回 false 说明第一次见到；返回 true 说明这个序号已经被更早（更新代）的操作占用过。",hi:["n3b"]},
+ {title:"首次返回、重复跳过",body:"首次见到就把操作交给上层重放，同时 seenSeqNo 记住它；重复则 overriddenOperations++ 并继续读下一条。反向读保证留下的是最新代那份。",hi:["n4a","n4b"]}
+];
+var i=0,ids=["n1","n2","n3a","n3b","n4a","n4b"];
+function render(){
+  ids.forEach(function(id){var e=document.getElementById(id);e.className=e.className.replace(/ hot| ok| skip/g,"");});
+  STEPS[i].hi.forEach(function(id){var e=document.getElementById(id);e.className+=(id.indexOf("skip")>=0||id==="n4b"||id==="n3a"?" hot":" ok");});
+  if(i>=2)document.getElementById("n4b").className+=" skip";
+  document.getElementById("explain").innerHTML='<div class="title">'+STEPS[i].title+'</div><div class="body">'+STEPS[i].body+'</div>';
+  document.getElementById("cur").textContent=i+1;
+  document.getElementById("prev").disabled=i===0;
+  document.getElementById("next").disabled=i===STEPS.length-1;
+}
+document.getElementById("prev").onclick=function(){if(i>0){i--;render();}};
+document.getElementById("next").onclick=function(){if(i<STEPS.length-1){i++;render();}};
+document.getElementById("reset").onclick=function(){i=0;render();};
+document.getElementById("total").textContent=STEPS.length;
+render();
+window.__viz={steps:STEPS,go:function(k){i=k;render();}};
+</script>
+</body>
+</html>

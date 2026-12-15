@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>同步与异步 fsync 的失败窗口</title>
+<!-- viz: project=opensearch feature=translog-fsync-policy
+     source: server/src/main/java/org/opensearch/index/translog/TranslogWriter.java#syncNeeded
+     kind: state-diff
+     steps: 3 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#dde7e4;--bg:#fff;--paper:#f6faf8;
+    --cell:#eef4f2;--cell-line:#c9dcd6;--del:#f3c1b4;--del-line:#cf604b;
+    --add:#d8ecdf;--add-line:#4f9d78;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+    font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .pair{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 10px}
+  .panel h3{margin:0 0 7px;font-size:11.5px;color:#3c5250;font-weight:700}
+  .panel .when{font-size:9.5px;color:#9aa8a5;font-family:Consolas,monospace;margin-bottom:6px}
+  .cellbar{display:flex;flex-wrap:wrap;gap:0;border:1px solid var(--cell-line);border-radius:5px;
+    overflow:hidden;background:#fff}
+  .cell{width:54px;height:36px;display:flex;flex-direction:column;align-items:center;justify-content:center;
+    font:10px/1.25 Consolas,monospace;color:#3d5a55;border-right:1px solid var(--cell-line);position:relative}
+  .cell:last-child{border-right:0}
+  .cell.lost{background:var(--del);box-shadow:inset 0 -2px 0 var(--del-line);color:#8a3a28;font-weight:700}
+  .cell.saved{background:var(--add);box-shadow:inset 0 -2px 0 var(--add-line);color:#215c42;font-weight:700}
+  .cell .off{position:absolute;top:0;left:2px;font-size:7px;color:#a8b6b3}
+  .legend{display:flex;gap:11px;margin-top:9px;font-size:9.5px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--cell-line)}
+  .sw.lost{background:var(--del);border-color:var(--del-line)}
+  .sw.saved{background:var(--add);border-color:var(--add-line)}
+  .controls{display:flex;gap:9px;align-items:center;margin-top:12px;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+    padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  button:hover{border-color:#bfe4d7;color:var(--accent)}
+  button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+    padding:11px 13px;min-height:66px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .stat{margin-top:6px;font-size:10.5px;color:#5d716e;font-family:Consolas,monospace}
+</style>
+</head>
+<body>
+<h2>故障瞬间：哪些写已经安全，哪些还在窗口里</h2>
+<div class="sub">左右并排看"崩溃前"与"恢复后"。红色是断电后丢失的写，绿色是被 fsync 保住的写。</div>
+<div class="pair">
+  <div class="panel"><h3>崩溃前（已 ACK 的写）</h3><div class="when" id="bw"></div><div class="cellbar" id="before"></div></div>
+  <div class="panel"><h3>恢复后（能从 translog 找回）</h3><div class="when" id="aw"></div><div class="cellbar" id="after"></div></div>
+</div>
+<div class="legend"><span><i class="sw"></i>已 fsync</span><span><i class="sw lost"></i>丢失</span><span><i class="sw saved"></i>本次保住</span></div>
+<div class="controls">
+  <button id="prev">上一步</button><button id="next" class="primary">下一步</button><button id="reset">重来</button>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+function C(lbl,cls){return {l:lbl,cls:cls||""};}
+var STEPS=[
+ {title:"REQUEST：ACK 前已同步，崩溃不丢",
+  before:[C("101"),C("102"),C("103"),C("104","saved")],
+  after:[C("101"),C("102"),C("103"),C("104","saved")],
+  body:"第 104 号写在 ACK 前已经走完 syncUpTo：channel.force + checkpoint 落盘。崩溃后恢复读到 checkpoint.offset=104，四条写全部找回。注意 location sync 是按请求边界、可批量摊薄的。",
+  stat:"Durability.REQUEST · ACK 前 sync · 丢失 0 条"},
+ {title:"ASYNC：窗口内断电，ACK 过的写丢失",
+  before:[C("101"),C("102"),C("103"),C("104","lost")],
+  after:[C("101"),C("102"),C("103")],
+  body:"第 104 号写已返回成功，但仍停在内存缓冲/页缓存，lastSyncedCheckpoint 还在 103。断电后只有前三条能恢复——这就是 ASYNC 的暴露窗口：最多一个 sync_interval。",
+  stat:"Durability.ASYNC · sync_interval=5s · 丢失第 104 条"},
+ {title:"同步失败：writer 直接判死，而非重试",
+  before:[C("101"),C("102"),C("103","lost"),C("104","lost")],
+  after:[C("101"),C("102")],
+  body:"若 channel.force / writeCheckpoint 抛异常，syncUpTo 走 closeWithTragicEvent，writer 被关闭。未完成的序号不会被悄悄当作成功——宁可让这段写失败，也不带病继续服务。",
+  stat:"异常路径 · closeWithTragicEvent · 未完成写全部视为失败"}
+];
+var i=0;
+function renderCells(el,cs){el.innerHTML=cs.map(function(c){
+  return '<div class="cell '+c.cls+'"><span class="off">seq</span>'+c.l+'</div>';}).join("");}
+function render(){
+  var s=STEPS[i];renderCells(document.getElementById("before"),s.before);
+  renderCells(document.getElementById("after"),s.after);
+  document.getElementById("bw").textContent="step "+(i+1)+" · before";
+  document.getElementById("aw").textContent="step "+(i+1)+" · after";
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="stat">'+s.stat+'</div>';
+  document.getElementById("prev").disabled=i===0;
+  document.getElementById("next").disabled=i===STEPS.length-1;
+}
+document.getElementById("prev").onclick=function(){if(i>0){i--;render();}};
+document.getElementById("next").onclick=function(){if(i<STEPS.length-1){i++;render();}};
+document.getElementById("reset").onclick=function(){i=0;render();};
+render();
+window.__viz={steps:STEPS,set:function(k){i=Math.max(0,Math.min(STEPS.length-1,k));render();},get:function(){return i;}};
+</script>
+</body>
+</html>

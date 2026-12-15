@@ -77,6 +77,12 @@ Java 写的分布式搜索与分析引擎：以 Lucene 段为存储单位，靠�
 
 - **v2 新增**：[`f13-translog-reader-recovery.md`](f13-translog-reader-recovery.md) —— TranslogReader 与恢复：头部校验、跨代快照去重、按类型分派重放
 
+- **v2 新增**：[`f14-translog-deletion-policy.md`](f14-translog-deletion-policy.md) —— TranslogDeletionPolicy：保留取 max、锁取 min，算出最小必需代后删旧文件
+
+- **v2 新增**：[`f15-translog-fsync-policy.md`](f15-translog-fsync-policy.md) —— Translog fsync 策略：REQUEST 每请求落盘、ASYNC 定时同步的吞吐与安全取舍
+
+- **v2 新增**：[`f16-translog-seqno.md`](f16-translog-seqno.md) —— Translog 与 seqno：seqNo+primaryTerm 身份、反向读去重与主副传递时序（深页）
+
 ## 关键取舍
 
 **源码事实：** `MergePolicyProvider` 的 `INDEX_MERGE_ENABLED`；`OpenSearchConcurrentMergeScheduler.maybeStall` 直接 `return true` 并把限流责任交给 `InternalEngine`；`InternalEngine` 的注释「it is intentional that we never refresh both internal / external together」；`Publication.onPossibleCommitFailure` 的「non-failed nodes do not form a quorum」；`PersistedClusterStateService` 用裸 Lucene 索引存元数据（`TYPE_FIELD_NAME` / `DATA_FIELD_NAME` / `GLOBAL_TYPE_NAME` / `INDEX_TYPE_NAME`）；`ShardsBatchGatewayAllocator` 的 `DEFAULT_SHARD_BATCH_SIZE = 2000`；`TieredMergePolicyProvider.DEFAULT_FLOOR_SEGMENT` 是 16MB 并注明对齐 Lucene PR 14189。

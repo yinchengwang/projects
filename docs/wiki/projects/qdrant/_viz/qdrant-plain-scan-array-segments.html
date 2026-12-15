@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>精确扫描的向量行与可见掩码</title>
+<!-- viz: project=qdrant feature=plain-vector-index
+     source: lib/segment/src/id_tracker/id_tracker_base/point_mappings_ref.rs#visible_scan_masks
+     kind: array-segments
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --live:#c3e3d6;--dead:#f8dfd7;--shadow:#fdf3e7;--gap:#f0f4f2;
+    --hot:#d0604f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .row{margin-bottom:8px}
+  .row .lbl{font-size:10.5px;color:#5d716e;margin-bottom:3px;font-family:Consolas,monospace}
+  .strip{display:flex;gap:1px;height:30px;border:1px solid var(--line);
+         border-radius:5px;overflow:hidden;background:#fff}
+  .cell{display:flex;align-items:center;justify-content:center;
+        font:9.5px/1 Consolas,monospace;position:relative}
+  .cell.live{background:var(--live);color:#2c4a44}
+  .cell.dead{background:var(--dead);color:#8a3a28}
+  .cell.shadow{background:var(--shadow);color:#7a5a2a}
+  .cell.cut{background:var(--gap);color:#a8b6b3}
+  .cell.hot{box-shadow:inset 0 0 0 2px var(--hot);font-weight:700;z-index:2}
+  .cell .ptr{position:absolute;bottom:0;left:0;right:0;height:2px;background:var(--accent)}
+  .bar{display:flex;gap:12px;align-items:center;margin-top:8px;font-size:10px;color:#7b8f8b;flex-wrap:wrap}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:68px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>向量按行平铺 + 三张可见掩码</h2>
+<div class="sub">精确扫描就是扫描指针一行行划过向量行，靠四张位图判定哪些行可见。</div>
+
+<div class="row">
+  <div class="lbl">vector rows[] —— 每个内部 id 一行的向量</div>
+  <div class="strip" id="vec"></div>
+</div>
+<div class="row">
+  <div class="lbl">deleted[] —— 删除位图（1 = 已删）</div>
+  <div class="strip" id="del"></div>
+</div>
+<div class="row">
+  <div class="lbl">shadowed[] —— 延迟写覆盖的活跃位图</div>
+  <div class="strip" id="sh"></div>
+</div>
+<div class="row">
+  <div class="lbl">cutoff —— 延迟点水位线之后的 id 不可见</div>
+  <div class="strip" id="cut"></div>
+</div>
+
+<div class="bar" id="bar"></div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>关键点</b>：<code>visible_scan_masks</code> 把「可见性」拆成 cutoff + 三张位图。
+  <code>peek_top_visible</code> 用 <code>BatchedBitmapScan</code> 按 64 位字收获存活行，
+  栈上缓冲零分配；一个行可见当且仅当 id 低于 cutoff（若有）且三张位图对应位都未置位。
+</div>
+
+<script>
+var IDS = [0,1,2,3,4,5,6,7,8,9,10,11];
+var DELETED = [0,0,1,0,0,0,1,0,0,0,0,0];
+var SHADOW  = [0,0,0,0,1,0,0,0,0,1,0,0];
+var CUTOFF  = 10; // id >= 10 为延迟点，不可见
+var STEPS = [
+  { title:"① 向量行按内部 id 平铺", hot:{vec:[0,1,2,3]},
+    body:"向量存储里每个内部 id 占一行，扫描指针从 0 一路推进到最后一行。小段scan的成本与行数成正比，这是精确结果换来的代价。",
+    sym:"size_of_available_vectors_in_bytes() / available_vector_count()" },
+  { title:"② 删除位图先挡掉已删除行", hot:{del:[2,6]},
+    body:"id 2 与 id 6 在 deleted 位图里置位，扫描时直接跳过。删除不擦除向量行，靠位图挡住可见性——图和扫描两条路径共用同一份删除视图。",
+    sym:"filters.deleted.point_deleted" },
+  { title:"③ shadowed 挡住被覆盖的活跃行", hot:{sh:[4,9]},
+    body:"延迟写会把旧活跃行标记为 shadowed。没有 deferred cutoff 时，visible_scan_masks 返回 (None, deleted, shadowed)，两张位图一起决定可见性。",
+    sym:"visible_scan_masks() → (None, deleted, shadowed)" },
+  { title:"④ cutoff 之后的延迟点整段隐藏", hot:{cut:[10,11]},
+    body:"有 deferred 水位线时，id ≥ 10 的点先写但对读隐藏；visible_scan_masks 返回 (Some(10), deleted, empty)，peek_top_visible 把 point_count 截到 cutoff。",
+    sym:"point_count = min(point_deleted.len(), cutoff)" }
+];
+var cur = 0;
+function strip(id, vals, kind, hotIdx){
+  document.getElementById(id).innerHTML = vals.map(function(v,i){
+    var cls = "cell " + (kind==="vec" ? "live" : kind==="del" ? (v?"dead":"live") : kind==="sh" ? (v?"shadow":"live") : (i>=CUTOFF?"cut":"live"));
+    if(hotIdx && hotIdx.indexOf(i)>=0) cls+=" hot";
+    var text = kind==="vec" ? "v"+v : kind==="cut" ? (i>=CUTOFF?"×":"·") : String(v);
+    return '<div class="'+cls+'" title="id '+i+'">'+text+"</div>";
+  }).join("");
+}
+function render(){
+  var s=STEPS[cur], hot=s.hot||{};
+  strip("vec", IDS, "vec", hot.vec);
+  strip("del", DELETED, "del", hot.del);
+  strip("sh", SHADOW, "sh", hot.sh);
+  strip("cut", IDS, "cut", hot.cut);
+  document.getElementById("bar").innerHTML =
+    "<span>VECTOR_READ_BATCH_SIZE=64</span><span>·</span>"+
+    "<span>可见行 "+IDS.filter(function(i){return !DELETED[i]&&!SHADOW[i]&&i<CUTOFF;}).length+" / "+IDS.length+"</span>";
+  document.getElementById("explain").innerHTML =
+    '<div class="title">'+s.title+"</div>"+'<div class="body">'+s.body+"</div>"+
+    '<div class="sym">'+s.sym+"</div>";
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={ids:IDS,deleted:DELETED,shadow:SHADOW,cutoff:CUTOFF,steps:STEPS,
+  set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

@@ -83,6 +83,12 @@ refs:
 
 - **v2 新增**：[`f22-roaring-set-range-query.md`](f22-roaring-set-range-query.md) —— RoaringSetRange：docID→值反转、按位分桶位图与区间查询的位剪枝
 
+- **v2 新增**：[`f23-bloom-filter-negative-lookup.md`](f23-bloom-filter-negative-lookup.md) —— BloomFilter：每段一枚布隆过滤器，负查询在打开段索引前就跳段、误判率固定千分之一
+
+- **v2 新增**：[`f24-blockmax-pruning.md`](f24-blockmax-pruning.md) —— Blockmax：倒排按 128 条分块存块头最大值，查询用块上限不够门槛就整块跳过不打分
+
+- **v2 新增**：[`f25-hnsw-layered-entrypoint.md`](f25-hnsw-layered-entrypoint.md) —— HNSW：随机指数分层、全局入口点晋升与 ef=1 逐层贪心下降，零层才精搜
+
 ## 关键取舍
 
 **源码事实：** `adapters/repos/db/lsmkv/bucket.go`（3148 行）注释明确锁序「lifetimeLock OUTER, flushLock INNER」「flushAndSwitchMu MUST be acquired BEFORE flushLock」，并解释两个并发 `FlushAndSwitch` 会让 `CursorOnDisk` 漏掉 `b.flushing` 里的数据（GH issue 212）。`adapters/repos/db/vector/dynamic/index.go`（1442 行）用 `verdictFlat=0`/`verdictUpgraded=1` 与独立的 `upgradingMarkerKey` 防止中断升级污染共享压缩桶。

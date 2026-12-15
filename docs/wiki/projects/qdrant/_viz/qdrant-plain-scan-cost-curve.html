@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>全扫与图搜索的代价曲线</title>
+<!-- viz: project=qdrant feature=plain-vector-index
+     source: lib/segment/src/index/plain_vector_index/read_view/search.rs#is_small_enough_for_unindexed_search
+     kind: curve-plot
+     steps: 3 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --c1:#c8705c;--c2:#176b55;--c3:#7b8f8b;--grid:#eef3f1;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .grid{stroke:var(--grid);stroke-width:1}
+  .axis{stroke:#b8ccc6;stroke-width:1.2}
+  .axis-lab{font-size:9.5px;fill:#8a9a98;font-family:Consolas,monospace}
+  .line1{stroke:var(--c1);stroke-width:2.2;fill:none}
+  .line2{stroke:var(--c2);stroke-width:2.2;fill:none;stroke-dasharray:5 3}
+  .vline{stroke:var(--c3);stroke-width:1.4;stroke-dasharray:4 3}
+  .marker{fill:var(--c1)}
+  .marker2{fill:var(--c2)}
+  .marker-lab{font-size:9.5px;fill:#5d716e;font-weight:700}
+  .legend{display:flex;gap:16px;font-size:10.5px;color:#5d716e;margin-top:6px;flex-wrap:wrap}
+  .legend i{display:inline-block;width:18px;height:2px;vertical-align:middle;margin-right:4px}
+  .legend .l1 i{background:var(--c1)}
+  .legend .l2 i{background:var(--c2)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>段规模：全扫何时输给图搜索</h2>
+<div class="sub">横轴是段内向量数，纵轴是查询耗时——两条曲线在某处交叉，阈值就定在那个附近。</div>
+
+<svg id="plot" viewBox="0 0 700 300"></svg>
+<div class="legend">
+  <span class="l1"><i></i>全扫（PlainVectorIndex，线性上涨）</span>
+  <span class="l2"><i></i>图搜索（HNSW，趋平）</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>定性示意</b>：曲线表达趋势而非实测值。阈值由 <code>full_scan_threshold_kb</code> 换算成向量条数，
+  决定段建不建图；查询侧 <code>is_small_enough_for_unindexed_search</code> 再用估算命中数做一次判定。
+</div>
+
+<script>
+var XS = [1000, 5000, 10000, 50000, 100000, 500000];
+var SCAN = [1, 5, 10, 50, 100, 500];    // 全扫线性
+var GRAPH = [8, 9, 10, 14, 20, 45];     // 图搜索缓增
+var STEPS = [
+  { title:"① 小段：全扫更快", mark:1,
+    body:"1000~5000 条时，全扫只需算几千个距离，比图搜索的入口定位、邻居打分、访问标记全套开销还小。这段区间不值得建图。",
+    sym:"vector_storage_size ≤ search_optimized_threshold_kb * BYTES_IN_KB" },
+  { title:"② 交叉点：阈值决定建不建图", mark:2,
+    body:"约 1 万条附近两条代价曲线交叉。derive_config 把 KB 阈值换成向量条数，IndexingOptimizer 据此决定段是否建图——阈值就是这条交叉线的可配置表达。",
+    sym:"full_scan_threshold * BYTES_IN_KB / avg_vector_size" },
+  { title:"③ 大段：图搜索趋平，全扫线性爆炸", mark:5,
+    body:"50 万条时全扫要算 50 万个距离，而图搜索只沿少数边扩散，耗时增长平缓。大段必须建图，否则查询延迟随数据线性恶化。",
+    sym:"search_entry 下降 + 零层 ef 宽束扩散" }
+];
+var NS="http://www.w3.org/2000/svg", svg=document.getElementById("plot"), cur=0;
+var PAD={l:56,r:22,t:22,b:46}, W=700, H=300;
+function el(tag,attrs,text){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e;}
+function cx(i){return PAD.l+i*((W-PAD.l-PAD.r)/(XS.length-1));}
+function cy(v){return H-PAD.b-Math.log(v)/Math.log(500)*(H-PAD.t-PAD.b);}
+function path(vals,cls){var d=vals.map(function(v,i){return (i?"L":"M")+cx(i)+","+cy(v);}).join(" ");svg.appendChild(el("path",{d:d,"class":cls}));}
+function render(){
+  while(svg.firstChild)svg.removeChild(svg.firstChild);
+  var s=STEPS[cur];
+  for(var g=0;g<=5;g++){var y=PAD.t+g*(H-PAD.t-PAD.b)/5;svg.appendChild(el("line",{x1:PAD.l,y1:y,x2:W-PAD.r,y2:y,"class":"grid"}));}
+  XS.forEach(function(x,i){svg.appendChild(el("text",{x:cx(i),y:H-PAD.b+15,"class":"axis-lab","text-anchor":"middle"},String(x)));});
+  svg.appendChild(el("line",{x1:PAD.l,y1:H-PAD.b,x2:W-PAD.r,y2:H-PAD.b,"class":"axis"}));
+  svg.appendChild(el("line",{x1:PAD.l,y1:PAD.t,x2:PAD.l,y2:H-PAD.b,"class":"axis"}));
+  svg.appendChild(el("text",{x:W/2,y:H-8,"class":"axis-lab","text-anchor":"middle"},"段内向量数（对数刻度）"));
+  path(SCAN,"line1"); path(GRAPH,"line2");
+  var mi=s.mark, mx=cx(mi);
+  svg.appendChild(el("line",{x1:mx,y1:PAD.t,x2:mx,y2:H-PAD.b,"class":"vline"}));
+  svg.appendChild(el("circle",{cx:mx,cy:cy(SCAN[mi]),r:5,"class":"marker"}));
+  svg.appendChild(el("circle",{cx:mx,cy:cy(GRAPH[mi]),r:5,"class":"marker2"}));
+  svg.appendChild(el("text",{x:mx+8,y:cy(SCAN[mi])-6,"class":"marker-lab"},"全扫 "+XS[mi]));
+  document.getElementById("explain").innerHTML=
+    '<div class="title">'+s.title+"</div>"+'<div class="body">'+s.body+"</div>"+
+    '<div class="sym">'+s.sym+"</div>";
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={xs:XS,scan:SCAN,graph:GRAPH,steps:STEPS,
+  set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

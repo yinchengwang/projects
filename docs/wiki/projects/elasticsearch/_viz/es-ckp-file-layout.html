@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>检查点文件里偏移与 generation 字段</title>
+<!-- viz: project=elasticsearch feature=translog-checkpoint
+     source: server/src/main/java/org/elasticsearch/index/translog/Checkpoint.java#write
+     kind: struct-layout
+     steps: 1 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--field:#cfe8de;--field-alt:#b8dcce;--pad:#f0d9a8}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 4px;letter-spacing:.01em}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:14px}
+  .ruler{position:relative;height:20px;border-bottom:1px solid var(--line);margin-bottom:2px}
+  .tick{position:absolute;top:0;bottom:0;border-left:1px solid #cdd9d6;font-size:9.5px;color:#8a9a98;padding-left:3px;line-height:18px;transform:translateX(-1px)}
+  .row{position:relative;height:52px;border:1px solid #c9dcd6;border-radius:6px;background:var(--paper);overflow:hidden;display:flex}
+  .cell{position:relative;height:100%;border-right:1px solid #b8ccc6;display:flex;flex-direction:column;justify-content:center;padding:0 5px;overflow:hidden;cursor:default;transition:background .12s}
+  .cell:last-child{border-right:0}
+  .cell .name{font-weight:600;font-size:10.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .cell .type{font-size:9.5px;color:#5d716e;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .cell.field{background:var(--field)}
+  .cell.field-alt{background:var(--field-alt)}
+  .cell.off{background:#bfe3d2}
+  .cell.gen{background:#f0d9a8}
+  .cell:hover{outline:2px solid #3ba17f;outline-offset:-2px;z-index:2}
+  .detail{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:11px 13px;min-height:62px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}
+  .detail .meta{color:var(--muted);font-size:11px;margin-top:3px}
+  .legend{display:flex;gap:14px;margin-top:12px;font-size:11px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:5px}
+  .swatch{width:13px;height:13px;border-radius:3px;border:1px solid #c9dcd6}
+  .swatch.off{background:#bfe3d2}
+  .swatch.gen{background:#f0d9a8}
+  .note{margin-top:12px;font-size:11px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>translog.ckp 的 8 个字段（V4）</h2>
+<div class="sub">点任一字段看作用。字段宽度与写入顺序来自 <code>Checkpoint.write</code>；header/footer 用 <code>CodecUtil</code> 包住。</div>
+
+<div class="ruler" id="ruler"></div>
+<div class="row" id="row"></div>
+<div class="detail" id="detail"><span class="k">选一个字段</span></div>
+
+<div class="legend">
+  <span><i class="swatch off"></i>偏移与恢复起点</span>
+  <span><i class="swatch gen"></i>代号字段</span>
+  <span>其他汇总字段</span>
+</div>
+<div class="note">检查点文件固定尺寸（&lt;512 B）、整文件校验和、版本头；off 决定恢复从哪一字节开始读，generation 决定当前是哪一代 translog。</div>
+
+<script>
+var FIELDS=[
+  {name:"offset",type:"long",size:8,note:"当前 translog 已安全写入的字节偏移。恢复时从这里开始读，尾部未同步字节被跳过。"},
+  {name:"numOps",type:"int",size:4,note:"当前文件内的操作数。随每次同步累加。"},
+  {name:"generation",type:"long",size:8,note:"当前 translog 代号。恢复时据此定位 translog-{gen}.tlog 与其提交检查点。"},
+  {name:"minSeqNo",type:"long",size:8,note:"文件内最小操作序号。与 maxSeqNo 一起描述序号覆盖范围。"},
+  {name:"maxSeqNo",type:"long",size:8,note:"文件内最大操作序号。maxEffectiveSeqNo() 在裁剪时取 min(trimmedAboveSeqNo, maxSeqNo)。"},
+  {name:"globalCheckpoint",type:"long",size:8,note:"最近已知的全局检查点，由复制层算出，代表所有 in-sync 副本持久化的最小边界。"},
+  {name:"minTranslogGen",type:"long",size:8,note:"当前仍引用的最小代。删除策略先推进它再删文件，恢复时用它划定遍历下界。"},
+  {name:"trimmedAbove",type:"long",size:8,note:"裁剪上界。高于它的序号被逻辑忽略（UNASSIGNED_SEQ_NO 表示不裁剪），不必物理删除记录。"}
+];
+var TOTAL=52; // 仅示意正文字节数（实际还有 CodecUtil 头尾）
+var row=document.getElementById("row"),detail=document.getElementById("detail");
+function show(f){detail.innerHTML='<span class="k">'+f.name+"</span>"+'<div class="meta">'+f.type+" · "+f.size+" 字节</div>"+"<div>"+f.note+"</div>";}
+FIELDS.forEach(function(f,i){
+  var cell=document.createElement("div");
+  var cls=f.name==="offset"?"off":f.name==="generation"?"gen":(i%2?"field-alt":"field");
+  cell.className="cell "+cls;cell.style.width=(f.size/TOTAL*100)+"%";
+  cell.innerHTML='<span class="name">'+f.name+'</span><span class="type">'+f.size+"B</span>";
+  cell.addEventListener("mouseenter",function(){show(f);});cell.addEventListener("click",function(){show(f);});
+  row.appendChild(cell);
+});
+var ruler=document.getElementById("ruler");
+for(var off=0;off<=TOTAL;off+=4){var t=document.createElement("div");t.className="tick";t.style.left=(off/TOTAL*100)+"%";t.textContent=off;ruler.appendChild(t);}
+show(FIELDS[0]);
+window.__viz={fields:FIELDS,total:TOTAL};
+</script>
+</body>
+</html>

@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>m 与 ef_construct 参数矩阵</title>
+<!-- viz: project=qdrant feature=hnsw-params
+     source: lib/segment/src/types.rs#HnswConfig
+     kind: matrix-grid
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --ok:#d8ecdf;--okline:#8fbfa8;--conflict:#f8dfd7;--confline:#d0604f;
+    --hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .grid-wrap{overflow-x:auto}
+  table{border-collapse:collapse;font-size:10px;width:100%}
+  th{background:var(--paper);border:1px solid var(--line);padding:5px 6px;
+     font-weight:600;color:#3c5250;white-space:nowrap}
+  th.rowh{text-align:right;padding-right:8px}
+  td{border:1px solid var(--line);padding:5px 6px;text-align:center;
+     font:10px/1.4 Consolas,monospace;color:#3d5a55}
+  td.ok{background:var(--ok);color:#14513f}
+  td.conflict{background:var(--conflict);color:#8a3a28;font-weight:700}
+  td.cell-hot{box-shadow:inset 0 0 0 2px var(--hot)}
+  tr.row-hot th.rowh{color:var(--hot);font-weight:700}
+  th.col-hot{color:var(--hot)}
+  .legend{display:flex;gap:14px;margin-top:8px;font-size:10px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--line)}
+  .sw.ok{background:var(--ok);border-color:var(--okline)}
+  .sw.conflict{background:var(--conflict);border-color:var(--confline)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:8px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>m 与 ef_construct 分别管什么</h2>
+<div class="sub">每个参数一行、它影响的行为一列：高亮格是这一步要看的落点。</div>
+
+<div class="grid-wrap"><table id="grid"></table></div>
+<div class="legend">
+  <span><i class="sw ok"></i>该参数直接影响</span>
+  <span><i class="sw conflict"></i>需重建索引才生效</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>单位提醒</b>：<code>full_scan_threshold</code> 在集合配置里是 KB，段级 <code>HnswGraphConfig</code> 里被
+  <code>derive_config</code> 换成向量条数；<code>1Kb = 1 vector of size 256</code>。
+</div>
+
+<script>
+var PARAMS = ["m", "ef_construct", "full_scan_threshold", "max_indexing_threads", "payload_m"];
+var BEHAVS = ["每层连接数", "层级分布", "建图候选宽度", "全扫阈值", "重建?"];
+// 1=直接影响, 2=需重建才生效（用不同底色）
+var GRID = [
+  [1,1,0,0,2],
+  [0,0,1,0,2],
+  [0,0,0,1,2],
+  [0,0,0,0,0],
+  [0,0,0,0,2]
+];
+var STEPS = [
+  { title: "① m：一个参数管两处", row:0, col:0,
+    body: "m=16 是默认。它既是每点连接数，又通过 level_factor = 1/ln(m) 决定 P(level≥l)=m^-l 的层级几何分布。m=16 时约每 16 个点有一个上到 1 层。",
+    sym: "HnswM::new2(16) → m=16, m0=32" },
+  { title: "② ef_construct：建图宽度", row:1, col:2,
+    body: "建图时先按 ef_construct 搜一批候选，再做多样性剪枝留 m 条。可空：ef_construct() 从 indexing_effort 派生（low=64/medium=100/high=200/xhigh=400）。",
+    sym: "HnswConfig::ef_construct() → IndexingEffort::default_ef_construct()" },
+  { title: "③ full_scan_threshold：KB 换条数", row:2, col:3,
+    body: "集合里填的是 KB，derive_config 用 size_of_available_vectors_in_bytes / available_vector_count / BYTES_IN_KB 换成向量条数。小段走全扫，大段走图。",
+    sym: "full_scan_threshold * BYTES_IN_KB / avg_vector_size" },
+  { title: "④ 哪些改动要重建", row:4, col:4,
+    body: "mismatch_requires_rebuild 比较 m、ef_construct()、full_scan_threshold、payload_m、memory_placement 等；max_indexing_threads 与驻留表达形式被排除——改线程数不用重建。",
+    sym: "mismatch_requires_rebuild(&other)" }
+];
+var cur = 0;
+function render() {
+  var s = STEPS[cur];
+  var head = '<thead><tr><th></th>' + BEHAVS.map(function(b,j){
+    return '<th class="' + (s.col===j ? "col-hot" : "") + '">' + b + "</th>";
+  }).join("") + "</tr></thead>";
+  var body = "<tbody>" + PARAMS.map(function(p,i){
+    var rowCls = s.row===i ? ' class="row-hot"' : "";
+    var cells = BEHAVS.map(function(_,j){
+      var g = GRID[i][j];
+      var cls = g===1 ? "ok" : g===2 ? "conflict" : "";
+      var hot = (i===s.row && j===s.col) ? " cell-hot" : "";
+      return '<td class="' + cls + hot + '">' + (g===1 ? "●" : g===2 ? "R" : "·") + "</td>";
+    }).join("");
+    return "<tr" + rowCls + '><th class="rowh">' + p + "</th>" + cells + "</tr>";
+  }).join("") + "</tbody>";
+  document.getElementById("grid").innerHTML = head + body;
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div><div class=\"body\">" + s.body + "</div>" +
+    '<div class="note" style="margin-top:6px"><code>' + s.sym + "</code></div>";
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur===0;
+  document.getElementById("next").disabled = cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click", function(){ if(cur>0){cur--;render();} });
+document.getElementById("next").addEventListener("click", function(){ if(cur<STEPS.length-1){cur++;render();} });
+document.getElementById("reset").addEventListener("click", function(){ cur=0;render(); });
+render();
+window.__viz = { params:PARAMS, behaviors:BEHAVS, grid:GRID, steps:STEPS,
+  set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();}, get:function(){return cur;} };
+</script>
+</body>
+</html>

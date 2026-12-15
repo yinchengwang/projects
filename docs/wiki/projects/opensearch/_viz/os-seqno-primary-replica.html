@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>主副分片传递 seqno 的时序</title>
+<!-- viz: project=opensearch feature=translog-seqno
+     source: server/src/main/java/org/opensearch/index/shard/IndexShard.java#applyIndexOperationOnReplica
+     kind: sequence-diagram
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#dde7e4;--bg:#fff;--paper:#f6faf8;
+    --life:#c9dcd6;--act:#eef4f2;--act-line:#b8ccc6;--accent:#176b55;--hot:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+    font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .life{stroke:var(--life);stroke-width:1.2;stroke-dasharray:4 4;fill:none}
+  .actor rect{fill:var(--act);stroke:var(--act-line);stroke-width:1.3;rx:5}
+  .actor text{font-size:11px;fill:#173d37;font-weight:600}
+  .msg{stroke:#8aa8a2;stroke-width:1.3;fill:none;marker-end:url(#arrow)}
+  .msg.hot{stroke:var(--hot);stroke-width:2.6}
+  .msg-lab{font-size:10px;fill:#456863}
+  .num{font-size:9px;fill:#fff}
+  .num-bg{fill:#7b8f8b} .num-bg.hot{fill:var(--hot)}
+  .focus-band{fill:rgba(23,107,85,.055)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+    padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+    padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+</style>
+</head>
+<body>
+<h2>一条带 seqno 的写：主分片 → 副本 → 恢复</h2>
+<div class="sub">四个来回；橙色高亮当前步的消息，编号与页面「一次操作里数据怎么变」对应。</div>
+<svg id="seq" viewBox="0 0 720 400">
+  <defs>
+    <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L8,4 L0,8 z" fill="#8aa8a2"/>
+    </marker>
+  </defs>
+</svg>
+<div class="controls">
+  <button id="prev">上一步</button><button id="next" class="primary">下一步</button><button id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var X=[90,265,440,620],W=110;
+var ACTORS=["客户端","主分片","副本","恢复快照"];
+var MSGS=[
+ {from:0,to:1,y:120,lab:"index 请求",sym:"分配 seqNo=101, term=3"},
+ {from:1,to:2,y:180,lab:"复制 (seqNo=101, term=3)",sym:"applyIndexOperationOnReplica"},
+ {from:1,to:3,y:240,lab:"写 translog 第7代",sym:"Index(seqNo=101, primaryTerm=3)"},
+ {from:3,to:1,y:300,lab:"恢复重放 101",sym:"runTranslogRecovery → hasProcessed"}
+];
+var STEPS=[
+ {title:"主分片分配 seqno",body:"写请求到主分片，引擎断言主分片操作必须已分配 seqno。于是给这次写编 101、盖上当前 term=3，构造 Translog.Index。",hi:0},
+ {title:"带身份复制到副本",body:"复制请求把 seqNo=101、primaryTerm=3 一并下发。副本的 applyIndexOperationOnReplica 带着原 seqno 写入自己的 translog 与引擎——两边身份一致。",hi:1},
+ {title:"主分片写 translog",body:"add 把操作帧追加到当前代，帧尾两个 long 固定写 101 与 3。之后 roll 到第8代，另一条写拿到 102。",hi:2},
+ {title:"崩溃后按序号恢复",body:"提交点只到 local=100，恢复开快照 (100,108]，反向读第8代拿 102/101，再读第7代遇 101 被 seenSeqNo 跳过。runTranslogRecovery 各重放一次，引擎 hasProcessed 兜底。",hi:3}
+];
+var i=0,svg=document.getElementById("seq");
+function render(){
+  var s='<rect class="focus-band" x="0" y="'+(MSGS[STEPS[i].hi].y-26)+'" width="720" height="46"/>';
+  X.forEach(function(x,k){s+='<line class="life" x1="'+(x+W/2)+'" y1="60" x2="'+(x+W/2)+'" y2="350"/>';
+    s+='<g class="actor"><rect x="'+x+'" y="30" width="'+W+'" height="30"/><text x="'+(x+W/2)+'" y="50" text-anchor="middle">'+ACTORS[k]+'</text></g>';});
+  MSGS.forEach(function(m,k){
+    var x1=X[m.from]+W/2,x2=X[m.to]+W/2,hot=(k===STEPS[i].hi);
+    s+='<line class="msg'+(hot?' hot':'')+'" x1="'+x1+'" y1="'+m.y+'" x2="'+x2+'" y2="'+m.y+'"/>';
+    s+='<rect class="num-bg'+(hot?' hot':'')+'" x="'+((x1+x2)/2-8)+'" y="'+(m.y-17)+'" width="16" height="14" rx="3"/>';
+    s+='<text class="num" x="'+((x1+x2)/2)+'" y="'+(m.y-7)+'" text-anchor="middle">'+(k+1)+'</text>';
+    s+='<text class="msg-lab" x="'+((x1+x2)/2)+'" y="'+(m.y-22)+'" text-anchor="middle">'+m.lab+'</text>';
+    s+='<text class="msg-lab" x="'+((x1+x2)/2)+'" y="'+(m.y+16)+'" text-anchor="middle" style="font-size:8.5px">'+m.sym+'</text>';
+  });
+  svg.innerHTML=s;
+  document.getElementById("explain").innerHTML='<div class="title">'+STEPS[i].title+'</div><div class="body">'+STEPS[i].body+'</div>';
+  document.getElementById("cur").textContent=i+1;
+  document.getElementById("prev").disabled=i===0;
+  document.getElementById("next").disabled=i===STEPS.length-1;
+}
+document.getElementById("prev").onclick=function(){if(i>0){i--;render();}};
+document.getElementById("next").onclick=function(){if(i<STEPS.length-1){i++;render();}};
+document.getElementById("reset").onclick=function(){i=0;render();};
+document.getElementById("total").textContent=STEPS.length;
+render();
+window.__viz={steps:STEPS,go:function(k){i=k;render();}};
+</script>
+</body>
+</html>

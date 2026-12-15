@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>检查点推进前后的恢复范围</title>
+<!-- viz: project=elasticsearch feature=translog-checkpoint
+     source: server/src/main/java/org/elasticsearch/index/translog/Translog.java#recoverFromFiles
+     kind: state-diff
+     steps: 3 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--cell:#eef4f2;--cell-line:#c9dcd6;--chg:#f8dfd7;--chg-line:#d0604f;--add:#d8ecdf;--add-line:#4f9d78;--del:#e8e5e2;--del-line:#9aaba7;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .pair{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  @media (max-width:720px){.pair{grid-template-columns:1fr}}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 10px}
+  .panel h3{margin:0 0 7px;font-size:11.5px;color:#3c5250;font-weight:700}
+  .panel .when{font-size:9.5px;color:#9aa8a5;font-family:Consolas,monospace;margin-bottom:6px}
+  .track{display:flex;border:1px solid var(--cell-line);border-radius:5px;overflow:hidden;background:#fff;min-height:38px}
+  .seg{display:flex;align-items:center;justify-content:center;font:10px/1 Consolas,monospace;border-right:1px solid var(--cell-line)}
+  .seg:last-child{border-right:0}
+  .seg.committed{background:var(--del);color:#8f9f9b}
+  .seg.replay{background:var(--add);color:#215c42;font-weight:700}
+  .seg.tail{background:var(--chg);color:#8a3a28}
+  .legend{display:flex;gap:11px;margin-top:9px;font-size:9.5px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--cell-line)}
+  .sw.committed{background:var(--del);border-color:var(--del-line)}
+  .sw.replay{background:var(--add);border-color:var(--add-line)}
+  .sw.tail{background:var(--chg);border-color:var(--chg-line)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .stat{margin-top:6px;font-size:10.5px;color:#5d716e;font-family:Consolas,monospace}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>检查点推进前后的恢复范围</h2>
+<div class="sub">同一份 translog 文件，检查点 offset 不同，恢复要读的范围完全不同。</div>
+
+<div class="pair">
+  <div class="panel">
+    <h3>推进前</h3>
+    <div class="when" id="beforeWhen"></div>
+    <div class="track" id="before"></div>
+  </div>
+  <div class="panel">
+    <h3>推进后</h3>
+    <div class="when" id="afterWhen"></div>
+    <div class="track" id="after"></div>
+  </div>
+</div>
+
+<div class="legend">
+  <span><i class="sw committed"></i>已固化进提交点，恢复跳过</span>
+  <span><i class="sw replay"></i>需从检查点 offset 起重放</span>
+  <span><i class="sw tail"></i>尾部未同步，不可信</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note"><b>关键</b>：offset 决定读取起点，minTranslogGeneration 决定最早要读哪一代。检查点只推进，不回退。</div>
+
+<script>
+var STEPS=[
+  {title:"① 初始：空 translog",
+   before:[{v:"header",c:"committed",w:20},{v:"空",c:"replay",w:60},{v:"tail",c:"tail",w:20}],
+   after:[{v:"header",c:"committed",w:20},{v:"空",c:"replay",w:60},{v:"tail",c:"tail",w:20}],
+   body:"新建时检查点 offset=headerSize、min/maxSeq=-1、numOps=0。恢复从 header 之后读，什么都没有。",
+   stat:"offset=headerSize · numOps=0 · minSeq=maxSeq=-1"},
+  {title:"② 写入并同步后检查点推进",
+   before:[{v:"已提交 40%",c:"committed",w:40},{v:"待重放 40%",c:"replay",w:40},{v:"未同步 20%",c:"tail",w:20}],
+   after:[{v:"已提交 70%",c:"committed",w:70},{v:"待重放 20%",c:"replay",w:20},{v:"未同步 10%",c:"tail",w:10}],
+   body:"syncUpTo 先 force 数据再写检查点，offset 前进到新偏移。恢复起点右移，需重放的部分缩短。",
+   stat:"offset 40% → 70% · 重放区 40% → 20%"},
+  {title:"③ 轮转：固化提交检查点",
+   before:[{v:"老代全提交",c:"committed",w:60},{v:"本代待重放",c:"replay",w:30},{v:"tail",c:"tail",w:10}],
+   after:[{v:"老代 ckp 固化",c:"committed",w:60},{v:"新代起点",c:"replay",w:30},{v:"tail",c:"tail",w:10}],
+   body:"轮转时 copyCheckpointTo 把当前检查点原子复制成 translog-{gen}.ckp。恢复时老代读各自固化检查点，当前代读 translog.ckp。",
+   stat:"每代一个固化检查点 · 当前检查点随同步覆盖更新"}
+];
+function renderTrack(c,items){c.innerHTML=items.map(function(o){return '<div class="seg '+o.c+'" style="width:'+o.w+'%">'+o.v+"</div>";}).join("");}
+function render(){var s=STEPS[cur];renderTrack(document.getElementById("before"),s.before);renderTrack(document.getElementById("after"),s.after);
+  document.getElementById("beforeWhen").textContent="step "+(cur+1)+" · before";document.getElementById("afterWhen").textContent="step "+(cur+1)+" · after";
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div>"+(s.stat?'<div class="stat">'+s.stat+"</div>":"");
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>保留范围与总日志量的对比</title>
+<!-- viz: project=opensearch feature=translog-deletion-policy
+     source: server/src/main/java/org/opensearch/index/translog/TranslogDeletionPolicy.java#getMinTranslogGenBySize
+     kind: space-scale
+     steps: 1 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#dde7e4;--bg:#fff;--paper:#f6faf8;
+    --keep:#bfe3d1;--keep2:#8fc9ae;--del:#f3c1b4;--writer:#cfe0f5;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+    font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:14px}
+  .toolbar{display:flex;gap:8px;align-items:center;margin-bottom:12px;flex-wrap:wrap;font-size:11.5px}
+  .toolbar label{color:var(--muted)}
+  select{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+    padding:5px 8px;background:#fff;color:#3c5250;cursor:pointer}
+  .track{display:flex;height:72px;border:1px solid #c9dcd6;border-radius:8px;
+    background:var(--paper);overflow:hidden}
+  .seg{display:flex;flex-direction:column;justify-content:center;align-items:center;
+    border-right:1px solid #c2d5cf;font-size:10.5px;color:#2c4a44;transition:flex-basis .2s;overflow:hidden}
+  .seg:last-child{border-right:0}
+  .seg .lbl{font-weight:600;white-space:nowrap}
+  .seg .num{font-size:9px;color:#5d716e;white-space:nowrap}
+  .seg.del{background:var(--del)} .seg.keep{background:var(--keep)}
+  .seg.keep2{background:var(--keep2)} .seg.writer{background:var(--writer)}
+  .axis{display:flex;justify-content:space-between;font-size:9.5px;color:#8a9a98;margin-top:5px}
+  .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px;margin-top:14px}
+  .stat{background:var(--paper);border:1px solid var(--line);border-radius:8px;padding:8px 10px}
+  .stat b{display:block;font-size:15px;color:#14705a}
+  .stat span{font-size:10.5px;color:var(--muted)}
+  .stat.warn b{color:#a9762f}
+  .legend{display:flex;gap:13px;margin-top:13px;font-size:11px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:5px}
+  .sw{width:12px;height:12px;border-radius:3px;border:1px solid #c9dcd6}
+  .sw.del{background:var(--del)} .sw.keep{background:var(--keep)}
+  .sw.keep2{background:var(--keep2)} .sw.writer{background:var(--writer)}
+</style>
+</head>
+<body>
+<h2>总日志量与必须保留的范围</h2>
+<div class="sub">从最旧到最新排开。调大保留上限，getMinTranslogGenBySize 的反向累加会把保留范围往更旧方向扩，可删的空间随之缩小。</div>
+<div class="toolbar">
+  <label for="cap">保留上限</label>
+  <select id="cap"><option value="1">较紧（约 1 个单位）</option><option value="2">适中（约 2 个单位）</option><option value="4" selected>默认（约 4 个单位）</option><option value="6">宽松（约 6 个单位）</option></select>
+</div>
+<div class="track" id="track"></div>
+<div class="axis"><span>最旧代 g3</span><span id="gap"></span><span>当前 writer g9</span></div>
+<div class="stats" id="stats"></div>
+<div class="legend">
+  <span><i class="sw del"></i>可删除</span><span><i class="sw keep"></i>size 保留</span>
+  <span><i class="sw keep2"></i>age 更保守多留</span><span><i class="sw writer"></i>当前 writer</span>
+</div>
+<script>
+// 每代体量示意（单位：任意字节块），只为展示"反向累加直到上限"的算法方向。
+var GENS=[{g:3,sz:1},{g:4,sz:1},{g:5,sz:1},{g:6,sz:1},{g:7,sz:1},{g:8,sz:1},{g:9,sz:1}];
+var AGE_MIN_GEN=7; // age 维度固定要求至少保留 g7
+var cap=4;
+var track=document.getElementById("track");
+function render(){
+  var total=GENS.reduce(function(a,x){return a+x.sz;},0);
+  // 反向累加：从 writer 往旧方向数，直到累计达到 cap
+  var sizeMin=GENS[GENS.length-1].g, acc=GENS[GENS.length-1].sz;
+  for(var k=GENS.length-2;k>=0 && acc<cap;k--){acc+=GENS[k].sz;sizeMin=GENS[k].g;}
+  var finalMin=Math.max(sizeMin,AGE_MIN_GEN); // 保留取 max
+  track.innerHTML=GENS.map(function(x){
+    var cls=x.g<finalMin?"del":(x.g===9?"writer":(x.g>=AGE_MIN_GEN?"keep2":"keep"));
+    return '<div class="seg '+cls+'" style="flex:1"><span class="lbl">g'+x.g+'</span><span class="num">'+(x.g<finalMin?"可删":"保留")+' '+x.sz+'u</span></div>';
+  }).join("");
+  document.getElementById("gap").textContent="size 下界 g"+sizeMin+" · age 下界 g"+AGE_MIN_GEN;
+  document.getElementById("stats").innerHTML=
+    '<div class="stat"><b>'+total+'u</b><span>总日志量</span></div>'+
+    '<div class="stat"><b>'+cap+'u</b><span>保留上限</span></div>'+
+    '<div class="stat warn"><b>g'+sizeMin+'</b><span>size 算出的下界</span></div>'+
+    '<div class="stat"><b>g'+finalMin+'</b><span>取 max 后的最终下界</span></div>';
+}
+document.getElementById("cap").onchange=function(e){cap=parseInt(e.target.value,10);render();};
+render();
+window.__viz={gens:GENS,setCap:function(c){cap=c;document.getElementById("cap").value=String(c);render();},get:function(){return {cap:cap};}};
+</script>
+</body>
+</html>

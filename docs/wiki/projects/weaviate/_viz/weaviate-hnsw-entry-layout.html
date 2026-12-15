@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>HNSW 入口与邻接布局</title>
+<!-- viz: project=weaviate feature=hnsw-layered-entrypoint
+     source: adapters/repos/db/vector/hnsw/index.go#entryPointID
+     source: adapters/repos/db/vector/hnsw/vertex.go#vertex
+     kind: struct-layout
+     steps: 1 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --field:#cfe8de;--field-alt:#b8dcce;--pad:#f0d9a8;--hole:#f2f4f3;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 4px;letter-spacing:.01em}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:14px}
+  .ruler{position:relative;height:20px;border-bottom:1px solid var(--line);margin-bottom:2px}
+  .tick{position:absolute;top:0;bottom:0;border-left:1px solid #cdd9d6;font-size:9.5px;
+        color:#8a9a98;padding-left:3px;line-height:18px;transform:translateX(-1px)}
+  .row{position:relative;height:52px;border:1px solid #c9dcd6;border-radius:6px;
+       background:var(--paper);overflow:hidden;display:flex;margin-bottom:18px}
+  .cell{position:relative;height:100%;border-right:1px solid #b8ccc6;
+        display:flex;flex-direction:column;justify-content:center;padding:0 6px;
+        overflow:hidden;cursor:default;transition:background .12s}
+  .cell:last-child{border-right:0}
+  .cell .name{font-weight:600;font-size:11.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .cell .type{font-size:10px;color:#5d716e;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .cell.field{background:var(--field)}
+  .cell.field-alt{background:var(--field-alt)}
+  .cell.pad{background:repeating-linear-gradient(45deg,#f7ecd2,#f7ecd2 5px,#f3e2bd 5px,#f3e2bd 10px)}
+  .cell:hover{outline:2px solid #3ba17f;outline-offset:-2px;z-index:2}
+  .struct{font-size:11.5px}
+  .struct .line{border:1px solid var(--line);border-radius:6px;background:var(--paper);padding:7px 10px;margin-bottom:5px;cursor:default}
+  .struct .line:hover{outline:2px solid #3ba17f}
+  .struct .line b{color:#123f39}
+  .struct .line span{color:var(--muted);font-family:Consolas,monospace;font-size:10.5px;margin-left:10px}
+  .detail{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:11px 13px;min-height:62px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}
+  .note{margin-top:12px;font-size:11px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>图存储布局 —— 入口标量在前，顶点按层存邻居</h2>
+<div class="sub">上方是 hnsw 结构里搜索第一步读的导航字段；下方是 vertex 的字段顺序与各层邻居表。点任一看细节。</div>
+<div class="ruler" id="ruler"></div>
+<div class="row" id="row"></div>
+<div class="struct" id="struct"></div>
+<div class="detail" id="detail"><span class="k">选一个字段</span></div>
+<div class="note">字段顺序有意为之：vertex.connections 放最前，让 GC 只扫描含指针的前缀；level 与 maintenance 跟在锁后面。邻居 ID 用变长打包，层由 GrowLayersTo 扩展。</div>
+<script>
+var NAV=[
+ {name:"entryPointID",type:"uint64",desc:"全局入口节点 ID，始终处于 currentMaximumLayer。搜索第一步读它；若已删则 repairGlobalEntrypoint 修复。"},
+ {name:"currentMaximumLayer",type:"int",desc:"当前图的最高层号，与 entryPointID 成对维护；新节点层数更高时经 SetEntryPointWithMaxLayer 晋升。"},
+ {name:"levelNormalizer",type:"float64",desc:"1/ln(M)，generateLevel 把随机数换算成层数的系数。"},
+ {name:"nodes",type:"[]*vertex",desc:"按 docID 索引的顶点数组；h.nodeByID(id) 直接取指针，入口节点也在这里。"}
+];
+var VERT=[
+ {name:"vertex.connections",type:"packedconn.Connections",desc:"放在结构体最前便于 GC 扫描指针前缀。GrowLayersTo(level) 扩展层数组，GetLayer(l) 返回该层邻居 ID；每层一份邻居表，不是一份向量。"},
+ {name:"vertex.sync.Mutex",type:"sync.Mutex",desc:"保护顶点字段的读写；connections 的替换与维护标志在锁内完成。"},
+ {name:"vertex.level",type:"uint16",desc:"该节点达到的最高层；插入时由 generateLevel 抽出，connections 扩到这一层。"},
+ {name:"vertex.maintenance",type:"bool",desc:"节点是否正在连边维护。查询选入口与贪心扩展时跳过维护中的节点，避免读到半建好的图。"}
+];
+var detail=document.getElementById("detail");
+function show(k){detail.innerHTML='<span class="k">'+k.name+'</span> · <span style="color:#728182;font-family:Consolas,monospace">'+k.type+'</span><br>'+k.desc;}
+NAV.forEach(function(f){var c=document.createElement("div");c.className="cell field";c.innerHTML='<span class="name">'+f.name+'</span><span class="type">'+f.type+'</span>';c.addEventListener("click",function(){show(f);});document.getElementById("row").appendChild(c);});
+VERT.forEach(function(f){var d=document.createElement("div");d.className="line";d.innerHTML='<b>'+f.name+'</b><span>'+f.type+'</span>';d.addEventListener("click",function(){show(f);});document.getElementById("struct").appendChild(d);});
+window.__viz={nav:NAV,vertex:VERT,steps:1,set:function(){},get:function(){return 0;}};
+</script>
+</body>
+</html>

@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>fsync 频率与吞吐、数据安全</title>
+<!-- viz: project=elasticsearch feature=translog-fsync-policy
+     source: server/src/main/java/org/elasticsearch/index/translog/TranslogWriter.java#syncUpTo
+     source: server/src/main/java/org/elasticsearch/index/IndexSettings.java#INDEX_TRANSLOG_DURABILITY_SETTING
+     kind: curve-plot
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--c1:#176b55;--c2:#c8705c;--c3:#7b8f8b;--grid:#eef3f1}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .grid{stroke:var(--grid);stroke-width:1}
+  .axis{stroke:#b8ccc6;stroke-width:1.2}
+  .axis-lab{font-size:9.5px;fill:#8a9a98;font-family:Consolas,monospace}
+  .line1{stroke:var(--c1);stroke-width:2.2;fill:none}
+  .line2{stroke:var(--c2);stroke-width:2.2;fill:none;stroke-dasharray:5 3}
+  .marker{fill:var(--c2)}
+  .marker-lab{font-size:9.5px;fill:#8a3a28;font-weight:700}
+  .legend{display:flex;gap:16px;font-size:10.5px;color:#5d716e;margin-top:6px;flex-wrap:wrap}
+  .legend i{display:inline-block;width:18px;height:2px;vertical-align:middle;margin-right:4px}
+  .legend .l1 i{background:var(--c1)}
+  .legend .l2 i{background:var(--c2)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>fsync 频率：吞吐与数据安全的取舍</h2>
+<div class="sub">横轴是每批操作的请求数（bulk 越大，单位操作摊到的 fsync 越少）；两条曲线展示同一趋势的两个侧面。</div>
+
+<svg id="plot" viewBox="0 0 700 300"></svg>
+<div class="legend">
+  <span class="l1"><i></i>写入吞吐（相对值，越高越好）</span>
+  <span class="l2"><i></i>崩溃后丢失窗口内的写（相对值，越低越好）</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note"><b>为什么必须画</b>：两档 durability 的差别不是"刷不刷盘"，而是"多久刷一次、这次成本摊到多少操作上"。文字写"更快但可能丢"说不清拐点在哪，曲线让拐点可见。</div>
+
+<script>
+var XS = [1, 10, 100, 1000, 10000];
+var THROUGHPUT = [8, 28, 58, 82, 95];   // 单条 index -> 大 bulk，fsync 成本被摊薄
+var LOSS = [2, 8, 26, 60, 88];           // 批越大 / 间隔越长，失败窗口内写越多
+var STEPS = [
+  { title: "① 单条 index + REQUEST：几乎不丢，但吞吐最低",
+    body: "每个请求都走 syncUpTo 并 force，返回成功即落盘。丢失窗口接近零，但每次请求都要等一次磁盘写，吞吐被 fsync 延迟卡住。",
+    sym: "Durability.REQUEST + syncTranslog()", mark: 0 },
+  { title: "② bulk 100：一次 fsync 摊到 100 个操作",
+    body: "REQUEST 档下 bulk 只在末尾同步一次。吞吐快速抬升，丢失窗口仍然很小——因为仍是每次请求后落盘。这是批量写入的甜点区。",
+    sym: "syncUpTo(Long.MAX_VALUE, UNASSIGNED_SEQ_NO)", mark: 2 },
+  { title: "③ ASYNC + 间隔同步：吞吐高，失败窗口变宽",
+    body: "同步被挪到后台 AsyncIOProcessor，多个请求合并成一次 force。吞吐继续上升，但已返回成功、尚未落盘的操作变多——曲线右端 LOSS 抬头。",
+    sym: "index.translog.sync_interval", mark: 3 },
+  { title: "④ 大 bulk + ASYNC：吞吐接近上限，丢失也最多",
+    body: "批量与后台合并叠加，写入吞吐接近磁盘带宽上限；代价是崩溃时可能丢掉最近一个同步间隔内的确认写。取舍没有正确答案，取决于业务能否接受这个窗口。",
+    sym: "asyncEnsureTranslogSynced(location, listener)", mark: 4 }
+];
+var NS="http://www.w3.org/2000/svg", svg=document.getElementById("plot"), cur=0;
+var PAD={l:52,r:20,t:22,b:46}, W=700, H=300;
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e;}
+function cx(i){return PAD.l+i*((W-PAD.l-PAD.r)/(XS.length-1));}
+function cy(v){return H-PAD.b-(v/100)*(H-PAD.t-PAD.b);}
+function path(vals,cls){var d=vals.map(function(v,i){return (i?"L":"M")+cx(i)+","+cy(v);}).join(" ");svg.appendChild(el("path",{d:d,"class":cls}));}
+function render(){
+  while(svg.firstChild)svg.removeChild(svg.firstChild);
+  for(var g=0;g<=5;g++){var y=PAD.t+g*(H-PAD.t-PAD.b)/5;svg.appendChild(el("line",{x1:PAD.l,y1:y,x2:W-PAD.r,y2:y,"class":"grid"}));}
+  XS.forEach(function(x,i){svg.appendChild(el("text",{x:cx(i),y:H-PAD.b+15,"class":"axis-lab","text-anchor":"middle"},String(x)));});
+  svg.appendChild(el("line",{x1:PAD.l,y1:H-PAD.b,x2:W-PAD.r,y2:H-PAD.b,"class":"axis"}));
+  svg.appendChild(el("line",{x1:PAD.l,y1:PAD.t,x2:PAD.l,y2:H-PAD.b,"class":"axis"}));
+  svg.appendChild(el("text",{x:W/2,y:H-8,"class":"axis-lab","text-anchor":"middle"},"每批操作数 / 同步间隔（对数增长）"));
+  svg.appendChild(el("text",{x:8,y:PAD.t+8,"class":"axis-lab"},"100"));
+  svg.appendChild(el("text",{x:8,y:H-PAD.b,"class":"axis-lab"},"0"));
+  path(THROUGHPUT,"line1");path(LOSS,"line2");
+  var s=STEPS[cur],mi=s.mark,mx=cx(mi);
+  svg.appendChild(el("circle",{cx:mx,cy:cy(THROUGHPUT[mi]),r:5,"class":"marker"}));
+  svg.appendChild(el("line",{x1:mx,y1:PAD.t,x2:mx,y2:H-PAD.b,stroke:"#d0604f","stroke-width":1,"stroke-dasharray":"3 3"}));
+  svg.appendChild(el("text",{x:mx+8,y:cy(THROUGHPUT[mi])-6,"class":"marker-lab"},"吞吐 "+THROUGHPUT[mi]+" / 丢失 "+LOSS[mi]));
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div>"+(s.sym?'<div class="sym">'+s.sym+"</div>":"");
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={xs:XS,throughput:THROUGHPUT,loss:LOSS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>
