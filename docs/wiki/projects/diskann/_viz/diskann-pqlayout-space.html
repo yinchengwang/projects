@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>三种 PQ 表布局的内存切分</title>
+<!-- viz: project=diskann feature=pq-table-layouts
+     source: diskann-quantization/src/product/tables/padded.rs#PaddedTable
+     kind: space-scale
+     steps: 3 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --real:#8fc9b6;--pad:#f0d9a8;--meta:#cfe8de;--idle:#eef4f2;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .row{margin-bottom:14px}
+  .row .cap{font:11.5px Consolas,monospace;color:#3c5250;margin-bottom:4px;font-weight:700}
+  .track{position:relative;height:52px;border:1px solid #c9dcd6;border-radius:8px;background:var(--paper);
+         display:flex;overflow:hidden}
+  .seg{position:relative;height:100%;display:flex;flex-direction:column;justify-content:center;align-items:center;
+       font-size:10px;color:#2c4a44;border-right:1px solid #b8ccc6;transition:flex-basis .2s;overflow:hidden;padding:0 2px}
+  .seg:last-child{border-right:0}
+  .seg.real{background:var(--real)}
+  .seg.pad{background:repeating-linear-gradient(45deg,#f7ecd2,#f7ecd2 5px,#f3e2bd 5px,#f3e2bd 10px)}
+  .seg.meta{background:var(--meta)}
+  .seg.hole{background:repeating-linear-gradient(45deg,#f4f6f5,#f4f6f5 5px,#eaeceb 5px,#eaeceb 10px)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:6px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+           padding:10px 12px;min-height:76px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .legend{display:flex;gap:13px;margin-top:12px;font-size:11px;color:#5d716e;flex-wrap:wrap}
+  .sw{width:12px;height:12px;border-radius:3px;border:1px solid #c9dcd6}
+  .sw.real{background:var(--real)}
+  .sw.pad{background:repeating-linear-gradient(45deg,#f7ecd2,#f7ecd2 4px,#f3e2bd 4px,#f3e2bd 8px)}
+  .sw.meta{background:var(--meta)}
+  .note{margin-top:12px;font-size:11px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>同一段 5 维中心，三种布局占多少内存</h2>
+<div class="sub">以段宽 5、SIMD 宽度 8 为例。点下一步逐布局看：有效数据（绿）、对齐补齐（黄）、元数据（浅绿）。</div>
+
+<div id="rows"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="legend">
+  <span><i class="sw real"></i>有效中心分量</span>
+  <span><i class="sw pad"></i>对齐补齐（补到 8 的倍数）</span>
+  <span><i class="sw meta"></i>元数据（偏移/范数）</span>
+</div>
+<div class="note">
+  <b>为什么补</b>：<code>padded_dim = max_chunk_dim.next_multiple_of(simd_width)</code>，
+  本例 5 → 8，每行补 3 个 f32（12 字节）。换来的是整向量 SIMD 加载、无尾部掩码分支。
+  段宽越不齐，浪费越多——这就是对齐换吞吐的代价。
+</div>
+
+<script>
+// 每段占 8 槽（SIMD 宽度 8）。basic 紧凑 5 槽 + offsets 元数据；padded 补到 8 槽；transposed 5 分量 + square_norms
+var LAYOUTS=[
+  {name:"BasicTable",segs:[["5 分量",5,"real"],["offsets",1,"meta"],["空闲",2,"hole"]],
+   text:"基本表按 ncenters×dim 行主序紧凑存中心。段宽 5 只占 5 个槽位，加一段偏移元数据，剩余 2 槽空闲但不补零——内存最省，代价是同一段的不同中心跨行相隔一整行 dim×4 字节。",
+   sym:"pivots_for(chunk) -> Strided 视图"},
+  {name:"PaddedTable",segs:[["5 分量",5,"real"],["补齐 3",3,"pad"]],
+   text:"填充表把段放到行上，每行补到 SIMD 宽度的整数倍。本例 5→8，补 3 个零（黄）。换来的是 load_simd 永不越界、核函数无尾部掩码分支。段宽越不齐，浪费越多。",
+   sym:"padded_dim = 5.next_multiple_of(8) = 8"},
+  {name:"TransposedTable",segs:[["5 分量",5,"real"],["square_norms",3,"meta"]],
+   text:"转置表每段一个 Chunk，内部用 BlockTransposed<f32,16>：同一维度上连续 16 个中心的分量相邻。平方范数在建 Chunk 时预存，避免每次近邻搜索重算。批量压缩一次推进 4 条查询。",
+   sym:"Chunk { data: BlockTransposed<f32,16>, square_norms }"}
+];
+var cur=0;
+var rows=document.getElementById("rows"),explain=document.getElementById("explain");
+document.getElementById("total").textContent=LAYOUTS.length;
+function render(){
+  rows.innerHTML="";
+  LAYOUTS.forEach(function(l,li){
+    var row=document.createElement("div");row.className="row";
+    var cap=document.createElement("div");cap.className="cap";cap.textContent=l.name;row.appendChild(cap);
+    var track=document.createElement("div");track.className="track";
+    l.segs.forEach(function(s){
+      var seg=document.createElement("div");
+      seg.className="seg "+s[2]+((li===cur)?" grow":"");
+      seg.style.flexBasis=(s[1]/8*100)+"%";
+      seg.innerHTML='<span>'+s[0]+'</span><span>'+s[1]+'/8</span>';
+      track.appendChild(seg);
+    });
+    row.appendChild(track);rows.appendChild(row);
+  });
+  var s=LAYOUTS[cur];
+  explain.innerHTML='<div class="title">'+s.name+'</div><div class="body">'+s.text+'</div>'+
+                    '<div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===LAYOUTS.length-1;
+}
+document.getElementById("next").onclick=function(){if(cur<LAYOUTS.length-1){cur++;render();}};
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};
+document.getElementById("reset").onclick=function(){cur=0;render();};
+render();
+window.__viz={kind:"space-scale",layouts:LAYOUTS.map(function(l){return l.name;}),steps:LAYOUTS.length,
+              simdWidth:8,chunkDim:5,current:function(){return cur;}};
+</script>
+</body>
+</html>

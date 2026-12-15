@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>布局与访问模式适配矩阵</title>
+<!-- viz: project=diskann feature=pq-table-layouts
+     source: diskann-quantization/src/product/tables/mod.rs#BasicTable
+     kind: matrix-grid
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --ok:#d8ecdf;--okline:#8fbfa8;--mid:#f6ecd2;--midline:#d9c68a;
+    --weak:#eef1f0;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  table{border-collapse:collapse;font-size:10.5px}
+  th,td{border:1px solid var(--line);padding:6px 8px;text-align:center}
+  th{background:var(--paper);font-weight:600;color:#3c5250}
+  th.rowh{text-align:right}
+  td.ok{background:var(--ok);color:#14513f;font-weight:700}
+  td.mid{background:var(--mid);color:#8a7028}
+  td.weak{background:var(--weak);color:#9aa8a5}
+  td.cell-hot{box-shadow:inset 0 0 0 2px var(--hot)}
+  tr.row-hot th.rowh{color:var(--hot);font-weight:700}
+  .legend{display:flex;gap:14px;margin-top:8px;font-size:10px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--line)}
+  .sw.ok{background:var(--ok);border-color:var(--okline)}
+  .sw.mid{background:var(--mid);border-color:var(--midline)}
+  .sw.weak{background:var(--weak)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:8px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>布局 × 访问模式：哪张表适合哪种活</h2>
+<div class="sub">绿=专为此优化，黄=可用但非最优，灰=不适配。点下一步看每种访问模式为什么选那张表。</div>
+
+<table id="grid"></table>
+<div class="legend">
+  <span><i class="sw ok"></i>专为优化</span>
+  <span><i class="sw mid"></i>可用但非最优</span>
+  <span><i class="sw weak"></i>不适配</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>读懂这张表</b>：布局要跟着访问走。压缩要「多中心同维批量算」→ 转置表；量化-量化距离要「同段中心连续」→ 填充表；
+  紧凑存储与随机取段 → 基本表。三者共享同一份中心数值，切换由调用方显式完成。
+</div>
+
+<script>
+var LAYOUTS=["BasicTable","PaddedTable","TransposedTable"];
+var MODES=["紧凑存储/随机取段","按段批量压缩","预算查询 LUT","量化-量化距离"];
+// 0=ok 1=mid 2=weak
+var FIT=[
+  [0,1,1,2],   // BasicTable
+  [2,1,1,0],   // PaddedTable
+  [1,0,0,1]    // TransposedTable
+];
+var STEPS=[
+  {title:"① 全览：没有一张表通吃",body:"三种布局各在两个场景占优。Basic 省内存、Transposed 快压缩、Padded 快量化距离。库不替你选——调用方按访问模式显式构造对应表。",cell:[0,0,0,0]},
+  {title:"② 批量压缩 → TransposedTable",body:"compress_batch 一次处理 4 条查询，find_closest_batch 用 BLAS 风格广播 + FMA 同时算 4×16 个距离。Basic 的 compress_into 也能压，但逐条跨行游走，慢得多。",cell:[1,1,2,1],row:2},
+  {title:"③ 预算 LUT → TransposedTable",body:"process_into 逐段把查询与该段所有中心的距离写进 LUT 行，底层块转置 + SIMD 一次算 16 个中心。这是 f16 的 prepare_query 走的路径。",cell:[2,1,2,1],row:2},
+  {title:"④ 量化-量化距离 → PaddedTable",body:"VTable.self_distance 在两份 PQ 码之间直接算距离，要求同段中心在内存里连续且补齐到 SIMD 宽度。Basic 没有这个能力，Transposed 的按维布局不适合。",cell:[3,1,1,0],row:1}
+];
+var cur=0;
+var grid=document.getElementById("grid"),explain=document.getElementById("explain");
+document.getElementById("total").textContent=STEPS.length;
+function render(){
+  var s=STEPS[cur];
+  var head='<thead><tr><th class="rowh">布局 \\ 访问</th>'+MODES.map(function(m){return '<th>'+m+'</th>';}).join('')+'</tr></thead>';
+  var body='<tbody>'+LAYOUTS.map(function(l,i){
+    return '<tr'+(s.row===i?' class="row-hot"':'')+'><th class="rowh">'+l+'</th>'+
+      MODES.map(function(m,j){
+        var cls=['ok','mid','weak'][FIT[i][j]];
+        var hot=(s.cell[0]===i&&s.cell[1]===j)||(s.row===i&&j===s.cell[3]);
+        return '<td class="'+cls+(hot?' cell-hot':'')+'">'+['优','可','—'][FIT[i][j]]+'</td>';
+      }).join('')+'</tr>';
+  }).join('')+'</tbody>';
+  grid.innerHTML=head+body;
+  explain.innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render();}};
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};
+document.getElementById("reset").onclick=function(){cur=0;render();};
+render();
+window.__viz={kind:"matrix-grid",layouts:LAYOUTS,modes:MODES,fit:FIT,steps:STEPS.length,current:function(){return cur;}};
+</script>
+</body>
+</html>

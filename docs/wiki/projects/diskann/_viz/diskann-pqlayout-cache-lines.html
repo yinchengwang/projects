@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>转置前后的缓存行命中</title>
+<!-- viz: project=diskann feature=pq-table-layouts
+     source: diskann-quantization/src/product/tables/transposed/pivots.rs#Chunk
+     kind: cache-hierarchy
+     steps: 3 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --l1:#c3e3d6;--l2:#a8d5c3;--l3:#dfeae6;--mem:#f0f6f3;
+    --hot:#d0604f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .levels{display:flex;flex-direction:column;gap:4px}
+  .lv{border:1px solid var(--line);border-radius:7px;padding:7px 10px;display:flex;align-items:center;gap:12px;transition:all .15s}
+  .lv.L1{background:var(--l1)}.lv.L2{background:var(--l2)}.lv.L3{background:var(--l3)}.lv.mem{background:var(--mem)}
+  .lv .nm{font-size:11px;font-weight:700;color:#123f39;min-width:88px}
+  .lv .sz{font-size:9.5px;color:#5d716e;min-width:64px;font-family:Consolas,monospace}
+  .lv .bar{flex:1;height:16px;background:#fff;border-radius:4px;overflow:hidden;border:1px solid var(--line)}
+  .lv .fill{height:100%;background:linear-gradient(90deg,#b8dcce,#8fc9b6);transition:width .25s}
+  .lv .fill.hot{background:linear-gradient(90deg,#f6cdbe,#e8a894)}
+  .lv .why{font-size:9.5px;color:#5d716e;min-width:170px}
+  .lv.dim{opacity:.45}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:76px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>同一批查表：布局决定你撞在哪一层缓存</h2>
+<div class="sub">条形长度 = 相对耗时（示意）。转置布局让一次加载覆盖多个中心同维分量，把热数据压进 L1。</div>
+
+<div class="levels" id="levels"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>关键</b>：顶部的 L1/L2/L3 条形表示"这一批查表主要撞在哪层"。转置表把同维多中心分量排在一起，
+  一次 SIMD 加载就覆盖 8 个中心——买的是缓存局部性，不是算术量。算术总量没变，变的是拿到数据要多远。
+</div>
+
+<script>
+var LEVELS=[
+  {cls:"L1",nm:"L1 缓存",sz:"32 KB",why:"一次 SIMD 加载覆盖多个中心同维分量"},
+  {cls:"L2",nm:"L2 缓存",sz:"1 MB",why:"段内中心行按块连续驻留"},
+  {cls:"L3",nm:"L3 缓存",sz:"32 MB",why:"跨段切换时的中间层"},
+  {cls:"mem",nm:"主内存",sz:"GB",why:"跨行游走 / 随机访存代价"}
+];
+// 每步：各层命中强度（0-100），hot 层索引
+var STEPS=[
+  {title:"① 转置布局：热数据压在 L1",body:"Chunk 用 BlockTransposed<f32,16>：同一维度上连续 16 个中心的分量相邻。广播查询某一维、加载一个组，一次 SIMD 乘加就推进 8 个中心。热数据全在 L1，L2/L3/内存几乎不参与。",sym:"f32s::load_simd(arch, base_ptr.add(index))",hits:[92,18,6,3],hot:0},
+  {title:"② 基本表行主序：同一段中心跨行",body:"BasicTable 的同一段不同中心相隔一整行 dim×4 字节。逐条压缩取段内中心时跨行游走，缓存线利用率低——同样的中心数值，却要更频繁去 L2/L3 甚至内存拿数据。",sym:"pivots_for(chunk) -> Strided（跨行取列）",hits:[24,62,45,28],hot:3},
+  {title:"③ 填充表：按段分组补齐到 SIMD 宽度",body:"PaddedTable 把段放到行上并补齐到 4 或 8 的倍数。同段中心在内存里连续、整行可 SIMD 加载，L1/L2 命中回升；代价是尾部补零占的空间。",sym:"padded_dim = max_chunk_dim.next_multiple_of(simd_width)",hits:[78,42,12,5],hot:1}
+];
+var cur=0;
+var levels=document.getElementById("levels"),explain=document.getElementById("explain");
+document.getElementById("total").textContent=STEPS.length;
+function render(){
+  var s=STEPS[cur];
+  levels.innerHTML=LEVELS.map(function(l,i){
+    var hot=s.hot===i, dim=s.hits[i]<20;
+    return '<div class="lv '+l.cls+(dim?' dim':'')+'">'+
+      '<span class="nm">'+l.nm+'</span><span class="sz">'+l.sz+'</span>'+
+      '<div class="bar"><div class="fill'+(hot?' hot':'')+'" style="width:'+s.hits[i]+'%"></div></div>'+
+      '<span class="why">'+l.why+'</span></div>';
+  }).join("");
+  explain.innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div>'+
+                    '<div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render();}};
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};
+document.getElementById("reset").onclick=function(){cur=0;render();};
+render();
+window.__viz={kind:"cache-hierarchy",levels:LEVELS,steps:STEPS,current:function(){return cur;}};
+</script>
+</body>
+</html>
