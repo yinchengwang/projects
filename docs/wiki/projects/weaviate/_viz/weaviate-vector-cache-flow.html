@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>缓存命中与未命中的分叉路径</title>
+<!-- viz: project=weaviate feature=vector-cache-shard-prefetch
+     source: adapters/repos/db/vector/cache/sharded_lock_cache.go#handleCacheMiss
+     kind: flow-chart
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--box:#eef4f2;--dec:#fdf3e7;--dl:#d9b98a;--yes:#3ba17f;--no:#c8705c;--hot:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:#b8ccc6;stroke-width:1.4;rx:6}.n-box text{font-size:10.5px;fill:#173d37}
+  .n-dec rect{fill:var(--dec);stroke:var(--dl);stroke-width:1.4}.n-dec text{font-size:10px;fill:#6b4f28}
+  .n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.4;rx:14}.n-term text{font-size:10.5px;fill:#14513f;font-weight:600}
+  .cur rect{stroke:var(--hot);stroke-width:2.6;filter:drop-shadow(0 0 5px #176b5544)}.cur text{font-weight:700}
+  .edge{fill:none;stroke:#a8c4be;stroke-width:1.3}.lab{font-size:9.5px;fill:#7b8f8b;font-family:Consolas,monospace}.lab.yes{fill:var(--yes)}.lab.no{fill:var(--no)}
+  .controls{display:flex;gap:8px;align-items:center;margin-top:10px;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:var(--hot);border-color:var(--hot);color:#fff}button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:var(--hot);font-size:13px}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:66px}
+  .explain .t{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .b{font-size:11.5px;line-height:1.7}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>Get(id)：命中零 IO，未命中回源</h2>
+<div class="sub">分片读锁 → 槽位判定 → 命中返回或走回源与二次加锁回填。</div>
+<svg viewBox="0 0 960 390">
+  <g id="n0" class="n-box"><rect x="18" y="28" width="170" height="54" rx="6"/><text x="103" y="49" text-anchor="middle">Get(ctx, id)</text><text x="103" y="66" text-anchor="middle">加 id 条带读锁</text></g>
+  <g id="n1" class="n-dec"><rect x="222" y="24" width="180" height="62"/><text x="312" y="45" text-anchor="middle">id ≥ len(cache)?</text><text x="312" y="63" text-anchor="middle">槽数组未覆盖该编号</text></g>
+  <g id="n2" class="n-dec"><rect x="438" y="24" width="170" height="62"/><text x="523" y="45" text-anchor="middle">slot == nil?</text><text x="523" y="63" text-anchor="middle">槽里没有驻留向量</text></g>
+  <g id="n3" class="n-term"><rect x="650" y="28" width="190" height="54" rx="14"/><text x="745" y="49" text-anchor="middle">命中：返回槽向量</text><text x="745" y="66" text-anchor="middle">零磁盘读</text></g>
+  <g id="n4" class="n-box"><rect x="222" y="140" width="190" height="56" rx="6"/><text x="317" y="161" text-anchor="middle">Grow(id) 扩容</text><text x="317" y="178" text-anchor="middle">维护锁 + 全部条带锁</text></g>
+  <g id="n5" class="n-box"><rect x="438" y="140" width="210" height="56" rx="6"/><text x="543" y="161" text-anchor="middle">handleCacheMiss</text><text x="543" y="178" text-anchor="middle">allocChecker → vectorForID</text></g>
+  <g id="n6" class="n-box"><rect x="680" y="140" width="220" height="56" rx="6"/><text x="790" y="161" text-anchor="middle">再加 id 写锁</text><text x="790" y="178" text-anchor="middle">确认未 Drop → storeLocked</text></g>
+  <g id="n7" class="n-term"><rect x="438" y="262" width="380" height="62" rx="14"/><text x="628" y="284" text-anchor="middle">返回向量，count 原子 +1（仅 nil→非 nil）</text><text x="628" y="304" text-anchor="middle">读失败原样返回错误；不回填</text></g>
+  <path class="edge" d="M188 55 L222 55"/><path class="edge" d="M402 55 L438 55"/><path class="edge" d="M608 55 L650 55"/>
+  <text class="lab yes" x="610" y="48">否</text><text class="lab no" x="412" y="48">是</text>
+  <path class="edge" d="M312 86 L312 140"/><path class="edge" d="M412 168 L438 168"/><path class="edge" d="M648 168 L680 168"/>
+  <path class="edge" d="M790 196 L790 240 L628 240 L628 262"/><path class="edge" d="M745 82 L745 262"/>
+  <text class="lab" x="320" y="120">越界</text><text class="lab" x="410" y="140">nil</text>
+</svg>
+<div class="controls">
+  <button id="prev">上一步</button><button id="next" class="primary">下一步</button><button id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain"><div class="t" id="et"></div><div class="b" id="eb"></div></div>
+<div class="note"><b>源码事实</b>：二次写锁是护栏——回源期间 Drop 可能已把 cache 置 nil，必须确认 id 仍被覆盖才回填，否则会往已丢弃的切片写入。</div>
+<script>
+var S=[
+ {hot:[0],t:"加读锁",b:"Get 先按 id 拿条带读锁，不同节点可并发读，扩容/清空才拿全部锁。"},
+ {hot:[1],t:"越界判定",b:"id ≥ len(cache) 说明缓存还没覆盖这个编号，先 Grow 再回源；否则继续判槽位。"},
+ {hot:[2,3],t:"命中直接返回",b:"槽非 nil 就把向量交出去，零磁盘读——这是缓存命中省掉的那次对象桶随机读。"},
+ {hot:[1,4,5],t:"未命中回源",b:"Grow 后 handleCacheMiss 先过 allocChecker 内存闸门，再调 vectorForID 从存储读回；内存压力高时拒绝加载并记日志。"},
+ {hot:[6,7],t:"二次加锁回填",b:"回源后重新加 id 写锁，确认 id 仍小于 len(cache) 才 storeLocked；count 只在占用真的变化时原子更新。"}
+];
+var i=0,ids=['n0','n1','n2','n3','n4','n5','n6','n7'];
+function render(){ids.forEach(function(id,k){var g=document.getElementById(id);g.classList.remove('cur');if(S[i].hot.indexOf(k)>=0)g.classList.add('cur')});
+ document.getElementById('et').textContent=S[i].t;document.getElementById('eb').textContent=S[i].b;document.getElementById('cur').textContent=i+1;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===S.length-1;}
+document.getElementById('next').onclick=function(){if(i<S.length-1){i++;render()}};
+document.getElementById('prev').onclick=function(){if(i>0){i--;render()}};
+document.getElementById('reset').onclick=function(){i=0;render()};
+window.__viz={steps:S.length,current:function(){return i},go:function(n){i=Math.max(0,Math.min(S.length-1,n));render()}};render();
+</script>
+</body>
+</html>

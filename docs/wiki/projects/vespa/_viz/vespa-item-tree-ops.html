@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>查询项树的自底向上求值</title>
+<!-- viz: project=vespa feature=query-item-tree
+     source: searchlib/src/vespa/searchlib/queryeval/intermediate_blueprints.cpp#AndBlueprint
+     kind: tree-ops -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--node:#eef4f2;--node-line:#a8c4be;--key:#d8ecdf;--key-line:#4f9d78;--cur:#176b55;--hit:#c8705c;--done:#9aa8a5;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  svg{display:block;width:100%;height:auto}
+  .edge{stroke:#a8c4be;stroke-width:1.4;fill:none}
+  .edge.hot{stroke:var(--cur);stroke-width:2.6}
+  .box rect{fill:var(--node);stroke:var(--node-line);stroke-width:1.4}
+  .box.cur rect{stroke:var(--cur);stroke-width:2.6;fill:#e2f0ea}
+  .box.hit rect{stroke:var(--hit);stroke-width:2.6;fill:#f8e3dd}
+  .box.done rect{stroke:var(--done);stroke-dasharray:4 3}
+  .box text{font-size:11px;fill:#173d37}
+  .tag{font-size:9px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98}
+</style>
+</head>
+<body>
+<h2>查询项树的自底向上求值</h2>
+<div class="sub">点「下一步」：叶子先出命中集，父节点再按与/或/弱与合并——树的形状决定读几次倒排。</div>
+<svg id="tree" viewBox="0 0 720 320"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">同一批叶子，换根节点就从交集变并集——调优真正动的是树形，不是词。</div>
+<script>
+var NODES=[
+  {id:"root",x:285,y:18,w:150,h:44,label:"AndItem → AndBlueprint",tag:"根：合并"},
+  {id:"left",x:80,y:150,w:170,h:44,label:"WordItem wireless",tag:"叶：命中 {1,2,3,4}"},
+  {id:"right",x:470,y:150,w:180,h:44,label:"WordItem charging",tag:"叶：命中 {3,4,5,6}"}
+];
+var EDGES=[{from:"root",to:"left"},{from:"root",to:"right"}];
+var STEPS=[
+  {node:"root",title:"第一步：构造树",body:"解析器把 and 表达式造出 AndItem 根、两个 WordItem 叶子。CompositeItem.addItem 给叶子设父指针；QueryTree 把根放在位置 0。",sym:"CompositeItem.addItem → subitems / setParent",done:[]},
+  {node:"left",title:"第二步：叶子 wireless 出命中",body:"倒排迭代器吐出命中文档 {1,2,3,4}。AndSearchStrict 会对每个 docid 先让第一个孩子 seek。",sym:"WordItem → 倒排迭代器 → {1,2,3,4}",done:["left"]},
+  {node:"right",title:"第三步：叶子 charging 出命中",body:"第二个叶子吐出 {3,4,5,6}。严格模式下它要 seek 到第一个孩子当前的 docid，失败就推进。",sym:"children[i]->seek(nextId)",done:["left","right"]},
+  {node:"root",title:"第四步：父节点取交",body:"AndBlueprint::combine 取 min 估计；AndSearch::get_hits 用 TermwiseHelper::andChildren 位与，得到交集 {3,4}。父节点不再回扫倒排。",sym:"AndSearch::get_hits → andChildren → {3,4}",done:["left","right","root"]},
+  {node:"root",title:"第五步：换根节点看差异",body:"若把根换成 OrItem，OrSearch 输出并集 {1,2,3,4,5,6}；换成 Not（正/负）得 {1,2}；换成 WeakAnd(n=100) 则按权重累积、{3,4} 稳居堆顶。",sym:"同一个叶子集合，根节点决定结果",done:["left","right","root"],hit:true}
+];
+var svg=document.getElementById("tree"),NS="http://www.w3.org/2000/svg",cur=0;
+function el(tag,attrs,text){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e;}
+function byId(id){return NODES.filter(function(n){return n.id===id;})[0];}
+function render(){
+  while(svg.firstChild)svg.removeChild(svg.firstChild);
+  var done=STEPS[cur].done||[],node=STEPS[cur].node,hit=STEPS[cur].hit;
+  EDGES.forEach(function(e){var a=byId(e.from),b=byId(e.to);var hot=(e.from===node)||(e.to===node&&done.indexOf(e.to)>=0);var y1=a.y+a.h,y2=b.y,x=(a.x+a.w/2+b.x+b.w/2)/2;svg.appendChild(el("path",{d:"M"+x+","+y1+" L"+x+","+y2,"class":"edge"+(hot?" hot":"")}));});
+  NODES.forEach(function(n){var cls="box";if(done.indexOf(n.id)>=0)cls+=" done";if(n.id===node)cls+=hit?" hit":" cur";var g=el("g",{"class":cls});g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:7}));g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+19,"text-anchor":"middle"},n.label));g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+35,"text-anchor":"middle","class":"tag"},n.tag));svg.appendChild(g);});
+  var s=STEPS[cur];
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();window.__viz={nodes:NODES,edges:EDGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

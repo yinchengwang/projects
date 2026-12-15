@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>向量缓存到段文件的搬运营层级</title>
+<!-- viz: project=weaviate feature=vector-cache-shard-prefetch
+     source: adapters/repos/db/vector/cache/sharded_lock_cache.go#Get
+     kind: cache-hierarchy
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--hot:#176b55;--l1:#dcebe4;--l2:#eef4f2;--l3:#fdf3e7;--move:#3ba17f;--miss:#d0604f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  svg{display:block;width:100%;height:auto}
+  .lv rect{stroke-width:1.5}.l1 rect{fill:var(--l1);stroke:#8fbfa8}.l2 rect{fill:var(--l2);stroke:#b8ccc6}.l3 rect{fill:var(--l3);stroke:#d9b98a}
+  .lv text{font-size:11px;fill:#173d37}.lv .sub2{font-size:9.5px;fill:#5d716e}
+  .cur rect{stroke:var(--hot);stroke-width:2.6;filter:drop-shadow(0 0 6px #176b5544)}.cur text{font-weight:700}
+  .arr{fill:none;stroke:var(--move);stroke-width:1.6}.arr.miss{stroke:var(--miss);stroke-dasharray:5 3}
+  .alab{font-size:9.5px;fill:var(--move);font-family:Consolas,monospace}.alab.miss{fill:var(--miss)}
+  .controls{display:flex;gap:8px;align-items:center;margin-top:10px;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:var(--hot);border-color:var(--hot);color:#fff}button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:var(--hot);font-size:13px}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:66px}
+  .explain .t{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .b{font-size:11.5px;line-height:1.7}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>层级：搜索热路径 → 分片缓存 → 对象桶/段文件</h2>
+<div class="sub">图中高亮当前操作所在层；绿色实线是命中/回填方向，红色虚线是未命中回源。</div>
+<svg viewBox="0 0 920 360">
+  <g class="lv l1" id="l1"><rect x="40" y="30" width="380" height="72" rx="8"/><text x="60" y="52">① 搜索热路径：distanceToFloatNode / DistancesToNodes</text><text class="sub2" x="60" y="72">图搜索每步要距离；批量打分用 PrefetchGet 滚动发预取提示</text><text class="sub2" x="60" y="88">预取提示 Data 地址 → 把 DRAM 缺失藏进距离计算</text></g>
+  <g class="lv l2" id="l2"><rect x="40" y="145" width="380" height="90" rx="8"/><text x="60" y="167">② shardedLockCache：cache [][]float32</text><text class="sub2" x="60" y="187">Get(id) 命中 → 一次条带读锁，零磁盘读</text><text class="sub2" x="60" y="205">空槽 → handleCacheMiss → vectorForID 回源 → storeLocked 回填</text><text class="sub2" x="60" y="223">按 id 分片锁 + maintenanceLock 串行扩容</text></g>
+  <g class="lv l3" id="l3"><rect x="40" y="278" width="380" height="66" rx="8"/><text x="60" y="300">③ 对象桶 / 段文件 / MUVERA 桶</text><text class="sub2" x="60" y="320">vectorForID 从这里读原始 float32 向量</text><text class="sub2" x="60" y="336">启动预热：并行游标扫描对象桶 → Preload 回填</text></g>
+  <g class="lv l2" id="l4"><rect x="520" y="145" width="360" height="90" rx="8"/><text x="540" y="167">写入路径：Insert / Compress</text><text class="sub2" x="540" y="187">h.Preload(id, vec) 直接驻留新向量</text><text class="sub2" x="540" y="205">PreloadIfAbsent 只在空槽写入，避免覆盖并发更新</text><text class="sub2" x="540" y="223">id 未覆盖 → Grow(id) 后重试；已 Drop 则放弃</text></g>
+  <g class="lv l3" id="l5"><rect x="520" y="278" width="360" height="66" rx="8"/><text x="540" y="300">维护：watchForDeletion / replaceIfFull</text><text class="sub2" x="540" y="320">count ≥ maxSize → deleteAllVectors 整表清空</text><text class="sub2" x="540" y="336">Drop() → 置 dropped，此后读穿透且不再扩容</text></g>
+  <path class="arr" d="M230 102 L230 145"/><text class="alab" x="236" y="128">命中</text>
+  <path class="arr" d="M230 235 L230 278"/><path class="arr" d="M300 278 L300 235"/><text class="alab miss" x="306" y="262">未命中回源 / 回填</text>
+  <path class="arr" d="M700 235 L420 235"/><text class="alab" x="560" y="228">Preload 写入缓存</text>
+</svg>
+<div class="controls">
+  <button id="prev">上一步</button><button id="next" class="primary">下一步</button><button id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain"><div class="t" id="et"></div><div class="b" id="eb"></div></div>
+<div class="note"><b>源码事实</b>：cosine-dot 度量构造缓存时 normalizeOnRead=true；并行预热只在「同步 + 无界缓存 + 单向量」时启用，其余走串行路径。</div>
+<script>
+var S=[
+ {hot:[1],t:"搜索热路径发起距离计算",b:"distanceToFloatNode 与 floatBatchDistancer 要先拿到向量。批量版对前 4 条发 PrefetchGet，滚动重叠 DRAM 缺失与计算。"},
+ {hot:[2,1],t:"查缓存：命中与回源",b:"Get(id) 命中直接返回槽里的 float32，零磁盘读；未命中走 handleCacheMiss，经 allocChecker 闸门后调 vectorForID 读存储并回填。"},
+ {hot:[3],t:"回源到对象桶/段文件",b:"真正的随机读发生在这里。启动时也可由 prefillCacheParallel 游标扫对象桶提前填满缓存，避开查询期回源。"},
+ {hot:[4,5],t:"写入驻留与容量维护",b:"插入时 Preload 省首次回源；容量到达上限则整表清空，Drop 后读穿透且不再分配——降级时变慢但不崩溃。"}
+];
+var i=0,ids=['l1','l2','l3','l4','l5'];
+function render(){ids.forEach(function(id,k){var g=document.getElementById(id);g.classList.remove('cur');if(S[i].hot.indexOf(k+1)>=0)g.classList.add('cur')});
+ document.getElementById('et').textContent=S[i].t;document.getElementById('eb').textContent=S[i].b;document.getElementById('cur').textContent=i+1;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===S.length-1;}
+document.getElementById('next').onclick=function(){if(i<S.length-1){i++;render()}};
+document.getElementById('prev').onclick=function(){if(i>0){i--;render()}};
+document.getElementById('reset').onclick=function(){i=0;render()};
+window.__viz={steps:S.length,current:function(){return i},go:function(n){i=Math.max(0,Math.min(S.length-1,n));render()}};render();
+</script>
+</body>
+</html>

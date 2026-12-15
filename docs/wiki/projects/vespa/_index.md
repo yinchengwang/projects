@@ -112,6 +112,8 @@ Vespa 是大规模实时搜索与向量检索平台：把文档建模、查询�
 
 - **v2 新增**：[`f35-query-request.md`](f35-query-request.md) —— Query 四段字段布局、init 拆包时序与缺省/显式的属性链优先级
 
+- **v2 新增**：[`f36-query-item-tree.md`](f36-query-item-tree.md) —— 项树自底向上求值：And取交/Or取并/Not取差/WeakAnd按权重累积，换树形即换结果
+
 ## 关键取舍
 
 **Vespa 最重要的取舍是「规划与执行分层」。** `Blueprint` 把代价决策放在昂贵迭代器创建之前；`RankProgram` 把依赖图编译成惰性程序；`TensorFunction` 把 AST 编译成指令——**三层都遵循「先规划、后执行」**。

@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>逻辑节点与合并语义的对应矩阵</title>
+<!-- viz: project=vespa feature=query-item-tree
+     source: searchlib/src/vespa/searchlib/queryeval/intermediate_blueprints.cpp#combine
+     kind: matrix-grid -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--accent:#176b55;--hot:#c8705c;--key:#d8ecdf}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .grid{border:1px solid var(--line);border-radius:8px;overflow:hidden;background:var(--paper)}
+  .row{display:grid;grid-template-columns:120px repeat(3,1fr);border-bottom:1px solid var(--line)}
+  .row:last-child{border-bottom:0}
+  .cell{padding:9px 11px;border-right:1px solid var(--line);font-size:11px;min-height:56px;cursor:pointer;transition:all .12s}
+  .cell:last-child{border-right:0}
+  .cell.head{background:#eef4f2;font-weight:700;color:#173d37;font-size:11px;cursor:default}
+  .cell.rowhead{background:#f7faf9;font-weight:700;color:#123f39}
+  .cell.hot{background:#e2f0ea;box-shadow:0 0 0 2px var(--accent) inset}
+  .cell .sym{font:9.5px Consolas,monospace;color:#5d716e;display:block;margin-top:4px}
+  .detail{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:72px}
+  .detail .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .detail .body{font-size:11.5px;line-height:1.7}
+  .detail .empty{color:#9aa8a5;font-size:11px}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98}
+</style>
+</head>
+<body>
+<h2>逻辑节点与合并语义的对应矩阵</h2>
+<div class="sub">点任一交叉格：行是节点类型，列是「命中集合并 / 命中估计 / 孩子顺序」三个维度。</div>
+<div class="grid" id="grid"></div>
+<div class="detail" id="detail"><div class="empty">点一个格子看细节</div></div>
+<div class="note">同一批叶子 A={1,2,3,4}、B={3,4,5,6}，换连接符结果完全不同——矩阵的每个格子都是一条不同的求值路径。</div>
+<script>
+var DATA={
+  cols:["命中集怎么合并","命中估计 combine","孩子顺序与代价"],
+  rows:[
+    {label:"And / AndItem",cells:[
+      {t:"取交 {3,4}",s:"TermwiseHelper::andChildren",d:"AndSearch::get_hits 把所有孩子的命中集按位与；严格模式用 doSeek 让所有孩子对齐到同一 docid，命中集随推进不断收缩。"},
+      {t:"min(data)",s:"AndBlueprint::combine",d:"交集不可能比最小的孩子还大，所以命中估计取所有孩子估计的最小值。calculate_flow_stats 用 AndFlow::estimate_of。"},
+      {t:"顺序敏感：稀疏优先",s:"AndFlow::sort",d:"sort 用 AndFlow::sort 把低代价孩子排前，还会 reorder_for_extra_strictness 重排前三个。换顺序不改结果，但显著改 seek 次数。"}
+    ]},
+    {label:"Or / OrItem",cells:[
+      {t:"取并 {1,2,3,4,5,6}",s:"OrSearch::create",d:"OrSearch::doSeek 取所有孩子当前 docid 的最小值作候选，命中的孩子推进；输出是各孩子命中集的并集，与顺序无关。"},
+      {t:"sat_sum(data, limit)",s:"OrBlueprint::combine",d:"并集是各集合之和的上界，用饱和加法且不超过 docid_limit，避免高估超出文档总数。"},
+      {t:"顺序影响终止快慢",s:"OrFlow::sort",d:"并集可交换，排序只为提前终止：命中多的孩子放前面更快覆盖候选。cost_tier 取所有孩子的最大值。"}
+    ]},
+    {label:"WeakAnd",cells:[
+      {t:"按权重累积、堆顶胜出",s:"WeakAndSearch::create",d:"每个文档累加命中子项权重，分数进大小为 n 的最小堆；堆满后只有超过堆顶的才能进入。n 小像 Or，n 大像 And。"},
+      {t:"基于 OrFlow 估计",s:"my_flow → OrFlow",d:"WeakAndBlueprint::my_flow 复用 OrFlow，命中估计按并集口径；但 combine 的语义受 n 与权重调校，实际返回受堆约束。"},
+      {t:"不重排：顺序绑定权重",s:"sort() 空实现",d:"权重与孩子按下标一一对应，重排会错配。NonReducibleCompositeItem 也让它不参与 And/Or 的拍平优化。"}
+    ]},
+    {label:"Not / AndNot",cells:[
+      {t:"正项减负项 {1,2}",s:"AndNotBlueprint",d:"第一个孩子是正项（无正项时默认 TrueItem=全集），其余是负项；doSeek 先让正项 seek，再用负项在候选上排除。"},
+      {t:"继承 And 口径",s:"combine → min",d:"AndNot 走 And 家族的命中估计逻辑，因为结果不会超过正项集合。"},
+      {t:"正项优先",s:"addNegativeItem",d:"只有负项时 addNegativeItem 先插 TrueItem 作为位置 0 的正项，保证「!foo」也有全集作起点。"}
+    ]}
+  ]
+};
+var g=document.getElementById("grid"),h='<div class="row"><div class="cell head">节点类型</div>'+DATA.cols.map(function(c){return '<div class="cell head">'+c+'</div>';}).join("")+'</div>';
+DATA.rows.forEach(function(r,ri){h+='<div class="row"><div class="cell rowhead">'+r.label+'</div>'+r.cells.map(function(c,ci){return '<div class="cell" data-r="'+ri+'" data-c="'+ci+'">'+c.t+'<span class="sym">'+c.s+'</span></div>';}).join("")+'</div>';});
+g.innerHTML=h;
+g.querySelectorAll(".cell[data-r]").forEach(function(el){el.addEventListener("click",function(){g.querySelectorAll(".cell").forEach(function(x){x.classList.remove("hot");});el.classList.add("hot");var c=DATA.rows[Number(el.dataset.r)].cells[Number(el.dataset.c)];document.getElementById("detail").innerHTML='<div class="title">'+c.t+'</div><div class="body">'+c.d+'</div>';});});
+window.__viz={rows:DATA.rows,show:function(r,c){var el=g.querySelector('.cell[data-r="'+r+'"][data-c="'+c+'"]');if(el)el.click();}};
+</script>
+</body>
+</html>

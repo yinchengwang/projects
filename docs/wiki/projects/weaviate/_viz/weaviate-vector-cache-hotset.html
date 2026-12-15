@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>分片缓存此刻的热向量与冷向量状态</title>
+<!-- viz: project=weaviate feature=vector-cache-shard-prefetch
+     source: adapters/repos/db/vector/cache/sharded_lock_cache.go#storeLocked
+     kind: collection-state
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--hot:#176b55;--warm:#8fbfa8;--cold:#fdf3e7;--coldline:#d9b98a}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .slots{display:grid;grid-template-columns:repeat(8,1fr);gap:6px}
+  .slot{border:1px solid var(--line);border-radius:6px;min-height:46px;padding:5px;background:var(--paper);text-align:center;font:10px Consolas,monospace;color:#5d716e;transition:background .2s}
+  .slot.warm{background:#dcebe4;border-color:var(--warm);color:#14513f;font-weight:700}
+  .slot.cold{background:var(--cold);border-color:var(--coldline);color:#8a5a2a}
+  .slot.evict{background:#f8dfd7;border-color:#d0604f;color:#8a3a28}
+  .slot.cur{stroke-width:2px;box-shadow:0 0 0 2px var(--hot)}
+  .stats{display:flex;gap:18px;margin:10px 0;font-size:11.5px;color:#3c5250}.stats b{color:var(--hot);font-size:13px}
+  .controls{display:flex;gap:8px;align-items:center;margin-top:8px;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:var(--hot);border-color:var(--hot);color:#fff}button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:var(--hot);font-size:13px}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:66px}
+  .explain .t{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .b{font-size:11.5px;line-height:1.7}
+  .legend{display:flex;gap:14px;margin-top:9px;font-size:10.5px;color:#7b8f8b;flex-wrap:wrap}
+  .sw{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:4px}
+</style>
+</head>
+<body>
+<h2>缓存槽位：热驻留、冷空槽与整表清空</h2>
+<div class="sub">每个格子是一个节点编号的槽位；绿色驻留、黄色 nil 未命中、红色是整表清空后的空槽。</div>
+<div class="stats"><span>count = <b id="count">0</b></span><span>maxSize = <b>12</b></span><span>动作：<b id="action">—</b></span></div>
+<div class="slots" id="slots"></div>
+<div class="legend"><span><i class="sw" style="background:#dcebe4;border:1px solid #8fbfa8"></i>驻留（count+1）</span><span><i class="sw" style="background:#fdf3e7;border:1px solid #d9b98a"></i>nil（未命中回源）</span><span><i class="sw" style="background:#f8dfd7;border:1px solid #d0604f"></i>整表清空后</span></div>
+<div class="controls">
+  <button id="prev">上一步</button><button id="next" class="primary">下一步</button><button id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain"><div class="t" id="et"></div><div class="b" id="eb"></div></div>
+<script>
+var N=16;
+// 每步：写入的槽索引、清空标记、说明
+var S=[
+ {put:[],clear:false,t:"初始：全部空槽",b:"cache 是 [][]float32，每个 id 对应一个槽；nil 表示未驻留，count=0。maxSize 此处演示为 12（生产默认 1e12 近似无界）。",act:"—"},
+ {put:[0,2,5],clear:false,t:"查询回填三条",b:"Get(0/2/5) 未命中 → handleCacheMiss 回源 → storeLocked 写入；occupancyDelta 只在 nil→非 nil 时让 count 原子 +1。",act:"Get + 回填"},
+ {put:[4,7,9,11],clear:false,t:"插入路径 Preload",b:"写入新向量时直接 Preload 驻留，省掉首次查询的回源。PreloadIfAbsent 只在空槽写入，不覆盖并发更新。",act:"Preload"},
+ {put:[],clear:true,t:"count ≥ maxSize → 整表清空",b:"replaceIfFull 在后台 ticker（默认 3 秒）发现占用到顶，deleteAllVectors 把所有槽置 nil、count 归零——是全清不是 LRU。",act:"deleteAllVectors"},
+ {put:[3,6],clear:false,t:"清空后再次回填",b:"清空后查询重新回源；若期间某槽已驻留，PreloadIfAbsent 会拒绝覆盖，保证新写入不被旧快照踩掉。",act:"再次回填"}
+];
+var i=0;
+function render(){
+  var state=new Array(N).fill('cold');
+  for(var k=0;k<=i;k++){
+    if(S[k].clear)state=new Array(N).fill('evict');
+    S[k].put.forEach(function(idx){state[idx]='warm'});
+  }
+  var count=state.filter(function(s){return s==='warm'}).length;
+  document.getElementById('slots').innerHTML=state.map(function(s,k){return '<div class="slot '+s+(S[i].put.indexOf(k)>=0||(S[i].clear&&s==='evict')?' cur':'')+'">id '+k+'<br>'+(s==='warm'?'vec':s==='cold'?'nil':'∅')+'</div>'}).join('');
+  document.getElementById('count').textContent=count;document.getElementById('action').textContent=S[i].act;
+  document.getElementById('et').textContent=S[i].t;document.getElementById('eb').textContent=S[i].b;document.getElementById('cur').textContent=i+1;
+  document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===S.length-1;
+}
+document.getElementById('next').onclick=function(){if(i<S.length-1){i++;render()}};
+document.getElementById('prev').onclick=function(){if(i>0){i--;render()}};
+document.getElementById('reset').onclick=function(){i=0;render()};
+window.__viz={steps:S.length,current:function(){return i},go:function(n){i=Math.max(0,Math.min(S.length-1,n));render()}};render();
+</script>
+</body>
+</html>
