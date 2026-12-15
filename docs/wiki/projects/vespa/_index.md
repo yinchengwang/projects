@@ -118,6 +118,8 @@ Vespa 是大规模实时搜索与向量检索平台：把文档建模、查询�
 
 - **v2 新增**：[`f38-distance-threshold.md`](f38-distance-threshold.md) —— 距离阈值与 k 截断两道闸：换算、动态堆、相位恢复与返回数不足的成因
 
+- **v2 新增**：[`f39-global-filter.md`](f39-global-filter.md) —— 全局过滤器白名单：四种实现、位图生成与图搜索中挡结果不挡导航的可见性约束
+
 ## 关键取舍
 
 **Vespa 最重要的取舍是「规划与执行分层」。** `Blueprint` 把代价决策放在昂贵迭代器创建之前；`RankProgram` 把依赖图编译成惰性程序；`TensorFunction` 把 AST 编译成指令——**三层都遵循「先规划、后执行」**。

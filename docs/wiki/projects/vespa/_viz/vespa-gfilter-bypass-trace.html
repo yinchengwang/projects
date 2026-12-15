@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>不可见节点的绕行轨迹</title>
+<!-- viz: project=vespa feature=global-filter
+     source: searchlib/src/vespa/searchlib/tensor/hnsw_index.cpp#search_layer_helper
+     kind: trace-path
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --vis:#c3e3d6;--blk:#f0e2df;--hot:#d0604f;--nav:#fdf3e7;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  table{border-collapse:collapse;width:100%;font-size:11px}
+  th,td{border:1px solid var(--line);padding:4px 6px;text-align:left}
+  th{background:var(--paper);font-weight:600;font-size:10.5px;color:#3c5250}
+  tr.step-now{background:#fdf8f2}
+  tr.step-now td{font-weight:700}
+  tr.step-done td{color:#9aa8a5}
+  .tag{display:inline-block;padding:1px 6px;border-radius:3px;font-size:9.5px;font-family:Consolas,monospace}
+  .tag.vis{background:var(--vis);color:#14513f}
+  .tag.blk{background:var(--blk);color:#9c5a4c}
+  .tag.nav{background:var(--nav);color:#7a5a2a}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:78px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>不可见节点：跳过结果，却把路接了出去</h2>
+<div class="sub">图：E(不可见入口)→A(可见)→B(不可见)→C(可见)，另有 A→D(不可见)→C。看 C 怎么被绕出来。</div>
+<table>
+  <thead><tr><th>#</th><th>弹出/展开</th><th>try_mark</th><th>check</th><th>结果堆</th></tr></thead>
+  <tbody id="rows"></tbody>
+</table>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>召回为何掉但不归零</b>：不可见节点 B 进候选堆、被展开，所以 C 能被绕出来；
+  但若 B 的距离差到进不了候选堆，这条路径就断了，只剩 D→C 这条替代路径。
+  图的连通度决定"断一条还剩几条"——过滤器不重画图，只是概率性地切断路径。
+</div>
+<script>
+var ROWS=[
+  {v:"E(0)",mark:"mark(0)",chk:"false",res:"入口弹出结果堆",tag:"blk"},
+  {v:"A(1)",mark:"mark(1)",chk:"true",res:"收进 A（第 1 条）",tag:"vis"},
+  {v:"B(2)",mark:"mark(2)",chk:"false",res:"不收，但进候选堆",tag:"blk"},
+  {v:"C(3)",mark:"mark(3)",chk:"true",res:"从 B 绕出，收进 C（第 2 条）",tag:"vis"},
+  {v:"D(4)",mark:"mark(4)",chk:"false",res:"不收；再遇 C 已标记→跳过",tag:"nav"}
+];
+var CUT=[1,2,3,4,5];
+var STEPS=[
+  {title:"① 入口 E 不可见：弹出结果堆、留作导航",body:"check(0)=false，入口从 best_neighbors 弹出；候选堆仍留 E 作导航起点。若入口可见，这一步就不发生，结果堆直接有入口。",sym:"if (!filter_wrapper.check(entry.docid)) best_neighbors.pop();",cut:1},
+  {title:"② A 可见：第一个命中",body:"展开 E 的邻居 A。try_mark(1) 打标记先于 check(1)=true；算距离进候选堆与 best_neighbors。",sym:"visited.try_mark(id); ... filter_wrapper.check(docid)",cut:2},
+  {title:"③ B 不可见：标记了、不算命中",body:"展开 A 的邻居 B。try_mark(2) 打标记、count_visited_node 记账、算距离进候选堆；check(2)=false 使它进不了结果堆。B 成为通往 C 的桥梁。",sym:"if (dist_to_input < limit_dist && filter_wrapper.check(id)) best_neighbors.emplace(...)",cut:3},
+  {title:"④ C 可见：从 B 绕出来",body:"弹出候选堆里的 B，展开它的邻居 C。try_mark(3)、check(3)=true，C 进结果堆——第 2 条命中。若没有 B 这条路，只剩 D→C。",sym:"for (const auto neighbor_nodeid : link_array) { ... }",cut:4},
+  {title:"⑤ 不可见节点 D 与已标记的节点",body:"展开 A 的另一个邻居 D：打标记、进候选堆、check(4)=false 不进结果堆。从 D 遇到 C 时 try_mark(3) 返回 false，整条邻居跳过——不重复算距离。访问标记先于过滤，决定了谁先到谁收入。",sym:"if (!visited.try_mark(neighbor_nodeid)) continue;",cut:5}
+];
+var cur=0;
+function render(){var cut=STEPS[cur].cut;
+  document.getElementById("rows").innerHTML=ROWS.slice(0,cut).map(function(r,i){
+    return '<tr class="'+(i===cut-1?"step-now":"step-done")+'"><td>'+(i+1)+"</td><td>"+r.v+"</td><td>"+r.mark+"</td><td>"+r.chk+"</td><td><span class=\"tag "+r.tag+"\">"+r.res+"</span></td></tr>";
+  }).join("");
+  var s=STEPS[cur];document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div>"+(s.sym?'<div class="sym">'+s.sym+"</div>":"");
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();window.__viz={rows:ROWS,steps:STEPS,set:function(i){cur=i;render();},get:function(){return cur;}};
+</script>
+</body>
+</html>
