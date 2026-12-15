@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>过滤表达式树求值路径</title>
+<!-- viz: project=milvus feature=scalar-filter-pushdown
+     source: internal/core/src/exec/expression/ConjunctExpr.cpp#BuildActiveBitmap
+     source: internal/core/src/exec/expression/ConjunctExpr.cpp#SkipFollowingExprs
+     kind: tree-ops
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --node:#eef4f2;--node-line:#a8c4be;--key:#d8ecdf;--key-line:#4f9d78;
+    --cur:#176b55;--hit:#c8705c;--done:#9aa8a5;--skip:#f6cdbe;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  svg{display:block;width:100%;height:auto}
+  .edge{stroke:#a8c4be;stroke-width:1.4;fill:none}
+  .edge.hot{stroke:var(--cur);stroke-width:2.4}
+  .box rect{fill:var(--node);stroke:var(--node-line);stroke-width:1.4}
+  .box.cur rect{stroke:var(--cur);stroke-width:2.6;fill:#e2f0ea}
+  .box.hit rect{stroke:var(--hit);stroke-width:2.6;fill:#f8e3dd}
+  .box.done rect{stroke:var(--done);stroke-dasharray:4 3}
+  .box.skip rect{stroke:var(--hit);stroke-width:2.4;fill:var(--skip)}
+  .box text{font-size:11px;fill:#173d37}
+  .cell rect{fill:var(--key);stroke:var(--key-line);stroke-width:1}
+  .cell text{font-size:10px;fill:#14513f;font-family:Consolas,monospace}
+  .cell.keep rect{fill:#c9ead8;stroke:var(--cur);stroke-width:1.6}
+  .cell.drop rect{fill:#f6cdbe;stroke:var(--hit);stroke-width:1.6}
+  .cell.hot rect{fill:#f6cdbe;stroke:var(--hit);stroke-width:1.8}
+  .tag{font-size:9px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--cur)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;
+                display:inline-block}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>过滤表达式树在段上的求值：按代价排序、AND 短路、跳过子树</h2>
+<div class="sub">8 行示例：price&lt;100 先算，color='red' 后算；绿色=仍活跃行，红色=被排除。点「下一步」看短路如何跳过昂贵子树。</div>
+<svg id="tree" viewBox="0 0 720 340"></svg>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  节点是表达式树：<b>AND</b> 是 conj 节点，叶子是标量条件。<b>高亮</b>=正在求值，<b>灰色虚线</b>=已算完，
+  <b>红色虚线</b>=被 <code>SkipFollowingExprs</code> 跳过。示例里 8 行经两步过滤后只剩 3 行活跃。
+</div>
+
+<script>
+var BASE_NODES = [
+  { id: "and",  x: 270, y: 20,  w: 180, keys: ["AND"], tag: "PhyConjunctFilterExpr" },
+  { id: "price",x: 60,  y: 150, w: 200, keys: ["0","1","2","3","4","5","6","7"], tag: "price < 100（数值，最廉）" },
+  { id: "color",x: 300, y: 150, w: 200, keys: ["0","1","2","3","4","5","6","7"], tag: "color = 'red'（字符串）" },
+  { id: "json", x: 540, y: 150, w: 160, keys: ["0","1","2","3","4","5","6","7"], tag: "attrs.x>5（JSON，最贵）" }
+];
+var BASE_EDGES = [
+  { from: "and", to: "price" }, { from: "and", to: "color" }, { from: "and", to: "json" }
+];
+// 每一步：cur 当前节点 / keep 活跃行 / drop 排除行 / skip 被跳过的节点
+var STEPS = [
+  { cur: "and", keep: [], drop: [], skip: [],
+    title: "① 优化期：按代价重排 conj 子条件",
+    body: "ReorderConjunctExpr 把数值条件排最前、索引列次之、字符串随后、JSON 与两列比较最贵排最后。这里执行顺序变成 price→color→attrs，与用户书写顺序无关。",
+    sym: "ReorderConjunctExpr()" },
+  { cur: "price", keep: [0,2,4,5,7], drop: [1,3,6], skip: [],
+    title: "② 第一个叶子：price < 100 在全 8 行上算",
+    body: "结果 [T,F,T,F,T,T,F,T]。BuildActiveBitmap 造出活跃行 {0,2,4,5,7}，把这张位图写进 bitmap_input 传给下一个子条件。",
+    sym: "BuildActiveBitmap() → bitmap_input" },
+  { cur: "color", keep: [0,2,4], drop: [2,5], skip: [],
+    title: "③ 第二个叶子：color='red' 只在 5 行活跃行上算",
+    body: "叶子表达式读 bitmap_input，只在 {0,2,4,5,7} 上比较字符串，得到 [T,F,T,T,F]；与前一结果 And 后活跃行缩到 {0,2,4}。注意下标记为红色的是本轮新排除的行。",
+    sym: "ThreeValuedLogicOp::And()" },
+  { cur: "json", keep: [0,4], drop: [2], skip: [],
+    title: "④ 第三个叶子：JSON 条件只在 3 行幸存行上解析",
+    body: "JSON 解析最贵，排在最后。它只在 {0,2,4} 上做，再把活跃行砍到 {0,4}。若按书写顺序先算 JSON，就要在 8 行上全解析——重排把解析次数从 8 降到 3。",
+    sym: "EvalCtx.bitmap_input" },
+  { cur: "and", keep: [], drop: [], skip: ["json"],
+    title: "⑤ 短路：活跃行变空就跳过后续子树",
+    body: "若某个中间条件把活跃行砍到 0，BuildActiveBitmap().none() 为真，SkipFollowingExprs 直接跳过后面所有昂贵子树，一次都不算。最终排除位图翻转后交给搜索层。",
+    sym: "SkipFollowingExprs() → ConvertPredicateToFilteredBitset()" }
+];
+var svg = document.getElementById("tree");
+var NS = "http://www.w3.org/2000/svg";
+var cur = 0;
+var KEY_W = 24, KEY_H = 26, HEAD = 18;
+function el(tag, attrs, text) {
+  var e = document.createElementNS(NS, tag);
+  for (var k in attrs) e.setAttribute(k, attrs[k]);
+  if (text != null) e.textContent = text;
+  return e;
+}
+function nodeById(list, id) { for (var i=0;i<list.length;i++) if (list[i].id===id) return list[i]; return null; }
+function render() {
+  while (svg.firstChild) svg.removeChild(svg.firstChild);
+  var s = STEPS[cur];
+  BASE_EDGES.forEach(function (e) {
+    var a = nodeById(BASE_NODES, e.from), b = nodeById(BASE_NODES, e.to);
+    var x1=a.x+a.w/2, y1=a.y+HEAD+KEY_H, x2=b.x+b.w/2, y2=b.y;
+    var hot = (s.cur===e.from || s.cur===e.to) && s.skip.indexOf(e.to)<0;
+    var skipped = s.skip.indexOf(e.to)>=0;
+    svg.appendChild(el("path", {
+      d:"M"+x1+","+y1+" C"+x1+","+(y1+40)+" "+x2+","+(y2-40)+" "+x2+","+y2,
+      "class":"edge"+(hot?" hot":""),
+      "stroke-dasharray": skipped ? "5 4" : "none"
+    }));
+  });
+  BASE_NODES.forEach(function (n) {
+    var cls = "box";
+    if (n.id===s.cur) cls += " cur";
+    if (s.skip.indexOf(n.id)>=0) cls += " skip";
+    var g = el("g", { "class": cls });
+    g.appendChild(el("rect", { x:n.x, y:n.y, width:n.w, height:HEAD+KEY_H, rx:4 }));
+    g.appendChild(el("text", { x:n.x+6, y:n.y+12, "class":"tag" }, n.tag||""));
+    n.keys.forEach(function (k, i) {
+      var cx = n.x+6+i*(KEY_W+2);
+      var cl = "cell";
+      if (s.keep.indexOf(Number(k))>=0 && n.id!==s.cur) cl += " keep";
+      if (s.drop.indexOf(Number(k))>=0 && n.id===s.cur) cl += " drop";
+      var cg = el("g", { "class": cl });
+      cg.appendChild(el("rect", { x:cx, y:n.y+HEAD, width:KEY_W, height:KEY_H }));
+      cg.appendChild(el("text", { x:cx+KEY_W/2, y:n.y+HEAD+17, "text-anchor":"middle" }, k));
+      g.appendChild(cg);
+    });
+    svg.appendChild(g);
+  });
+  document.getElementById("explain").innerHTML =
+    '<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div>'+
+    (s.sym?'<div class="sym">'+s.sym+'</div>':'');
+  document.getElementById("cur").textContent = cur+1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur===0;
+  document.getElementById("next").disabled = cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click", function(){ if(cur>0){cur--;render();} });
+document.getElementById("next").addEventListener("click", function(){ if(cur<STEPS.length-1){cur++;render();} });
+document.getElementById("reset").addEventListener("click", function(){ cur=0;render(); });
+render();
+window.__viz = {
+  nodes: BASE_NODES, edges: BASE_EDGES, steps: STEPS,
+  set: function(i){ cur=Math.max(0,Math.min(STEPS.length-1,i)); render(); },
+  get: function(){ return cur; }
+};
+</script>
+</body>
+</html>

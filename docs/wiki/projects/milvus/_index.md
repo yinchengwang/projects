@@ -143,6 +143,8 @@ Milvus 是分布式向量数据库：协调层管 DDL、段元数据与加载调
 
 - **v2 新增**：[`f46-distance-metric-adapt.md`](f46-distance-metric-adapt.md) —— 度量到距离核的映射：三个 Pure 核、AVX2 钩子、大小写无关的度量判定与排序方向
 
+- **v2 新增**：[`f47-scalar-filter-pushdown.md`](f47-scalar-filter-pushdown.md) —— 谓词下推到段扫描：按代价重排、AND 短路、排除位图翻转与空集零距离计算
+
 ## 关键取舍
 
 **源码事实：** `internal/storage/binlog_writer.go`（313 行）定义 `BinlogType` 与 `MagicNumber int32 = 0xfffabc`，`Finish` 按事件循环 `SetOffset`/`Finish`/`Write`；`internal/querynodev2/segments/search_reduce.go`（522 行）的 `getSearchResultDedupKey` 在元素级结果中返回 `elementSearchResultKey{pk, elementIndex}`；`internal/datanode/compactor/l0_compactor.go`（567 行）注释写“batchSize controls the expansion ratio of deltadata in memory”；`internal/rootcoord/broker.go`（243 行）的 `UnwatchChannels` 只有 `TODO: release flowgraph on datanodes.` 与 `return nil`。
