@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>BlockMax WAND 主循环分叉</title>
+<!-- viz: project=weaviate feature=bm25-blockmax-skip-prune
+     source: adapters/repos/db/lsmkv/search_segment.go#DoBlockMaxWand
+     source: adapters/repos/db/priorityqueue/queue.go#ShouldEnqueue
+     kind: flow-chart
+     steps: 5 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#dbe6e3;--bg:#fff;--paper:#f5faf8;--box:#e8f2ee;--dec:#fdf1de;--yes:#2f8d70;--no:#c2674f;--hot:#146b55}
+*{box-sizing:border-box}body{margin:0;padding:16px;color:var(--ink);background:var(--bg);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+svg{width:100%;height:auto;display:block}.n rect{fill:var(--box);stroke:#9fc4b7;stroke-width:1.4}.n.dec rect{fill:var(--dec);stroke:#d9b483}
+.n.term rect{fill:#d9ece3;stroke:#7fb79f}.n text{font-size:11px;fill:#17463b}.n.cur rect{stroke:var(--hot);stroke-width:2.6;filter:drop-shadow(0 0 3px #9fd8c5)}
+.e{fill:none;stroke:#9ab8b0;stroke-width:1.3}.e.hot{stroke:var(--hot);stroke-width:2.4}.el{font-size:9.5px;fill:#6b847e}.el.y{fill:var(--yes)}.el.n{fill:var(--no)}
+.ctl{display:flex;gap:8px;margin-top:10px;align-items:center;flex-wrap:wrap}.ctl button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:6px;padding:5px 10px;background:#fff;cursor:pointer;color:#3c5550}
+.ctl button.p{background:var(--hot);border-color:var(--hot);color:#fff}.ctl button:disabled{opacity:.4}.snap{margin-left:auto;font-size:11px;color:var(--muted)}
+.exp{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:62px;font-size:11.5px;line-height:1.7}
+.exp b{color:var(--hot)}.sym{font-family:Consolas,monospace;font-size:10px;color:#5b716b;background:#fff;border:1px solid var(--line);padding:3px 6px;border-radius:4px;display:inline-block;margin-top:5px}
+</style></head><body>
+<h2>BlockMax WAND：上界够不够，决定打分还是跳块</h2>
+<div class="sub">一次单属性单词项查询。点“下一步”沿主循环走：块上限够门槛才逐条 Score，不够就 AdvanceAtLeastShallow 整块跳过。</div>
+<svg id="s" viewBox="0 0 720 380"></svg>
+<div class="ctl"><button id="pv">上一步</button><button id="nx" class="p">下一步</button><button id="rs">重来</button><span class="snap">第 <b id="c">1</b>/<b id="t">5</b> 步</span></div>
+<div class="exp" id="ex"></div>
+<script>
+var ND=[
+ {id:"a",k:"term",x:255,y:14,w:210,h:38,t:"sortByID：词项按 idPointer 排序"},
+ {id:"b",k:"box",x:255,y:78,w:210,h:40,t:"选 pivot，累加 cumScore"},
+ {id:"c",k:"box",x:255,y:142,w:210,h:40,t:"累加各词项 currentBlockImpact"},
+ {id:"d",k:"dec",x:250,y:206,w:220,h:52,t:"upperBound ≥ worstDist？"},
+ {id:"e",k:"box",x:20,y:292,w:250,h:46,t:"Score 逐条打分 → InsertAndPop"},
+ {id:"f",k:"box",x:450,y:292,w:250,h:46,t:"AdvanceAtLeastShallow 跳块"}
+];
+var ED=[{f:"a",t:"b"},{f:"b",t:"c"},{f:"c",t:"d"},{f:"d",t:"e",l:"是（够）",c:"y"},{f:"d",t:"f",l:"否（不够）",c:"n",cv:34}];
+var ST=[
+ {n:"a",h:"初始化有序状态",b:"results.sortByID() 把各词项按当前 docID 升序排好；worstDist 初值 -10000，让任何真实 BM25 分数都能先入堆。",s:"sortByID()"},
+ {n:"b",h:"选 pivot 与门槛",b:"沿词项扫描累加 idf×propertyBoost，到 cumScore ≥ worstDist 时锁定 pivot；若没词项可对齐，循环直接返回。",s:"cumScore += idf * propertyBoost"},
+ {n:"c",h:"累加块上限",b:"对每个候选词项，currentBlockMaxId 够不到 pivot 就 AdvanceAtLeastShallow；再把 currentBlockImpact 加进 upperBound——这是所有词项块上限之和。",s:"upperBound += t.currentBlockImpact"},
+ {n:"d",h:"用堆门槛判定",b:"ShouldEnqueue(upperBound, limit) 判据：堆未满，或块上限严格大于当前最差分数。走哪条分支，决定这一轮是精算还是整块跳过。",s:"topKHeap.ShouldEnqueue(upperBound, limit)"},
+ {n:"e",h:"分支一：逐条打分",b:"pivot 与首个词项 idPointer 对齐时，逐个 Score() 累加分数，过 termsMatched 与门槛后 InsertAndPop；随后 Advance 并用 needFullSort / reinsertRight 恢复顺序。",s:"term.Score(averagePropLength, …)"},
+ {n:"f",h:"分支二：整块跳过",b:"上限够不着就选 nextList，把推进目标设为各块 currentBlockMaxId 最小值+1，AdvanceAtLeast 跨块；块内 128 条帖子不解码、不打分。",s:"AdvanceAtLeastShallow(pivotID)"}
+];
+function el(t,a,x){var e=document.createElementNS("http://www.w3.org/2000/svg",t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e}
+function nd(id){for(var i=0;i<ND.length;i++)if(ND[i].id===id)return ND[i]}
+function mid(a,b,cv){var p={x:a.x+a.w/2,y:a.y+a.h},q={x:b.x+b.w/2,y:b.y};if(cv)return"M"+p.x+","+p.y+" Q"+(p.x+cv)+","+((p.y+q.y)/2)+" "+q.x+","+q.y;return"M"+p.x+","+p.y+" L"+q.x+","+q.y}
+var sv=document.getElementById("s"),cur=0;
+function draw(){while(sv.firstChild)sv.removeChild(sv.firstChild);var hot=ST[cur].n;
+ ED.forEach(function(e){var a=nd(e.f),b=nd(e.t);var hotE=(e.f===hot)||(hot==="d"&&(e.t===(cur===4?"e":"f")));sv.appendChild(el("path",{d:mid(a,b,e.cv||0),"class":"e"+(hotE?" hot":"")}));
+  if(e.l){var lx=(a.x+a.w/2+b.x+b.w/2)/2,ly=(a.y+a.h+b.y)/2-5;sv.appendChild(el("text",{x:lx,y:ly,"class":"el "+(e.c||""),"text-anchor":"middle"},e.l))}});
+ ND.forEach(function(n){var g=el("g",{"class":"n "+n.k+(n.id===hot?" cur":"")});g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:6}));g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+n.h/2+4,"text-anchor":"middle"},n.t));sv.appendChild(g)});
+ var s=ST[cur];document.getElementById("ex").innerHTML="<b>"+s.h+"：</b>"+s.b+'<div class="sym">'+s.s+"</div>";
+ document.getElementById("c").textContent=cur+1;document.getElementById("pv").disabled=cur===0;document.getElementById("nx").disabled=cur===ST.length-1;
+}
+document.getElementById("pv").onclick=function(){if(cur>0){cur--;draw()}};
+document.getElementById("nx").onclick=function(){if(cur<ST.length-1){cur++;draw()}};
+document.getElementById("rs").onclick=function(){cur=0;draw()};
+document.getElementById("t").textContent=ST.length;draw();
+window.__viz={nodes:ND,edges:ED,steps:ST,set:function(i){cur=Math.max(0,Math.min(ST.length-1,i));draw()},get:function(){return cur}};
+</script></body></html>

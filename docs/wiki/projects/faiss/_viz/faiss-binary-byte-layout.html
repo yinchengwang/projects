@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>二值向量字节平铺布局</title>
+<!-- viz: project=faiss feature=index-binary-family
+     source: faiss/IndexBinary.cpp#IndexBinary
+     source: faiss/IndexBinaryFlat.cpp#IndexBinaryFlat
+     kind: struct-layout
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --b0:#eef3f1;--b1:#d9ece3;--b2:#c3e3d6;--hot:#d0604f;--accent:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .row{margin-bottom:10px}.row .lbl{font:10.5px/1 Consolas,monospace;color:#5d716e;margin-bottom:4px}
+  .strip{display:flex;gap:1px;height:34px;border:1px solid var(--line);border-radius:5px;overflow:hidden;background:#fff}
+  .byte{display:flex;align-items:center;justify-content:center;font:9px/1 Consolas,monospace;color:#2c4a44;position:relative}
+  .byte.b0{background:var(--b0)}.byte.b1{background:var(--b1)}.byte.b2{background:var(--b2)}
+  .byte.hot{box-shadow:inset 0 0 0 2px var(--hot);font-weight:700;color:#8a3a28;z-index:2}
+  .byte .tag{position:absolute;bottom:0;font-size:7px;color:#8a9a98}
+  .formula{margin-top:10px;border:1px solid var(--line);border-radius:7px;background:var(--paper);padding:9px 12px;font:11.5px/1.7 Consolas,monospace;color:#14513f}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:66px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>二值向量字节平铺布局</h2>
+<div class="sub">d=768 位被切成 96 个连续字节，code_size=d/8，第 i 条向量的起点是 i*code_size。</div>
+
+<div class="row"><div class="lbl">xb[0*96 .. 1*96-1] — 第 0 条向量（96 字节）</div><div class="strip" id="strip0"></div></div>
+<div class="row"><div class="lbl">xb[1*96 .. 2*96-1] — 第 1 条向量（96 字节）</div><div class="strip" id="strip1"></div></div>
+<div class="formula">code_size = d / 8 = 768 / 8 = 96 字节　|　xb 总长 = ntotal × code_size = 1000 × 96 = 96000 字节</div>
+
+<div class="explain" id="explain"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="note"><b>硬校验</b>：<code>IndexBinary</code> 构造时 <code>FAISS_THROW_IF_NOT(d % 8 == 0)</code>。100 位会直接抛异常，必须补到 104 位（13 字节）；多余的位由调用方自己约定。</div>
+
+<script>
+var STEPS=[
+  {title:"① 构造：d 必须是 8 的倍数",body:"IndexBinary(d,metric) 校验 d%8==0，算出 code_size=d/8。d=768 → 96 字节一条。",hi:[],s:0},
+  {title:"② 位序：分量 0 落最低位",body:"fvec2bitvec 里 x[i+j]>=0 时置 mask=1<<j，再 mask<<=1。8 个分量装满一个字节。",hi:[0,1,2,3,4,5,6,7],s:0},
+  {title:"③ 平铺：第 i 条起点 i*code_size",body:"add 把 n*code_size 字节直接 insert 到 xb 尾部，ntotal+=n。没有码本、没有分配表。",hi:[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15],s:1},
+  {title:"④ 距离：整串异或 + popcount",body:"hammings 按 SIMD 等级分派，96 字节做 12 次 64 位异或+popcount 就得汉明距。",hi:[],s:1}
+];
+var cur=0;
+function mk(id,hotList){var h='';for(var i=0;i<24;i++){var cls=i%3===0?'b2':(i%3===1?'b1':'b0');if(hotList.indexOf(i)>=0)cls+=' hot';h+='<div class="byte '+cls+'" title="byte '+i+'">'+i+'</div>';}document.getElementById(id).innerHTML=h;}
+function render(){
+  var s=STEPS[cur];mk('strip0',s.s===0?s.hi:[]);mk('strip1',s.s===1?s.hi:[]);
+  document.getElementById('explain').innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div>';
+  document.getElementById('cur').textContent=cur+1;document.getElementById('total').textContent=STEPS.length;
+  document.getElementById('prev').disabled=cur===0;document.getElementById('next').disabled=cur===STEPS.length-1;
+}
+document.getElementById('prev').addEventListener('click',function(){if(cur>0){cur--;render();}});
+document.getElementById('next').addEventListener('click',function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById('reset').addEventListener('click',function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

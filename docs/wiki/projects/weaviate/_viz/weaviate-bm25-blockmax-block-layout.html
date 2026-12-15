@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Blockmax 倒排块布局</title>
+<!-- viz: project=weaviate feature=bm25-blockmax-skip-prune
+     source: adapters/repos/db/inverted/terms/terms_block.go#BlockEntry
+     source: adapters/repos/db/lsmkv/segment_blockmax.go#decodeBlock
+     kind: array-segments
+     steps: 4 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#dbe6e3;--paper:#f5faf8;--head:#cfe6db;--data:#edf4f1;--hot:#c8634e;--hi:#146b55}
+*{box-sizing:border-box}body{margin:0;padding:16px;color:var(--ink);background:#fff;font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+.segs{display:flex;border:1px solid #b9d2c9;border-radius:6px;overflow:hidden;margin-bottom:12px;flex-wrap:wrap}
+.seg{padding:7px 11px;font:11px Consolas,monospace;border-right:1px solid #b9d2c9;cursor:pointer}.seg.h{background:#f3dcab}.seg.b{background:var(--head)}.seg.d{background:var(--data)}.seg.cur{outline:2px solid var(--hi);outline-offset:-2px}
+.blocks{display:flex;gap:10px;flex-wrap:wrap}.bl{border:1px solid #bad3ca;border-radius:8px;overflow:hidden;width:206px;transition:transform .12s}.bl:hover{transform:translateY(-2px)}
+.bl .hd{background:var(--head);padding:7px 9px;font:10px/1.6 Consolas,monospace;border-bottom:1px solid #93bba9}.bl .hd b{color:#0f5138;font-size:11px}
+.bl .row{padding:3px 9px;font:10px Consolas,monospace;color:#486960;border-bottom:1px solid #eef3f1}.bl .row:last-child{border-bottom:0}.bl .row.hot{color:var(--hot);font-weight:700}
+.ctl{display:flex;gap:8px;margin-top:12px;align-items:center;flex-wrap:wrap}.ctl button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:6px;padding:5px 10px;background:#fff;cursor:pointer;color:#3c5550}.ctl button.p{background:var(--hi);border-color:var(--hi);color:#fff}.ctl button:disabled{opacity:.4}
+.exp{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:64px;font-size:11.5px;line-height:1.7}.exp b{color:var(--hi)}.sym{font-family:Consolas,monospace;font-size:10px;color:#516a64;background:#fff;border:1px solid var(--line);padding:3px 6px;border-radius:4px;display:inline-block;margin-top:5px}
+</style></head><body>
+<h2>倒排按 128 条切块：块头存最大贡献，块内存帖子</h2>
+<div class="sub">示例词项有 300 条帖子，切成 128 / 128 / 44 三块。点顶部段名或下方块看字段与跳块判据。</div>
+<div class="segs" id="sg"></div><div class="blocks" id="bs"></div>
+<div class="ctl"><button id="pv">上一步</button><button id="nx" class="p">下一步</button><button id="rs">重来</button></div>
+<div class="exp" id="ex"></div>
+<script>
+var SG=[{k:"h",t:"docCount (8B)"},{k:"b",t:"BlockEntry ×3 (20B 每条)"},{k:"d",t:"块数据区 (docIds + tfs)"}];
+var BK=[
+ {n:"块 0  MaxId=127",hd:"MaxId=127  Offset=0  MaxImpactTf=9  MaxImpactProp=42",rows:["docID 2  tf=1  len=18","docID 7  tf=9  len=42","docID 19 tf=3  len=30","… 共 128 条"]},
+ {n:"块 1  MaxId=255",hd:"MaxId=255  Offset=296  MaxImpactTf=3  MaxImpactProp=25",rows:["docID 131 tf=2  len=20","docID 144 tf=3  len=25","… 共 128 条"]},
+ {n:"块 2  MaxId=299",hd:"MaxId=299  Offset=592  MaxImpactTf=22 MaxImpactProp=310",rows:["docID 260 tf=22 len=310","… 共 44 条"]}
+];
+var ST=[
+ {b:0,h:"块头布局",x:"每块一条 20 字节 BlockEntry：MaxId(8) + Offset(4) + MaxImpactTf(4) + MaxImpactPropLength(4)。Offset 指向块数据区，MaxId 供跳块定位。",s:"terms.BlockEntry.Size() == 20"},
+ {b:1,h:"块上限的原料",x:"块头不存预制分数，只存最大词频与产生最大影响的属性长度。查询期用当前 idf / propertyBoost / k1 / b / averagePropLength 现算 upper bound。",s:"computeCurrentBlockImpact()"},
+ {b:2,h:"宽松但绝低估",x:"MaxImpactTf 与 MaxImpactPropLength 可能来自不同帖子，上限偏宽松。这只会少剪枝，不会把真 Top-K 剪掉；测试专门断言必须用 MaxImpactPropLength。",s:"freq / (freq + k1*(1-b+b*prop/avg)) * idf * boost"},
+ {b:3,h:"跳块只看块头",x:"pivot 够不到 MaxId 时，AdvanceAtLeastShallow 跨块，块内 128 条帖子不解码、不打分；门槛够时才 decodeBlock + Score 精算。",s:"AdvanceAtLeastShallow(pivotID)"}
+];
+var cur=0,sel=0;
+document.getElementById("sg").innerHTML=SG.map(function(s,i){return '<div class="seg '+s.k+'" data-i="'+i+'">'+s.t+"</div>"}).join("");
+document.getElementById("bs").innerHTML=BK.map(function(b,i){return '<div class="bl" data-i="'+i+'"><div class="hd"><b>'+b.n+"</b><br>"+b.hd+"</div>"+b.rows.map(function(r){return '<div class="row">'+r+"</div>"}).join("")+"</div>"}).join("");
+function hi(){var ss=document.querySelectorAll(".seg"),bb=document.querySelectorAll(".bl");ss.forEach(function(e){e.classList.toggle("cur",+e.dataset.i===sel%3)});bb.forEach(function(e){e.classList.toggle("cur",+e.dataset.i===sel%3)})}
+document.querySelectorAll(".seg,.bl").forEach(function(e){e.onclick=function(){sel=+e.dataset.i;hi();show()}});
+function show(){var s=ST[cur];document.getElementById("ex").innerHTML="<b>"+s.h+"：</b>"+s.x+'<div class="sym">'+s.s+"</div>";document.getElementById("pv").disabled=cur===0;document.getElementById("nx").disabled=cur===ST.length-1;hi()}
+document.getElementById("nx").onclick=function(){if(cur<ST.length-1){cur++;sel=cur;show()}};
+document.getElementById("pv").onclick=function(){if(cur>0){cur--;sel=cur;show()}};
+document.getElementById("rs").onclick=function(){cur=0;sel=0;show()};show();
+window.__viz={blocks:BK,steps:ST,set:function(i){cur=Math.max(0,Math.min(ST.length-1,i));sel=cur;show()},get:function(){return cur}};
+</script></body></html>

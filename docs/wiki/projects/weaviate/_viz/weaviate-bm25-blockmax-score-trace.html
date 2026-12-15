@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>块搜索打分轨迹</title>
+<!-- viz: project=weaviate feature=bm25-blockmax-skip-prune
+     source: adapters/repos/db/lsmkv/search_segment.go#DoBlockMaxWand
+     source: adapters/repos/db/lsmkv/segment_blockmax.go#Score
+     kind: trace-path
+     steps: 5 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#dbe6e3;--paper:#f5faf8;--skip:#f0e3de;--scored:#ddefe5;--hot:#146b55;--dim:#a9b7b3}
+*{box-sizing:border-box}body{margin:0;padding:16px;color:var(--ink);background:#fff;font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+svg{width:100%;height:auto;display:block}.cell rect{stroke:#c8d8d2;stroke-width:1}.cell.skip rect{fill:var(--skip)}.cell.scored rect{fill:var(--scored)}.cell.cur rect{stroke:var(--hot);stroke-width:2.6}
+.cell text{font-size:9px;fill:#3c514c}.cell.skip text{fill:#8a5a4c}.cell.scored text{fill:#1d5c47;font-weight:700}
+.lab{font:10px Consolas,monospace;fill:#5b716b}.ctl{display:flex;gap:8px;margin-top:10px;align-items:center;flex-wrap:wrap}
+.ctl button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:6px;padding:5px 10px;background:#fff;cursor:pointer;color:#3c5550}.ctl button.p{background:var(--hot);border-color:var(--hot);color:#fff}.ctl button:disabled{opacity:.4}
+.exp{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:64px;font-size:11.5px;line-height:1.7}.exp b{color:var(--hot)}.sym{font-family:Consolas,monospace;font-size:10px;color:#516a64;background:#fff;border:1px solid var(--line);padding:3px 6px;border-radius:4px;display:inline-block;margin-top:5px}
+</style></head><body>
+<h2>一次 BM25 块查询：哪些文档被打分，哪些整块跳过</h2>
+<div class="sub">三个块各 12 格示意 128 条帖子。绿格 = 真正调了 Score 打分；红格 = 整块跳过、从未解码。点“下一步”沿查询轨迹推进。</div>
+<svg id="s" viewBox="0 0 720 300"></svg>
+<div class="ctl"><button id="pv">上一步</button><button id="nx" class="p">下一步</button><button id="rs">重来</button></div>
+<div class="exp" id="ex"></div>
+<script>
+var X0=26,Y0=54,CW=26,CH=30,GX=5,GY=5,BS=12;
+var ST=[
+ {s:0,e:0,h:"块 0 打分入堆",b:"初始 worstDist=-10000，块 0 上限够门槛。块内 pivot 文档逐个 Score，前两条入堆，堆逐渐装满。",y:"Score(averagePropLength, …)"},
+ {s:1,e:1,h:"块 1 整块跳过",b:"堆已装满，块 1 的 currentBlockImpact 低于 worstDist：ShouldEnqueue 为假，AdvanceAtLeastShallow 直接跨到下一块，12 条帖子一条都没解码。",y:"upperBound < worstDist → AdvanceAtLeastShallow"},
+ {s:2,e:2,h:"块 2 又打分",b:"块 2 有一个词频 22、属性长度 310 的帖子，块上限足够高，重新进入精算分支；decodeBlock 解码词频后逐条打分。",y:"decodeBlock() + Score()"},
+ {s:-1,e:-1,h:"两级归并",b:"各段局部 Top-K 回炉：属性内同 docID 取最高分，跨属性同 docID 求和，再 sortResultsByScore 得到全局顺序。",y:"combineResults()"},
+ {s:-1,e:-1,h:"最终返回",b:"getObjectsAndScores 从最高分开始批量回读对象、写解释字段，返回给用户。整条链路里绝大多数帖子从未被打分。",y:"ObjectsByDocIDWithEmpty()"}
+];
+var sv=document.getElementById("s"),cur=0;
+function rect(i,j){var x=X0+j*(CW+GX),y=Y0+i*(BS*(CH+GY)+26);return{x:x,y:y}}
+function draw(){while(sv.firstChild)sv.removeChild(sv.firstChild);
+ var mk=function(t,a,x){var e=document.createElementNS("http://www.w3.org/2000/svg",t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e};
+ for(var i=0;i<3;i++){var p=rect(i,0);sv.appendChild(mk("text",{x:p.x,y:p.y-8,"class":"lab"},"块 "+i+"  MaxImpactTf="+(i===0?9:i===1?3:22)));
+  for(var j=0;j<BS;j++){var q=rect(i,j),cls="cell "+(i===cur&&j<3?"scored":i<cur||(cur===3||cur===4)?(i===1?"skip":i===2?"scored":"scored"):"");
+   var g=mk("g",{"class":cls});g.appendChild(mk("rect",{x:q.x,y:q.y,width:CW,height:CH,rx:3}));g.appendChild(mk("text",{x:q.x+CW/2,y:q.y+CH/2+3,"text-anchor":"middle"},j+1));sv.appendChild(g)}
+ }
+ var s=ST[cur];document.getElementById("ex").innerHTML="<b>"+s.h+"：</b>"+s.b+'<div class="sym">'+s.y+"</div>";
+ document.getElementById("pv").disabled=cur===0;document.getElementById("nx").disabled=cur===ST.length-1;
+}
+document.getElementById("pv").onclick=function(){if(cur>0){cur--;draw()}};
+document.getElementById("nx").onclick=function(){if(cur<ST.length-1){cur++;draw()}};
+document.getElementById("rs").onclick=function(){cur=0;draw()};draw();
+window.__viz={steps:ST,set:function(i){cur=Math.max(0,Math.min(ST.length-1,i));draw()},get:function(){return cur}};
+</script></body></html>

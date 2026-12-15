@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>纯过滤与带打分路径分叉</title>
+<!-- viz: project=weaviate feature=inverted-searcher-filter-score
+     source: adapters/repos/db/shard_read.go#ObjectList
+     source: adapters/repos/db/inverted/searcher.go#Objects
+     kind: flow-chart
+     steps: 5 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#dbe6e3;--paper:#f5faf8;--box:#e8f2ee;--dec:#fdf1de;--hot:#146b55;--yes:#2f8d70;--no:#c2674f}
+*{box-sizing:border-box}body{margin:0;padding:16px;color:var(--ink);background:#fff;font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+svg{width:100%;height:auto;display:block}.n rect{fill:var(--box);stroke:#9fc4b7;stroke-width:1.4}.n.dec rect{fill:var(--dec);stroke:#d9b483}.n.term rect{fill:#d9ece3;stroke:#7fb79f}.n text{font-size:11px;fill:#17463b}.n.cur rect{stroke:var(--hot);stroke-width:2.6}
+.e{fill:none;stroke:#9ab8b0;stroke-width:1.3}.e.hot{stroke:var(--hot);stroke-width:2.4}.el{font-size:9.5px;fill:#6b847e}.el.y{fill:var(--yes)}.el.n{fill:var(--no)}
+.ctl{display:flex;gap:8px;margin-top:10px;align-items:center;flex-wrap:wrap}.ctl button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:6px;padding:5px 10px;background:#fff;cursor:pointer;color:#3c5550}.ctl button.p{background:var(--hot);border-color:var(--hot);color:#fff}.ctl button:disabled{opacity:.4}
+.exp{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:64px;font-size:11.5px;line-height:1.7}.exp b{color:var(--hot)}.sym{font-family:Consolas,monospace;font-size:10px;color:#516a64;background:#fff;border:1px solid var(--line);padding:3px 6px;border-radius:4px;display:inline-block;margin-top:5px}
+</style></head><body>
+<h2>纯过滤 vs 带打分：keywordRanking 决定分叉</h2>
+<div class="sub">两条路径共用同一份 allow list；分叉点只问一句：查询带关键词排序吗？</div>
+<svg id="s" viewBox="0 0 720 340"></svg>
+<div class="ctl"><button id="pv">上一步</button><button id="nx" class="p">下一步</button><button id="rs">重来</button></div>
+<div class="exp" id="ex"></div>
+<script>
+var ND=[
+ {id:"a",k:"term",x:250,y:14,w:220,h:38,t:"ObjectList：收到查询"},
+ {id:"b",k:"dec",x:245,y:80,w:230,h:50,t:"keywordRanking != nil？"},
+ {id:"c",k:"box",x:20,y:166,w:270,h:50,t:"Searcher.Objects：迭代器回读"},
+ {id:"d",k:"box",x:430,y:166,w:270,h:50,t:"BM25F(filterDocIds)：打分"},
+ {id:"e",k:"term",x:20,y:266,w:270,h:38,t:"objectsByDocID → 对象"},
+ {id:"f",k:"term",x:430,y:266,w:270,h:38,t:"Top-K → 对象 + 分数"}
+];
+var ED=[{f:"a",t:"b"},{f:"b",t:"c",l:"否（纯过滤）",c:"n"},{f:"b",t:"d",l:"是（带打分）",c:"y"},{f:"c",t:"e"},{f:"d",t:"f"}];
+var ST=[
+ {n:"a",h:"入口",b:"Shard.ObjectList 收到查询，先做查询预算 Admit，再决定是否构建 allow list。",s:"ObjectList(ctx, limit, filters, …)"},
+ {n:"b",h:"分叉判定",b:"唯一的分叉点是 keywordRanking 是否为空。它决定第二阶段的 BM25 打分整个存在与否，但两路都要先有过滤候选。",s:"if keywordRanking != nil { … }"},
+ {n:"c",h:"纯过滤分支",b:"没有关键词时，Searcher.Objects 从 allow list 拿 Iterator（有 sort 则用 LSMSorter 结果），没有 BM25 参与。",s:"allowList.Iterator() → objectsByDocID()"},
+ {n:"d",h:"带打分分支",b:"有关键词时，ObjectList 把 allow list 作为 filterDocIds 交给 BM25F；wand/createTerm 只在允许的 docID 上累加分数。",s:"BM25F(ctx, filterDocIds, …)"},
+ {n:"e",h:"纯过滤返回",b:"objectsByDocID 沿迭代器解码对象，遇到墓碑跳过；limit<=0 兜底 DefaultQueryMaximumResults 防无界迭代。",s:"storobj.DecodeByDocID()"}
+];
+function el(t,a,x){var e=document.createElementNS("http://www.w3.org/2000/svg",t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e}
+function nd(id){for(var i=0;i<ND.length;i++)if(ND[i].id===id)return ND[i]}
+function mid(a,b){return"M"+(a.x+a.w/2)+","+(a.y+a.h)+" L"+(b.x+b.w/2)+","+b.y}
+var sv=document.getElementById("s"),cur=0;
+function draw(){while(sv.firstChild)sv.removeChild(sv.firstChild);var hot=ST[cur].n;
+ ED.forEach(function(e){var a=nd(e.f),b=nd(e.t),h=(e.f===hot)||(hot==="b"&&(cur===2?e.t==="c":e.t==="d"));sv.appendChild(el("path",{d:mid(a,b),"class":"e"+(h?" hot":"")}));if(e.l){var lx=(a.x+a.w/2+b.x+b.w/2)/2,ly=(a.y+a.h+b.y)/2-4;sv.appendChild(el("text",{x:lx,y:ly,"class":"el "+(e.c||""),"text-anchor":"middle"},e.l))}});
+ ND.forEach(function(n){var g=el("g",{"class":"n "+n.k+(n.id===hot?" cur":"")});g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:6}));g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+n.h/2+4,"text-anchor":"middle"},n.t));sv.appendChild(g)});
+ var s=ST[cur];document.getElementById("ex").innerHTML="<b>"+s.h+"：</b>"+s.b+'<div class="sym">'+s.s+"</div>";document.getElementById("pv").disabled=cur===0;document.getElementById("nx").disabled=cur===ST.length-1;}
+document.getElementById("pv").onclick=function(){if(cur>0){cur--;draw()}};document.getElementById("nx").onclick=function(){if(cur<ST.length-1){cur++;draw()}};document.getElementById("rs").onclick=function(){cur=0;draw()};draw();
+window.__viz={nodes:ND,edges:ED,steps:ST,set:function(i){cur=Math.max(0,Math.min(ST.length-1,i));draw()},get:function(){return cur}};
+</script></body></html>

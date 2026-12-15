@@ -109,6 +109,8 @@ refs:
 - **v2 新增**：[`f35-compression-rescore-overfetch.md`](f35-compression-rescore-overfetch.md) —— 压缩助手：粗搜过量候选、按 RescorePolicy 读回原始向量精确重排，以及重缩放量尺边界
 - **v2 新增**：[`f36-vector-cache-shard-prefetch.md`](f36-vector-cache-shard-prefetch.md) —— 向量缓存：分片锁驻留热向量、命中零 IO、滚动预取与启动并行预热
 - **v2 新增**：[`f37-bm25-term-frequency-saturation.md`](f37-bm25-term-frequency-saturation.md) —— BM25：词频饱和与长度归一的打分公式、k1/b 参数分工与 idf 钳制保护
+- **v2 新增**：[`f38-bm25-blockmax-skip-prune.md`](f38-bm25-blockmax-skip-prune.md) —— BM25 块搜索：块头存最大贡献、上限不够整块跳过、够门槛才逐条打分
+- **v2 新增**：[`f39-inverted-searcher-filter-score.md`](f39-inverted-searcher-filter-score.md) —— 倒排搜索器：过滤先出候选位图、BM25 只对候选打分、纯过滤跳过打分
 
 ## 关键取舍
 

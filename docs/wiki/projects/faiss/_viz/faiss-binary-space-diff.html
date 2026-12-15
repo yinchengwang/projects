@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>浮点向量转二值码体积对照</title>
+<!-- viz: project=faiss feature=index-binary-family
+     source: faiss/IndexBinary.cpp#code_size
+     source: faiss/utils/hamming.cpp#binary_to_real
+     kind: state-diff
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --float:#fbe6d6;--bin:#d9ece3;--hot:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .cols{display:flex;gap:12px;flex-wrap:wrap}
+  .col{flex:1;min-width:240px;border:1px solid var(--line);border-radius:8px;padding:10px;background:var(--paper);transition:box-shadow .15s}
+  .col.hot{box-shadow:0 0 0 2px var(--hot) inset}
+  .col .hd{font-size:12px;font-weight:700;color:#123f39;margin-bottom:6px}
+  .col.float{background:var(--float)}
+  .col.bin{background:var(--bin)}
+  .blocks{display:flex;gap:2px;flex-wrap:wrap;min-height:50px}
+  .blk{width:14px;height:26px;border-radius:2px;background:rgba(255,255,255,.85);border:1px solid rgba(0,0,0,.06);display:flex;align-items:center;justify-content:center;font:7px/1 Consolas,monospace;color:#5d716e}
+  .blk.hot{background:#176b55;color:#fff;border-color:#176b55}
+  .size{font:11px/1 Consolas,monospace;color:#5d716e;margin-top:8px}
+  .size b{color:#8a3a28;font-size:14px}
+  .bin .size b{color:#14513f}
+  .ratio{margin-top:10px;border:1px solid var(--line);border-radius:7px;background:#fff;padding:9px 12px;font-size:11.5px;color:#3c5250}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:66px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:8px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+</style>
+</head>
+<body>
+<h2>浮点向量转二值码体积对照</h2>
+<div class="sub">同样 768 维：float[768] 占 3072 字节，二值码只占 96 字节，省 32 倍。</div>
+
+<div class="cols">
+  <div class="col float" id="cf"><div class="hd">float[768] — 浮点表示</div><div class="blocks" id="bf"></div><div class="size">单条体积 <b>3072</b> 字节 = 768 × 4</div></div>
+  <div class="col bin" id="cb"><div class="hd">uint8_t[96] — 二值码</div><div class="blocks" id="bb"></div><div class="size">单条体积 <b>96</b> 字节 = 768 / 8</div></div>
+</div>
+<div class="ratio" id="ratio">体积比 32 : 1　|　距离计算：768 次浮点乘加 → 12 次 64 位异或+popcount</div>
+
+<div class="explain" id="explain"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="note"><b>陷阱</b>：<code>IndexBinaryFromFloat</code> 用 <code>binary_to_real</code> 把位串摊回 ±1 浮点向量再喂给浮点索引，内存又回到 3072 字节。真正省内存的是直接存位串的 BinaryFlat/HNSW/IVF。</div>
+
+<script>
+var STEPS=[
+  {title:"① 浮点表示：每维 4 字节",body:"float[768] 一条 3072 字节。768 个浮点数个个数，距离是 768 次乘加。",hi:'f',col:0},
+  {title:"② 二值化：每维压成 1 位",body:"符号 ≥0 记 1、否则记 0，768 位 = 96 字节。这是有损压缩，幅值信息丢弃。",hi:'b',col:1},
+  {title:"③ 字节平铺：8 位装 1 字节",body:"code_size = d/8 = 96。第 i 条占 xb[i*96 ..]，偏移全是整数乘法。",hi:'b',col:1},
+  {title:"④ 距离：位运算替代浮点",body:"两条 96 字节位串异或后 popcount 得汉明距。AVX2 路径一次比较多个字，比浮点快一个数量级。",hi:'b',col:1}
+];
+var cur=0;
+function render(){
+  var s=STEPS[cur];
+  var bf='';for(var i=0;i<36;i++)bf+='<div class="blk'+(s.hi==='f'&&i<12?' hot':'')+'" title="float">f</div>';
+  document.getElementById('bf').innerHTML=bf;
+  var bb='';for(var j=0;j<24;j++)bb+='<div class="blk'+(s.hi==='b'&&j<12?' hot':'')+'" title="byte '+j+'">b</div>';
+  document.getElementById('bb').innerHTML=bb;
+  document.getElementById('cf').classList.toggle('hot',s.col===0);
+  document.getElementById('cb').classList.toggle('hot',s.col===1);
+  document.getElementById('explain').innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div>';
+  document.getElementById('cur').textContent=cur+1;document.getElementById('total').textContent=STEPS.length;
+  document.getElementById('prev').disabled=cur===0;document.getElementById('next').disabled=cur===STEPS.length-1;
+}
+document.getElementById('prev').addEventListener('click',function(){if(cur>0){cur--;render();}});
+document.getElementById('next').addEventListener('click',function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById('reset').addEventListener('click',function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

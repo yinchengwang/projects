@@ -126,6 +126,8 @@ Meta 开源的向量相似性检索库：把「高维向量 → 近似最近邻�
 
 - **v2 新增**：[`f40-index-lsh.md`](f40-index-lsh.md) —— 随机投影哈希：旋转后逐位判符号压成签名字串，查询用汉明距离全扫描 Top-K
 
+- **v2 新增**：[`f41-index-binary-family.md`](f41-index-binary-family.md) —— 二值索引家族：位串按字节平铺、汉明距靠位运算，Flat/HNSW/IVF/Hash/适配器分工
+
 ## 关键取舍
 
 **faiss 最重要的取舍是「精度/速度旋钮全部显式暴露」。** `nprobe`、`k_factor`、`efSearch`、`nbits`、`M` 都是调用方可调参数，库不替你决定——**把权衡交给使用者，是 faiss 的灵魂**。

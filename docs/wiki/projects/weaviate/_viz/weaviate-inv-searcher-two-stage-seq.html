@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>过滤与打分两阶段时序</title>
+<!-- viz: project=weaviate feature=inverted-searcher-filter-score
+     source: adapters/repos/db/inverted/searcher.go#DocIDs
+     source: adapters/repos/db/inverted/bm25_searcher.go#BM25F
+     kind: sequence-diagram
+     steps: 6 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#dbe6e3;--bg:#fff;--paper:#f5faf8;--hot:#146b55;--flow:#d0604f}
+*{box-sizing:border-box}body{margin:0;padding:16px;color:var(--ink);background:var(--bg);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+svg{width:100%;height:auto;display:block}.life{stroke:#9ab8b0;stroke-width:1.4}.life.hot{stroke:var(--hot);stroke-width:2.2}
+.box{fill:#e8f2ee;stroke:#9fc4b7;stroke-width:1.2}.box.cur{fill:#d8efe4;stroke:var(--hot);stroke-width:2}
+.a{fill:none;stroke:#7f9a93;stroke-width:1.2}.a.hot{stroke:var(--hot);stroke-width:2.2}.a.ret{stroke:var(--flow);stroke-dasharray:4 3}
+.al{font:9.5px Consolas,monospace;fill:#5b716b}.al.cur{fill:var(--hot);font-weight:700}
+.hd{font:11px "Microsoft YaHei",sans-serif;fill:#17463b;font-weight:700}.hd.act{fill:var(--hot)}
+.ctl{display:flex;gap:8px;margin-top:10px;align-items:center;flex-wrap:wrap}.ctl button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:6px;padding:5px 10px;background:#fff;cursor:pointer;color:#3c5550}.ctl button.p{background:var(--hot);border-color:var(--hot);color:#fff}.ctl button:disabled{opacity:.4}
+.exp{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:64px;font-size:11.5px;line-height:1.7}.exp b{color:var(--hot)}.sym{font-family:Consolas,monospace;font-size:10px;color:#516a64;background:#fff;border:1px solid var(--line);padding:3px 6px;border-radius:4px;display:inline-block;margin-top:5px}
+</style></head><body>
+<h2>过滤出候选，再对候选打分：两阶段时序</h2>
+<div class="sub">客户端 → Shard → Searcher（产候选位图） → BM25Searcher（对候选打分）。点“下一步”按阶段推进。</div>
+<svg id="s" viewBox="0 0 760 360"></svg>
+<div class="ctl"><button id="pv">上一步</button><button id="nx" class="p">下一步</button><button id="rs">重来</button></div>
+<div class="exp" id="ex"></div>
+<script>
+var XS=[70,260,470,670],NAMES=["客户端","Shard","倒排 Searcher","BM25Searcher"];
+var ST=[
+ {a:0,b:1,l:"查询(filters + keywords)",h:"入口请求",x:"Shard 收到带 where 过滤与关键词排序的查询。两阶段从此分叉：过滤先跑，打分后跑；若没有 keywords，第二阶段整个跳过。",s:"ObjectList(ctx, limit, filters, …)"},
+ {a:1,b:2,l:"DocIDs(filters)",h:"阶段一：生成候选",x:"Shard 调 Searcher.DocIDs，把 LocalFilter 解析成 propValuePair 树，逐叶从倒排桶取 docID 位图，AND/OR 归并为一份 docBitmap。",s:"docIDs(ctx, filter, className, 0)"},
+ {a:2,b:2,l:"deny → allow 反转",h:"候选定形",x:"若 isDenyList 为真，最外层用全集 AndNotConc 一次性反转；随后包装成 BitmapAllowList，得到只在允许集合里的候选。",s:"NewAllowListCloseableFromBitmap(bm, release)"},
+ {a:2,b:1,l:"AllowList (2000 docIDs)",h:"返回候选位图",x:"候选生成阶段结束。100000 个对象被压到 2000 条 allow list，后续打分只在这 2000 条上进行。",s:"allowList.Len() → 2000"},
+ {a:1,b:3,l:"BM25F(filterDocIds=allow)",h:"阶段二：对候选打分",x:"有关键词排序时才走这一步：Shard 把 allow list 当 filterDocIds 传给 BM25Searcher.BM25F，后者在 wand/createTerm 里跳过不在候选里的 docID。",s:"BM25F(ctx, filterDocIds, …)"},
+ {a:3,b:1,l:"Top-10 + 分数",h:"返回结果",x:"BM25 在候选里算分、排序、取前 10；Shard 回读对象返回。若一开始没 keywords，第二阶段不存在，纯过滤路径直接用 allow list 迭代器回读对象。",s:"getTopKObjects() / objectsByDocID()"}
+];
+var sv=document.getElementById("s"),cur=0;
+function mk(t,a,x){var e=document.createElementNS("http://www.w3.org/2000/svg",t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e}
+function draw(){while(sv.firstChild)sv.removeChild(sv.firstChild);
+ XS.forEach(function(x,i){sv.appendChild(mk("line",{x1:x,y1:36,x2:x,y2:326,"class":"life"+(cur===i||cur===i+1?" hot":"")}));sv.appendChild(mk("text",{x:x,y:22,"class":"hd"+(cur===i||cur===i+1?" act":""),"text-anchor":"middle"},NAMES[i]));sv.appendChild(mk("rect",{x:x-26,y:326,width:52,height:20,rx:5,"class":"box"}));sv.appendChild(mk("text",{x:x,y:339,"text-anchor":"middle","font-size":9,fill:"#3c514c"},"生命线"))});
+ ST.forEach(function(s,i){var y=60+i*44,x1=XS[s.a],x2=XS[s.b],dir=x2>x1?1:-1;var y2=y+16;
+  var path=mk("line",{x1:x1+dir*8,y1:y,x2:x2-dir*8,y2:y2,"class":"a"+(i===cur?" hot":"")});sv.appendChild(path);
+  var ar=mk("polygon",{points:(x2-dir*8)+","+y2+" "+(x2-dir*16)+","+(y2-4)+" "+(x2-dir*16)+","+(y2+4),fill:i===cur?"#146b55":"#7f9a93"});sv.appendChild(ar);
+  var lx=(x1+x2)/2;sv.appendChild(mk("text",{x:lx,y:y-4,"class":"al"+(i===cur?" cur":""),"text-anchor":"middle"},s.l))});
+ var s=ST[cur];document.getElementById("ex").innerHTML="<b>"+s.h+"：</b>"+s.x+'<div class="sym">'+s.s+"</div>";
+ document.getElementById("pv").disabled=cur===0;document.getElementById("nx").disabled=cur===ST.length-1;
+}
+document.getElementById("pv").onclick=function(){if(cur>0){cur--;draw()}};document.getElementById("nx").onclick=function(){if(cur<ST.length-1){cur++;draw()}};document.getElementById("rs").onclick=function(){cur=0;draw()};draw();
+window.__viz={steps:ST,set:function(i){cur=Math.max(0,Math.min(ST.length-1,i));draw()},get:function(){return cur}};
+</script></body></html>
