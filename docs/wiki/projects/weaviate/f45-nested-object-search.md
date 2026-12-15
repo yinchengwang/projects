@@ -118,6 +118,30 @@ Weaviate 的嵌套过滤用一套"位置感知"的办法解决这个问题。写
 
 <figure class="wiki-viz" data-viz="weaviate-nested-missing-path-flow" data-kind="flow-chart" data-title="模式路径不存在报错与对象内元素缺失空命中的分叉"></figure>
 
+### 第 8 步：IsNull 的两条规则
+
+`fetchNestedIsNull` 的源码注释把 IsNull 分成两条语义完全不同的规则，值得单独走一遍。规则一：当 `relPath == ""`，即对被嵌套的根属性本身做 IsNull，这是一个文档级问题——"这篇文档根本没有任何 addresses 元素"，没有逐元素的解释。它读 `_exists` 元数据里该属性根的位图，剥成 docID 后带 `isDenyList=true` 返回，让外层 machinery 在文档全集上做一次反转。规则二：当 `relPath != ""`，即对子属性做 IsNull，走逐元素的严格存在语义（scope-aware IsNull）。它把"operand 在自然 LCA 处不存在"物化成 `universe(_exists.{operandLCA}) AndNot operand(_exists.{relPath})`，两者都受 pin 限制，结果是 operand LCA 这一层的正位图，再剥成 docID，返回时 `isDenyList=false`。关键在 vacuous 情形：若某文档在 LCA 处压根没有元素，结果为空，该文档不匹配——源码明确写"Vacuous case (no elements at LCA for a doc) → empty result → doc does not match"。`IsNull` 的反面 `IsNotNull` 是这两条规则的存在对偶，直接返回字段存在的 position allowlist。源码还注明：在显式 ANY/ALL/NONE 量词落地之前，最接近"全称"的查询只有根属性 `<prop> IS NULL`，它是文档级的，不是"所有元素都为空"。
+
+### 第 9 步：多组 AND 的两条合并路径
+
+`resolveNestedSubtree` 对 AND 操作符调 `groupChildrenByArrayIndicesKey` 把孩子按 `arr[N]` 兼容性分组后，可能产生多组，此时有两条合并路径，选错就会算错。第一条 `resolveMultiGroupDocIDLevelAnd`：当 `allRootConstrained` 为真，即所有组都显式 targeting 不同的根元素，各组彼此独立——它逐组调 `resolveNestedSubtreeGroup` 得到纯 docID，再用 `mergeBitmapsAndOrWithDenyList` 按 `OperatorAnd` 归并。函数用 `succeeded` 标志配合 `defer`，任一分组失败就释放已经申请的第一枚位图，避免池缓冲泄漏。第二条 `resolveMultiGroupRootDocIDAnd`：当各组在中间层有冲突的 `arr[N]` 约束或没有公共中间 LCA 时，不同组的叶子在构造上就不相交，直接对纯 docID 求 And 会得到空集。它改为逐组走 `resolveGroupRaw` 保留 raw 位置位图，用 `CrossLeafCopresenceAll(rawBitmaps)` 做 `(root, docID)` 共现判断——容忍叶子差异，只要求同一个根元素里每组各有一个命中——再 `MaskRootLeaf` 剥成 docID。源码注释用"leaf-zeroed (root, doc) co-presence check"精确描述这一步：它保留了那些根元素里每组都达标的位置，即使命中落在不同子叶子上。
+
+### 第 10 步：递归规划的 scope 决策
+
+`recPlanBuilder` 不只是把节点翻一遍，它要做一串 scope 决策。`naturalLCA(pv)` 取一个孩子条件路径的自然最近公共祖先，`deepestCommonLCA(paths)` 在多路径间求最深公共祖先，`buildGroup` 据此确定组节点在哪个元素层收拢。`needsWrappingGroup(scope, sub)` 与 `groupSubtreeNeedsOuterScope(g)` 判断子计划是否需要再包一层外层 scope——源码注释解释这是为了处理"子计划的 LCA 比父 scope 浅"的情况。`hasDuplicateHerePaths(g)` 检测同组里是否有重复 here 路径，重复时要拆分支。`pathTerminalIsScalarArray(props, path)` 判断路径末端是不是标量数组，决定 `groupNeedsIdxLoop(g)` 要不要按数组下标逐个位置循环。`constraintAtScope(scope, indices)` 检查某层是否存在 `arr[N]` 约束，`lastIntermediateObjectArray(path)` 与 `nextObjectArrayAfter(scope, path)` 定位循环中最后一个中间对象数组与下一个数组层的边界。`liftArrayIndicesFromOperand(pv)` 则在 NOT/OR 里把下标约束向上提升，保证取反或求并的下标作用域正确。这些决策的输出就是 `recGroupNode`/`recSplitNode` 上的 `lca` 与 `branches`——执行器拿到计划后不需要再做 scope 推导，只需按 `lcaPath()` 在对应元素层套用位图运算。这正是一遍规划、一遍执行的价值：把复杂的层数推理集中做一次，执行期只做机械的位运算。
+
+### 第 11 步：位图运算与池化细节
+
+执行期的所有算术集中在 `nested.BitmapOps`，每个方法都返回 `(bitmap, release)`，缓冲来自 `roaringset.BitmapBufPool`。`AndAll(raws, maxConcurrency)` 克隆第一枚作累加器，逐枚 `AndConc`，并在运行中的交集变空时提前退出——源码注释明确"further ANDs cannot change the result"。`OrAll` 反过来先找出字节数最大的那枚克隆为累加器，再把其余 `OrConc` 折进去，避免从空缓冲反复增长；注释里还留了 TODO，说缓冲大小与是否按大小排序折叠仍需按实际 workload profile。`AndAllMaskLeaf` 把每枚 raw 先按 `zeroLeafBits` 掩码、求交得到 rootDoc 位图，同样在变空时提前退出。`MaskLeafAnd(rawA, rawB)` 用一个融合操作 `sroar.MaskedAndToBuf` 代替"先 And 再 MaskLeaf"两步，省一次中间位图。`IntersectsMaskedLeaf(rootDoc, raw)` 做零分配预筛，在昂贵求交前先判断 rootDoc 与 raw 在零 leaf 位后是否共现。`AndNot(base, subtract, ...)` 克隆 base 再 `AndNotConc`，用于把 NotEqual 物化成"全集 减 denylist"。这些位图只在 strip 之前是 `(root|leaf|docID)` 元组，`MaskRootLeaf` 之后才是纯 docID——任何在 strip 前把基数当文档数的做法（limit 截断、排序、计数）都会算错，这也是 `fetchNestedDocIDs` 特意不接 limit 参数的原因。
+
+### 第 12 步：执行器的三条求值快/慢路径
+
+`recExecutor.evalGroup` 拿到一个 `recGroupNode` 后不是无脑逐元素循环，而是先做三条路径的判定，这是嵌套执行器里最容易被忽略的一层优化。第一条：`canUseRawAndAll(g)` 为真或 `g.lca == ""` 时直接走 `evalGroupRoot`，在根 scope 上做一次 raw AndAll——适用于条件本来就落在文档根、不需要元素级循环的情形。第二条：`collectFlatSubtree(g)` 判定子树是否满足"扁平"条件，满足则走 `evalFlatRawAndAll`。源码列了五条 bail 条件：props 为空（没有模式就无法识别标量数组路径）、任何 `recSplitNode`（`arr[N]` 必须逐元素）、重复的 here 路径（标量数组每个元素占独立 leaf，重复路径无法在同一 leaf 上求 And）、任何组的 `subs ≥ 2`（兄弟子数组落在不同 leaf 且无继承桥）、以及根以下有超过一个组携带 here 条件（两个窄 leaf 在不同子路径上组合会失败）。第三条：前两条都不满足才 `runIdxLoopRecursive`，按数组下标逐元素求值——这是最慢但最通用的一条路。理解这三岔，才能解释为什么同一份嵌套条件在不同模式形状下速度差很大：扁平链走一次位图求交，带下标约束的走逐元素循环。源码注释把每条 bail 的原因写得极细（甚至区分"常规标量在 Phase-3 继承下可共享 leaf"与"标量数组元素各占 leaf"），这正说明性能优化与语义正确在这里是同一个问题的两面。
+
+### 第 13 步：split 分支与"路径不存在"的运行时兜底
+
+`recSplitNode` 对应 `arr[N]` 下标约束，`evalSplit` 对每条分支调 `evalSplitBranch`：它用 `IdxKey(lcaPath, br.index)` 读 `_idx` 元数据，与父 scope 求交得到分支 scope，再递归求值分支计划。这里有个很容易被当作"路径不存在直接空返回"的兜底：`idxK.IsEmpty()` 或 `branchScope.IsEmpty()` 时，`evalSplitBranch` 调 `bitmapOps.NewEmpty(64)` 返回一枚空位图——也就是说，`[N]` 指向的元素在这个对象里不存在，不是报错，而是该分支产出空结果、从上层的 Or/And 语义自然消化。这与第 7 步的 `FindLeaf` 模式路径不存在（规划期直接报 `nested path ...`）形成对照：模式里没有这条属性是错误，对象里没有这个下标元素是空命中。多分支合并时，`evalSplit` 用 `succeeded` 标志与 `defer` 保证失败路径上释放所有已产生的分支位图；单分支直接透传；非根多分支用 `CrossLeafCopresenceAll` 保留"(root, doc) 在每条 pin 切片里都有命中"的位置；根级多分支走 `andBranchesAtDocID`，先把每支 `MaskRootLeaf` 成纯 docID 再 And。源码注释把"不同分支的叶子在构造上不相交、所以要用共现而不是直接 raw And"的理由写得很清楚——这是 `arr[N]` 查询能同时正确处理"同一根元素的不同下标"的关键。
+
 ## 一次操作里数据怎么变
 
 一次 `addresses[1].city = "Berlin" AND addresses[1].postcode = "10115"` 查询（`addresses` 是 `object[]`）：

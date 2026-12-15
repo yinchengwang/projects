@@ -105,7 +105,7 @@ refs:
 
 集合 uuid 在四个层面出现。第一，目录表里是 `collections.id`（TEXT 主键）。第二，日志路径里是 `storage_prefix_for_log()` 生成的 `logs/{uuid}`。第三，版本文件路径里是 `collection/{collection_id}/versionfiles/...`。第四，段对象的 `collection: CollectionUuid` 字段——段的归属靠它。名字只出现在 `collections.name` 与 `Collection.name`，不参与任何内部引用。
 
-段 uuid 的落点有三个：目录表 `segments.id`、段对象 `Segment.id`、刷盘清单 `SegmentFlushInfo.segment_id`。版本文件里的段条目也按 `segment_id` 索引（`SegmentFlushCompactionInfo` 带 `segment_id: String`）。合拢时 `ApplyLogsOrchestrator` 的 `num_uncompleted_tasks_by_segment: HashMap<SegmentUuid, usize>` 按段 uuid 计数，确保每个段 writer 的任务都完成。
+段 uuid 的落点有三个：目录表 `segments.id`、段对象 `Segment.id`、刷盘清单 `SegmentFlushInfo.segment_id`。版本文件里的段条目也按 `segment_id` 索引（protobuf 消息 `FlushSegmentCompactionInfo` 带 `segment_id: String`，由 `SegmentFlushInfo` 转换而来）。合拢时 `ApplyLogsOrchestrator` 的 `num_uncompleted_tasks_by_segment: HashMap<SegmentUuid, usize>` 按段 uuid 计数，确保每个段 writer 的任务都完成。
 
 ### 改名、删除、分叉三条路径
 

@@ -41,7 +41,7 @@ refs:
 
 `ApplyLogsOrchestrator::new` 只接两样东西：一个 `CompactionContext` 的引用和一份 `Option<Vec<MaterializeLogOutput>>`。上下文克隆进 orchestrator，里面装着 `log`、`sysdb`、`blockfile_provider`、`hnsw_provider`、`spann_provider`、`dispatcher` 以及一批合拢参数（`fetch_log_batch_size`、`shard_size`、`rebuild_info` 等）。物化日志是 `LogFetchOrchestrator` 已经准备好的——这一步之前，原始日志已经按段分片、同一 id 的多次操作已经折叠成带状态的记录。
 
-构造时 `state` 被直接置为 `ExecutionState::MaterializeApplyCommitFlush`。这个枚举在 `compact.rs` 里定义，只有四个变体：`Pending`、`Partition`、`MaterializeApplyCommitFlush`、`Register`。也就是说 orchestrator 自己并不从 `Pending` 起步——分区、拉日志、物化都在上游完成了，它接手的是状态机的第三段；跑完自己的活，把 `state` 翻到 `Register` 就收尾。上层 `CompactOrchestrator::run_apply_logs` 拿到响应后，才走 `run_register` 把新段登记进目录。职责切得很干净：这个 orchestrator 只负责「把日志写进新段」，不负责「让新段生效」。
+构造时 `state` 被直接置为 `ExecutionState::MaterializeApplyCommitFlush`。这个枚举在 `compact.rs` 里定义，只有四个变体：`Pending`、`Partition`、`MaterializeApplyCommitFlush`、`Register`。也就是说 orchestrator 自己并不从 `Pending` 起步——分区、拉日志、物化都在上游完成了，它接手的是状态机的第三段；跑完自己的活，把 `state` 翻到 `Register` 就收尾。上层 `CompactionContext::run_apply_logs` 拿到响应后，才走 `run_register` 把新段登记进目录。职责切得很干净：这个 orchestrator 只负责「把日志写进新段」，不负责「让新段生效」。
 
 ### 一次响应装着什么
 
