@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>nearText 从文本到向量再进图搜索</title>
+<!-- viz: project=weaviate feature=near-text-search
+     source: usecases/modulecomponents/arguments/nearText/searcher.go#vectorFromNearTextParam
+     source: usecases/modulecomponents/arguments/nearText/searcher_movements.go#MoveTo
+     kind: step-machine
+     steps: 6 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#dbe6e3;--paper:#f5faf8;--box:#eef4f2;--boxline:#a8c8bd;--hot:#146b55;--vec:#bcdcf0;--warn:#f0d9a8}
+*{box-sizing:border-box}body{margin:0;padding:16px;color:var(--ink);background:#fff;font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+svg{display:block;width:100%;height:auto}
+.n rect{fill:var(--box);stroke:var(--boxline);stroke-width:1.4;rx:6}.n text{font-size:10.5px;fill:#173d37}
+.n.vec rect{fill:var(--vec);stroke:#8ab4cf}.n.warn rect{fill:var(--warn);stroke:#c9a86c}
+.n.cur rect{stroke:var(--hot);stroke-width:2.6;filter:drop-shadow(0 0 3px #9fd8c5)}.n.cur text{font-weight:700}
+.e{fill:none;stroke:#9ab8b0;stroke-width:1.3}.e.hot{stroke:var(--hot);stroke-width:2.4}
+.el{font:9.5px Consolas,monospace;fill:#5b716b}
+.ctl{display:flex;gap:8px;margin-top:10px;align-items:center;flex-wrap:wrap}.ctl button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:6px;padding:5px 10px;background:#fff;cursor:pointer;color:#3c5550}.ctl button.p{background:var(--hot);border-color:var(--hot);color:#fff}.ctl button:disabled{opacity:.4}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:var(--hot);font-size:13px}
+.ex{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:66px;font-size:11.5px;line-height:1.7}.ex b{color:var(--hot)}.sym{font-family:Consolas,monospace;font-size:10px;color:#516a64;background:#fff;border:1px solid var(--line);padding:3px 6px;border-radius:4px;display:inline-block;margin-top:5px}
+</style></head><body>
+<h2>nearText：文本变向量再进图搜索的推进</h2>
+<div class="sub">每一步机器状态都不同：文本 → 基础向量 → 方向推移 → 统一近邻链路。点“下一步”。</div>
+<svg id="s" viewBox="0 0 720 380"></svg>
+<div class="ctl"><button id="pv">上一步</button><button id="nx" class="p">下一步</button><button id="rs">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="tot">6</span> 步</span></div>
+<div class="ex" id="ex"></div>
+<script>
+var ND=[
+ {id:"txt",k:"",x:30,y:30,w:180,h:50,t:"Values 概念数组\n文本还是文本"},
+ {id:"mod",k:"",x:270,y:30,w:180,h:50,t:"模块搜索器\nVectorForParams"},
+ {id:"base",k:"vec",x:510,y:30,w:180,h:50,t:"基础向量\nTexts(Values, cfg)"},
+ {id:"mv",k:"warn",x:510,y:140,w:180,h:50,t:"方向推移\nMoveTo / MoveAwayFrom"},
+ {id:"q",k:"vec",x:270,y:250,w:180,h:50,t:"查询向量 V\n进入 GetParams"},
+ {id:"search",k:"",x:30,y:250,w:180,h:50,t:"SearchByVector\n图/暴力分叉"}
+];
+var ED=[
+ {f:"txt",t:"mod",l:"ModuleParams[\"nearText\"]"},{f:"mod",t:"base",l:"Texts(...)"},
+ {f:"base",t:"mv",l:"force>0 且有方向概念"},{f:"mv",t:"q",l:"线性组合出 V"},
+ {f:"base",t:"q",l:"无方向推移时直连"},{f:"q",t:"search",l:"extractDistanceFromParams"}
+];
+var ST=[
+ {n:"txt",h:"入口解析概念",b:"GraphQL 的 ExtractNearText 或 REST 的 parseNearText 把 concepts/query 填进 NearTextParams.Values，同时校验 certainty 与 distance 互斥、集合配了 vectorizer。",s:"Values: []string{\"数据库如何过滤过敏样本\"}"},
+ {n:"mod",h:"编排层定位模块",b:"nearParamsVector.vectorFromModules 把参数交给 Provider.VectorFromSearchParam，后者按目标模块名与参数名 nearText 定位到模块的 VectorForParams 回调。",s:"vectorSearches[\"nearText\"]"},
+ {n:"base",h:"基础向量化",b:"vectorFromNearTextParam 调 vectorizer.Texts(ctx, params.Values, cfg) 得到基础向量——这是真正的嵌入模型调用，失败会被包成 ErrQueryVectorization。",s:"vector = Texts(Values, cfg)"},
+ {n:"mv",h:"方向推移",b:"若 MoveTo.Force>0 且给了 concepts/objects，先把方向概念也向量化（或从库里查对象向量），再按 force×0.5 做线性组合；MoveAwayFrom 同理做外推。多向量会被直接拒绝。",s:"out[i]=src[i]*(1-f*0.5)+tgt[i]*(f*0.5)"},
+ {n:"q",h:"向量进入统一链路",b:"得到的向量经 vectorFromParams 返回给 searchForTargets，与过滤、分页、目标向量组合一起交给 DB.VectorSearch。从这里起与 nearVector 完全共用同一条执行路径。",s:"searchForTargets → DB.VectorSearch"},
+ {n:"search",h:"近邻搜索与归并",b:"分片内 buildAllowList 先建过滤位图，SearchByVector 按位图大小选图搜索或暴力扫描，各分片交局部 Top-k，最后 newDistancesSorter 全局排序截断。",s:"Shard.ObjectVectorSearch → SearchByVector"}
+];
+var sv=document.getElementById("s"),NS="http://www.w3.org/2000/svg",cur=0;
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e}
+function nd(id){for(var i=0;i<ND.length;i++)if(ND[i].id===id)return ND[i]}
+function pt(a,b){var h=(a.x+a.w/2)<(b.x+b.w/2);return"M"+a.x+(h?a.w:0)+","+(a.y+a.h/2)+" L"+(b.x+(h?0:b.w))+","+(b.y+b.h/2)}
+function draw(){while(sv.firstChild)sv.removeChild(sv.firstChild);var hot=ST[cur].n;
+ ED.forEach(function(e){var a=nd(e.f),b=nd(e.t),on=(e.f===hot||e.t===hot);sv.appendChild(el("path",{d:pt(a,b),"class":"e"+(on?" hot":"")}));if(e.l){var hx=(a.x+a.w/2+b.x+b.w/2)/2,hy=(a.y+a.h/2+b.y+b.h/2)/2-5;sv.appendChild(el("text",{x:hx,y:hy,"text-anchor":"middle","class":"el"},e.l))}});
+ ND.forEach(function(n){var lines=n.t.split("\n"),g=el("g",{"class":"n "+n.k+(n.id===hot?" cur":"")});g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:6}));lines.forEach(function(l,i){g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+n.h/2+3+(i-(lines.length-1)/2)*14,"text-anchor":"middle"},l))});sv.appendChild(g)});
+ var s=ST[cur];document.getElementById("ex").innerHTML="<b>"+s.h+"：</b>"+s.b+'<div class="sym">'+s.s+"</div>";document.getElementById("cur").textContent=cur+1;document.getElementById("pv").disabled=cur===0;document.getElementById("nx").disabled=cur===ST.length-1;}
+document.getElementById("pv").onclick=function(){if(cur>0){cur--;draw()}};document.getElementById("nx").onclick=function(){if(cur<ST.length-1){cur++;draw()}};document.getElementById("rs").onclick=function(){cur=0;draw()};draw();
+window.__viz={nodes:ND,edges:ED,steps:ST,set:function(i){cur=Math.max(0,Math.min(ST.length-1,i));draw()},get:function(){return cur}};
+</script></body></html>
