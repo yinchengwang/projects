@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>过滤表达式的三条拒绝分支</title>
+<!-- viz: project=meilisearch feature=filter-expression-eval
+     source: crates/milli/src/search/facet/filter/index_filter.rs#evaluate
+     kind: flow-chart
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--ok:#176b55;--bad:#b2523e;--warn:#9a6a12;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto;max-width:900px}
+  .box rect{fill:var(--paper);stroke:var(--line);stroke-width:1.5;rx:7}
+  .box.cur rect{fill:#e2f0ea;stroke:var(--accent);stroke-width:2.8}
+  .box.bad rect{fill:#f8e3dd;stroke:var(--bad);stroke-width:2.4}
+  .box.ok rect{fill:#dff0e8;stroke:var(--ok);stroke-width:2.4}
+  .box text{font-size:10.5px;fill:#173d37}
+  .box .sub{font-size:9px;fill:#7b8f8b}
+  .edge{stroke:#a8c4be;stroke-width:1.5;fill:none}
+  .edge.hot{stroke:var(--accent);stroke-width:2.8}
+  .edge.bad{stroke:var(--bad);stroke-width:2}
+  .lbl{font-size:9px;fill:#7b8f8b}
+  .controls{display:flex;gap:8px;margin-top:11px;align-items:center;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .detail{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 12px;margin-top:10px;min-height:52px;font-size:11.5px;line-height:1.6}
+  .detail b{color:var(--accent)}.detail b.bad{color:var(--bad)}
+  .stepno{margin-left:auto;color:var(--muted);font-size:11.5px}
+</style>
+</head>
+<body>
+<h2>一次过滤的四条出口</h2>
+<div class="sub">按「下一步」依次走：字段未声明、算子不允许、值不存在、合法命中。看每一条在哪个环节收手。</div>
+<svg viewBox="0 0 900 350" role="img" aria-label="过滤求值的分叉流程">
+  <g class="edge" data-e="e1"><line x1="450" y1="45" x2="450" y2="80"/></g>
+  <g class="edge" data-e="e2"><line x1="450" y1="115" x2="200" y2="160"/></g>
+  <g class="edge" data-e="e3"><line x1="450" y1="115" x2="450" y2="160"/></g>
+  <g class="edge" data-e="e4"><line x1="450" y1="195" x2="450" y2="230"/></g>
+  <g class="edge" data-e="e5"><line x1="450" y1="245" x2="200" y2="285"/><line x1="450" y1="245" x2="700" y2="285"/></g>
+  <g class="box" data-n="parse" transform="translate(350,8)"><rect width="200" height="37"/><text x="100" y="16" text-anchor="middle">parse_filter 解析</text><text class="sub" x="100" y="30" text-anchor="middle">文本树 → IndexFilter</text></g>
+  <g class="box" data-n="field" transform="translate(350,80)"><rect width="200" height="35"/><text x="100" y="22" text-anchor="middle">evaluate：扫 fids 字段</text></g>
+  <g class="box bad" data-n="nofield" transform="translate(95,160)"><rect width="210" height="35"/><text x="105" y="15" text-anchor="middle">AttributeNotFilterable</text><text class="sub" x="105" y="29" text-anchor="middle">列出可过滤模式 · 不读库</text></g>
+  <g class="box" data-n="op" transform="translate(350,160)"><rect width="200" height="35"/><text x="100" y="22" text-anchor="middle">evaluate_operator 白名单</text></g>
+  <g class="box" data-n="bounds" transform="translate(350,230)"><rect width="200" height="35"/><text x="100" y="22" text-anchor="middle">ValueBounds + 扫分面库</text></g>
+  <g class="box bad" data-n="empty" transform="translate(95,285)"><rect width="210" height="35"/><text x="105" y="15" text-anchor="middle">空位图（合法结果）</text><text class="sub" x="105" y="29" text-anchor="middle">AND 分支据此提前停</text></g>
+  <g class="box ok" data-n="hit" transform="translate(595,285)"><rect width="210" height="35"/><text x="105" y="15" text-anchor="middle">候选位图 → 排序</text><text class="sub" x="105" y="29" text-anchor="middle">与文本查询结果求交</text></g>
+  <text class="lbl" x="232" y="148">字段未声明</text><text class="lbl" x="470" y="148">通过</text>
+  <text class="lbl" x="232" y="273">值为空</text><text class="lbl" x="600" y="273">命中</text>
+  <g class="edge bad" data-e="bad-field"><line x1="305" y1="177" x2="305" y2="200" opacity="0"/></g>
+</svg>
+<div class="detail" id="detail"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <span class="stepno">路径 <b id="step">1</b>/5</span>
+</div>
+<script>
+var PATHS=[
+ {t:"路径一：字段没声明可过滤",d:"扫 fids 时 matching_features 返回 None → AttributeNotFilterable，附可过滤模式列表。整棵树在读任何分面库前就被拒。",hot:["parse","field","nofield"],e:["e1","e2"],bad:true},
+ {t:"路径二：算子不被该字段允许",d:"字段整体可过滤，但 BETWEEN 要求 is_filterable_comparison() 为真；否则 FilterOperatorNotAllowed，附允许算子与 rule_index。",hot:["parse","field","op"],e:["e1","e3"],bad:true},
+ {t:"路径三：值查不到",d:"字段与算子都合法，evaluate_equal 查 level 0 键没命中 → 空位图。这不是错误，AND 分支下一轮检测到位图为空就早停。",hot:["parse","field","op","bounds","empty"],e:["e1","e3","e4","e5"],bad:true},
+ {t:"路径四：合法命中",d:"evaluate_equal 取到字符串位图与数值位图求并，NOT 分支从 hint 中减去排除集，返回候选位图给上层排序。",hot:["parse","field","op","bounds","hit"],e:["e1","e3","e4","e5"],bad:false},
+ {t:"三段剪枝的共同形状",d:"① 扫场校验一次拒绝全部非法字段；② 白名单在归一化前拒非法算子；③ 空位图与边界比较让后续库扫描早停。错误可操作，空结果不报错。",hot:["field","op","bounds"],e:["e1","e3","e4"],bad:false}
+];
+var cur=0;
+var boxes=[].slice.call(document.querySelectorAll('.box'));
+var edges=[].slice.call(document.querySelectorAll('.edge'));
+function render(){
+ var p=PATHS[cur];
+ document.getElementById('step').textContent=cur+1;
+ var d=document.getElementById('detail');
+ d.innerHTML='<b'+(p.bad?' class="bad"':'')+'>'+p.t+'</b><br>'+p.d;
+ boxes.forEach(function(b){
+   var on=p.hot.indexOf(b.getAttribute('data-n'))>=0;
+   b.classList.toggle('cur',on);
+   b.style.opacity=on?'1':'.32';
+ });
+ edges.forEach(function(e){ e.classList.toggle('hot',p.e.indexOf(e.getAttribute('data-e'))>=0); });
+}
+document.getElementById('next').onclick=function(){cur=(cur+1)%PATHS.length;render()};
+document.getElementById('prev').onclick=function(){cur=(cur+PATHS.length-1)%PATHS.length;render()};
+window.__viz={kind:'flow-chart',steps:PATHS.length,step:function(n){cur=n%PATHS.length;render();},count:function(){return PATHS.length}};
+render();
+</script>
+</body>
+</html>

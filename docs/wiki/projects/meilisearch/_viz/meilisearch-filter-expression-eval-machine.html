@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>inner_evaluate 的位图归约步骤</title>
+<!-- viz: project=meilisearch feature=filter-expression-eval
+     source: crates/milli/src/search/facet/filter/index_filter.rs#inner_evaluate
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --a:#cfe8de;--b:#b8dcce;--c:#f0d9a8;--d:#d9c7ef;--e:#f4c9c0;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .track{display:flex;gap:0;align-items:stretch;margin:12px 0}
+  .node{flex:1;border:1px solid var(--line);border-radius:6px;padding:8px 6px;text-align:center;font:10.5px/1.5 Consolas,monospace;background:var(--paper);position:relative}
+  .node+.node:before{content:"→";position:absolute;left:-11px;top:14px;color:#9aa8a5;font-size:14px}
+  .node.on{background:#e2f0ea;border-color:var(--accent);font-weight:700}
+  .node.done{opacity:.55}
+  .bits{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0}
+  .bset{border:1px solid var(--line);border-radius:6px;padding:6px 9px;background:var(--paper);min-width:150px}
+  .bset .nm{font-size:10.5px;color:#5d716e;margin-bottom:4px}
+  .bits-row{display:flex;gap:3px}
+  .bit{width:16px;height:22px;border-radius:3px;display:flex;align-items:center;justify-content:center;font:9px Consolas,monospace;background:#eceff0;color:#aeb9b8;border:1px solid #dde5e4}
+  .bit.on{background:#8fd0b6;color:#124b39;border-color:#3f9b76}
+  .bit.gray{background:#f4d7d0;color:#9a4634;border-color:#d99a8b}
+  .stage{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:96px}
+  .stage .k{font-weight:700;color:var(--accent)}.stage .d{font-size:11.5px;margin-top:5px;line-height:1.6}
+  .hint{font:10.5px Consolas,monospace;color:#7a5a2a;margin-top:6px}
+  .controls{display:flex;gap:8px;margin-top:11px;align-items:center;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .stepno{margin-left:auto;color:var(--muted);font-size:11.5px}
+</style>
+</head>
+<body>
+<h2>inner_evaluate：位图一步步被收窄</h2>
+<div class="sub">按「下一步」推进一次 AND 求值的六个动作；观察当前位图如何作为 universe_hint 传给下一个条件。</div>
+<div class="track" id="track"></div>
+<div class="bits" id="bits"></div>
+<div class="stage" id="stage"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="auto">自动播放</button>
+  <span class="stepno">步骤 <b id="step">1</b>/6</span>
+</div>
+<script>
+var NODES=["入口守卫","扫字段校验","算 genre","算 price","算 NOT","返回交集"];
+var SETS=[
+ {nm:"全集 documents_ids",on:[1,1,1,1,1,1,1,1]},
+ {nm:"genre = sci-fi",on:[0,1,1,0,1,1,0,1]},
+ {nm:"price 200 TO 800",on:[0,1,0,0,1,1,0,0]},
+ {nm:"tags = refurbished",on:[0,0,1,0,0,1,0,0]},
+ {nm:"NOT 后保留",on:[0,1,0,0,1,0,0,0]},
+ {nm:"最终候选",on:[0,1,0,0,1,0,0,0]}
+];
+var STEPS=[
+ {t:"入口守卫：universe_hint 为空就早停",d:"inner_evaluate 开头检查传入的候选位图；为空直接返回空 RoaringBitmap，不读任何分面库。",hint:"hint = 全集（8 篇）"},
+ {t:"And 第一项：求 genre = sci-fi",d:"evaluate_equal 在 facet_id_string_docids 里取 level 0 键，得到位图 A。此时还没有 hint 可用。",hint:"A = 4 篇"},
+ {t:"And 第二项：把 A 当 hint 传给 price",d:"ValueBounds::Range 在数值库与字符串库上扫区间，find_docids_of_facet_within_bounds 只在 A 内收集位，得 B；外层再与 A 求交得 C。",hint:"hint = A(4) → B∩A = C(3)"},
+ {t:"And 第三项：求 NOT 的子节点",d:"先算 tags = refurbished 得 D。Not 分支会从 hint C 中减掉 D，而不是从全集减——这保证取反不把候选外文档放回来。",hint:"hint = C(3) → D(2)"},
+ {t:"集合归约：C − D",d:"C 与 D 求差得到 E。源码里 And 分支还会用 &= 再求交一次（留有 TODO 说可能重复），语义上结果一致。",hint:"E = C − D = 2 篇"},
+ {t:"返回：E 作为本次过滤候选",d:"evaluate 返回 RoaringBitmap，上层把它与文本查询候选求交后进入排序。整个过程中读库范围被 hint 逐层收窄。",hint:"返回 E（2 篇）"}
+];
+var cur=0, timer=null;
+var track=document.getElementById('track'),bits=document.getElementById('bits'),stage=document.getElementById('stage');
+function render(){
+  document.getElementById('step').textContent=cur+1;
+  track.innerHTML=NODES.map(function(n,i){return '<div class="node '+(i===cur?'on':(i<cur?'done':''))+'">'+n+'</div>';}).join('');
+  bits.innerHTML=SETS.map(function(s,i){
+    var cells=s.on.map(function(v){return '<span class="bit '+(v?'on':'')+'">'+(v?'1':'0')+'</span>';}).join('');
+    return '<div class="bset" style="'+(i===cur?'border-color:var(--accent)':'')+'"><div class="nm">'+s.nm+'</div><div class="bits-row">'+cells+'</div></div>';
+  }).join('');
+  stage.innerHTML='<div class="k">'+STEPS[cur].t+'</div><div class="d">'+STEPS[cur].d+'</div><div class="hint">'+STEPS[cur].hint+'</div>';
+}
+function go(n){cur=n%STEPS.length;render();}
+document.getElementById('next').onclick=function(){go(cur+1)};
+document.getElementById('prev').onclick=function(){go(cur+STEPS.length-1)};
+document.getElementById('auto').onclick=function(){if(timer){clearInterval(timer);timer=null;}else{timer=setInterval(function(){go(cur+1)},1400);}};
+window.__viz={kind:'step-machine',steps:STEPS.length,step:go,count:function(){return STEPS.length}};
+render();
+</script>
+</body>
+</html>
