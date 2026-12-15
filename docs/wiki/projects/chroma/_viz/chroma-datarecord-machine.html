@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>DataRecord 的逐步状态变化</title>
+<!-- viz: project=chroma feature=data-record
+     source: rust/blockstore/src/arrow/block/delta/data_record.rs#DataRecordStorage
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --head:#cfe8de;--slot:#b8dcce;--data:#8fc9b6;--free:#eef4f2;
+    --hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .track{position:relative;height:64px;border:1px solid #c9dcd6;border-radius:8px;
+         background:var(--paper);display:flex;overflow:hidden}
+  .seg{position:relative;height:100%;display:flex;flex-direction:column;justify-content:center;
+        align-items:center;font-size:10.5px;color:#2c4a44;border-right:1px solid #b8ccc6;
+        transition:flex-basis .22s ease,background .18s;overflow:hidden;padding:0 3px}
+  .seg:last-child{border-right:0}
+  .seg .lbl{font-weight:600;white-space:nowrap}
+  .seg .num{font-size:9.5px;color:#5d716e;white-space:nowrap}
+  .seg.id{background:var(--head)}.seg.emb{background:var(--data)}
+  .seg.meta{background:var(--slot)}.seg.doc{background:var(--free)}
+  .seg.done{background:#d7ece2}
+  .seg.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button.primary:hover{background:#125944}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:12px 14px;min-height:96px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;
+                display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}
+  .dot.cur{background:var(--ok)}
+  .note{margin-top:13px;font-size:11px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>DataRecord 的逐步状态变化</h2>
+<div class="sub">一条记录四个字段；每步只点亮一处，看它从合拢到落列、再到按 index 拼回时改了哪个字段。</div>
+
+<div class="track" id="track"></div>
+
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="auto">自动播放</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+
+<div class="note">
+  <b>记录边界不变</b>：四列拆分发生在 Arrow 层，但同一条记录的四个字段永远落在同一批块、同一下标。
+  这也是"一条记录的各部分落进不同段"与"记录仍是一条"能同时成立的原因。
+</div>
+
+<script>
+var STEPS = [
+  {
+    title: "起点：四个字段都在内存里",
+    body: "合拢后的 DataRecord 有四个字段：id 是借用字符串，embedding 是 f32 切片，metadata 是拥有的 HashMap，document 是借用字符串。此时它还不是一列一列，而是结构体的四个字段。",
+    sym: "DataRecord { id, embedding, metadata, document }", hot: "id"
+  },
+  {
+    title: "第 1 步：算逻辑大小",
+    body: "get_size 把四部分加起来：id.len() + size_of_val(embedding) + metadata 编码成 protobuf 后的字节数 + document.len()。这个估算喂给 DataRecordSizeTracker，决定一个块能装多少条记录。",
+    sym: "DataRecord::get_size()", hot: "meta"
+  },
+  {
+    title: "第 2 步：覆盖写先减旧账",
+    body: "DataRecordStorage::add 若发现同 key 已有旧条目，先从 size tracker 扣掉旧值、前缀与键的大小并减计数——保证记账反映的是当前内容，而不是历史累计。",
+    sym: "size_tracker.subtract_value_size()", hot: "meta"
+  },
+  {
+    title: "第 3 步：embedding 进定长列",
+    body: "prepare 把四字段做成 (id, Vec<f32>, Option<Vec<u8>>, Option<String>) 四元组；append 时向量被追加进 FixedSizeListBuilder<Float32>。定长意味着一个 blockfile 里所有记录同维度。",
+    sym: "FixedSizeListBuilder<Float32Builder>", hot: "emb"
+  },
+  {
+    title: "第 4 步：metadata 与 document 进各自列",
+    body: "metadata 先转 UpdateMetadata protobuf 再 encode_to_vec 成字节，进 BinaryBuilder；document 进 StringBuilder。两者都可能为 null，validity 位图乘 2。四字段此刻已分列。",
+    sym: "BinaryBuilder / StringBuilder", hot: "doc"
+  },
+  {
+    title: "第 5 步：读回时按 index 拼回一条",
+    body: "ArrowReadableValue::get 把 StructArray 的第 0..3 列分别 downcast 成 StringArray / FixedSizeListArray / BinaryArray / StringArray，按同一个 index 取值，拼回完整的 DataRecord——四列重新成为一条记录。",
+    sym: "ArrowReadableValue::get(array, index)", hot: "id"
+  }
+];
+
+var index = 0;
+var track = document.getElementById("track");
+var explain = document.getElementById("explain");
+var dots = document.getElementById("dots");
+document.getElementById("total").textContent = String(STEPS.length);
+
+function doneCount(upTo) {
+  var n = 0;
+  for (var i = 0; i < upTo; i++) n += 1;
+  return n;
+}
+
+function render() {
+  var done = doneCount(index);
+  var hot = STEPS[index].hot;
+  var segs = [
+    { cls: "id", label: "id", num: "&str", key: "id" },
+    { cls: "emb", label: "embedding", num: "&[f32]", key: "emb" },
+    { cls: "meta", label: "metadata", num: "protobuf B", key: "meta" },
+    { cls: "doc", label: "document", num: "&str", key: "doc" }
+  ];
+  track.innerHTML = segs.map(function (seg) {
+    var on = hot === seg.key ? " hot" : (done > 0 ? " done" : "");
+    return '<div class="seg ' + seg.cls + on + '" title="' + seg.label + '">' +
+      '<span class="lbl">' + seg.label + '</span><span class="num">' + seg.num + "</span></div>";
+  }).join("");
+
+  var step = STEPS[index];
+  explain.innerHTML =
+    '<div class="title">' + step.title + "</div>" +
+    '<div class="body">' + step.body + "</div>" +
+    '<div class="sym">' + step.sym + "</div>";
+  document.getElementById("cur").textContent = String(index + 1);
+  document.getElementById("prev").disabled = index === 0;
+  document.getElementById("next").disabled = index >= STEPS.length - 1;
+  dots.innerHTML = STEPS.map(function (_, i) {
+    var cls = i < index ? "dot done" : (i === index ? "dot cur" : "dot");
+    return '<div class="' + cls + '" data-go="' + i + '" title="第 ' + (i + 1) + ' 步"></div>';
+  }).join("");
+}
+
+var timer = null;
+function stopAuto() {
+  if (timer) { clearInterval(timer); timer = null; }
+  document.getElementById("auto").textContent = "自动播放";
+}
+document.getElementById("prev").addEventListener("click", function () {
+  stopAuto(); if (index > 0) { index -= 1; render(); }
+});
+document.getElementById("next").addEventListener("click", function () {
+  stopAuto(); if (index < STEPS.length - 1) { index += 1; render(); }
+});
+document.getElementById("reset").addEventListener("click", function () {
+  stopAuto(); index = 0; render();
+});
+document.getElementById("auto").addEventListener("click", function () {
+  if (timer) { stopAuto(); return; }
+  if (index >= STEPS.length - 1) { index = 0; render(); }
+  this.textContent = "暂停";
+  timer = setInterval(function () {
+    if (index >= STEPS.length - 1) { stopAuto(); return; }
+    index += 1; render();
+  }, 1700);
+});
+dots.addEventListener("click", function (e) {
+  var go = e.target.dataset.go;
+  if (go === undefined) return;
+  stopAuto(); index = parseInt(go, 10); render();
+});
+render();
+window.__viz = { steps: STEPS, go: function (i) { index = i; render(); } };
+</script>
+</body>
+</html>

@@ -31,7 +31,7 @@ refs:
 
 ## 一句话职责
 
-`DataRecord` 是记录段的基本数据单元，一条装下 id、向量、文档、元数据四个字段；写盘时四字段被拆成 Arrow struct 的四个列（或内存 blockfile 的两个列），读取时按下标重新组装回完整记录。
+`DataRecord` 是记录段的基本数据单元，一条装下 id、向量、文档、元数据四个字段；写盘时四字段被拆成 Arrow struct 的四个列（或内存 blockfile 的两个列），读取时按下标重新组装回完整记录。四字段同进同出、按同一 index 对齐，是列式拆分不改变记录边界的关键。
 
 ## 机制是什么
 
@@ -64,6 +64,16 @@ embedding 列用 `FixedSizeList` 而非普通 List，意味着一个 blockfile �
 ### 内存 blockfile 只存两列
 
 `blockstore/src/memory/storage.rs` 里 `Writeable for &DataRecord` 只写两个字段：`data_record_id_storage` 存 `id.to_string()`，`data_record_embedding_storage` 存 `embedding.to_vec()`；metadata 与 document 根本不进内存 blockfile。`Readable` 实现读回时也只构造 `DataRecord { id, embedding, metadata: None, document: None }`。这不是遗漏——内存 blockfile 是测试与临时路径用的简化实现，Arrow blockfile 才是完整的四列形态。读这页时要清楚：看到 `DataRecord` 的 metadata/document 为 None，不一定是数据丢了，可能是走了内存 blockfile。
+
+### DataRecordSizeTracker 的七个槽
+
+`DataRecordSizeTracker` 比 DataRecord 本身多记了三样东西：`num_items`、`prefix_size`、`key_size`，加上与四字段一一对应的 `id_size`、`embedding_size`、`metadata_size`、`document_size`，以及一个 `embedding_dimension: Option<usize>`。八个字段一起构成块切分的输入。`add_value_size` 把四元组拆开累加：id 按字符串长度、embedding 按 `len() * 4`、metadata 与 document 按 Option 内的字节长度（None 记 0）；同时把 `embedding_dimension` 设成当前向量的长度——代码旁那句 `todo: return error if embedding size has changed` 坦承还没拦住维度变化，这一点值得记在心里：FixedSizeList 的约束靠调用方保证，tracker 只是记录最后一次见到的维度。
+
+`Sub` trait 的实现让 tracker 可以整体相减：`subtract_value_size` 逐字段减回旧值，但 `embedding_dimension` 在减法结果里被原样保留（不参与相减）——因为维度是结构属性而非可累加的量。覆盖写时 `DataRecordStorage::add` 正是靠"先减旧 prepared 值、再加新 prepared 值"让 tracker 始终反映当前内容。
+
+### get_size 的口径与块大小的区别
+
+`DataRecord::get_size` 与 `DataRecordStorage::get_size` 算的不是一回事。前者是单条记录的逻辑大小（四字段直接相加）；后者是整个 delta 的块大小估算，把 prefix/key/id/embedding/metadata/document 各自按 64 字节对齐，再加上三类 offset 字节（每条目 4 字节、n+1 项）与两份 validity 位图（ceil(n/8) 再对齐、乘 2）。alignment 到 64 是 Arrow 缓冲区的要求——这不是精确字节数，而是保守上界，用在上界上的块切分决策永远不会低估。
 
 ### 记录段的三个 blockfile 映射
 
@@ -102,6 +112,10 @@ metadata 与 document 都可能是 None，Arrow 里靠两种机制表达：metad
 5. **注册路径**：`RecordSegmentFlusherShard::flush` 把 `id_to_data` 等四个 blockfile 的刷盘结果写进 `Segment.file_path` 的「逻辑键 → 文件路径」映射——记录段的数据从此可见。
 6. **读回**：`RecordSegmentReaderShard` 按 offset_id 从 `id_to_data` 读，`ArrowReadableValue::get` 把四列按 index 拼回 DataRecord；用户 id 可经 `id_to_user_id` 反查。
 
+读取端还有几条并列入口，都建立在同一个 `id_to_data` blockfile 上。`get_data_for_offset_id(offset_id)` 直接取一条；`get_all_data()` 用 `get_range(""..="", ..)` 把所有「offset_id → DataRecord」按 offset_id 顺序返回，是记录段全量扫描的基础；`get_data_stream(offset_range)` 返回异步流，按 offset 范围逐条吐出——worker 的批量查询就走这条。`data_exists_for_user_id` 则先用 bloom filter 快速判空，再经 `user_id_to_id` 换成 offset_id 查存在性：这条路径刻意不加载完整 DataRecord，正是"bloom filter 避免无谓 IO"的落点。
+
+四列拆分对查询的影响也值得点明。取一条完整记录要做一次结构化读取（拼四列）；但很多查询只需要 id 或 offset_id——比如 bloom 重建走 `id_to_user_id` 的 `get_range_stream`，不碰 id_to_data 里的向量与文档。这就是为什么记录段维护三个独立 blockfile 而不是一个大表：把"轻量查询"（只要 id）与"重量查询"（要整条 DataRecord）分到不同文件，前者不必读定长向量列与 protobuf 字节列。
+
 每一步都围绕"四字段同进同出"：第 2 步构造时四字段齐备，第 4 步拆列但在同一个 StructArray 的同一下标，第 6 步拼回时四字段归属同一条记录。列式拆分没有改变记录边界——这正是 DataRecord 能作为段落盘基本单位的前提。
 
 对比内存 blockfile 的路径会更清楚：第 3、4 步若走 `Writeable for &DataRecord`，只会写 id 与 embedding 两个 storage，读回时 metadata/document 固定为 None。这不是数据丢失，而是内存实现有意只支持两列——看到 None 时要先问"走的是哪个 blockfile provider"，别急着断言数据不完整。
@@ -123,7 +137,10 @@ metadata 与 document 都可能是 None，Arrow 里靠两种机制表达：metad
 - **误解：metadata 与 document 为 None 一定是数据丢了。** 不。内存 blockfile 的 `Readable` 实现恒返回 None 这两个字段；只有 Arrow blockfile 才写全四列。
 - **误解：embedding 列能存不同维度的向量。** 不。`FixedSizeListBuilder` 要求一个 blockfile 内所有记录同维度，这正是集合 `dimension` 的落地约束。
 - **误解：切块会切断一条记录的某个字段。** 不。`split_internal` 按条目边界切分，一条记录的所有列值始终留在同一个块里。
-- **误解：DataRecord::get_size 算的是磁盘字节数。** 不。它是逻辑估算（id 长度 + 切片字节 + protobuf 字节 + 文档长度），用于 blockfile 的容量规划，不等于实际 Arrow 编码后的物理字节。
+- **误解：DataRecord::get_size 算的是磁盘字节数。** 不。它是逻辑估算（id 长度 + 切片字节 + protobuf 字节 + 文档长度），用于 blockfile 的容量规划，不等于实际 Arrow 编码后的物理字节；后者要用 `DataRecordStorage::get_size` 的对齐上界。
+- **误解：tracker 会拦住维度不一致的 embedding。** 不。`add_value_size` 旁写着 `todo: return error if embedding size has changed`——它只记录最后一次见到的 `embedding_dimension`，真正的定长约束由 FixedSizeListBuilder 与调用方保证。
+- **误解：bloom filter 判无就能省掉整条记录读取。** 基本对但有个细节：`data_exists_for_user_id` 靠 bloom 快速判否，命中后仍要走 `user_id_to_id` 查 offset_id、再查 `id_to_data.contains`，只是不把 DataRecord 的向量与文档字段解码出来。
+- **误解：切块按字节切，一条记录的列可能被拆到两块。** 不。`split_internal` 按条目边界切分，遍历时逐条累加 tracker 并在超限处断，一条记录的四列始终同属一块——切的是"哪些记录进哪块"，不是"一条记录的哪个字段进哪块"。
 
 ## 源码落点
 

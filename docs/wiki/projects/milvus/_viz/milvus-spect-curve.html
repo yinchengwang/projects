@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>行数增大时的召回与耗时权衡</title>
+<!-- viz: project=milvus feature=index-type-spectrum
+     source: internal/core/src/index/vector/VectorFamilyTest.cpp#Profiles
+     kind: curve-plot
+     steps: 3 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --c1:#176b55;--c2:#c8705c;--c3:#7b8f8b;--grid:#eef3f1}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .grid{stroke:var(--grid);stroke-width:1}
+  .axis{stroke:#b8ccc6;stroke-width:1.2}
+  .axis-lab{font-size:9.5px;fill:#8a9a98;font-family:Consolas,monospace}
+  .line1{stroke:var(--c1);stroke-width:2.2;fill:none}
+  .line2{stroke:var(--c2);stroke-width:2.2;fill:none;stroke-dasharray:5 3}
+  .line3{stroke:var(--c3);stroke-width:1.6;fill:none;stroke-dasharray:2 3}
+  .marker{fill:var(--c1)}
+  .marker-lab{font-size:9.5px;fill:var(--c1);font-weight:700}
+  .vline{stroke:#d0604f;stroke-width:1.2;stroke-dasharray:3 3}
+  .legend{display:flex;gap:16px;font-size:10.5px;color:#5d716e;margin-top:6px;flex-wrap:wrap}
+  .legend i{display:inline-block;width:18px;height:2px;vertical-align:middle;margin-right:4px}
+  .legend .l1 i{background:var(--c1)}.legend .l2 i{background:var(--c2)}.legend .l3 i{background:var(--c3)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+</style>
+</head>
+<body>
+<h2>行数增大时 —— 召回与耗时的权衡曲线</h2>
+<div class="sub">横轴是行数（对数），纵轴是查询延迟示意值。红线是选择拐点：过了它，Full Scan 的线性代价不再可接受。</div>
+<svg viewBox="0 0 760 300" role="img" aria-label="索引选型权衡曲线">
+  <g id="grid"></g>
+  <line class="axis" x1="60" y1="250" x2="740" y2="250"/>
+  <line class="axis" x1="60" y1="20" x2="60" y2="250"/>
+  <path class="line1" id="flatLine"/>
+  <path class="line2" id="ivfLine"/>
+  <path class="line3" id="hnswLine"/>
+  <line class="vline" id="vline" y1="20" y2="250"/>
+  <circle class="marker" id="marker" r="4"/>
+  <text class="marker-lab" id="markerLab"></text>
+  <text class="axis-lab" x="60" y="268">1K</text>
+  <text class="axis-lab" x="205" y="268">10K</text>
+  <text class="axis-lab" x="350" y="268">100K</text>
+  <text class="axis-lab" x="495" y="268">1M</text>
+  <text class="axis-lab" x="640" y="268">10M</text>
+  <text class="axis-lab" x="70" y="32">延迟</text>
+</svg>
+<div class="legend">
+  <span class="l1"><i></i>FLAT（召回满，线性变慢）</span>
+  <span class="l2"><i></i>IVF（近似，训练便宜）</span>
+  <span class="l3"><i></i>HNSW（近似，延迟稳）</span>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var STEPS=[
+ {title:"小表区：Flat 最优",x:100,
+  body:"几千到几万行时，Flat 的全扫延迟还很低，且召回满、无训练成本。IVF/HNSW 的额外建索引成本在这一区间不划算。选型先看行数：小表用 FLAT (IDMAP)。",
+  sym:"INDEX_FAISS_IDMAP · 无构建参数"},
+ {title:"拐点：线性代价超过近似索引",x:350,
+  body:"行数跨过几万到十万级，Flat 的延迟线性上升，IVF_FLAT 与 HNSW 的延迟基本平稳。这时该换成近似索引：IVF 训中心便宜、参数直观，HNSW 查询稳但建图贵。",
+  sym:"INDEX_FAISS_IVFFLAT (NLIST/NPROBE) / INDEX_HNSW (M/EF)"},
+ {title:"大表区：用空间或磁盘换规模",x:590,
+  body:"百万行以上，内存里的 IVF/HNSW 仍受空间约束。IVF_PQ/SQ8 把向量压成短码省内存但损召回；DISKANN 把图放盘上、用 I/O 换容量。召回与延迟在这里都要按业务优先级取舍。",
+  sym:"INDEX_FAISS_IVFPQ (M/NBITS) / INDEX_DISKANN (kVectorDisk)"}
+];
+var cur=0;
+function buildPaths(){
+ var g=document.getElementById("grid"),s="";
+ for(var i=0;i<=4;i++){var y=250-i*55;s+='<line class="grid" x1="60" y1="'+y+'" x2="740" y2="'+y+'"/>';}
+ for(var j=0;j<=4;j++){var x=60+j*145;s+='<line class="grid" x1="'+x+'" y1="20" x2="'+x+'" y2="250"/>';}
+ g.innerHTML=s;
+ var flat=[],ivf=[],hnsw=[];
+ for(var k=0;k<=40;k++){var x=60+k*17;
+  flat.push((x-60)*0.78+38);
+  ivf.push(105+Math.log1p(k)*6);
+  hnsw.push(88+k*0.55);}
+ function path(a){return a.map(function(y,i){return (i?"L":"M")+(60+i*17)+" "+Math.min(y,248);}).join(" ");}
+ document.getElementById("flatLine").setAttribute("d",path(flat));
+ document.getElementById("ivfLine").setAttribute("d",path(ivf));
+ document.getElementById("hnswLine").setAttribute("d",path(hnsw));
+}
+function yAt(id,x){var d=document.getElementById(id).getAttribute("d");var pts=d.split(/[ML]/).filter(Boolean).map(function(p){var a=p.split(" ");return {x:+a[0],y:+a[1]};});
+ for(var i=1;i<pts.length;i++){if(pts[i].x>=x){var t=(x-pts[i-1].x)/(pts[i].x-pts[i-1].x);return pts[i-1].y+(pts[i].y-pts[i-1].y)*t;}}return pts[pts.length-1].y;}
+function render(){var s=STEPS[cur];buildPaths();
+ document.getElementById("vline").setAttribute("x1",s.x);document.getElementById("vline").setAttribute("x2",s.x);
+ document.getElementById("marker").setAttribute("cx",s.x);document.getElementById("marker").setAttribute("cy",yAt("flatLine",s.x));
+ var lab=document.getElementById("markerLab");lab.setAttribute("x",s.x+6);lab.setAttribute("y",yAt("flatLine",s.x)-8);lab.textContent="Flat 位置";
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur>=STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

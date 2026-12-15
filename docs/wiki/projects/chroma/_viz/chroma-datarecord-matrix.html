@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>DataRecord 的判定矩阵</title>
+<!-- viz: project=chroma feature=data-record
+     source: rust/blockstore/src/arrow/block/value/data_record_value.rs#ArrowWriteableValue
+     kind: matrix-grid -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --ok:#d8ecdf;--okline:#8fbfa8;--conflict:#f8dfd7;--confline:#d0604f;
+    --hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .grid-wrap{overflow-x:auto}
+  table{border-collapse:collapse;font-size:9.5px}
+  th{background:var(--paper);border:1px solid var(--line);padding:4px 5px;
+     font-weight:600;color:#3c5250;white-space:nowrap}
+  th.rowh{text-align:right;padding-right:7px}
+  th.colh{writing-mode:vertical-rl;text-orientation:mixed;height:96px;
+          vertical-align:bottom;transform:rotate(180deg)}
+  td{border:1px solid var(--line);width:30px;height:24px;text-align:center;
+     font:9px/1 Consolas,monospace;color:#8a9a98}
+  td.ok{background:var(--ok);color:#14513f}
+  td.none{background:var(--conflict);color:#8a3a28;font-weight:700}
+  td.cell-hot{box-shadow:inset 0 0 0 2px var(--hot)}
+  tr.row-hot th.rowh{color:var(--hot);font-weight:700}
+  th.col-hot{color:var(--hot)}
+  .legend{display:flex;gap:14px;margin-top:8px;font-size:10px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--line)}
+  .sw.ok{background:var(--ok);border-color:var(--okline)}
+  .sw.none{background:var(--conflict);border-color:var(--confline)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:66px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:8px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>DataRecord 的判定矩阵</h2>
+<div class="sub">每个字段（行）落在哪些存储位置（列）：绿格=会存，红格=不存。一眼看出"一条记录的各部分落进不同的段"。</div>
+
+<div class="grid-wrap"><table id="grid"></table></div>
+<div class="legend">
+  <span><i class="sw ok"></i>写入该位置</span>
+  <span><i class="sw none"></i>不写入（含内存实现省略）</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>关键不对称</b>：Arrow 路径写全四列，内存路径只写 id 与 embedding 两列——metadata/document 在内存实现里恒为 None。
+  所以读回时看到 None 要先问"走的是哪个 provider"，别急着断言数据丢了。
+</div>
+
+<script>
+var ROWS = ["id", "embedding", "metadata", "document", "offset_id(键)"];
+var COLS = ["Arrow id列", "Arrow emb列", "Arrow meta B", "Arrow doc列", "内存 storage", "blockfile 键"];
+// 1 = 写入该位置
+var MAT = [
+  [1,0,0,0,1,0],   // id
+  [0,1,0,0,1,0],   // embedding
+  [0,0,1,0,0,0],   // metadata
+  [0,0,0,1,0,0],   // document
+  [0,0,0,0,0,1]    // offset_id
+];
+
+var STEPS = [
+  { title: "① id 与 embedding：两列都写、内存也留", body: "Arrow 路径把 id 写进 StringBuilder、embedding 写进 FixedSizeListBuilder；内存路径的 Writeable 也只写这两个字段。所以这两行在「内存 storage」列也是绿的。",
+    row: 0, col: 4 },
+  { title: "② metadata 与 document：只有 Arrow 写", body: "metadata 转成 protobuf 字节进 BinaryBuilder，document 进 StringBuilder。内存 storage 的 Writeable 完全不碰这两个字段——读回时它们恒为 None。这两行的「内存 storage」列是红的。",
+    row: 2, col: 4 },
+  { title: "③ offset_id 是键，不是列", body: "offset_id 不进任何数据列，它是 id_to_data blockfile 的键（u32 → DataRecord），同时经 id_to_user_id 反查用户 id。键与四列分工不同——这就是记录段三个 BlockfileReader 的来源。",
+    row: 4, col: 5 }
+];
+
+var cur = 0;
+function render() {
+  var s = STEPS[cur];
+  var head = '<thead><tr><th></th>' + COLS.map(function (c, j) {
+    return '<th class="colh' + (s.col === j ? " col-hot" : "") + '">' + c + "</th>";
+  }).join("") + "</tr></thead>";
+  var body = "<tbody>" + ROWS.map(function (r, i) {
+    var rowCls = s.row === i ? ' class="row-hot"' : "";
+    var cells = COLS.map(function (_, j) {
+      var on = MAT[i][j] === 1;
+      var hot = (i === s.row && j === s.col) ? " cell-hot" : "";
+      return '<td class="' + (on ? "ok" : "none") + hot + '" title="' + r + " × " + COLS[j] + '">' +
+        (on ? "✓" : "·") + "</td>";
+    }).join("");
+    return "<tr" + rowCls + '><th class="rowh">' + r + "</th>" + cells + "</tr>";
+  }).join("") + "</tbody>";
+  document.getElementById("grid").innerHTML = head + body;
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>";
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+render();
+window.__viz = { rows: ROWS, cols: COLS, mat: MAT, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; } };
+</script>
+</body>
+</html>

@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>各索引类型的额外空间占比</title>
+<!-- viz: project=milvus feature=index-type-spectrum
+     source: internal/core/src/index/vector/VectorFamilyTest.cpp#Profiles
+     kind: space-scale -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --raw:#8fc9b6;--idx:#b8dcce;--quant:#e5d9f2;--disk:#f3d9a8;--free:#eef4f2}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:14px}
+  .toolbar{display:flex;gap:8px;align-items:center;margin-bottom:12px;flex-wrap:wrap;font-size:11.5px}
+  .toolbar label{color:var(--muted)}
+  select{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:5px 8px;background:#fff;color:#3c5250;cursor:pointer}
+  .track{position:relative;height:76px;border:1px solid #c9dcd6;border-radius:8px;background:var(--paper);display:flex;overflow:hidden}
+  .seg{height:100%;display:flex;flex-direction:column;justify-content:center;align-items:center;
+       font-size:10.5px;color:#2c4a44;border-right:1px solid #b8ccc6;overflow:hidden;text-align:center;padding:0 3px}
+  .seg:last-child{border-right:0}
+  .seg .lbl{font-weight:600;white-space:nowrap}
+  .seg .num{font-size:9.5px;color:#5d716e;white-space:nowrap}
+  .seg.raw{background:var(--raw)}.seg.idx{background:var(--idx)}
+  .seg.quant{background:var(--quant)}.seg.disk{background:var(--disk)}
+  .seg.free{background:repeating-linear-gradient(45deg,#f4f8f7,#f4f8f7 6px,#e9f1ef 6px,#e9f1ef 12px)}
+  .axis{display:flex;justify-content:space-between;font-size:9.5px;color:#8a9a98;margin-top:5px}
+  .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:8px;margin-top:14px}
+  .stat{background:var(--paper);border:1px solid var(--line);border-radius:8px;padding:8px 10px}
+  .stat b{display:block;font-size:15px;color:#14705a}
+  .stat span{font-size:10.5px;color:var(--muted)}
+  .legend{display:flex;gap:13px;margin-top:13px;font-size:11px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:5px}
+  .sw{width:12px;height:12px;border-radius:3px;border:1px solid #c9dcd6;display:inline-block}
+  .sw.raw{background:var(--raw)}.sw.idx{background:var(--idx)}.sw.quant{background:var(--quant)}.sw.disk{background:var(--disk)}
+  .note{margin-top:12px;font-size:11px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>额外空间占比 —— 速度换来的价码</h2>
+<div class="sub">选一个索引类型，看原始向量、额外结构与磁盘驻留各占多少。数值是示意比例，用来比较相对量级。</div>
+<div class="toolbar"><label for="sel">索引类型</label><select id="sel">
+ <option value="flat">FLAT (IDMAP)</option><option value="ivf">IVF_FLAT</option>
+ <option value="pq">IVF_PQ / SQ8</option><option value="hnsw">HNSW</option><option value="disk">DISKANN</option>
+</select></div>
+<div class="track" id="track"></div>
+<div class="axis"><span>0 内存</span><span>100 相对单位</span></div>
+<div class="stats" id="stats"></div>
+<div class="legend">
+ <span><i class="sw raw"></i>原始向量</span><span><i class="sw idx"></i>额外索引结构</span>
+ <span><i class="sw quant"></i>量化码（替代原始）</span><span><i class="sw disk"></i>磁盘驻留图</span>
+</div>
+<div class="note"><b>读法：</b>HNSW 的邻接表随 M 增长、IVF 的倒排表随桶数增长、PQ/SQ 把原始向量换成短码、DiskANN 的图主体在盘上。空间账是选型的硬约束之一。</div>
+<script>
+var DATA={
+ flat:{raw:100,idx:0,quant:0,disk:0,desc:"原样存全部向量，没有额外结构。空间最省，查询全扫。",params:"无参数 · 召回满 · 查询 O(n)"},
+ ivf:{raw:100,idx:22,quant:0,disk:0,desc:"原始向量仍在，另加 NLIST 个桶的倒排表与中心。额外空间中等。",params:"NLIST / NPROBE · 倒排表 + 中心"},
+ pq:{raw:0,idx:12,quant:25,disk:0,desc:"原始向量被 M 段短码替代，只留量化码与少量中心/码本。内存大幅下降，距离近似。",params:"NLIST / M / NBITS · 短码替代原向量"},
+ hnsw:{raw:100,idx:45,quant:0,disk:0,desc:"原始向量仍在，另加分层邻接表；M 越大图越密、占用越多。",params:"M / EFCONSTRUCTION / EF · 邻接表随 M 增长"},
+ disk:{raw:20,idx:10,quant:0,disk:100,desc:"内存只留少量入口与缓存，图主体放磁盘并按块载入。内存最省，查询有 I/O。",params:"图在盘 · 分块加载 · kVectorDisk 家族"}
+};
+function render(){
+ var k=document.getElementById("sel").value,d=DATA[k];
+ var segs=[{k:"raw",cls:"raw",label:"原始向量",n:d.raw},{k:"idx",cls:"idx",label:"额外结构",n:d.idx},
+  {k:"quant",cls:"quant",label:"量化码",n:d.quant},{k:"disk",cls:"disk",label:"磁盘图",n:d.disk}];
+ document.getElementById("track").innerHTML=segs.map(function(s){
+  return '<div class="seg '+s.cls+'" style="flex:0 0 '+Math.max(s.n,0.5)+'%"><span class="lbl">'+s.label+'</span><span class="num">'+s.n+'</span></div>';
+ }).join("");
+ document.getElementById("stats").innerHTML=
+  '<div class="stat"><b>'+(d.raw?'保留':'替换')+'</b><span>原始向量</span></div>'+
+  '<div class="stat"><b>'+(d.disk?'盘上':'内存')+'</b><span>主要驻留</span></div>'+
+  '<div class="stat" style="grid-column:span 2"><b style="font-size:12px">'+d.params+'</b><span>'+d.desc+'</span></div>';
+}
+document.getElementById("sel").addEventListener("change",render);
+render();
+window.__viz={data:DATA,set:function(k){document.getElementById("sel").value=k;render();},get:function(){return document.getElementById("sel").value;}};
+</script>
+</body>
+</html>

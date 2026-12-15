@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>各任务完成状态的集合</title>
+<!-- viz: project=milvus feature=build-session
+     source: internal/datanode/index/scheduler.go#finishTask
+     kind: collection-state
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --slot:#eef4f2;--slotline:#c9dcd6;--done:#c3e3d6;--active:#8fc9b6;
+    --retry:#f8dfd7;--fail:#e8e5e2;--hot:#d0604f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 11px;margin-bottom:8px}
+  .panel .hd{display:flex;align-items:baseline;gap:8px;margin-bottom:6px;flex-wrap:wrap}
+  .panel .hd b{font-size:11.5px;color:#123f39}
+  .panel .hd span{font-size:10px;color:#8a9a98;font-family:Consolas,monospace}
+  .slots{display:flex;gap:4px;flex-wrap:wrap}
+  .slot{width:64px;height:44px;border:1px solid var(--slotline);border-radius:5px;
+        background:var(--slot);display:flex;flex-direction:column;align-items:center;justify-content:center;
+        font-size:8.5px;font-family:Consolas,monospace;color:#5d716e;position:relative}
+  .slot .id{font-size:10.5px;font-weight:700;color:#14513f}
+  .slot.done{background:var(--done)}
+  .slot.active{background:var(--active)}
+  .slot.retry{background:var(--retry);color:#8a3a28}
+  .slot.fail{background:var(--fail);color:#8f9f9b}
+  .slot.hot{box-shadow:inset 0 0 0 2px var(--hot)}
+  .meter{margin-top:5px;font-size:10px;color:#5d716e;font-family:Consolas,monospace}
+  .legend{display:flex;gap:12px;margin-top:9px;font-size:10px;color:#5d716e;flex-wrap:wrap}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--slotline);display:inline-block}
+  .sw.done{background:var(--done)}.sw.active{background:var(--active)}
+  .sw.retry{background:var(--retry)}.sw.fail{background:var(--fail)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+</style>
+</head>
+<body>
+<h2>任务状态集合 —— 完成待发布，失败待重试</h2>
+<div class="sub">每个方块是一个段/字段构建任务；同一时刻集合里有完成、执行中、失败重试几种状态。</div>
+<div class="panel">
+  <div class="hd"><b>并发任务集合</b><span id="meta"></span></div>
+  <div class="slots" id="slots"></div>
+  <div class="meter" id="meter"></div>
+</div>
+<div class="legend">
+  <span><i class="sw active"></i>执行中</span><span><i class="sw done"></i>完成待发布</span>
+  <span><i class="sw retry"></i>失败待重试</span><span><i class="sw fail"></i>输入错误判死</span>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var STEPS=[
+ {title:"开跑：三个任务 admitted",st:["active","active","active","wait","wait","wait"],hot:0,
+  body:"调度器按资源槽位 admit 三个任务并发执行，其它任务在队列里等待。每个任务有独立会话、独立产物。",
+  sym:"beginTask(t) → AddActiveTask / resource booking"},
+ {title:"A、C 完成，B 暂时失败",st:["done","retry","done","wait","wait","wait"],hot:1,
+  body:"A、C 构建成功，产物待发布；B 的内核 Build 返回暂时 I/O 错误，getStateFromError 判为 JobStateRetry，B 单独进重试队列。",
+  sym:"getStateFromError(err) = JobStateRetry"},
+ {title:"B 重派，另两个任务继续",st:["done","active","done","retry","wait","wait"],hot:3,
+  body:"B 被重新入队并分到新槽位，用全新会话重走；同时队列里的 D 因输入错误判 JobStateFailed，不重派。完成的 A、C 不受影响。",
+  sym:"finishTask() → Reset() → 归还槽位 → 重新 enqueue"},
+ {title:"B 完成，全部收敛",st:["done","done","done","fail","done","done"],hot:1,
+  body:"B 重试成功；D 保持 Failed 终态并被记账；其它排队任务依次完成。进度按任务计数，失败只影响自身。",
+  sym:"SetStateWithCost(state, reason, endMs, costMs)"}
+];
+var NAMES=["seg-A/vec","seg-B/vec","seg-C/vec","seg-D/json","seg-E/vec","seg-F/vec"];
+var cur=0;
+function render(){var s=STEPS[cur],html="";
+ for(var i=0;i<NAMES.length;i++){var c=s.st[i],lab=c==="done"?"done":c==="active"?"running":c==="retry"?"retry":c==="fail"?"failed":"waiting";
+  html+='<div class="slot '+c+(s.hot===i?" hot":"")+'"><span class="id">'+NAMES[i]+'</span>'+lab+'</div>';}
+ document.getElementById("slots").innerHTML=html;
+ var counts={active:0,done:0,retry:0,fail:0,wait:0};s.st.forEach(function(c){counts[c]++;});
+ document.getElementById("meta").textContent="done="+counts.done+" · running="+counts.active+" · retry="+counts.retry+" · failed="+counts.fail;
+ document.getElementById("meter").textContent="进度按任务计数：完成 "+counts.done+" / 6 · 失败重试 "+counts.retry+" · 判死 "+counts.fail;
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur>=STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

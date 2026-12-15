@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>构建会话从领料到落盘的推进</title>
+<!-- viz: project=milvus feature=build-session
+     source: internal/core/src/indexbuilder/BuildSession.cpp#BuildFromSource
+     kind: step-machine
+     steps: 7 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --ready:#eef4f2;--loaded:#c3e3d6;--artifact:#8fc9b6;--fail:#f6cdbe;--hot:#d0604f;--ok:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .track{position:relative;height:64px;border:1px solid #c9dcd6;border-radius:8px;
+         background:var(--paper);display:flex;overflow:hidden}
+  .seg{height:100%;display:flex;flex-direction:column;justify-content:center;align-items:center;
+       font-size:10px;color:#2c4a44;border-right:1px solid #b8ccc6;transition:background .18s;overflow:hidden;padding:0 2px;text-align:center}
+  .seg:last-child{border-right:0}
+  .seg .lbl{font-weight:600;white-space:nowrap}
+  .seg .num{font-size:9px;color:#5d716e;white-space:nowrap}
+  .seg.ready{background:var(--ready)}.seg.loaded{background:var(--loaded)}
+  .seg.artifact{background:var(--artifact)}.seg.fail{background:var(--fail)}
+  .seg.hot{box-shadow:inset 0 0 0 3px var(--hot)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:12px 14px;min-height:96px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}.dot.cur{background:var(--ok)}
+  .note{margin-top:12px;font-size:11px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>构建会话推进 —— 从领料到落盘</h2>
+<div class="sub">条带表示会话状态：灰=Ready、浅绿=Loaded、深绿=产物就绪、橙=失败。橙框标出这步动的地方。</div>
+<div class="track" id="track"></div>
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">7</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+<div class="note"><b>读法：</b>任一步失败就把会话毒化为 Failed，重试靠新建会话，不在原会话上接着建。一次 Build 只产一个产物——没有分片产物合并器。</div>
+<script>
+var STEPS=[
+ {title:"构造：归一并校验请求",body:"AdaptBuildField 得字段规格，NormalizeAndValidateRequest 校验 family、产物代数、字段身份、行数与 JSON 路径，把 FIELD_ID/local_dir/value_type 写进参数。状态 Ready。",sym:"BuildSession(req, ctx) → NormalizeAndValidateRequest()",state:"ready"},
+ {title:"LoadData：先置失败，再物化",body:"LoadData 先把 state_ 置 Failed，再 Materialize()。若物化抛错就停在 Failed，不会留下看似 Loaded 的半成品。",sym:"state_ = State::Failed; materializer_ = Materialize()",state:"fail"},
+ {title:"物化输入：文件批并行读",body:"按家族选 materializer，InputSpec 校验后读输入。V1 binlog 来源把文件排序，按 parallel_degree 切批，GetObjectData 并发取回；行数不足时用 expected_rows−decoded 推缺失前缀并补默认值，读多直接报错。",sym:"VisitBuildField(...) / GetObjectData(...)",state:"loaded"},
+ {title:"TryReserveBuild：资源闸",body:"向量 materializer 把输入形状交给选中的引擎预留资源；标量默认 true。返回 false 时输入仍留在 Loaded，可稍后再试——成功才属于 Build。",sym:"TryReserveBuild() → materializer->TryReserveBuild()",state:"loaded"},
+ {title:"Build：调一次 typed builder",body:"move 物化器调 Build() 产出 Artifact；DataIsEmpty 转成 SkippedEmpty；其它异常重置产物、状态置 Failed 并重抛。一次会话只建一次。",sym:"product_.emplace(BuildProduct::FromArtifact(std::move(*materializer).Build()))",state:"artifact"},
+ {title:"Publish：序列化落盘",body:"Artifact 经 writer 序列化并 Finish，写元数据与统计；SkippedEmpty 返回空 stats。上传中途失败时产物仍在，可再调一次 Publish。",sym:"Publish() → Serialize(*writer); writer->Finish()",state:"artifact"},
+ {title:"调度器收尾：释放与记账",body:"finishTask 里先 Reset 让原生索引 Delete，再归还槽位；SetStateWithCost 把终态与耗时一次写入，查询者看不到错配的中间组合。失败任务按错误类别单独重试。",sym:"finishTask() → Reset() → SetStateWithCost(...)",state:"artifact"}
+];
+var index=0,track=document.getElementById("track"),explain=document.getElementById("explain"),dots=document.getElementById("dots");
+document.getElementById("total").textContent=String(STEPS.length);
+function render(){
+ var s=STEPS[index];
+ var segs=[{k:"ready",cls:"ready",label:"Ready",n:"14%"},{k:"loaded",cls:"loaded",label:"Loaded",n:"22%"},
+  {k:"artifact",cls:"artifact",label:"产物就绪",n:"22%"},{k:"fail",cls:"fail",label:"Failed",n:"14%"},
+  {k:"stable",cls:"ready",label:"已发布/归还",n:"28%"}];
+ track.innerHTML=segs.map(function(x){return '<div class="seg '+x.cls+(s.state===x.k?" hot":"")+'" style="flex:0 0 '+x.n+'"><span class="lbl">'+x.label+'</span><span class="num">'+x.n+'</span></div>';}).join("");
+ explain.innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=index+1;
+ document.getElementById("prev").disabled=index===0;document.getElementById("next").disabled=index>=STEPS.length-1;
+ dots.innerHTML=STEPS.map(function(_,i){return '<div class="dot '+(i<index?"done":(i===index?"cur":""))+'" data-go="'+i+'"></div>';}).join("");
+}
+document.getElementById("prev").addEventListener("click",function(){if(index>0){index--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(index<STEPS.length-1){index++;render();}});
+document.getElementById("reset").addEventListener("click",function(){index=0;render();});
+dots.addEventListener("click",function(e){if(e.target.dataset.go!==undefined){index=parseInt(e.target.dataset.go,10);render();}});
+render();
+window.__viz={steps:STEPS,go:function(i){index=i;render();}};
+</script>
+</body>
+</html>
