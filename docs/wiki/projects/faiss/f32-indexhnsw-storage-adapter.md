@@ -109,7 +109,13 @@ struct IndexHNSW : Index {
 | `efSearch` | `int` | `16` | 调用方或 `SearchParametersHNSW` |
 | `search_method` | `Search_method_t` | `SM_DEFAULT` | 子类构造/反序列化后 |
 
-`neighbors` 的类型是 `MaybeOwnedVector<storage_idx_t>` 而不是 `vector`，意味着它可以是一段 mmap/共享视图——这与 `IndexFlatCodes::codes` 的处理是同一套所有权思路。
+`neighbors` 的类型是 `MaybeOwnedVector<storage_idx_t>` 而不是 `vector`，意味着它可以是一段 mmap/共享视图——这与 `IndexFlatCodes::codes` 的处理是同一套所有权思路。三张表合起来的内存占用只跟向量数与 `M` 有关，跟向量的维度、是否压缩完全无关：一个 768 维的 fp32 索引与一个 768 维量化到 8 位码的索引，只要节点数相同，图这一侧占用的字节数就是相同的。
+
+### 邻居槽位为什么在第一次 add 时就要定型
+
+`set_default_probas(M, 1.0 / log(M))` 在 `HNSW` 构造时就按层概率把 `cum_nneighbor_per_level` 累加出来：第零层每点 `2 * M` 个槽，往上每层 `M` 个槽，一直累加到概率低于 `1e-9` 为止。`prepare_level_tab` 给新点分配层数后，`offsets` 按每个点分到的累计槽位数逐个后移，`neighbors` 一次性扩容到位。这就是为什么源码注释强调 `cum_nneighbor_per_level`「should not be changed after first add」——它已经编码进了每个点的偏移，事后改它会让所有点的区间错位。空缺的邻居槽写 `-1`，`neighbor_range` 只看区间边界，搜索与建图时遇到负数就提前停。
+
+理解这一点也就理解了「换存储不动图」的另一半含义：图的内存在 `add` 的第一步就已按 `M` 定型，存储侧以后怎么增长、码长怎么变，都不会反过来改变邻居表的形状。真正能让图尺寸变化的只有两个开关：`keep_max_size_level0` 决定第零层是否补满，而 `M` 本身在构造后不再变。
 
 ### 搜索期参数的两个来源
 
@@ -168,6 +174,12 @@ struct IndexHNSW : Index {
 
 第 3 步的 `neighbors` 大小在创建时一次性定型：`cum_nneighbor_per_level` 在 `set_default_probas` 里按第零层 `2*M`、其余层 `M` 累加，每个向量分到的槽位数是 `cum_nb_neighbors(top_level)`。所以换存储不会影响图的内存占用——`IndexHNSWFlat` 与 `IndexHNSWPQ` 用同样 `M` 时，`hnsw.neighbors` 完全一样大，差的只是 `storage` 那一块。
 
+现在把每一步的代价拆开看，就能回答「两次代价各花在哪」。第 2 步 `storage->add` 是一次**逐向量的编码开销**：`IndexHNSWFlat` memcpy 一个 `4*d` 字节的浮点数组，`IndexHNSWPQ` 要把 d 维切成 M 段、每段按码本找最近子中心写成一个字节，`IndexHNSWRaBitQ` 要做 1 位符号量化。这一步的耗时随存储类型差异巨大，但它的产出只是让 `storage` 里多了一条可按 id 取回的码。第 3 到第 4 步是**一次性图结构开销**：`prepare_level_tab` 给每个点掷一次随机层数，阶段 A 对每个新点从入口贪心搜出候选并算正向边，阶段 B 按目的点分组把反向边归并进来。这两步的耗时主要由 `M`、`efConstruction` 和图的连通性决定，与向量是 fp32 还是 1 位码关系很小——因为距离Calculator把编码差异藏在了虚调用后面。
+
+搜索时的数据流则相反：`search` 不改任何字段，只读 `levels`、`neighbors`、`entry_point`，通过 `DistanceComputer` 现算查询点到邻居的距离。唯一变化的运行时状态是 `VisitedTable` 里的访问标记（版本号推进）与 `hnsw_stats` 的计数累加——前者是线程局部的临时去重结构，后者在开启统计时才写。所以 HNSW 这一侧是「写入贵、查询只读」，与 IVF 的倒排写入/探查模式类似，但代价落在图而非桶。
+
+再看生命周期的两端。`reset()` 调用 `hnsw.reset()`（把 `max_level`、`entry_point` 归 -1，清空三张表并压回 `offsets = [0]`）与 `storage->reset()`（清向量码），最后 `ntotal = 0`；`is_trained` 不碰——码本仍在，重置后可直接 `add`。析构时 `hnsw` 随对象自动析构，`storage` 只有 `own_fields == true` 才 delete。一个常见的困惑是「reset 后第一次 add 会不会把 entry_point 当成老节点」：不会，因为 `reset` 已经把它清成 -1，`hnsw_add_vertices_deterministic` 在首个批次会重新选入口。
+
 ## 关键取舍
 
 ### 取舍一：`hnsw` 按值持有，`storage` 按指针持有
@@ -200,7 +212,11 @@ struct IndexHNSW : Index {
 
 **误解六：以为 `reset` 会把索引退回「未训练」。** 它只清 `hnsw` 与 `storage` 的内容、`ntotal` 归零，不动 `is_trained`。PQ 码本还在，重置后可以直接 `add`。
 
-**误解七：以为 `IndexHNSW` 一定能 `permute_entries`。** 只有 `storage` 能 `dynamic_cast` 成 `IndexFlatCodes` 才行，否则抛异常。`IndexHNSWPQ` 这类用 `IndexPQ` 存储的索引走不通这条路。
+**误解七：以为 `IndexHNSW` 一定能 `permute_entries`。** 只有 `storage` 能 `dynamic_cast` 成 `IndexFlatCodes` 才行，否则抛异常。`IndexHNSWPQ` 这类用 `IndexPQ` 存储的索引走不通这条路。重排必须同时置换向量码与图节点号，缺任何一边都会让邻接表指向错误的向量。
+
+**误解八：以为图在 `add` 之前就有入口。** 构造完成时 `entry_point == -1`、`max_level == -1`。它们是在第一次 `hnsw_add_vertices_deterministic` 的首个批次里被设成 `order[i0]` 与当前层号的；增量 `add` 时只有新点层数高于现有 `max_level` 才会 `raise_entry_point`。所以空图上调搜索即使不抛异常也拿不到任何邻居。
+
+**误解九：以为 `IndexHNSWCagra` 的 `base_level_only` 只是性能优化。** 它把索引变成不可变：基础层图直接从 GPU CAGRA 拷进来，上层不建，`add` 路径被放弃。换来了零建图代价，也失去了增量写入能力——这是适配层开关里少数几个会真正改变可用动作的开关。
 
 ## 源码落点
 

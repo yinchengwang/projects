@@ -119,6 +119,8 @@ Milvus 是分布式向量数据库：协调层管 DDL、段元数据与加载调
 
 - **v2 新增**：[`f34-compaction-trigger.md`](f34-compaction-trigger.md) —— 压缩触发：删除比三判据、段状态过滤、active/idle 时间窗口与排序先行派发
 
+- **v2 新增**：[`f35-sort-compaction.md`](f35-sort-compaction.md) —— 单段重排：Schema 推导排序键、整段稳定排序、时间戳覆盖与行数校验
+
 ## 关键取舍
 
 **源码事实：** `internal/storage/binlog_writer.go`（313 行）定义 `BinlogType` 与 `MagicNumber int32 = 0xfffabc`，`Finish` 按事件循环 `SetOffset`/`Finish`/`Write`；`internal/querynodev2/segments/search_reduce.go`（522 行）的 `getSearchResultDedupKey` 在元素级结果中返回 `elementSearchResultKey{pk, elementIndex}`；`internal/datanode/compactor/l0_compactor.go`（567 行）注释写“batchSize controls the expansion ratio of deltadata in memory”；`internal/rootcoord/broker.go`（243 行）的 `UnwatchChannels` 只有 `TODO: release flowgraph on datanodes.` 与 `return nil`。

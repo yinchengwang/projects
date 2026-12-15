@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>重排前后同段行序的差异</title>
+<!-- viz: project=milvus feature=sort-compaction
+     source: internal/storage/sort.go#Sort
+     kind: state-diff
+     steps: 2 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --cell:#eef4f2;--cell-line:#c9dcd6;--chg:#f8dfd7;--chg-line:#d0604f;
+    --add:#d8ecdf;--add-line:#4f9d78;--del:#e8e5e2;--del-line:#9aaba7;
+    --accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+
+  .pair{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  @media (max-width:720px){.pair{grid-template-columns:1fr}}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 10px}
+  .panel h3{margin:0 0 7px;font-size:11.5px;color:#3c5250;font-weight:700}
+  .panel .when{font-size:9.5px;color:#9aa8a5;font-family:Consolas,monospace;margin-bottom:6px}
+
+  .rows{display:flex;flex-direction:column;gap:4px}
+  .row{display:flex;align-items:center;gap:8px;border:1px solid var(--cell-line);border-radius:5px;
+       background:#fff;padding:5px 8px;font:11px/1.4 Consolas,monospace;color:#3d5a55}
+  .row.chg{background:var(--chg);border-color:var(--chg-line);color:#8a3a28;font-weight:700}
+  .row.del{background:var(--del);color:#8f9f9b;text-decoration:line-through}
+  .row .pos{color:var(--muted);min-width:26px;font-size:10px}
+  .row.chg .pos{color:#8a3a28}
+
+  .legend{display:flex;gap:11px;margin-top:9px;font-size:9.5px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--cell-line)}
+  .sw.chg{background:var(--chg);border-color:var(--chg-line)}
+  .sw.del{background:var(--del);border-color:var(--del-line)}
+
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .stat{margin-top:6px;font-size:10.5px;color:#5d716e;font-family:Consolas,monospace}
+
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>重排前后：行序变了，行内容没变</h2>
+<div class="sub">左列是写入顺序，右列是按主键升序的输出。删除行被真正丢掉，其余行只是换了位置。</div>
+
+<div class="pair">
+  <div class="panel">
+    <h3>重排前（写入顺序）</h3>
+    <div class="when" id="beforeWhen"></div>
+    <div class="rows" id="before"></div>
+  </div>
+  <div class="panel">
+    <h3>重排后（主键升序）</h3>
+    <div class="when" id="afterWhen"></div>
+    <div class="rows" id="after"></div>
+  </div>
+</div>
+
+<div class="legend">
+  <span><i class="sw"></i>未变</span>
+  <span><i class="sw chg"></i>位置改变</span>
+  <span><i class="sw del"></i>删除行被丢弃</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">2</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>不变量：</b>输出行数 = 读入行数 − 删除行 − 过期行。sortSegment 收尾据此校验，不等就报内部错误。
+  IsSorted 标记是新段与旧段唯一的结构性差别。
+</div>
+
+<script>
+var STEPS = [
+  {
+    title: "① 读入：写入顺序 30,10,50,20,40",
+    before: [
+      { pos: "0", v: "pk=30", cls: "" },
+      { pos: "1", v: "pk=10", cls: "" },
+      { pos: "2", v: "pk=50", cls: "" },
+      { pos: "3", v: "pk=20 (已删)", cls: "del" },
+      { pos: "4", v: "pk=40", cls: "" }
+    ],
+    after: [
+      { pos: "0", v: "pk=30", cls: "" },
+      { pos: "1", v: "pk=10", cls: "" },
+      { pos: "2", v: "pk=50", cls: "" },
+      { pos: "3", v: "pk=20 (已删)", cls: "del" },
+      { pos: "4", v: "pk=40", cls: "" }
+    ],
+    body: "读入阶段还没排序，两侧行序相同。predicate 会把主键 20 的已删除行挡在 indices 之外——它仍在输入帧里，但不会进入输出。",
+    stat: "读入 5 行 / 删除 1 行 / 有效 4 行"
+  },
+  {
+    title: "② 写出：10,30,40,50",
+    before: [
+      { pos: "0", v: "pk=30", cls: "" },
+      { pos: "1", v: "pk=10", cls: "" },
+      { pos: "2", v: "pk=50", cls: "" },
+      { pos: "3", v: "pk=20 (已删)", cls: "del" },
+      { pos: "4", v: "pk=40", cls: "" }
+    ],
+    after: [
+      { pos: "0", v: "pk=10", cls: "chg" },
+      { pos: "1", v: "pk=30", cls: "chg" },
+      { pos: "2", v: "pk=40", cls: "chg" },
+      { pos: "3", v: "pk=50", cls: "chg" }
+    ],
+    body: "四行有效行按主键升序写出。每行的其他列内容与原来完全一致——只是物理位置变了。主键 20 被真正丢弃，这正是压缩的空间收益来源。",
+    stat: "输出 4 行 / IsSorted=true / 校验 4 == 5−1−0"
+  }
+];
+
+function renderRows(container, items) {
+  container.innerHTML = items.map(function (it) {
+    var cls = "row" + (it.cls ? " " + it.cls : "");
+    return '<div class="' + cls + '"><span class="pos">' + it.pos + "</span><span>" + it.v + "</span></div>";
+  }).join("");
+}
+
+function render() {
+  var s = STEPS[cur];
+  renderRows(document.getElementById("before"), s.before);
+  renderRows(document.getElementById("after"), s.after);
+  document.getElementById("beforeWhen").textContent = "step " + (cur + 1) + " · before";
+  document.getElementById("afterWhen").textContent = "step " + (cur + 1) + " · after";
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    (s.stat ? '<div class="stat">' + s.stat + "</div>" : "");
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+
+var cur = 0;
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+
+render();
+window.__viz = {
+  steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>

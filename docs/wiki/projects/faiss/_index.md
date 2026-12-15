@@ -108,6 +108,8 @@ Meta 开源的向量相似性检索库：把「高维向量 → 近似最近邻�
 
 - **v2 新增**：[`f31-nsg-pipnn-graph.md`](f31-nsg-pipnn-graph.md) —— NSG 导航图与 PiPNN 路径图：遮挡剪枝留远邻、tree_grow 保连通、medoid 入口与重复向量链
 
+- **v2 新增**：[`f32-indexhnsw-storage-adapter.md`](f32-indexhnsw-storage-adapter.md) —— IndexHNSW 适配层：hnsw 按值持图、storage 按指针持向量，换 PQ/SQ 存储不动图算法，own_fields 决定释放
+
 ## 关键取舍
 
 **faiss 最重要的取舍是「精度/速度旋钮全部显式暴露」。** `nprobe`、`k_factor`、`efSearch`、`nbits`、`M` 都是调用方可调参数，库不替你决定——**把权衡交给使用者，是 faiss 的灵魂**。
