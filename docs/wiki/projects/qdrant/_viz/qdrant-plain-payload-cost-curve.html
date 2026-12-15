@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>数据量增长时全扫过滤耗时上升曲线</title>
+<!-- viz: project=qdrant feature=plain-payload-full-scan
+     source: lib/segment/src/index/plain_payload_index.rs#estimate_cardinality
+     kind: curve-plot
+     steps: 3 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--scan:#b8543f;--idx:#176b55;--grid:#eef3f1}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto;max-height:300px}
+  .grid{stroke:var(--grid);stroke-width:1} .axis{stroke:#b8ccc6;stroke-width:1.2}
+  .lab{font-size:9.5px;fill:#8a9a98;font-family:Consolas,monospace}
+  .scan{stroke:var(--scan);stroke-width:2.4;fill:none} .idx{stroke:var(--idx);stroke-width:2.4;fill:none;stroke-dasharray:6 3}
+  .marker{fill:var(--scan)} .vline{stroke:#d0604f;stroke-width:1;stroke-dasharray:3 3}
+  .detail{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:72px}
+  .detail .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .detail .body{font-size:11.5px;line-height:1.7}
+  .legend{display:flex;gap:18px;font-size:10.5px;color:#5d716e;margin-top:6px;flex-wrap:wrap}
+  .legend i{display:inline-block;width:18px;height:2px;vertical-align:middle;margin-right:4px}
+  .legend .l1 i{background:var(--scan)} .legend .l2 i{background:var(--idx)}
+  .controls{display:flex;gap:8px;margin-top:10px;flex-wrap:wrap;align-items:center}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:5px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--scan);border-color:var(--scan);color:#fff}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)} .stepno b{color:var(--scan);font-size:13px}
+  .note{margin-top:7px;font-size:10px;color:#8a9a98}
+</style>
+</head>
+<body>
+<h2>数据量增长时全扫过滤耗时上升曲线</h2>
+<div class="sub">红：plain 逐点扫（近似线性）；绿：字段索引取候选集（次线性）。步进看规模拐点。</div>
+<svg id="plot" viewBox="0 0 700 290"></svg>
+<div class="legend"><span class="l1"><i></i>PlainPayloadIndex 全扫</span><span class="l2"><i></i>带字段索引（示意）</span></div>
+<div class="detail" id="detail"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="note">曲线形状为示意，用来读方向：plain 成本随点数近线性上涨，索引路径只与命中集大小相关。</div>
+<script>
+var XS=[1,10,100,1000,10000,100000,1000000,10000000];
+var SCAN=[0.02,0.03,0.06,0.15,0.32,0.50,0.72,0.95];
+var IDX=[0.10,0.11,0.13,0.16,0.20,0.24,0.29,0.35];
+var STEPS=[
+ {t:"① 千级点：全扫可接受",b:"几千次 payload 读取与判定，plain 的零索引成本划算。",mark:3},
+ {t:"② 十万级：全扫近线性上涨",b:"每个候选点都要读 payload 判条件，成本随点数翻倍；索引路径只与命中集相关。",mark:5},
+ {t:"③ 拐点之后：段换型到 StructPayloadIndex",b:"给字段建 MapIndex/NumericIndex 后，条件变成取候选集求交，不再逐点读 payload；段优化器负责换型。",mark:7}
+];
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("plot"),cur=0;
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e;}
+function cx(i){return 54+i*(620/(XS.length-1));}
+function cy(v){return 250-v*200;}
+function render(){
+  while(svg.firstChild)svg.removeChild(svg.firstChild);
+  for(var g=0;g<=5;g++){var y=50+g*40;svg.appendChild(el("line",{x1:54,y1:y,x2:674,y2:y,"class":"grid"}));}
+  XS.forEach(function(x,i){svg.appendChild(el("text",{x:cx(i),y:266,"class":"lab","text-anchor":"middle"},x>=1000000?(x/1000000)+"M":x>=1000?(x/1000)+"k":String(x)));});
+  svg.appendChild(el("line",{x1:54,y1:250,x2:674,y2:250,"class":"axis"}));
+  svg.appendChild(el("line",{x1:54,y1:50,x2:54,y2:250,"class":"axis"}));
+  svg.appendChild(el("text",{x:364,y:284,"class":"lab","text-anchor":"middle"},"点数（对数轴）"));
+  svg.appendChild(el("text",{x:6,y:56,"class":"lab"},"耗时"));
+  function path(v,c){svg.appendChild(el("path",{d:v.map(function(v,i){return (i?"L":"M")+cx(i)+","+cy(v);}).join(" "),"class":c}));}
+  path(SCAN,"scan");path(IDX,"idx");
+  var m=STEPS[cur].mark,mx=cx(m),my=cy(SCAN[m]);
+  svg.appendChild(el("line",{x1:mx,y1:50,x2:mx,y2:250,"class":"vline"}));
+  svg.appendChild(el("circle",{cx:mx,cy:my,r:5,"class":"marker"}));
+  svg.appendChild(el("text",{x:Math.min(mx+8,560),y:my-8,"class":"lab"},"全扫 "+(SCAN[m]*100).toFixed(0)+" / 索引 "+(IDX[m]*100).toFixed(0)));
+  document.getElementById("detail").innerHTML='<div class="title">'+STEPS[cur].t+'</div><div class="body">'+STEPS[cur].b+'</div><div class="sym">available_point_count() / CHECK_BATCH_SIZE</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={xs:XS,scan:SCAN,idx:IDX,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

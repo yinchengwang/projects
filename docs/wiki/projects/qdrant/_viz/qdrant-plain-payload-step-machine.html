@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>校验器逐条件求值的推进步骤</title>
+<!-- viz: project=qdrant feature=plain-payload-full-scan
+     source: lib/segment/src/payload_storage/query_checker.rs#check_filter
+     kind: step-machine
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#dbe6e3;--bg:#fff;--paper:#f6faf8;--accent:#2a6e9e;--yes:#176b55;--no:#b8543f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .machine{display:flex;gap:9px;flex-wrap:wrap;align-items:center}
+  .state{border:1.5px solid var(--line);border-radius:8px;background:#fff;padding:7px 11px;min-width:120px;text-align:cursor:pointer;transition:all .12s}
+  .state:hover{border-color:var(--accent)} .state.hot{border-color:var(--accent);background:#e8f3fa;box-shadow:0 0 0 2px #cfe2f1 inset;font-weight:700}
+  .state .t{font-size:11px;color:#16463d} .state .s{font-size:8.5px;color:var(--muted);font-family:Consolas,monospace;display:block}
+  .arrow{color:#9bb0ab;font-size:13px}
+  .detail{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:78px}
+  .detail .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .detail .body{font-size:11.5px;line-height:1.7}
+  .detail .sym{display:inline-block;margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px}
+  .controls{display:flex;gap:8px;margin-top:10px;flex-wrap:wrap;align-items:center}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:5px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)} .stepno b{color:var(--accent);font-size:13px}
+  .verdict{margin-top:8px;font-size:11px;color:var(--muted)} .verdict b.y{color:var(--yes)} .verdict b.n{color:var(--no)}
+</style>
+</head>
+<body>
+<h2>校验器逐条件求值的推进步骤</h2>
+<div class="sub">点状态块看求值细节。步进按 should → min_should → must → must_not 推进，任一侧短路即挡掉。</div>
+<div class="machine" id="machine"></div>
+<div class="detail" id="detail"></div>
+<div class="verdict">示例点 p0（city=Berlin, price=120）最终结果：<b id="res" class="y">通过</b></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<script>
+var ST=[
+  {k:"enter",t:"进入 check_payload",s:"SimpleConditionChecker::check",body:"惰性读 payload：InMemory → payload_ptr，Mmap → get，读不到用 empty_payload。随后按 Filter 四侧依次判定。",sym:"check_payload(..., &IndexesMap::new(), ...)"},
+  {k:"should",t:"should（any）",s:"check_should_side",body:"至少一条 should 条件命中才继续；should 为空视为通过。OptimizedFilter 用 try_any，命中即停。",sym:"should.iter().try_any(|c| c.check(id))"},
+  {k:"min",t:"min_should（≥N）",s:"check_should_side",body:"命中数达到 min_count 才继续；实现只遍历到凑够 min_count 条条件，不会算完剩余。",sym:"filter(check).take(min_count).count() == min_count"},
+  {k:"must",t:"must（all）",s:"check_must_side",body:"全部条件必须命中；第一条不满足立刻返回 false，把点挡在打分之前。",sym:"must.iter().all(|c| c.check(id))"},
+  {k:"mustnot",t:"must_not（all 不命中）",s:"check_must_side",body:"全部条件都不能命中；任意一条命中就返回 false。注意 OptimizedFilter 默认 MustFirst 时会先走这一侧。",sym:"must_not.iter().all(|c| !c.check(id))"}
+];
+var cur=0;
+function render(){
+  var m=document.getElementById("machine");m.innerHTML="";
+  ST.forEach(function(s,i){
+    var d=document.createElement("div");d.className="state"+(i===cur?" hot":"");
+    d.innerHTML='<div class="t">'+s.t+'</div><span class="s">'+s.s+'</span>';
+    d.addEventListener("click",function(){show(i);});m.appendChild(d);
+    if(i<ST.length-1){var a=document.createElement("span");a.className="arrow";a.textContent="→";m.appendChild(a);}
+  });
+  show(cur);
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=ST.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===ST.length-1;
+  document.getElementById("res").textContent=cur<ST.length-1?"判定中…":"通过（p0: city=Berlin ✓, price=120 ✓）";
+}
+function show(i){var s=ST[i];document.getElementById("detail").innerHTML='<div class="title">'+s.t+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<ST.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:ST,set:function(i){cur=Math.max(0,Math.min(ST.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>窄范围与宽范围条件命中集合大小差异</title>
+<!-- viz: project=qdrant feature=range-histogram-numeric-filter
+     source: lib/segment/src/index/field_index/numeric_index/query.rs#range_cardinality
+     kind: state-diff
+     steps: 3 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#dbe6e3;--bg:#fff;--paper:#f6faf8;--accent:#2a6e9e;--hit:#176b55;--miss:#cfdad7}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .panels{display:flex;gap:14px;flex-wrap:wrap}
+  .panel{flex:1;min-width:300px;border:1px solid var(--line);border-radius:8px;padding:10px 12px;background:var(--paper)}
+  .panel .h{font-size:12px;font-weight:700;color:#16463d;margin-bottom:6px}
+  .panel .rng{font:10px/1 Consolas,monospace;color:var(--muted);margin-bottom:8px}
+  .dots{display:flex;flex-wrap:wrap;gap:4px;min-height:96px}
+  .d{width:15px;height:15px;border-radius:3px;background:var(--miss);cursor:pointer}
+  .d.on{background:var(--hit)}
+  .d:hover{outline:2px solid var(--accent)}
+  .stat{margin-top:8px;font-size:11px;color:#5d716e} .stat b{color:var(--hit);font-size:13px}
+  .detail{border:1px solid var(--line);border-radius:8px;background:#fff;padding:10px 12px;min-height:70px;margin-top:11px}
+  .detail .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .detail .body{font-size:11.5px;line-height:1.7}
+  .controls{display:flex;gap:8px;margin-top:10px;flex-wrap:wrap;align-items:center}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:5px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)} .stepno b{color:var(--accent);font-size:13px}
+</style>
+</head>
+<body>
+<h2>窄范围与宽范围条件命中集合大小差异</h2>
+<div class="sub">绿点为命中点，灰点为未命中。步进对比：范围放宽，命中集合从一小撮涨到几乎全集。</div>
+<div class="panels" id="panels"></div>
+<div class="detail" id="detail"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<script>
+var VALS=[];
+for(var i=0;i<60;i++)VALS.push(2000+(i*2)%60);
+var STEPS=[
+ {lo:2020,hi:2023,t:"① 窄范围 2020–2023",b:"命中点少，Histogram exp 小，OptimizedFilter 把这条 must 侧排前面优先淘汰点。"},
+ {lo:2010,hi:2030,t:"② 中范围 2010–2030",b:"跨档数增加，命中点约一半，选择性下降。"},
+ {lo:1990,hi:2060,t:"③ 全范围：等于白过滤",b:"命中几乎全部点，exp 接近 points_count，passing≈1，优化器把这一侧排到最后，等价于全库打分。"}
+];
+var cur=0;
+function hit(v,st){return v>=st.lo&&v<=st.hi;}
+function render(){
+  var st=STEPS[cur],p=document.getElementById("panels");p.innerHTML="";
+  var n=VALS.filter(function(v){return hit(v,st);}).length;
+  var a=document.createElement("div");a.className="panel";a.innerHTML='<div class="h">命中集合</div><div class="rng">'+st.t+'</div>';
+  var dots=document.createElement("div");dots.className="dots";
+  VALS.forEach(function(v){var d=document.createElement("div");d.className="d"+(hit(v,st)?" on":"");
+    d.addEventListener("click",function(){document.getElementById("detail").innerHTML='<div class="title">点值 '+v+'</div><div class="body">'+
+      (hit(v,st)?'落在范围内，values_range 把它放进候选点集合。':'落在范围外，不进入候选。')+'</div><div class="sym">Bound&lt;Point&lt;T&gt;&gt;</div>';});dots.appendChild(d);});
+  a.appendChild(dots);
+  a.appendChild(Object.assign(document.createElement("div"),{className:"stat",innerHTML:'命中 <b>'+n+'</b> / 60 点'}));
+  p.appendChild(a);
+  var b=document.createElement("div");b.className="panel";b.innerHTML='<div class="h">优化器视角</div>'+
+    '<div class="rng">exp ≈ '+n+'　passing ≈ '+(n/60).toFixed(2)+'</div>'+
+    '<div class="body" style="font-size:11.5px;line-height:1.8">'+st.b+'</div>'+
+    '<div class="stat">'+((n/60)>0.9?'<b>几乎全集 → 白过滤</b>':(n/60)<0.3?'<b>高选择性 → 优先查</b>':'<b>中等选择性</b>')+'</div>';
+  p.appendChild(b);
+  document.getElementById("detail").innerHTML='<div class="title">'+st.t+'</div><div class="body">点任意圆点看它是否进入候选集合。窄范围位图小，宽范围接近全集。</div><div class="sym">range_cardinality → CardinalityEstimation</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={vals:VALS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

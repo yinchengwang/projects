@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>数值区间在索引有序键中的分段布局</title>
+<!-- viz: project=qdrant feature=range-histogram-numeric-filter
+     source: lib/segment/src/index/field_index/numeric_index/numeric_index_read.rs#values_range
+     kind: array-segments
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#dbe6e3;--bg:#fff;--paper:#f6faf8;--accent:#2a6e9e;--hit:#176b55;--miss:#b8543f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .ruler{display:flex;gap:2px;flex-wrap:wrap;margin:8px 0}
+  .seg{border:1.5px solid var(--line);border-radius:5px;background:#fff;min-width:64px;padding:4px 3px;text-align:center;cursor:pointer;transition:all .12s}
+  .seg:hover{border-color:var(--accent)} .seg.hot{border-color:var(--hit);background:#e6f4ed;box-shadow:0 0 0 1px var(--hit) inset}
+  .seg .r{font:9px/1.3 Consolas,monospace;color:#5d716e}
+  .seg .n{font-size:10px;color:#16463d;font-weight:700}
+  .seg.lo{background:#f7eae6;border-color:var(--miss)} .seg.hi{background:#f7eae6;border-color:var(--miss)}
+  .bounds{display:flex;gap:18px;margin:8px 0;font-size:11px;color:#5d716e;flex-wrap:wrap}
+  .bounds b{color:#16463d}
+  .detail{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:78px;margin-top:9px}
+  .detail .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .detail .body{font-size:11.5px;line-height:1.7}
+  .detail .sym{display:inline-block;margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace}
+  .controls{display:flex;gap:8px;margin-top:10px;flex-wrap:wrap;align-items:center}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:5px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)} .stepno b{color:var(--accent);font-size:13px}
+</style>
+</head>
+<body>
+<h2>数值区间在索引有序键中的分段布局</h2>
+<div class="sub">有序键按值切档存放，Range 命中其中的连续若干档。点档位看它是否在区间内。</div>
+<div class="bounds">当前范围 <b id="range">g=30 .. l=70</b>　命中档 <b id="hit">4</b> / 10　取点数 ≈ <b id="cnt">40</b></div>
+<div class="ruler" id="ruler"></div>
+<div class="detail" id="detail"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<script>
+var SEGS=[];
+for(var i=0;i<10;i++)SEGS.push({lo:i*10,hi:i*10+9,n:10+i*3});
+var STEPS=[
+ {g:30,l:70,t:"① 窄范围：命中 4 档",b:"gte=30, lte=70 落在第 3–6 档，values_range 只取这几档的有序键，命中点少、 Filtering 选择性强。"},
+ {g:10,l:90,t:"② 中等范围：命中 9 档",b:"范围放宽到 10–90，跨档数增加、取出的点接近总量，Histogram 估计的 exp 随之上升。"},
+ {g:0,l:99,t:"③ 全值域：命中全部档",b:"范围覆盖整个值轴，values_range 几乎取出所有点，等于白过滤——这就是范围放宽的代价。"},
+ {g:40,l:49,t:"④ 档内等值级窄范围",b:"范围缩到单个档内部，跨档最少；等值匹配则是 Point{val,idx} 的单键查找，比任何范围都快。"}
+];
+var cur=0;
+function inSeg(s,st){return s.hi>=st.g&&s.lo<=st.l;}
+function render(){
+  var st=STEPS[cur],r=document.getElementById("ruler");r.innerHTML="";
+  var hit=0,cnt=0;
+  SEGS.forEach(function(s,i){
+    var yes=inSeg(s,st);if(yes){hit++;cnt+=s.n;}
+    var d=document.createElement("div");d.className="seg"+(yes?" hot":(s.hi<st.g?" lo":" hi"));
+    d.innerHTML='<div class="r">'+s.lo+'-'+s.hi+'</div><div class="n">'+s.n+'点</div>';
+    d.addEventListener("click",function(){document.getElementById("detail").innerHTML='<div class="title">档 '+s.lo+'-'+s.hi+'</div><div class="body">'+
+      (yes?'落在范围内：values_range 会把这一档的有序键加入候选点集合。':'不在范围内：这一档的点不会被范围条件取出。')+
+      ' 档内约 '+s.n+' 个值。' +'</div><div class="sym">Point&lt;T&gt; { val, idx }</div>';});
+    r.appendChild(d);
+  });
+  document.getElementById("range").textContent="g="+st.g+" .. l="+st.l;
+  document.getElementById("hit").textContent=hit;
+  document.getElementById("cnt").textContent=cnt;
+  document.getElementById("detail").innerHTML='<div class="title">'+st.t+'</div><div class="body">'+st.b+'</div><div class="sym">values_range(start_bound, end_bound)</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={segs:SEGS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

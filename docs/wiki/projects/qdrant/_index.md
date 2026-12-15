@@ -132,6 +132,10 @@ Qdrant 的价值在于**把一条向量查询从 API 入口到磁盘的全链路
 
 - **v2 新增**：[`f44-payload-index-schema-types.md`](f44-payload-index-schema-types.md) —— Payload 字段索引按值类型分派专用结构：schema、selector、FieldIndex 与无索引兜底
 
+- **v2 新增**：[`f45-plain-payload-full-scan.md`](f45-plain-payload-full-scan.md) —— PlainPayloadIndex 无索引逐点校验路径：全扫主循环、四侧条件判定与规模拐点
+
+- **v2 新增**：[`f46-range-histogram-numeric-filter.md`](f46-range-histogram-numeric-filter.md) —— 数值 Range 过滤：Histogram 分档估选、有序键取候选点与范围宽度的成本
+
 ## 关键取舍
 
 **Qdrant 最重要的取舍是「分层可替换而非单体索引」。** 图结构、向量介质、量化编码、payload 索引各有独立 trait/枚举，HNSW 只是其中一种组装方式。
