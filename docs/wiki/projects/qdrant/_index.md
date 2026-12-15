@@ -179,6 +179,10 @@ Qdrant 的价值在于**把一条向量查询从 API 入口到磁盘的全链路
 
 - **v2 新增**：[`f69-shard-transfer-migration.md`](f69-shard-transfer-migration.md) —— 副本换节点走ShardTransfer、四种手法按数据量与容错选、目标双份追平后切主删源、追不平或失败中止回退
 
+- **v2 新增**：[`f70-resharding-shard-count-change.md`](f70-resharding-shard-count-change.md) —— Resharding 改片数：HashRing 双环重排布、批量迁移与双写、完成才删旧片
+
+- **v2 新增**：[`f71-read-consistency-all-majority-quorum.md`](f71-read-consistency-all-majority-quorum.md) —— 一致性读：ReadConsistencyType 决定扇出副本数与合并规则
+
 ## 关键取舍
 
 **Qdrant 最重要的取舍是「分层可替换而非单体索引」。** 图结构、向量介质、量化编码、payload 索引各有独立 trait/枚举，HNSW 只是其中一种组装方式。

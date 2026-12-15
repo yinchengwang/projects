@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>量化位数与召回、内存的权衡</title>
+<!-- viz: project=milvus feature=pq-sq-binary-quantization
+     source: internal/util/indexparamcheck/constraints.go#MaxNBits
+     kind: curve-plot
+     steps: 3 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --c1:#176b55;--c2:#c8705c;--c3:#7b8f8b;--grid:#eef3f1;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .grid{stroke:var(--grid);stroke-width:1}
+  .axis{stroke:#b8ccc6;stroke-width:1.2}
+  .axis-lab{font-size:9.5px;fill:#8a9a98;font-family:Consolas,monospace}
+  .line1{stroke:var(--c1);stroke-width:2.2;fill:none}
+  .line2{stroke:var(--c2);stroke-width:2.2;fill:none;stroke-dasharray:5 3}
+  .line3{stroke:var(--c3);stroke-width:1.6;fill:none;stroke-dasharray:2 3}
+  .marker{fill:var(--c1)}
+  .marker-lab{font-size:9.5px;fill:var(--c1);font-weight:700}
+  .legend{display:flex;gap:16px;font-size:10.5px;color:#5d716e;margin-top:6px;flex-wrap:wrap}
+  .legend i{display:inline-block;width:18px;height:2px;vertical-align:middle;margin-right:4px}
+  .legend .l1 i{background:var(--c1)}.legend .l2 i{background:var(--c2)}.legend .l3 i{background:var(--c3)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>量化位数 nbits：召回与内存的拐点在哪</h2>
+<div class="sub">横轴是每子量化器位数，纵轴是召回率与索引体积。<b>示意曲线</b>：具体数值由内核与数据分布决定，这里只表达"位越少越快越省、召回越低"的趋势。</div>
+
+<svg id="plot" viewBox="0 0 700 300"></svg>
+<div class="legend">
+  <span class="l1"><i></i>召回率（示意）</span>
+  <span class="l2"><i></i>索引内存（示意）</span>
+  <span class="l3"><i></i>量化码长 m × nbits 位</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>为什么这张图必须画</b>：<code>nbits</code> 从 4 提到 8，召回涨得快；从 8 提到 16，召回增益变小而内存继续涨。
+  源码只给合法区间 <code>MinNBits=1</code> / <code>MaxNBits=16</code> / 默认 8，不替用户选拐点——拐点要按业务对召回的要求定。
+</div>
+
+<script>
+var XS = [1, 2, 4, 8, 12, 16];
+var RECALL = [0.55, 0.70, 0.87, 0.955, 0.978, 0.987];
+var MEM = [30, 45, 75, 135, 195, 255];
+var BITS = [4, 8, 16, 32, 48, 64];
+var STEPS = [
+  { title: "① nbits=1~2：码最短，召回掉得最狠",
+    body: "每子段只有 2~4 个码字可选，近似距离误差很大。IVF_PQ checker 允许 nbits 低到 1，但召回通常不可接受。适合只做极粗的预筛。",
+    sym: "MinNBits = 1", mark: 0 },
+  { title: "② nbits=8：默认档，性价比最高的一段",
+    body: "默认 nbits=8，每子段 256 个码字。召回已经接近高段位，内存只有 16 位档的一半左右。多数场景从这里起步，再按召回缺口微调。",
+    sym: "DefaultNBits = 8", mark: 3 },
+  { title: "③ nbits=12~16：增益递减，内存线性涨",
+    body: "从 8 提到 16，召回只涨几个点，内存却接近翻倍。MaxNBits=16 是 checker 的上界；超过就在 CheckTrain 里被判失败，不会静默回退。",
+    sym: "MaxNBits = 16 → 再高报错", mark: 5 }
+];
+
+var NS = "http://www.w3.org/2000/svg";
+var svg = document.getElementById("plot");
+var cur = 0, PAD = { l: 56, r: 22, t: 22, b: 46 }, W = 700, H = 300;
+
+function el(tag, attrs, text) {
+  var e = document.createElementNS(NS, tag);
+  for (var k in attrs) e.setAttribute(k, attrs[k]);
+  if (text != null) e.textContent = text;
+  return e;
+}
+function cx(i) { return PAD.l + i * ((W - PAD.l - PAD.r) / (XS.length - 1)); }
+function cyRecall(v) { return H - PAD.b - (v - 0.5) / 0.5 * (H - PAD.t - PAD.b); }
+function cyMem(v) { return H - PAD.b - v / 280 * (H - PAD.t - PAD.b); }
+
+function render() {
+  while (svg.firstChild) svg.removeChild(svg.firstChild);
+  var s = STEPS[cur];
+  for (var g = 0; g <= 5; g++) {
+    var y = PAD.t + g * (H - PAD.t - PAD.b) / 5;
+    svg.appendChild(el("line", { x1: PAD.l, y1: y, x2: W - PAD.r, y2: y, "class": "grid" }));
+  }
+  XS.forEach(function (x, i) {
+    svg.appendChild(el("text", { x: cx(i), y: H - PAD.b + 15, "class": "axis-lab", "text-anchor": "middle" }, String(x)));
+  });
+  svg.appendChild(el("line", { x1: PAD.l, y1: H - PAD.b, x2: W - PAD.r, y2: H - PAD.b, "class": "axis" }));
+  svg.appendChild(el("line", { x1: PAD.l, y1: PAD.t, x2: PAD.l, y2: H - PAD.b, "class": "axis" }));
+  svg.appendChild(el("text", { x: W / 2, y: H - 8, "class": "axis-lab", "text-anchor": "middle" }, "nbits（每子量化器位数）"));
+  svg.appendChild(el("text", { x: 8, y: PAD.t + 8, "class": "axis-lab" }, "1.0"));
+  svg.appendChild(el("text", { x: 8, y: H - PAD.b, "class": "axis-lab" }, "0.5"));
+
+  function path(vals, mapFn, cls) {
+    var d = vals.map(function (v, i) { return (i ? "L" : "M") + cx(i) + "," + mapFn(v); }).join(" ");
+    svg.appendChild(el("path", { d: d, "class": cls }));
+  }
+  path(RECALL, cyRecall, "line1");
+  path(MEM, cyMem, "line2");
+  var bitsY = H - PAD.b - 10;
+  svg.appendChild(el("path", { d: "M" + cx(0) + "," + bitsY + " L" + cx(XS.length - 1) + "," + bitsY, "class": "line3" }));
+
+  var mi = s.mark, mx = cx(mi), my = cyRecall(RECALL[mi]);
+  svg.appendChild(el("circle", { cx: mx, cy: my, r: 5, "class": "marker" }));
+  svg.appendChild(el("text", { x: mx + 8, y: my - 6, "class": "marker-lab" },
+    "nbits=" + XS[mi] + " 召回 " + (RECALL[mi] * 100).toFixed(1) + "%"));
+  svg.appendChild(el("line", { x1: mx, y1: PAD.t, x2: mx, y2: H - PAD.b, stroke: "#d0604f", "stroke-width": 1, "stroke-dasharray": "3 3" }));
+
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    (s.sym ? '<div class="sym">' + s.sym + "</div>" : "");
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+
+render();
+window.__viz = {
+  xs: XS, recall: RECALL, mem: MEM, bits: BITS, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>

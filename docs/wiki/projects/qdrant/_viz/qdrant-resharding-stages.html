@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Resharding 阶段推进</title>
+<!-- viz: project=qdrant feature=resharding-shard-count-change
+     source: lib/collection/src/shards/resharding.rs#ReshardingStage
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --head:#cfe8de;--slot:#b8dcce;--data:#8fc9b6;--free:#eef4f2;
+    --hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .track{position:relative;height:70px;border:1px solid #c9dcd6;border-radius:8px;
+         background:var(--paper);display:flex;overflow:hidden}
+  .seg{position:relative;height:100%;display:flex;flex-direction:column;justify-content:center;
+       align-items:center;font-size:10.5px;color:#2c4a44;border-right:1px solid #b8ccc6;
+       transition:background .18s,box-shadow .18s;overflow:hidden;padding:0 3px;text-align:center}
+  .seg:last-child{border-right:0}
+  .seg .lbl{font-weight:600;white-space:nowrap}
+  .seg .num{font-size:9.5px;color:#5d716e;white-space:nowrap}
+  .seg.old{background:#e4ecf3}.seg.new{background:#cfe8de}
+  .seg.transfer{background:#d9d0ec}.seg.dual{background:#f4e2bd}
+  .seg.single{background:var(--data)}
+  .seg.hot{box-shadow:inset 0 0 0 3px var(--hot-line)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:12px 14px;min-height:100px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;
+                display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}.dot.cur{background:var(--ok)}
+  .note{margin-top:13px;font-size:11px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>3 片加到 4 片：重分片的状态机推进</h2>
+<div class="sub">每步只推进一个环节。橙色描边标出这一步动了的区域，看环形态与阶段怎么一起变。</div>
+<div class="track" id="track"></div>
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="auto">自动播放</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+<div class="note">每一步对应源码一个入口：<b>start → transfer → commit_read → commit_write → finish</b>，最后一步演示失败回退 <b>abort</b>。状态最后清，所以崩溃重放能收敛。</div>
+<script>
+var STEPS = [
+  { title:"起点：单环 3 片", body:"集合初始是 HashRingRouter::Single 一个环，3 个分片。点 P 落片 1，点 Q 落片 2。阶段为空，没有重分片在跑。",
+    sym:"HashRingRouter::Single(old)", segs:[{k:"old",l:"旧环 3 片"},{k:"empty",l:""}] },
+  { title:"第 1 步：start_resharding 建新片、布双环", body:"校验通过后建新片 4（初始 ReplicaState::Resharding，不对外服务），set_resharding_state 从已注册分片重建单环再 start_resharding 加差，得到 Resharding{old,new} 双环。阶段置 MigratingPoints，shard_number 设为 shard_id+1=4。",
+    sym:"start_resharding / set_resharding_state", segs:[{k:"old",l:"old 3 片"},{k:"new",l:"new 4 片"}] },
+  { title:"第 2 步：批量 ShardTransfer 搬点", body:"resharding_filter 用节点更多的环构造过滤器，把归属变化影响到的点（如 P 从片 1 到片 4）批量搬到目标片。搬运期目标片是影子，只追数据不服务查询。",
+    sym:"HashRingFilter::check / transfer", segs:[{k:"old",l:"old 3 片"},{k:"transfer",l:"批量搬点"},{k:"new",l:"new 4 片"}] },
+  { title:"第 3 步：commit_read_hashring 切读环", body:"阶段推进到 ReadHashRingCommitted。读请求开始按新环 is_in_shard 判定归属——P 现在读片 4（已追平）；同时失效旧环节点上的 clean 状态。注意写此时仍双写。",
+    sym:"commit_read_hashring", segs:[{k:"old",l:"旧环失效"},{k:"dual",l:"读新写双"},{k:"new",l:"新环可读"}] },
+  { title:"第 4 步：commit_write_hashring 切写环，环塌缩", body:"阶段推进到 WriteHashRingCommitted。set_resharding_state 发现阶段已达塌缩点，把双环收成 Single(new)。从此处读写都只看新环，P 只写片 4，双写结束。",
+    sym:"commit_write_hashring / commit_resharding", segs:[{k:"single",l:"Single(new) 4 片"}] },
+  { title:"终点 / 回退：finish 清状态，或 abort 八步回滚", body:"finish_resharding 最后清 ReshardState（Down 还先删旧片、改配置）。若任一步失败，abort_resharding 走八步：失效 clean、恢复副本、清搬过去的点、回退环、回滚片数、删新片、中止传输、最后清状态——回到单环 3 片。",
+    sym:"finish_resharding / abort_resharding", segs:[{k:"old",l:"回退 old 3 片"},{k:"new",l:"或 Single(new)"}] }
+];
+var index=0,track=document.getElementById("track"),explain=document.getElementById("explain"),dots=document.getElementById("dots");
+document.getElementById("total").textContent=String(STEPS.length);
+function render(){
+  var s=STEPS[index];
+  track.innerHTML=s.segs.map(function(g){
+    var pct=g.l?(100/s.segs.length):0;
+    return '<div class="seg '+g.k+(index===5?' hot':'')+'" style="flex:1" title="'+g.l+'"><span class="lbl">'+g.l+'</span></div>';
+  }).join("");
+  explain.innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=String(index+1);
+  document.getElementById("prev").disabled=index===0;
+  document.getElementById("next").disabled=index>=STEPS.length-1;
+  dots.innerHTML=STEPS.map(function(_,i){var c=i<index?"dot done":(i===index?"dot cur":"dot");return '<div class="'+c+'" data-go="'+i+'" title="第 '+(i+1)+' 步"></div>';}).join("");
+}
+var timer=null;
+function stopAuto(){if(timer){clearInterval(timer);timer=null;}document.getElementById("auto").textContent="自动播放";}
+document.getElementById("prev").addEventListener("click",function(){stopAuto();if(index>0){index--;render();}});
+document.getElementById("next").addEventListener("click",function(){stopAuto();if(index<STEPS.length-1){index++;render();}});
+document.getElementById("reset").addEventListener("click",function(){stopAuto();index=0;render();});
+document.getElementById("auto").addEventListener("click",function(){
+  if(timer){stopAuto();return;}
+  if(index>=STEPS.length-1){index=0;render();}
+  this.textContent="暂停";
+  timer=setInterval(function(){if(index>=STEPS.length-1){stopAuto();return;}index++;render();},1900);
+});
+dots.addEventListener("click",function(e){var g=e.target.dataset.go;if(g===undefined)return;stopAuto();index=parseInt(g,10);render();});
+render();
+window.__viz={steps:STEPS,go:function(i){index=i;render();}};
+</script>
+</body>
+</html>
