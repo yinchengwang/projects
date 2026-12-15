@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>查询转译三层依赖</title>
+<!-- viz: project=milvus feature=query-plan-translate
+     source: internal/parser/planparserv2/plan_parser_v2.go#CreateSearchPlanArgs
+     kind: arch-layers
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --l0:#c3e3d6;--l1:#d8ecdf;--l2:#e6f2ea;--l3:#f2f7f4;
+    --up:#3ba17f;--down:#c8705c;--accent:#176b55;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .layers{display:flex;flex-direction:column;gap:5px}
+  .layer{border:1px solid var(--line);border-radius:7px;padding:7px 9px;background:var(--paper);
+         transition:background .15s,box-shadow .15s}
+  .layer.L0{background:var(--l0)}
+  .layer.L1{background:var(--l1)}
+  .layer.L2{background:var(--l2)}
+  .layer.L3{background:var(--l3)}
+  .layer.hot{box-shadow:0 0 0 2px var(--hot) inset}
+  .layer.dim{opacity:.42}
+  .layer .hd{display:flex;align-items:baseline;gap:7px;margin-bottom:4px}
+  .layer .tag{font:9.5px/1 Consolas,monospace;color:#5d716e;background:#fff;
+              border:1px solid var(--line);border-radius:3px;padding:2px 5px}
+  .layer .name{font-size:11.5px;font-weight:700;color:#123f39}
+  .layer .desc{font-size:9.5px;color:#7b8f8b}
+  .boxes{display:flex;gap:5px;flex-wrap:wrap}
+  .bx{border:1px solid #a8c4be;border-radius:5px;background:#fff;padding:4px 8px;
+      font-size:10.5px;color:#2c4a44;cursor:pointer;transition:all .12s}
+  .bx:hover{border-color:var(--accent);color:var(--accent)}
+  .bx.hot{background:#176b55;border-color:#176b55;color:#fff;font-weight:700}
+  .bx .sm{font-size:8.5px;color:#8a9a98;display:block}
+  .bx.hot .sm{color:#c9e6db}
+  .arrows{display:flex;justify-content:center;gap:26px;margin:4px 0;font-size:10px;color:#8a9a98}
+  .arrows .up{color:var(--up)}
+  .arrows .down{color:var(--down)}
+  .detail{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:10px 12px;min-height:78px}
+  .detail .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .detail .body{font-size:11.5px;line-height:1.7}
+  .detail .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+               background:#fff;border:1px solid var(--line);border-radius:5px;
+               padding:4px 7px;display:inline-block}
+  .detail .empty{color:#9aa8a5;font-size:11px}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>表达式到执行计划：三层依赖方向</h2>
+<div class="sub">点任一模块看它的职责边界。转译层只产出 protobuf 计划，不碰任何一行数据；执行层只跑计划，不再解释文本。</div>
+
+<div class="layers" id="layers"></div>
+
+<div class="arrows">
+  <span class="up">↑ 调用只能向下层（下层不依赖上层）</span>
+  <span class="down">↓ 编译产物 planpb.PlanNode 向下流动</span>
+</div>
+
+<div class="detail" id="detail"><div class="empty">点上方任一模块</div></div>
+
+<div class="note">
+  <b>关键边界</b>：Go 侧 <code>planparserv2</code> 把文本编译成 protobuf 计划，C++ 侧 <code>ProtoParser</code> 反序列化成内存计划。
+  两层之间只靠 protobuf 契约通信，所以同一份计划能原封不动发给多个 QueryNode。
+</div>
+
+<script>
+var LAYERS = [
+  { tag: "L3", name: "接入与请求", desc: "用户表达式与 Schema 进入", boxes: [
+    { id: "sdk", label: "SDK / Proxy", sub: "表达式串",
+      title: "SDK / Proxy", meta: "L3 · 提交 expr + SchemaHelper + QueryInfo",
+      body: "用户写下 city == \"上海\" AND price > 100，SDK 把文本与集合 Schema 一起交给 Proxy。这一层还不知道列在哪里，只负责把请求组装完整。",
+      sym: "CreateSearchPlanArgs(schema, expr, vectorField, queryInfo, ...)" },
+    { id: "template", label: "模板值表", sub: "{value} 占位",
+      title: "模板值表", meta: "L3 · map[string]*TemplateValue",
+      body: "带 {value} 占位符的计划模板在这里附带真实值。值稍后回填，但占位符本身在解析阶段就要被识别成模板节点。",
+      sym: "UnmarshalExpressionValues" }
+  ]},
+  { tag: "L2", name: "Go 转译层", desc: "语法、语义、重写、缓存", boxes: [
+    { id: "parse", label: "parseExpr", sub: "SLL/LL 两段解析",
+      title: "parseExpr", meta: "L2 · 只认语法，不查 Schema",
+      body: "先用 SLL 模式加探针监听器快解析，探针报错才用真监听器与 LL 模式回退。产出 ANTLR 的 IExprContext 语法树。",
+      sym: "parseExpr(parser, listener)" },
+    { id: "visitor", label: "ParserVisitor", sub: "名字 → ColumnInfo",
+      title: "ParserVisitor", meta: "L2 · 查 Schema，锁列 ID 与算子",
+      body: "把标识符翻译成带 FieldId/DataType 的 ColumnExpr，把比较翻译成 UnaryRangeExpr/BinaryRangeExpr，把 AND/OR 翻译成 BinaryExpr。",
+      sym: "translateIdentifierWithText()" },
+    { id: "rewrite", label: "RewriteExpr", sub: "归一化与折叠",
+      title: "RewriteExpr", meta: "L2 · 只改计划树，不再看文本",
+      body: "展平 AND/OR 链、等值合并成 IN、常量折叠、提取公因子、重建成平衡树。执行层拿到的是规范化后的算子。",
+      sym: "rewriter.RewriteExpr(expr)" },
+    { id: "cache", label: "expressionCache", sub: "AST/错误缓存",
+      title: "expressionCache", meta: "L2 · 按字节记账的 expirable.LRU",
+      body: "原始表达式串做键，命中直接返回 AST 或错误。单条上限 8 MiB、总量默认 64 MiB、十分钟 TTL，过大表达式直接跳过。",
+      sym: "exprCache().get(exprStr)" }
+  ]},
+  { tag: "L1", name: "计划契约层", desc: "protobuf PlanNode", boxes: [
+    { id: "anns", label: "VectorANNS", sub: "搜索计划节点",
+      title: "VectorANNS", meta: "L1 · VectorType + FieldId + QueryInfo + Predicates",
+      body: "搜索计划把向量字段 ID、类型枚举、topk/度量、谓词子树与占位符标签 $0 钉在一处。这是跨节点复用的稳定契约。",
+      sym: "planpb.PlanNode_VectorAnns" },
+    { id: "query", label: "QueryPlanNode", sub: "条件查询节点",
+      title: "QueryPlanNode", meta: "L1 · 只有 Predicates",
+      body: "条件查询没有向量字段，计划节点只携带谓词子树。与搜索计划共用同一套 Expr 算子定义。",
+      sym: "CreateRetrievePlanArgs" }
+  ]},
+  { tag: "L0", name: "执行层", desc: "反序列化与执行", boxes: [
+    { id: "cgo", label: "createSearchPlanByExpr", sub: "CGO 下发字节",
+      title: "createSearchPlanByExpr", meta: "L0 · Go → C++ 的语言边界",
+      body: "把序列化的 PlanNode 字节经 CGO 传给 C.CreateSearchPlanByExpr，再校验度量名、取字段 ID、解析向量占位符组。",
+      sym: "C.CreateSearchPlanByExpr(...)" },
+    { id: "cpp", label: "ProtoParser", sub: "C++ 内存计划",
+      title: "ProtoParser", meta: "L0 · protobuf → 可执行计划",
+      body: "ParsePlanNodeProto 读出 PlanNode，ProtoParser.CreatePlan 生成 C++ 执行计划。这一层只跑计划，不再解析文本。",
+      sym: "ProtoParser(std::move(schema)).CreatePlan(...)" }
+  ]}
+];
+
+var boxes = {};
+LAYERS.forEach(function (L) { L.boxes.forEach(function (b) { boxes[b.id] = b; }); });
+var curId = null;
+
+function render() {
+  var wrap = document.getElementById("layers");
+  wrap.innerHTML = LAYERS.map(function (L) {
+    var hot = L.boxes.some(function (b) { return b.id === curId; });
+    var dim = curId && !hot;
+    return '<div class="layer ' + L.tag + (hot ? " hot" : "") + (dim ? " dim" : "") + '">' +
+      '<div class="hd"><span class="tag">' + L.tag + "</span>" +
+      '<span class="name">' + L.name + "</span>" +
+      '<span class="desc">' + L.desc + "</span></div>" +
+      '<div class="boxes">' + L.boxes.map(function (b) {
+        return '<span class="bx' + (b.id === curId ? " hot" : "") + '" data-id="' + b.id + '">' +
+          b.label + '<span class="sm">' + b.sub + "</span></span>";
+      }).join("") + "</div></div>";
+  }).join("");
+  wrap.querySelectorAll(".bx").forEach(function (el) {
+    el.addEventListener("click", function () { curId = el.dataset.id; render(); showDetail(); });
+  });
+}
+
+function showDetail() {
+  var d = document.getElementById("detail");
+  if (!curId) { d.innerHTML = '<div class="empty">点上方任一模块</div>'; return; }
+  var b = boxes[curId];
+  d.innerHTML = '<div class="title">' + b.title + "</div>" +
+    '<div class="sym">' + b.meta + "</div>" +
+    '<div class="body">' + b.body + "</div>" +
+    (b.sym ? '<div class="sym">' + b.sym + "</div>" : "");
+}
+
+render();
+showDetail();
+window.__viz = {
+  layers: LAYERS,
+  set: function (id) { curId = id; render(); showDetail(); },
+  get: function () { return curId; }
+};
+</script>
+</body>
+</html>

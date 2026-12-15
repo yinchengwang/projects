@@ -146,6 +146,12 @@ Meta 开源的向量相似性检索库：把「高维向量 → 近似最近邻�
 
 - **v2 新增**：[`f50-gpu-migration-resources.md`](f50-gpu-migration-resources.md) —— GPU 迁移与资源管理：克隆搬运、显存池建流与跨设备固定成本
 
+- **v2 新增**：[`f51-simd-dispatch-cpu-detect.md`](f51-simd-dispatch-cpu-detect.md) —— SIMD 分派与 CPU 特性检测：一份源码多档内核、运行时检测选路与回退链
+
+- **v2 新增**：[`f52-distance-computer-lazy-api.md`](f52-distance-computer-lazy-api.md) —— DistanceComputer 惰性求距接口：带查询状态、逐对算距、代理底层存储
+
+- **v2 新增**：[`f53-kmeans-1d-bucket.md`](f53-kmeans-1d-bucket.md) —— k-means 1d 一维精确聚类：排序后 DP 与 SMAWK 加速分段
+
 ## 关键取舍
 
 **faiss 最重要的取舍是「精度/速度旋钮全部显式暴露」。** `nprobe`、`k_factor`、`efSearch`、`nbits`、`M` 都是调用方可调参数，库不替你决定——**把权衡交给使用者，是 faiss 的灵魂**。
