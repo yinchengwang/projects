@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>拼接后张量按维度分段的布局</title>
+<!-- viz: project=vespa feature=concat
+     source: vespajlib/src/main/java/com/yahoo/tensor/functions/Concat.java#concatenateTo
+     source: vespajlib/src/main/java/com/yahoo/tensor/functions/Concat.java#combineAddresses
+     kind: array-segments
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --a:#cfe0f2;--a-line:#8fb6d6;--b:#f5dfc5;--b-line:#d9b98a;--idx:#f0f4f2;
+    --hot:#d0604f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .row{margin-bottom:9px}
+  .row .lbl{font-size:10.5px;color:#5d716e;margin-bottom:3px;font-family:Consolas,monospace}
+  .strip{display:flex;gap:1px;height:38px;border:1px solid var(--line);border-radius:5px;
+         overflow:hidden;background:#fff}
+  .cell{display:flex;align-items:center;justify-content:center;
+        font:10px/1 Consolas,monospace;color:#2c4a44;position:relative;
+        overflow:hidden;white-space:nowrap}
+  .cell.a{background:var(--a)}.cell.b{background:var(--b)}.cell.idx{background:var(--idx);font-size:9px}
+  .cell.hot{box-shadow:inset 0 0 0 2px var(--hot);color:#8a3a28;font-weight:700;z-index:2}
+  .cell .tick{position:absolute;bottom:0;left:0;right:0;height:2px;background:var(--accent)}
+  .bar{display:flex;gap:12px;align-items:center;margin-top:8px;font-size:10px;color:#7b8f8b;flex-wrap:wrap}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:68px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>concat(tensor(x[2]):[1,2], tensor(x[3]):[10,20,30], x) —— x[5] 两段不交错</h2>
+<div class="sub">蓝色是 a 占的前段 [0,2)，橙色是 b 占的后段 [2,5)。点下一步看下标怎么按 concatOffset 算出来。</div>
+
+<div class="row">
+  <div class="lbl">A 段 · tensor(x[2]):[1,2]</div>
+  <div class="strip" id="a"></div>
+</div>
+<div class="row">
+  <div class="lbl">B 段 · tensor(x[3]):[10,20,30]</div>
+  <div class="strip" id="b"></div>
+</div>
+<div class="row">
+  <div class="lbl">结果 · tensor(x[5]) —— 下标由 combineAddresses 算</div>
+  <div class="strip" id="out"></div>
+</div>
+
+<div class="bar" id="bar"></div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>关键</b>：<code>combineAddresses</code> 把第二个参数的标签写进结果位 <code>numericLabel + concatOffset</code>。
+  第一次调用 offset=aLen=2（写 b 值到后段），第二次 offset=0（写 a 值到前段）。段间不交错，目标维度长度相加。
+</div>
+
+<script>
+var A=[1,2], B=[10,20,30], ALEN=2;
+var STEPS=[
+  { title:"起点：两段各有自己的 x 下标", body:"a 的 x 是 0、1；b 的 x 是 0、1、2。目标维度长度相加得到 x[5]。非目标维度（这里没有）必须一致，否则标签冲突就不会写进结果。", hot:{a:null,b:null,out:[]}, sym:"concatSize → x = 2 + 3 = 5" },
+  { title:"第 1 步：先搬 b 段，偏移 2", body:"concatenateTo(a, b, aLen=2, ...)：值来自 b，目标标签加偏移 2。b 的 x=0→下标 2、x=1→3、x=2→4，值 10、20、30 落到结果后段。", hot:{a:[],b:[0,1,2],out:[2,3,4]}, sym:"combineAddresses: numericLabel + concatOffset(=2)" },
+  { title:"第 2 步：再搬 a 段，偏移 0", body:"concatenateTo(b, a, 0, ...)：值来自 a，目标标签加偏移 0。a 的 x=0→下标 0、x=1→1，值 1、2 落到结果前段。第一次参数只提供行骨架，第二次参数才提供值。", hot:{a:[0,1],b:[],out:[0,1]}, sym:"concatenateTo(bIndexed, aIndexed, 0, ...)" },
+  { title:"收尾：两段首尾相接", body:"结果下标 0..4 依次是 1、2、10、20、30。a 占 [0,2)、b 占 [2,5)，段间不交错。若把 b 的维度名写成 y，结果会变成 tensor(x[2],y[3]) 六格——拼接退化成笛卡尔展开。", hot:{a:[],b:[],out:[0,1,2,3,4]}, sym:"builder.build() → IndexedTensor" }
+];
+var cur=0;
+function strip(el,vals,cls,hotSet){
+  el.innerHTML=vals.map(function(v,i){
+    var c="cell "+cls+(hotSet&&hotSet.indexOf(i)>=0?" hot":"");
+    return '<div class="'+c+'" title="x='+i+'">'+v+'</div>';
+  }).join("");
+}
+function render(){
+  var s=STEPS[cur];
+  strip(document.getElementById("a"),A,"a",s.hot.a===null?null:s.hot.a);
+  strip(document.getElementById("b"),B,"b",s.hot.b===null?null:s.hot.b);
+  var outs=[1,2,10,20,30];
+  document.getElementById("out").innerHTML=outs.map(function(v,i){
+    var c="cell "+(i<ALEN?"a":"b")+((s.hot.out&&s.hot.out.indexOf(i)>=0)?" hot":"");
+    return '<div class="'+c+'" title="下标 '+i+'">'+v+'<span class="tick"></span></div>';
+  }).join("");
+  document.getElementById("bar").innerHTML='<span>A 段 [0,'+ALEN+')</span><span>·</span><span>B 段 ['+ALEN+',5)</span><span>·</span><span>目标维度 x：2+3=5</span>';
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();}};
+</script>
+</body>
+</html>

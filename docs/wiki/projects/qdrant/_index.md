@@ -183,6 +183,8 @@ Qdrant 的价值在于**把一条向量查询从 API 入口到磁盘的全链路
 
 - **v2 新增**：[`f71-read-consistency-all-majority-quorum.md`](f71-read-consistency-all-majority-quorum.md) —— 一致性读：ReadConsistencyType 决定扇出副本数与合并规则
 
+- **v2 新增**：[`f72-raft-topology-consensus.md`](f72-raft-topology-consensus.md) —— 集群拓扑与配置经 Raft 过半落盘，状态机按序幂等应用
+
 ## 关键取舍
 
 **Qdrant 最重要的取舍是「分层可替换而非单体索引」。** 图结构、向量介质、量化编码、payload 索引各有独立 trait/枚举，HNSW 只是其中一种组装方式。

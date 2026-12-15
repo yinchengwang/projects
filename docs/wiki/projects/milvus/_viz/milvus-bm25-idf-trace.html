@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>查询词频到 IDF 权重与长度归一的轨迹</title>
+<!-- viz: project=milvus feature=sparse-bm25-stats
+     source: internal/storage/stats.go#bm25TermIDF
+     kind: trace-path
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --vis:#c3e3d6;--cand:#fdf3e7;--candline:#d9b98a;--best:#176b55;
+    --skip:#eef1f0;--hot:#d0604f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  table{border-collapse:collapse;width:100%;font-size:11px}
+  th,td{border:1px solid var(--line);padding:4px 7px;text-align:left}
+  th{background:var(--paper);font-weight:600;font-size:10.5px;color:#3c5250}
+  td.num{font-family:Consolas,monospace;text-align:right}
+  tr.step-now{background:#fdf8f2}
+  tr.step-now td{font-weight:700}
+  tr.step-done td{color:#9aa8a5}
+  .tag{display:inline-block;padding:1px 6px;border-radius:3px;font-size:9.5px;font-family:Consolas,monospace}
+  .tag.tf{background:var(--vis);color:#14513f}
+  .tag.idf{background:var(--cand);color:#7a5a2a}
+  .tag.norm{background:var(--best);color:#fff}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>轨迹：查询词频 → IDF 加权 → 长度归一 → 排序</h2>
+<div class="sub">把一次真实查询的处理逐行列出来。<code>numRow=10000</code>，avgdl=3，两个词文档频率不同，权重自然拉开。</div>
+
+<table>
+  <thead>
+    <tr><th>步</th><th>处理环节</th><th class="num">输入值</th><th class="num">输出值</th><th>动作</th><th>说明</th></tr>
+  </thead>
+  <tbody id="rows"></tbody>
+</table>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>关键点</b>：IDF 公式 <code>value * log(1 + (numRow - nq + 0.5)/(nq + 0.5))</code> 用行数与含词行数算权重；
+  长度归一的 <code>avgdl</code> 是另一个数，经 <code>SetBM25Params</code> 注入计划，不在 IDF 公式里。
+</div>
+
+<script>
+var ROWS = [
+  { hop: 1, v: "分析器", in: "查询文本", out: "tf 稀疏行", act: "tf", tag: "tf",
+    why: "functionRunner.BatchRun 对查询文本跑分析器，产出查询词频稀疏向量 tfArray。" },
+  { hop: 2, v: "稀有词 向量", in: "nq=100", out: "权重≈4.6", act: "idf", tag: "idf",
+    why: "bm25TermIDF(1, 10000, 100) = log(1 + 9900.5/100.5) ≈ 4.6。含该词的行少，权重被放大。" },
+  { hop: 3, v: "常见词 快", in: "nq=5000", out: "权重≈0.69", act: "idf", tag: "idf",
+    why: "bm25TermIDF(1, 10000, 5000) = log(1 + 5000.5/5000.5) = log 2 ≈ 0.69。含该词的行多，权重接近 0。" },
+  { hop: 4, v: "长度归一", in: "avgdl=3", out: "Bm25Avgdl=3", act: "norm", tag: "norm",
+    why: "SetBM25Params 把 avgdl = numToken/numRow 写进查询计划的 queryInfo.Bm25Avgdl，内核据此对长文档降权。" }
+];
+var CUT = [1, 2, 3, 4];
+var STEPS = [
+  { title: "① 查询文本先切成词频稀疏行", body: "查询端不直接给 BM25 权重，只给词频。权重在服务端由 idfOracle 用当前统计算出，这保证所有查询共享同一份 shard 级统计视图。", sym: "functionRunner.BatchRun(datas...) → tfArray", cut: 1 },
+  { title: "② 稀有词的 IDF 权重被放大", body: "含\"向量\"的行只有 100 行，占总数 1%。bm25TermIDF 的分子远大于分母，log 值大，这个词对排序影响大。", sym: "value * log(1 + (numRow - nq + 0.5)/(nq + 0.5))", cut: 2 },
+  { title: "③ 常见词的权重被压低", body: "含\"快\"的行有 5000 行，占总数一半。分子与分母接近，log2≈0.69，权重只有稀有词的约 1/6。这就是 BM25 压低高频词的核心。", sym: "nq ↑ → 权重 ↓", cut: 3 },
+  { title: "④ 长度归一另行注入查询计划", body: "avgdl 是 numToken/numRow，与 IDF 公式无关。SetBM25Params 反序列化计划、找到 VectorAnns 节点、写入 Bm25Avgdl 再序列化回去，长文档的差距在这一步拉开。", sym: "SetBM25Params(req, avgdl) → queryInfo.Bm25Avgdl", cut: 4 }
+];
+var cur = 0;
+function render() {
+  var s = STEPS[cur], cut = s.cut;
+  document.getElementById("rows").innerHTML = ROWS.slice(0, cut).map(function (r, i) {
+    var cls = i === cut - 1 ? "step-now" : "step-done";
+    return '<tr class="' + cls + '"><td>' + r.hop + "</td><td>" + r.v +
+      '</td><td class="num">' + r.in + '</td><td class="num">' + r.out +
+      '</td><td><span class="tag ' + r.tag + '">' + r.act + "</span></td><td>" + r.why + "</td></tr>";
+  }).join("");
+  document.getElementById("explain").innerHTML = '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" + (s.sym ? '<div class="sym">' + s.sym + "</div>" : "");
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+render();
+window.__viz = { rows: ROWS, steps: STEPS, set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); }, get: function () { return cur; } };
+</script>
+</body>
+</html>

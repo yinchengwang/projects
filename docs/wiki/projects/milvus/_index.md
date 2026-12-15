@@ -183,6 +183,8 @@ Milvus 是分布式向量数据库：协调层管 DDL、段元数据与加载调
 
 - **v2 新增**：[`f66-pq-sq-binary-quantization.md`](f66-pq-sq-binary-quantization.md) —— PQ/SQ/二值量化的参数形状、位数区间与 refine 粗排精排取舍
 
+- **v2 新增**：[`f67-sparse-bm25-stats.md`](f67-sparse-bm25-stats.md) —— 稀疏索引与BM25统计字段：文档频率累加、IDF加权与长度归一、段视图同步
+
 ## 关键取舍
 
 **源码事实：** `internal/storage/binlog_writer.go`（313 行）定义 `BinlogType` 与 `MagicNumber int32 = 0xfffabc`，`Finish` 按事件循环 `SetOffset`/`Finish`/`Write`；`internal/querynodev2/segments/search_reduce.go`（522 行）的 `getSearchResultDedupKey` 在元素级结果中返回 `elementSearchResultKey{pk, elementIndex}`；`internal/datanode/compactor/l0_compactor.go`（567 行）注释写“batchSize controls the expansion ratio of deltadata in memory”；`internal/rootcoord/broker.go`（243 行）的 `UnwatchChannels` 只有 `TODO: release flowgraph on datanodes.` 与 `return nil`。
