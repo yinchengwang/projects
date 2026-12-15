@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>带 ID 入库的推进</title>
+<!-- viz: project=faiss feature=idmap-external
+     source: faiss/IndexIDMap.cpp#add_with_ids_ex
+     source: faiss/IndexIDMap.h#id_map
+     kind: step-machine
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--head:#cfe8de;--slot:#b8dcce;--data:#8fc9b6;--free:#eef4f2;--hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f;--accent:#176b55}
+  *{box-sizing:border-box}body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .track{position:relative;height:64px;border:1px solid #c9dcd6;border-radius:8px;background:var(--paper);display:flex;overflow:hidden}
+  .seg{position:relative;height:100%;display:flex;flex-direction:column;justify-content:center;align-items:center;font-size:10.5px;color:#2c4a44;border-right:1px solid #b8ccc6;transition:flex-basis .22s ease,background .18s;overflow:hidden;padding:0 3px;white-space:nowrap}
+  .seg:last-child{border-right:0}.seg .lbl{font-weight:600}.seg .num{font-size:9.5px;color:#5d716e}
+  .seg.head{background:var(--head)}.seg.slot{background:var(--slot)}.seg.data{background:var(--data)}
+  .seg.free{background:repeating-linear-gradient(45deg,#f4f8f7,#f4f8f7 6px,#e9f1ef 6px,#e9f1ef 12px)}
+  .seg.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}.controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:12px 14px;min-height:96px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}.explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}.dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}.dot.done{background:#b8dcce}.dot.cur{background:var(--ok)}
+  .note{margin-top:13px;font-size:11px;color:#8a9a98;line-height:1.65}.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>add_with_ids —— 向量与编号同步写入</h2>
+<div class="sub">每步只动一处。橙色标出这一步动了的区域；两张结构始终按下标对齐。</div>
+
+<div class="track" id="track"></div>
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="auto">自动播放</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+<div class="note">
+  <b>关键点</b>：先 <code>index-&gt;add_ex(n, x, ...)</code> 让内层分配行号，再
+  逐个 <code>id_map.push_back(xids[i])</code>，最后 <code>ntotal = index-&gt;ntotal</code>。
+  顺序反过来映射表就会与行号错位。<code>add</code> 被显式拒绝，只有带编号的入口能写映射表。
+</div>
+
+<script>
+var STEPS = [
+  { title:"起点：空索引 + 空映射表", body:"构造 IndexIDMap(flat) 要求内层 ntotal==0。此时内层向量区为空，id_map 也为空，own_fields 默认 false（借来的索引不负责释放）。", sym:"IndexIDMapTemplate(index_) · FAISS_THROW_IF_NOT(ntotal==0)", vecs:0, ids:[], hot:"free" },
+  { title:"第 1 步：先校验编号数组配对", body:"调用方给出 3 条向量与 3 个业务编号 10001/10007/10042。add 被拒绝，必须走 add_with_ids——没有编号就不该写映射表。", sym:"add_with_ids(3, x, {10001,10007,10042})", vecs:0, ids:[], hot:"free" },
+  { title:"第 2 步：向量先送内层，分配行号", body:"index->add_ex 把三条向量写进内层索引，行号 0、1、2 由此确定。此刻映射表还没写，但内层已经知道每行放在哪。", sym:"index->add_ex(n, x, numeric_type)", vecs:3, ids:[], hot:"data" },
+  { title:"第 3 步：编号追加到映射表尾部", body:"for 循环把 xids[i] 逐个 push_back 到 id_map 尾部。因为追加顺序与内层分配行号顺序相同，id_map[i] 自然对应第 i 行。", sym:"for (i=0;i<n;i++) id_map.push_back(xids[i])", vecs:3, ids:[10001,10007,10042], hot:"slot" },
+  { title:"第 4 步：同步外层 ntotal", body:"外层 this->ntotal = index->ntotal，变成 3。两张结构现在完全对齐：行号 0→10001，1→10007，2→10042。搜索收尾即可按下标换算标签。", sym:"this->ntotal = index->ntotal", vecs:3, ids:[10001,10007,10042], hot:"head" }
+];
+var index=0, track=document.getElementById("track"), explain=document.getElementById("explain"), dots=document.getElementById("dots");
+document.getElementById("total").textContent=String(STEPS.length);
+function render(){
+  var s=STEPS[index];
+  var segs=[
+    {cls:"head",label:"ntotal="+s.vecs,num:"外层计数",bytes:1,key:"head"},
+    {cls:"slot",label:"id_map ×"+s.ids.length,num:s.ids.length?s.ids.join("/"):"空",bytes:1,key:"slot"},
+    {cls:s.vecs?"data":"free",label:s.vecs?"内层向量 ×"+s.vecs:"内层向量区",num:s.vecs?"行号 0.."+(s.vecs-1):"空",bytes:1,key:s.vecs?"data":"free"}
+  ];
+  track.innerHTML=segs.map(function(g){return '<div class="seg '+g.cls+(g.key===s.hot?' hot':'')+'" style="flex:1 1 0" title="'+g.label+'"><span class="lbl">'+g.label+'</span><span class="num">'+g.num+'</span></div>';}).join("");
+  explain.innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=String(index+1);
+  document.getElementById("prev").disabled=index===0; document.getElementById("next").disabled=index>=STEPS.length-1;
+  dots.innerHTML=STEPS.map(function(_,i){return '<div class="dot '+(i<index?'done':(i===index?'cur':''))+'" data-go="'+i+'" title="第 '+(i+1)+' 步"></div>';}).join("");
+}
+var timer=null;
+function stopAuto(){if(timer){clearInterval(timer);timer=null;} document.getElementById("auto").textContent="自动播放";}
+document.getElementById("prev").addEventListener("click",function(){stopAuto();if(index>0){index--;render();}});
+document.getElementById("next").addEventListener("click",function(){stopAuto();if(index<STEPS.length-1){index++;render();}});
+document.getElementById("reset").addEventListener("click",function(){stopAuto();index=0;render();});
+document.getElementById("auto").addEventListener("click",function(){if(timer){stopAuto();return;} if(index>=STEPS.length-1){index=0;render();} this.textContent="暂停"; timer=setInterval(function(){if(index>=STEPS.length-1){stopAuto();return;} index++;render();},1600);});
+dots.addEventListener("click",function(e){var go=e.target.dataset.go;if(go===undefined)return;stopAuto();index=parseInt(go,10);render();});
+render();
+window.__viz={steps:STEPS,go:function(i){index=i;render();}};
+</script>
+</body>
+</html>

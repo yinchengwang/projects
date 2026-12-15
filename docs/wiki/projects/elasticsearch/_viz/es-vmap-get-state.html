@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>有无版本表时实时读的结果差异</title>
+<!-- viz: project=elasticsearch feature=version-map-realtime-get
+     source: server/src/main/java/org/elasticsearch/index/engine/LiveVersionMap.java#getUnderLock
+     kind: state-diff
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--add:#e3f3e9;--add-line:#8ec5a2;--del:#f8e7e3;--del-line:#d8a79b;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .cols{display:flex;gap:12px}
+  .col{flex:1;border:1px solid var(--line);border-radius:9px;overflow:hidden;background:var(--paper)}
+  .col h3{font-size:12.5px;margin:0;padding:10px 12px;background:#eef3f1;border-bottom:1px solid var(--line)}
+  .col.b h3{background:#f5eeec}
+  .item{padding:8px 12px;border-bottom:1px solid var(--line);font-size:11.5px;min-height:42px;display:flex;align-items:center;gap:8px}
+  .item:last-child{border-bottom:0}
+  .item.a{background:var(--add)}.item.b{background:var(--del)}
+  .tag{font-size:9.5px;padding:1px 5px;border-radius:4px;font-family:Consolas,monospace;white-space:nowrap}
+  .tag.a{background:#bfe4c9;color:#1e6b3a}.tag.b{background:#f0c9c0;color:#8c3c2b}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:68px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .sym{font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block;margin-top:6px}
+</style>
+</head>
+<body>
+<h2>有无版本表时实时读的结果差异</h2>
+<div class="sub">切换步骤，看同一个 GET 在"有版本表"与"没有版本表（只有段）"两条路径上的行为差别。</div>
+<div class="cols">
+  <div class="col"><h3>有 LiveVersionMap（真实路径）</h3><div id="left"></div></div>
+  <div class="col b"><h3>没有版本表（假设只有段）</h3><div id="right"></div></div>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+
+<script>
+var ROWS=[
+ {t:"写入后立刻读",a:"版本表已记录 uid→VersionValue",b:"版本表缺失，无从判断位置",tag:"入口"},
+ {t:"删除判定",a:"isDelete() 直接返回 NOT_EXISTS",b:"必须等段反映删除",tag:"删除"},
+ {t:"正文来源",a:"translog 按 location 直接读",b:"只能读已 refresh 的段",tag:"读取"},
+ {t:"refresh 时机",a:"仅 translog 读不到才按需 refresh",b:"必须先等外部 refresh",tag:"可见性"},
+ {t:"版本冲突",a:"seqNo/term 在查表阶段即校验",b:"要等文档可见才能比较",tag:"并发"}
+];
+var STEPS=[
+ {title:"写入即刻更新版本表",body:"putIndexUnderLock 在持有 id 锁时写入 IndexVersionValue；没有版本表时，写入对按 id 读来说完全不可见。",sym:"LiveVersionMap.putIndexUnderLock(uid, version)"},
+ {title:"删除跨 refresh 留痕",body:"tombstones 独立于 current/old，refresh 清空 current 后仍能拒绝旧版本 put，并让实时读立即返回 NOT_EXISTS。",sym:"LiveVersionMap.tombstones"},
+ {title:"读正文走 translog 优先",body:"版本里 operationLocation 非空时，translog.readOperation(location, rowIndex) 直接取回原文；否则回退内部搜索器。",sym:"IndexVersionValue.getOperationLocation()"},
+ {title:"refresh 变成按需动作",body:"有版本表时 refreshIfNeeded 只在 translog 读不到时触发；没有版本表时，读必须等外部 refresh，延迟不可控。",sym:"InternalEngine.refreshIfNeeded(source, seqNo)"},
+ {title:"乐观并发检查前移",body:"版本冲突在查到 VersionValue 后立即判定（isVersionConflictForReads、getIfSeqNo/getIfPrimaryTerm），不必先取回正文。",sym:"realtimeGetUnderLock: version conflict"}
+];
+var cur=0;
+function render(){
+ var left=document.getElementById("left"),right=document.getElementById("right");left.innerHTML="";right.innerHTML="";
+ ROWS.forEach(function(r,i){
+  var d=document.createElement("div");d.className="item a"+(i===cur?" sel":"");d.innerHTML='<span class="tag a">'+r.tag+"</span><span>"+r.a+"</span>";left.appendChild(d);
+  var e=document.createElement("div");e.className="item b"+(i===cur?" sel":"");e.innerHTML='<span class="tag b">'+r.tag+"</span><span>"+r.b+"</span>";right.appendChild(e);
+ });
+ var s=STEPS[cur];document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div><div class=\"sym\">"+s.sym+"</div>";
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={rows:ROWS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

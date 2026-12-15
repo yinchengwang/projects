@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>逐行参数与量化码的并列布局</title>
+<!-- viz: project=faiss feature=rowwise-minmax
+     source: faiss/IndexRowwiseMinMax.cpp#sa_encode_impl
+     source: faiss/IndexRowwiseMinMax.h#sa_code_size
+     kind: array-segments
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--lv0:#c3e3d6;--lv1:#a8d5c3;--lv2:#8cc7b0;--gap:#f0f4f2;--idx:#fdf3e7;--idx-line:#d9b98a;--hot:#d0604f;--accent:#176b55}
+  *{box-sizing:border-box}body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .row{margin-bottom:9px}.row .lbl{font-size:10.5px;color:#5d716e;margin-bottom:3px;font-family:Consolas,monospace}
+  .strip{display:flex;gap:1px;height:34px;border:1px solid var(--line);border-radius:5px;overflow:hidden;background:#fff}
+  .cell{display:flex;align-items:center;justify-content:center;font:9.5px/1 Consolas,monospace;color:#2c4a44;position:relative;overflow:hidden;white-space:nowrap}
+  .cell.lv0{background:var(--lv0)}.cell.lv1{background:var(--lv1)}.cell.lv2{background:var(--lv2)}
+  .cell.idx{background:var(--idx);color:#7a5a2a;font-weight:700}.cell.empty{background:var(--gap);color:#b8c8c4}
+  .cell.hot{box-shadow:inset 0 0 0 2px var(--hot);font-weight:700;color:#8a3a28;z-index:2}
+  .cell .tick{position:absolute;bottom:0;left:0;right:0;height:2px;background:var(--accent)}
+  .bar{display:flex;gap:2px;align-items:center;margin-top:8px;font-size:10px;color:#7b8f8b;flex-wrap:wrap}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}.note b{color:#5d716e}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:68px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}.controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+</style>
+</head>
+<body>
+<h2>一条码 = 系数头 + 内层码</h2>
+<div class="sub">fp16 版每条记录 6 字节：scaler(2) + minv(2) + 内层码(2)。点下一步看每块是什么。</div>
+
+<div class="row"><div class="lbl">scaler[] & minv[] —— 每条记录开头的系数头（fp16 各 2 字节）</div><div class="strip" id="head"></div></div>
+<div class="row"><div class="lbl">sub_code[] —— 内层量化器产出的紧凑码（旧码长 2 字节）</div><div class="strip" id="code"></div></div>
+<div class="bar" id="bar"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>关键点</b>：<code>sa_code_size() = index->sa_code_size() + 2*sizeof(uint16_t)</code>（fp16）。
+  编码时内层先把归一化向量写成紧凑旧码，再倒序 <code>memmove</code> 逐条后移腾出头部，
+  最后把 minmax 写进去。解码时对称地把内层码拷回紧凑缓冲。每条记录自包含，不依赖外部参数表。
+</div>
+
+<script>
+var STEPS = [
+  { title:"① 内层先写紧凑旧码", body:"sub_index->sa_encode 把 3 条归一化向量编成旧码长的紧凑数组：每条 2 字节。此时还没有系数头。", sym:"sub_index->sa_encode(n, tmp.data(), bytes)", hot:{head:[],code:[0,1,2]}, phase:0 },
+  { title:"② 倒序 memmove 腾出头部", body:"从 i=n-1 往前，把第 i 条旧码从 i*old_code_size 搬到 i*new_code_size + (new-old)。倒序避免后一条搬移覆盖前面的旧码。", sym:"std::memmove(bytes + i*new_cs + (new_cs-old_cs), bytes + i*old_cs, old_cs)", hot:{head:[],code:[0,1,2]}, phase:1 },
+  { title:"③ 系数写进每条记录开头", body:"把 minmax[i]（scaler 与 minv 两个 fp16）写在 bytes + i*new_code_size。至此一条记录 = [scaler][minv][内层码]，共 6 字节。", sym:"StorageMinMaxT* fpv = reinterpret_cast<...>(bytes + i*new_cs); *fpv = minmax[i]", hot:{head:[0,1,2],code:[0,1,2]}, phase:2 },
+  { title:"④ 解码时拆出内层码再反拉伸", body:"逐条把内层码从记录尾部拷回紧凑 tmp，让内层解出 [0,1] 近似值，再乘 scaler 加 minv 还原。系数头决定每条记录的量纲。", sym:"sub_index->sa_decode(n,tmp,x); vec[j]=vec[j]*scaler+minv", hot:{head:[1],code:[1]}, phase:3 }
+];
+var HEAD = [["9990","10"],["1","1"],["3","2"]];
+var CODE = ["A1","B2","C3"];
+var OLD=2, NEW=6;
+var cur=0;
+function renderStrip(el,items,cls,hotSet){
+  el.innerHTML=items.map(function(it,i){
+    var c="cell "+(Array.isArray(it)?cls:"code")+(hotSet&&hotSet.indexOf(i)>=0?" hot":"");
+    return '<div class="'+c+'" title="idx '+i+'">'+(Array.isArray(it)?it[0]+"/"+it[1]:it)+"</div>";
+  }).join("");
+}
+function render(){
+  var s=STEPS[cur];
+  renderStrip(document.getElementById("head"),HEAD,"idx",s.hot.head);
+  renderStrip(document.getElementById("code"),CODE,"lv"+(cur%3),s.hot.code);
+  document.getElementById("bar").innerHTML="<span>old_code_size = "+OLD+" B</span><span>·</span><span>new_code_size = "+NEW+" B</span><span>·</span><span>每条多 4 B（fp16）</span>";
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("prev").disabled=cur===0; document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,head:HEAD,code:CODE,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

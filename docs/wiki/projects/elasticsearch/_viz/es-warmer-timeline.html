@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>预热与首次查询的时间关系</title>
+<!-- viz: project=elasticsearch feature=segment-warmer
+     source: server/src/main/java/org/elasticsearch/index/IndexWarmer.java#TerminationHandle
+     kind: timeline-gantt
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--warm:#3ba17f;--warm-bg:#d9efe3;--q:#c8705c;--q-bg:#f6ddd6;--hot:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .axis{stroke:#cdd9d6;stroke-width:1}
+  .tick{font-size:9.5px;fill:#8a9a98}
+  .bar-warm{fill:var(--warm-bg);stroke:var(--warm);stroke-width:1.3;rx:4}
+  .bar-q{fill:var(--q-bg);stroke:var(--q);stroke-width:1.3;rx:4}
+  .bar-cur{fill:var(--warm);opacity:.85}
+  .lab{font-size:10.5px;fill:#173d37}
+  .lab-q{font-size:10.5px;fill:#7a3a2b}
+  .marker{stroke:var(--hot);stroke-width:2;stroke-dasharray:4 3}
+  .marker-lab{font-size:10px;fill:var(--hot);font-weight:700}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:68px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .sym{font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block;margin-top:6px}
+</style>
+</head>
+<body>
+<h2>预热与首次查询的时间关系</h2>
+<div class="sub">切换步骤看时间轴：预热任务在 reader 交付前并行完成，因此第一个查询不必承担一次性构建成本。</div>
+<svg id="gantt" viewBox="0 0 760 360"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+
+<script>
+var ROWS=[
+ {label:"onPreWarm",x:20,w:70,cls:"bar-warm"},
+ {label:"全局序数",x:95,w:180,cls:"bar-warm"},
+ {label:"bitset",x:110,w:150,cls:"bar-warm"},
+ {label:"awaitTermination",x:280,w:35,cls:"bar-cur"},
+ {label:"onPostWarm",x:320,w:30,cls:"bar-warm"},
+ {label:"首个查询（无 warmer）",x:355,w:170,cls:"bar-q"},
+ {label:"首个查询（有 warmer）",x:355,w:35,cls:"bar-warm"}
+];
+var MARKS=[40,95,280,320,355];
+var STEPS=[
+ {title:"refresh 产出 reader",body:"warmer 的起点是 refresh 产出新 reader；此时全局序数与 bitset 缓存都还是空的，谁先访问谁构建。",sym:"RefreshWarmerListener.accept"},
+ {title:"派发两个预热任务",body:"FieldDataWarmer 对每个 eager_global_ordinals 字段建一个任务；BitSetProducerWarmer 对叶子×过滤条件的组合建任务。两者都丢进 WARMER 池并行跑。",sym:"IndexWarmer.Listener.warmReader(...)"},
+ {title:"集中等待",body:"awaitTermination 逐个等待 handle；返回时所有预热已完成。这段时间 reader 还没交给查询，代价由后台承担。",sym:"TerminationHandle.awaitTermination()"},
+ {title:"记耗时并交付",body:"onPostWarm 减 current、累加 total_time；reader 标记已预热，随后交给查询路径。统计在 _cat 里可见。",sym:"ShardIndexWarmerService.onPostWarm(took)"},
+ {title:"首个查询的延迟差异",body:"无 warmer 时首个查询含一次性构建（红条长）；有 warmer 时命中已加载缓存，查询只剩正常检索（绿条短）。总工作量不变，只是换了承担者。",sym:"getAndLoadIfNotPresent / loadGlobal"}
+];
+var svg=document.getElementById("gantt"),NS="http://www.w3.org/2000/svg",cur=0;
+function el(tag,attrs,text){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e;}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);
+ [0,1,2,3,4,5].forEach(function(i){var x=30+i*120;svg.appendChild(el("line",{x1:x,y1:24,x2:x,y2:320,"class":"axis"}));svg.appendChild(el("text",{x:x,y:18,"class":"tick","text-anchor":"middle"},"t"+i));});
+ ROWS.forEach(function(r,i){var y=36+i*40;
+  svg.appendChild(el("text",{x:8,y:y+15,"class":(r.cls==="bar-q"?"lab-q":"lab")},r.label));
+  var rect=el("rect",{x:r.x,y:y,width:r.w,height:24,"class":r.cls+(cur===i?" bar-cur":"")});svg.appendChild(rect);});
+ var mx=MARKS[Math.min(cur,MARKS.length-1)];
+ svg.appendChild(el("line",{x1:mx,y1:24,x2:mx,y2:320,"class":"marker"}));
+ svg.appendChild(el("text",{x:mx+4,y:30,"class":"marker-lab"},"现在"));
+ var s=STEPS[cur];document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div><div class=\"sym\">"+s.sym+"</div>";
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={rows:ROWS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

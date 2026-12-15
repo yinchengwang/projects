@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>预热前后首次查询的读取路径</title>
+<!-- viz: project=elasticsearch feature=segment-warmer
+     source: server/src/main/java/org/elasticsearch/index/cache/bitset/BitsetFilterCache.java#getAndLoadIfNotPresent
+     kind: state-diff
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--add:#e3f3e9;--add-line:#8ec5a2;--del:#f8e7e3;--del-line:#d8a79b}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .cols{display:flex;gap:12px}
+  .col{flex:1;border:1px solid var(--line);border-radius:9px;overflow:hidden;background:var(--paper)}
+  .col h3{font-size:12.5px;margin:0;padding:10px 12px;background:#eef3f1;border-bottom:1px solid var(--line)}
+  .col.b h3{background:#f5eeec}
+  .item{padding:8px 12px;border-bottom:1px solid var(--line);font-size:11.5px;min-height:44px;display:flex;align-items:center;gap:8px}
+  .item:last-child{border-bottom:0}
+  .item.a{background:var(--add)}.item.b{background:var(--del)}
+  .tag{font-size:9.5px;padding:1px 5px;border-radius:4px;font-family:Consolas,monospace;white-space:nowrap}
+  .tag.a{background:#bfe4c9;color:#1e6b3a}.tag.b{background:#f0c9c0;color:#8c3c2b}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:68px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .sym{font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block;margin-top:6px}
+</style>
+</head>
+<body>
+<h2>预热前后首次查询的读取路径</h2>
+<div class="sub">切换步骤对比：同一个查询在"reader 已预热"与"reader 未预热"两种状态下，首次访问走的是哪条路。</div>
+<div class="cols">
+  <div class="col"><h3>已预热（warmer 跑过）</h3><div id="left"></div></div>
+  <div class="col b"><h3>未预热（warmer 关闭 / 未覆盖）</h3><div id="right"></div></div>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+
+<script>
+var ROWS=[
+ {t:"全局序数",a:"loadGlobal 已填充，按字段直取",b:"首次聚合时现场 loadGlobal",tag:"ordinals"},
+ {t:"嵌套 bitset",a:"core key → Query 已在内层缓存",b:"computeIfAbsent 首次构建 BitSet",tag:"bitset"},
+ {t:"构建成本",a:"后台 WARMER 线程已付",b:"查询线程自己付",tag:"成本"},
+ {t:"首查询延迟",a:"只剩正常检索，无尖峰",b:"含一次性构建，出现尖峰",tag:"延迟"},
+ {t:"总工作量",a:"不减少，只是换了承担者",b:"不增加，构建推迟到访问时",tag:"总量"}
+];
+var STEPS=[
+ {title:"就绪阶段先填缓存",body:"FieldDataWarmer 对每个 eager_global_ordinals 字段 loadGlobal 并 load 一个叶子；BitSetProducerWarmer 对每个叶子×过滤组合调 getAndLoadIfNotPresent。",sym:"IndexFieldData.Global.loadGlobal(reader)"},
+ {title:"查询命中已有值",body:"computeIfAbsent 发现 Query 已存在，直接返回 Value；没有 warmer 时第一次查询会在这个方法里构建 BitSet。",sym:"BitsetFilterCache.getAndLoadIfNotPresent"},
+ {title:"成本换了承担者",body:"预热把构建挪到 WARMER 线程池；关掉 index.warmer.enabled 后成本回到查询线程，功能不变但延迟分布变差。",sym:"IndexSettings.INDEX_WARMER_ENABLED_SETTING"},
+ {title:"warmer 不改持久状态",body:"缓存挂在 core reader 的 CacheKey 上，reader 关闭时 onClose 移除条目；不写段文件，因此每次新 reader 都要重建。",sym:"BitsetFilterCache.onClose(cacheKey)"},
+ {title:"用统计判断值不值",body:"_cat 的 warmer.total / total_time 显示预热频率与耗时；若平均耗时高，应检查 eager_global_ordinals 是否只开在真正需要的字段上。",sym:"ShardIndexWarmerService.stats()"}
+];
+var cur=0;
+function render(){
+ var left=document.getElementById("left"),right=document.getElementById("right");left.innerHTML="";right.innerHTML="";
+ ROWS.forEach(function(r,i){
+  var d=document.createElement("div");d.className="item a";d.innerHTML='<span class="tag a">'+r.tag+"</span><span>"+r.a+"</span>";left.appendChild(d);
+  var e=document.createElement("div");e.className="item b";e.innerHTML='<span class="tag b">'+r.tag+"</span><span>"+r.b+"</span>";right.appendChild(e);
+ });
+ var s=STEPS[cur];document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div><div class=\"sym\">"+s.sym+"</div>";
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={rows:ROWS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

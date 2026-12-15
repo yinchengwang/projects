@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>逐行求 min 与 max 再线性拉伸</title>
+<!-- viz: project=faiss feature=rowwise-minmax
+     source: faiss/IndexRowwiseMinMax.cpp#sa_encode_impl
+     source: faiss/IndexRowwiseMinMax.cpp#train_impl
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--head:#cfe8de;--slot:#b8dcce;--data:#8fc9b6;--free:#eef4f2;--hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f;--accent:#176b55}
+  *{box-sizing:border-box}body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .track{position:relative;height:64px;border:1px solid #c9dcd6;border-radius:8px;background:var(--paper);display:flex;overflow:hidden}
+  .seg{position:relative;height:100%;display:flex;flex-direction:column;justify-content:center;align-items:center;font-size:10.5px;color:#2c4a44;border-right:1px solid #b8ccc6;transition:flex-basis .22s ease,background .18s;overflow:hidden;padding:0 3px;white-space:nowrap}
+  .seg:last-child{border-right:0}.seg .lbl{font-weight:600}.seg .num{font-size:9.5px;color:#5d716e}
+  .seg.head{background:var(--head)}.seg.slot{background:var(--slot)}.seg.data{background:var(--data)}
+  .seg.free{background:repeating-linear-gradient(45deg,#f4f8f7,#f4f8f7 6px,#e9f1ef 6px,#e9f1ef 12px)}
+  .seg.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}.controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:12px 14px;min-height:96px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}.explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}.dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}.dot.done{background:#b8dcce}.dot.cur{background:var(--ok)}
+  .note{margin-top:13px;font-size:11px;color:#8a9a98;line-height:1.65}.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>逐行 min-max：每条向量用自己的标尺</h2>
+<div class="sub">以向量 C=[10, 10000] 为例。每步只动一处，橙色是本步涉及的量。逆变换用同一组系数。</div>
+
+<div class="track" id="track"></div>
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="auto">自动播放</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+<div class="note">
+  <b>关键点</b>：系数 <code>scaler = maxv - minv</code>、<code>minv</code> 由本行各维度决定。
+  先 <code>from_floats</code> 存、再 <code>to_floats</code> 读回，编码与解码用同一组系数——
+  fp16 的舍入因此不会引入额外偏差。常量向量走 scaler==0 的零值分支。
+</div>
+
+<script>
+var STEPS = [
+  { title:"起点：原始向量 [10, 10000]", body:"这一行有两个维度。逐行归一化只看这一行，不看同批的其他向量——这是它和全局 min-max 的根本区别。", sym:"vec_in = x + i * d", stage:"raw" },
+  { title:"第 1 步：扫一遍求本行 min 与 max", body:"遍历 d 个维度，minv 从 FLT_MAX 往下取小得 10，maxv 从 FLT_LOWEST 往上取大得 10000。异常值 10000 只影响这一行自己。", sym:"minv=std::min(minv,vec_in[j]); maxv=std::max(maxv,vec_in[j])", stage:"minmax" },
+  { title:"第 2 步：算 scaler 并存读回", body:"scaler = maxv - minv = 9990。先 from_floats(9990, 10) 存进 StorageMinMaxT，再 to_floats 读回 actual_scaler / actual_minv——编解码两侧将共用这组读回值。", sym:"scaler=maxv-minv; minmax[i].from_floats(...); to_floats(...)", stage:"scale" },
+  { title:"第 3 步：线性拉伸到 [0,1]", body:"actual_scaler 非 0，走正常分支：每维 (vec_in[j]-minv)*(1/scaler)。10→0，10000→1。这一行现在铺满单位区间，内层量化器能用满全部档位。", sym:"vec_out[j] = (vec_in[j]-actual_minv) * (1.0f/actual_scaler)", stage:"norm" },
+  { title:"第 4 步：内层编码 + 系数写头", body:"归一化向量送内层 sa_encode 编成紧凑码；随后倒序 memmove 腾出头部，把 minmax[i] 写在每条记录开头，形成 [scaler][minv][内层码]。", sym:"sub_index->sa_encode(n,tmp,bytes); memmove(...)", stage:"encode" },
+  { title:"第 5 步：解码时乘加还原", body:"内层解出 [0,1] 附近的近似值后，逐维 vec[j] = vec[j]*scaler + minv：0→10，1→10000。幅度回到原始量纲，异常值的影响只锁在本行系数里。", sym:"vec[j] = vec[j] * scaler + minv", stage:"decode" }
+];
+var index=0, track=document.getElementById("track"), explain=document.getElementById("explain"), dots=document.getElementById("dots");
+document.getElementById("total").textContent=String(STEPS.length);
+function render(){
+  var s=STEPS[index];
+  var cols=[
+    {cls:"head",label:"原始行",num:"[10, 10000]",key:"raw"},
+    {cls:"slot",label:"min / max",num:(index>=1?"10 / 10000":"—"),key:"minmax"},
+    {cls:"data",label:"scaler / minv",num:(index>=2?"9990 / 10":"—"),key:"scale"},
+    {cls:s.stage==="norm"||s.stage==="encode"||s.stage==="decode"?"data":"free",label:"归一化 / 码",num:(index>=3?"[0, 1]":"—"),key:(index>=3?"norm":s.stage)}
+  ];
+  track.innerHTML=cols.map(function(g){return '<div class="seg '+g.cls+(g.key===s.stage?' hot':'')+'" style="flex:1 1 0" title="'+g.label+'"><span class="lbl">'+g.label+'</span><span class="num">'+g.num+'</span></div>';}).join("");
+  explain.innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=String(index+1);
+  document.getElementById("prev").disabled=index===0; document.getElementById("next").disabled=index>=STEPS.length-1;
+  dots.innerHTML=STEPS.map(function(_,i){return '<div class="dot '+(i<index?'done':(i===index?'cur':''))+'" data-go="'+i+'" title="第 '+(i+1)+' 步"></div>';}).join("");
+}
+var timer=null;
+function stopAuto(){if(timer){clearInterval(timer);timer=null;} document.getElementById("auto").textContent="自动播放";}
+document.getElementById("prev").addEventListener("click",function(){stopAuto();if(index>0){index--;render();}});
+document.getElementById("next").addEventListener("click",function(){stopAuto();if(index<STEPS.length-1){index++;render();}});
+document.getElementById("reset").addEventListener("click",function(){stopAuto();index=0;render();});
+document.getElementById("auto").addEventListener("click",function(){if(timer){stopAuto();return;} if(index>=STEPS.length-1){index=0;render();} this.textContent="暂停"; timer=setInterval(function(){if(index>=STEPS.length-1){stopAuto();return;} index++;render();},1600);});
+dots.addEventListener("click",function(e){var go=e.target.dataset.go;if(go===undefined)return;stopAuto();index=parseInt(go,10);render();});
+render();
+window.__viz={steps:STEPS,go:function(i){index=i;render();}};
+</script>
+</body>
+</html>

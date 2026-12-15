@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>warmer 在 reader 上线前的执行位置</title>
+<!-- viz: project=elasticsearch feature=segment-warmer
+     source: server/src/main/java/org/elasticsearch/index/IndexWarmer.java#warm
+     kind: flow-chart
+     steps: 7 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;--hot:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:var(--box-line);stroke-width:1.4;rx:6}
+  .n-box text{font-size:11.5px;fill:#173d37}
+  .n-dec rect{fill:var(--dec);stroke:var(--dec-line);stroke-width:1.4}
+  .n-dec text{font-size:11px;fill:#6b4f28}
+  .n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.4;rx:14}
+  .n-term text{font-size:11.5px;fill:#14513f;font-weight:600}
+  .n-cur rect{filter:drop-shadow(0 0 0 2px var(--hot));stroke:var(--hot);stroke-width:2.2}
+  .n-cur text{font-weight:700}
+  .edge{fill:none;stroke:#a8c4be;stroke-width:1.3}
+  .edge.hot{stroke:var(--hot);stroke-width:2.2}
+  .edge-lab{font-size:9px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--hot)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>warmer 在 reader 上线前的执行位置</h2>
+<div class="sub">逐步看 refresh 产出新 reader 后，warmer 在交给搜索前做了哪些前置检查、派发与等待。</div>
+<svg id="flow" viewBox="0 0 760 450"></svg>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">7</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+
+<script>
+var NODES=[
+ {id:"refresh",kind:"term",x:280,y:8,w:200,h:40,text:"refresh 产出新 reader"},
+ {id:"listen",kind:"box",x:280,y:64,w:200,h:44,text:"RefreshWarmerListener.accept",sub:"warmer != null"},
+ {id:"check",kind:"dec",x:270,y:124,w:220,h:54,text:"分片未关闭且 warmer 开启？"},
+ {id:"pre",kind:"box",x:285,y:194,w:190,h:42,text:"onPreWarm()：current+1"},
+ {id:"dispatch",kind:"box",x:280,y:252,w:200,h:46,text:"listener.warmReader",sub:"派任务到 WARMER 线程池"},
+ {id:"await",kind:"box",x:280,y:314,w:200,h:44,text:"awaitTermination()",sub:"集中等待全部 handle"},
+ {id:"post",kind:"term",x:280,y:374,w:200,h:42,text:"onPostWarm + 交付查询"}
+];
+var EDGES=[
+ {from:"refresh",to:"listen",label:""},
+ {from:"listen",to:"check",label:""},
+ {from:"check",to:"pre",label:"是",kind:"yes"},
+ {from:"check",to:"post",label:"否：直接返回",kind:"no",curve:78},
+ {from:"pre",to:"dispatch",label:""},
+ {from:"dispatch",to:"await",label:""},
+ {from:"await",to:"post",label:""}
+];
+var STEPS=[
+ {node:"refresh",title:"refresh 触发预热链",body:"InternalEngine 的 reader 管理器刷新时回调 RefreshWarmerListener；assertSearcherIsWarmedUp 断言 reader 在交给搜索前已预热。",sym:"RefreshWarmerListener.accept(reader, previousReader)"},
+ {node:"listen",title:"委托给 IndexWarmer",body:"accept 里若 warmer 非空就调 warmer.warm(reader)；这是 IndexService 建分片时挂上的 Engine.Warmer lambda。",sym:"warmer.warm(reader)"},
+ {node:"check",title:"两道前置检查",body:"分片处于 CLOSED 或 index.warmer.enabled=false 时直接返回，且不记入统计；这是避免关闭期噪音与尊重用户开关。",sym:"IndexWarmer.warm: shard.state() / isWarmerEnabled()"},
+ {node:"pre",title:"记录开始",body:"shard.warmerService().onPreWarm() 令 current 计数加一，对应 _cat 里的 warmer.current 列。",sym:"ShardIndexWarmerService.onPreWarm()"},
+ {node:"dispatch",title:"逐个 Listener 派活",body:"FieldDataWarmer 与 BitSetProducerWarmer 各自 warmReader，把全局序数与 bitset 任务丢进 WARMER 线程池，返回 TerminationHandle。",sym:"IndexWarmer.Listener.warmReader(shard, reader)"},
+ {node:"await",title:"集中等待完成",body:"逐个 handle.awaitTermination()；被中断则设回中断位并 break，已派出的任务继续跑完。",sym:"TerminationHandle.awaitTermination()"},
+ {node:"post",title:"记耗时并交付 reader",body:"onPostWarm(took) 减 current、累加耗时到 warmerMetric。此后 reader 才算 isWarmedUp，第一个查询命中已加载缓存。",sym:"ShardIndexWarmerService.onPostWarm(took)"}
+];
+var svg=document.getElementById("flow"),NS="http://www.w3.org/2000/svg",cur=0;
+function el(tag,attrs,text){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e;}
+function nodeById(id){for(var i=0;i<NODES.length;i++)if(NODES[i].id===id)return NODES[i];return null;}
+function anchor(n,s){if(s==="l")return{x:n.x,y:n.y+n.h/2};if(s==="r")return{x:n.x+n.w,y:n.y+n.h/2};if(s==="t")return{x:n.x+n.w/2,y:n.y};return{x:n.x+n.w/2,y:n.y+n.h};}
+function geom(a,b,c){var dx=(b.x+b.w/2)-(a.x+a.w/2),dy=(b.y+b.h/2)-(a.y+a.h/2),f,t;
+ if(Math.abs(dx)>=Math.abs(dy)){f=anchor(a,dx>=0?"r":"l");t=anchor(b,dx>=0?"l":"r");}else{f=anchor(a,dy>=0?"b":"t");t=anchor(b,dy>=0?"t":"b");}
+ if(!c)return{d:"M"+f.x+","+f.y+" L"+t.x+","+t.y,mid:{x:(f.x+t.x)/2,y:(f.y+t.y)/2}};
+ var sg=dx>=0?1:-1,cx=(f.x+t.x)/2+c*sg,cy=(f.y+t.y)/2;
+ return{d:"M"+f.x+","+f.y+" Q"+cx+","+cy+" "+t.x+","+t.y,mid:{x:(f.x+2*cx+t.x)/4,y:(f.y+2*cy+t.y)/4}};}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);var hot={},cn=STEPS[cur].node;
+ EDGES.forEach(function(e,i){if(e.from===cn)hot[i]=true;});
+ EDGES.forEach(function(e,i){var a=nodeById(e.from),b=nodeById(e.to);if(!a||!b)return;var g=geom(a,b,e.curve||0);
+  svg.appendChild(el("path",{d:g.d,"class":"edge"+(hot[i]?" hot":"")}));
+  if(e.label)svg.appendChild(el("text",{x:g.mid.x,y:g.mid.y-4,"class":"edge-lab","text-anchor":"middle"},e.label));});
+ NODES.forEach(function(n){var g=el("g",{"class":"n-"+n.kind+(n.id===cn?" n-cur":"")});
+  if(n.kind==="dec"){var cx=n.x+n.w/2,cy=n.y+n.h/2;g.appendChild(el("rect",{x:n.x+18,y:n.y,width:n.w-36,height:n.h,rx:8}));g.appendChild(el("text",{x:cx,y:cy+4,"text-anchor":"middle"},n.text));}
+  else{g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:n.kind==="term"?14:6}));var ty=n.y+(n.sub?n.h/2-4:n.h/2+4);
+   g.appendChild(el("text",{x:n.x+n.w/2,y:ty,"text-anchor":"middle"},n.text));
+   if(n.sub)g.appendChild(el("text",{x:n.x+n.w/2,y:ty+16,"text-anchor":"middle","font-size":9.5,fill:"#5d716e","font-family":"Consolas,monospace"},n.sub));}
+  svg.appendChild(g);});
+ var s=STEPS[cur];document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div><div class=\"sym\">"+s.sym+"</div>";
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={nodes:NODES,edges:EDGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

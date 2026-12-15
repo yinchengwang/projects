@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>实时读先查版本表的分流路径</title>
+<!-- viz: project=elasticsearch feature=version-map-realtime-get
+     source: server/src/main/java/org/elasticsearch/index/engine/InternalEngine.java#realtimeGetUnderLock
+     kind: flow-chart
+     steps: 7 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;--accent:#176b55;--hot:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:var(--box-line);stroke-width:1.4;rx:6}
+  .n-box text{font-size:11.5px;fill:#173d37}
+  .n-dec rect{fill:var(--dec);stroke:var(--dec-line);stroke-width:1.4}
+  .n-dec text{font-size:11px;fill:#6b4f28}
+  .n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.4;rx:14}
+  .n-term text{font-size:11.5px;fill:#14513f;font-weight:600}
+  .n-cur rect{filter:drop-shadow(0 0 0 2px var(--hot));stroke:var(--hot);stroke-width:2.2}
+  .n-cur text{font-weight:700}
+  .edge{fill:none;stroke:#a8c4be;stroke-width:1.3}
+  .edge.hot{stroke:var(--hot);stroke-width:2.2}
+  .edge-lab{font-size:9px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>实时读先查版本表的分流路径</h2>
+<div class="sub">逐步看一次 realtime GET 如何先查版本、再判删除、再从 translog 或内部搜索器取回正文。</div>
+<svg id="flow" viewBox="0 0 760 440"></svg>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">7</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+
+<script>
+var NODES=[
+ {id:"start",kind:"term",x:280,y:8,w:200,h:40,text:"GET realtime=true"},
+ {id:"lock",kind:"box",x:285,y:66,w:190,h:44,text:"acquireLock(uid)",sub:"按 id 拿 KeyedLock"},
+ {id:"ver",kind:"box",x:285,y:126,w:190,h:44,text:"getVersionForRead",sub:"current → old → tombstone → archive"},
+ {id:"del",kind:"dec",x:285,y:186,w:190,h:54,text:"版本存在且未删除？"},
+ {id:"loc",kind:"dec",x:285,y:256,w:190,h:54,text:"readFromTranslog 且 location 非空？"},
+ {id:"tl",kind:"box",x:20,y:262,w:225,h:46,text:"translog.readOperation",sub:"按 location + rowIndex 读原文"},
+ {id:"srch",kind:"box",x:515,y:262,w:225,h:46,text:"refreshIfNeeded 后",sub:"getFromSearcher(INTERNAL)"},
+ {id:"end",kind:"term",x:285,y:350,w:190,h:42,text:"返回 GetResult"}
+];
+var EDGES=[
+ {from:"start",to:"lock",label:""},
+ {from:"lock",to:"ver",label:""},
+ {from:"ver",to:"del",label:""},
+ {from:"del",to:"tl",label:"是",kind:"yes",curve:34},
+ {from:"del",to:"srch",label:"已删除 / 无版本",kind:"no",curve:-34},
+ {from:"loc",to:"tl",label:"是",kind:"yes",curve:40},
+ {from:"loc",to:"srch",label:"否：回退",kind:"no",curve:-40},
+ {from:"tl",to:"end",label:"命中即返回",curve:-46},
+ {from:"srch",to:"end",label:"",curve:46}
+];
+var STEPS=[
+ {node:"start",title:"realtime 是一条专门分支",body:"InternalEngine.get 在 get.realtime() 为真时走版本表路径；否则用 EXTERNAL scope 从显式 refresh 后的外部快照读。",sym:"InternalEngine.get(Get, ...)"},
+ {node:"lock",title:"先按 id 加锁",body:"try (Releasable ignore = versionMap.acquireLock(get.uid()))。所有 *UnderLock 方法都要求持锁，不同 id 可并行。",sym:"LiveVersionMap.acquireLock(uid)"},
+ {node:"ver",title:"unsafe 表先补一次 refresh",body:"getVersionForRead 若发现 isUnsafeForGets()，在 synchronized 块里按 safeGenerationForGets 判断要不要 refreshInternalSearcher，然后 enforceSafeAccess。",sym:"InternalEngine.getVersionForRead(id)"},
+ {node:"del",title:"先看版本再决定读不读",body:"getUnderLock 依次查 current、old、tombstones、archive。isDelete() 为真直接返回 NOT_EXISTS；版本冲突抛 VersionConflictEngineException。",sym:"realtimeGetUnderLock: versionValue.isDelete()"},
+ {node:"loc",title:"能不能从 translog 直接取",body:"get.isReadFromTranslog() 且 getOperationLocation() 非空时走 translog；否则把 getFromSearcherIfNotInTranslog 置 true 准备回退。",sym:"versionValue.getOperationLocation()"},
+ {node:"tl",title:"按位置读一行操作",body:"translog.readOperation(opLoc.location(), opLoc.rowIndex()) 读回 Translog.Index，getFromTranslog 转成 GetResult。rowIndex≥0 表示批量记录中的单行。",sym:"translog.readOperation(location, rowIndex)"},
+ {node:"srch",title:"读不到就刷一次再读",body:"操作可能已移出 translog，或当时没记录 location。refreshIfNeeded(refreshSource, versionValue.seqNo) 后从 INTERNAL scope 的搜索器读。",sym:"getFromSearcher(..., SearcherScope.INTERNAL, ...)"}
+];
+var svg=document.getElementById("flow"),NS="http://www.w3.org/2000/svg",cur=0;
+function el(tag,attrs,text){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e;}
+function nodeById(id){for(var i=0;i<NODES.length;i++)if(NODES[i].id===id)return NODES[i];return null;}
+function anchor(n,side){if(side==="l")return{x:n.x,y:n.y+n.h/2};if(side==="r")return{x:n.x+n.w,y:n.y+n.h/2};if(side==="t")return{x:n.x+n.w/2,y:n.y};return{x:n.x+n.w/2,y:n.y+n.h};}
+function geom(a,b,curve){var dx=(b.x+b.w/2)-(a.x+a.w/2),dy=(b.y+b.h/2)-(a.y+a.h/2),from,to;
+ if(Math.abs(dx)>=Math.abs(dy)){from=anchor(a,dx>=0?"r":"l");to=anchor(b,dx>=0?"l":"r");}else{from=anchor(a,dy>=0?"b":"t");to=anchor(b,dy>=0?"t":"b");}
+ if(!curve)return{d:"M"+from.x+","+from.y+" L"+to.x+","+to.y,mid:{x:(from.x+to.x)/2,y:(from.y+to.y)/2}};
+ var sign=dx>=0?1:-1,cx=(from.x+to.x)/2+curve*sign,cy=(from.y+to.y)/2;
+ return{d:"M"+from.x+","+from.y+" Q"+cx+","+cy+" "+to.x+","+to.y,mid:{x:(from.x+2*cx+to.x)/4,y:(from.y+2*cy+to.y)/4}};}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);
+ var hot={},cn=STEPS[cur].node;EDGES.forEach(function(e,i){if(e.from===cn)hot[i]=true;});
+ EDGES.forEach(function(e,i){var a=nodeById(e.from),b=nodeById(e.to);if(!a||!b)return;var g=geom(a,b,e.curve||0);
+  svg.appendChild(el("path",{d:g.d,"class":"edge"+(hot[i]?" hot":"")}));
+  if(e.label)svg.appendChild(el("text",{x:g.mid.x,y:g.mid.y-4,"class":"edge-lab","text-anchor":"middle"},e.label));});
+ NODES.forEach(function(n){var g=el("g",{"class":"n-"+n.kind+(n.id===cn?" n-cur":"")});
+  if(n.kind==="dec"){var cx=n.x+n.w/2,cy=n.y+n.h/2;g.appendChild(el("rect",{x:n.x+18,y:n.y,width:n.w-36,height:n.h,rx:8}));g.appendChild(el("text",{x:cx,y:cy+4,"text-anchor":"middle"},n.text));}
+  else{g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:n.kind==="term"?14:6}));var ty=n.y+(n.sub?n.h/2-4:n.h/2+4);
+   g.appendChild(el("text",{x:n.x+n.w/2,y:ty,"text-anchor":"middle"},n.text));
+   if(n.sub)g.appendChild(el("text",{x:n.x+n.w/2,y:ty+16,"text-anchor":"middle","font-size":9.5,fill:"#5d716e","font-family":"Consolas,monospace"},n.sub));}
+  svg.appendChild(g);});
+ var s=STEPS[cur];document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div><div class=\"sym\">"+s.sym+"</div>";
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={nodes:NODES,edges:EDGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>
