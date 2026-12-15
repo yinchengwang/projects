@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>插入建图：connect_new_node 三段式落边</title>
+<!-- viz: project=vespa feature=hnsw-insert-connect-prune
+     source: searchlib/src/vespa/searchlib/tensor/hnsw_index.cpp#connect_new_node
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --self:#cfe8de;--neighbor:#b8dcce;--extra:#8fc9b6;--hot:#f3b8ac;--hot-line:#d0604f;
+    --removed:#e3e8ec;--best:#176b55;--accent:#2c6d58}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .row{display:flex;align-items:center;gap:9px;margin-bottom:7px}
+  .row .lab{width:74px;font-size:10.5px;color:#5d716e;text-align:right;flex:none}
+  .cells{display:flex;gap:4px;flex-wrap:wrap}
+  .cell{min-width:30px;height:32px;padding:3px 5px;border-radius:5px;border:1px solid var(--line);
+        background:#f4f8f6;display:flex;flex-direction:column;align-items:center;justify-content:center;
+        font-size:10px;font-family:Consolas,monospace;color:#26453f;transition:background .18s,box-shadow .18s}
+  .cell .n{font-weight:700;font-size:11px}
+  .cell.self{background:var(--self)}
+  .cell.neighbor{background:var(--neighbor)}
+  .cell.extra{background:var(--extra)}
+  .cell.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line)}
+  .cell.removed{background:var(--removed);color:#9aa6ad;text-decoration:line-through}
+  .cell.missing{background:repeating-linear-gradient(45deg,#f7faf9,#f7faf9 4px,#eef2f1 4px,#eef2f1 8px);color:#b7c2c0}
+  .arrow{align-self:center;color:#9db5ad;font-size:12px}
+  .controls{display:flex;align-items:center;gap:8px;margin-top:12px;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;
+         background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:var(--best);border-color:var(--best);color:#fff}
+  button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11px;color:var(--muted)}
+  .stepno b{color:var(--best);font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:88px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.72}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:11px}
+  .dot{height:3px;flex:1;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}.dot.cur{background:var(--best)}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>一条插入，三处邻接表被改</h2>
+<div class="sub">新节点 N 落在第 0 层；A、B、C 是候选邻居。橙框标出这一步动了的数组。</div>
+
+<div class="row"><span class="lab">新节点 N</span><div class="cells" id="self"></div></div>
+<div class="arrow">⇅</div>
+<div class="row"><span class="lab">邻居 A</span><div class="cells" id="a"></div></div>
+<div class="row"><span class="lab">邻居 B</span><div class="cells" id="b"></div></div>
+<div class="row"><span class="lab">邻居 C</span><div class="cells" id="c"></div></div>
+
+<div class="controls">
+  <button id="prev">上一步</button><button id="next" class="primary">下一步</button>
+  <button id="auto">自动播放</button><button id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+<div class="note">三段顺序不可换：先写自己 → 再补反向边 → 最后收缩邻居。收缩用与插入相同的选边规则重评估全部旧边，并双向删除被淘汰的边。</div>
+
+<script>
+var STEPS=[
+  {title:"起点：选中的候选已就位",body:"prepare 阶段每层用 search_layer 探索候选、select_neighbors 剪枝；complete 阶段 filter_valid_nodeids 过滤失效节点后，得到 A/B/C 三个有效邻居。此刻新节点 N 还没有邻居表。",sym:"filter_valid_nodeids(level, connections[level], nodeid)",self:[],a:[7,12,19],b:[4,9],c:[21,25],hot:""},
+  {title:"第 1 步：写自己的邻居表",body:"connect_new_node 第一句把 neighbors 整段写进 N 的第 0 层。此时 N 指向 A/B/C，但 A/B/C 还不知道 N 的存在——图暂时不对称，这个窗口只在写线程独占下存在。",sym:"_graph.set_link_array(nodeid, level, neighbors)",self:["A","B","C"],a:[7,12,19],b:[4,9],c:[21,25],hot:"self"},
+  {title:"第 2 步：给每个邻居补反向边",body:"遍历 neighbors，对每个邻居取旧边、调 add_link_to 追加 N。add_link_to 是整段复制后 push_back，再 set_link_array 换引用——写时复制让读者看不到半更新状态。现在图恢复对称。",sym:"add_link_to(neighbor_nodeid, level, old_links, nodeid)",self:["A","B","C"],a:[7,12,19,"N"],b:[4,9,"N"],c:[21,25,"N"],hot:"extra"},
+  {title:"第 3 步：检查邻居是否超限",body:"第二轮遍历 neighbors，对每个邻居调 shrink_if_needed。它读邻居旧边与 max_links_for_level(level) 比较，只有边的数量超过上界才动手——这里假定 A 的上界是 3，A 现在有 4 条，触发收缩。",sym:"if (old_links.size() > max_links) { ... }",self:["A","B","C"],a:[7,12,19,"N"],b:[4,9,"N"],c:[21,25,"N"],hot:"a"},
+  {title:"第 4 步：重算距离、重选边",body:"shrink_if_needed 把 A 的全部旧邻居重新算距离，交给同一个 select_neighbors 重选。启发式规则会挡掉被更近候选覆盖的节点——这里假设 19 被淘汰、N 留下。注意：不是简单截断尾部，而是重新评估。",sym:"auto split = select_neighbors(neighbors, max_links)",self:["A","B","C"],a:[7,12,"N"],b:[4,9,"N"],c:[21,25,"N"],hot:"a"},
+  {title:"第 5 步：双向删除被淘汰的边",body:"对每个被淘汰的编号调 remove_link_to——不只从 A 的数组删掉 19，还要从 19 的数组里删掉指向 A 的边。图始终保持对称，不留单侧幽灵边。随后入口点按层数决定是否更新，插入收尾。",sym:"remove_link_to(removed_nodeid, nodeid, level)",self:["A","B","C"],a:[7,12,"N"],b:[4,9,"N"],c:[21,25,"N"],hot:"removed"}
+];
+var cur=0,timer=null;
+function renderCells(id,vals,hot){
+  var box=document.getElementById(id);
+  box.innerHTML="";
+  vals.forEach(function(v){
+    var cls="cell";
+    if(v==="N") cls+=" self";
+    else if(v===19 && hot==="removed") cls+=" removed";
+    else if(typeof v==="number") cls+=" neighbor";
+    var d=document.createElement("div");d.className=cls;
+    d.innerHTML='<span class="n">'+v+'</span>';box.appendChild(d);
+  });
+}
+function render(){
+  var s=STEPS[cur];
+  renderCells("self",s.self,s.hot);renderCells("a",s.a,s.hot);renderCells("b",s.b,s.hot);renderCells("c",s.c,s.hot);
+  document.getElementById("explain").innerHTML=
+    '<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=(cur+1);
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+  var dots=document.getElementById("dots");dots.innerHTML="";
+  STEPS.forEach(function(_,i){var d=document.createElement("div");
+    d.className="dot"+(i<cur?" done":(i===cur?" cur":""));d.dataset.go=i;dots.appendChild(d);});
+}
+function stop(){if(timer){clearInterval(timer);timer=null;}document.getElementById("auto").textContent="自动播放";}
+document.getElementById("prev").addEventListener("click",function(){stop();if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){stop();if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){stop();cur=0;render();});
+document.getElementById("auto").addEventListener("click",function(){
+  if(timer){stop();return;}if(cur>=STEPS.length-1){cur=0;render();}
+  this.textContent="暂停";timer=setInterval(function(){if(cur>=STEPS.length-1){stop();return;}cur++;render();},1800);
+});
+document.getElementById("dots").addEventListener("click",function(e){var g=e.target.dataset.go;
+  if(g!==undefined){stop();cur=parseInt(g,10);render();}});
+document.getElementById("total").textContent=STEPS.length;
+render();
+window.__viz={steps:STEPS,go:function(i){cur=i;render();}};
+</script>
+</body>
+</html>

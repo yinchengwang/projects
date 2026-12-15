@@ -37,7 +37,7 @@ refresh 的职责是：把 engine 内存中尚未提交的写入（新文档、�
 
 ### 写入先进内存缓冲与 translog，搜索看不到
 
-一次 index 操作在 `InternalEngine` 里先写 translog，再把文档交给 Lucene 的 `IndexWriter`。Lucene 把文档攒在内存缓冲里（RAM buffer），并未立刻生成段文件。`IndexWriter` 只有在 flush 时才把缓冲写成段；而 refresh 调用的是 `DirectoryReader.openIfChanged`，把已经 flush 的段（哪怕是内存里刚写出的小段）包装成新的 reader 供搜索使用。所以在 refresh 之前，文档对实时 get 可见（走 translog/version map），对搜索不可见。这一步的分离正是 NRT 的本质。
+一次 index 操作在 `InternalEngine` 里先写 translog，再把文档交给 Lucene 的 IndexWriter。Lucene 把文档攒在内存缓冲里（RAM buffer），并未立刻生成段文件。IndexWriter 只有在 flush 时才把缓冲写成段；而 refresh 通过 `ReferenceManager` 的 `maybeRefresh` 把已经 flush 的段（哪怕是内存里刚写出的小段）包装成新的 `DirectoryReader` 供搜索使用。所以在 refresh 之前，文档对实时 get 可见（走 translog/version map），对搜索不可见。这一步的分离正是 NRT 的本质。
 
 ### refresh 打开的是新 reader，不是搬数据
 
@@ -129,7 +129,7 @@ Lucene 的 `ReferenceManager` 在 refresh 前后调用挂在它上面的 `Refres
 
 ### 第七步：写后等待策略按策略分流
 
-`AsyncAfterWriteAction.run()` 在写完调用 `PostWriteRefresh.refreshShard(policy, shard, location, listener, timeout)`。`WAIT_UNTIL` 走 `waitUntil` → `indexShard.addRefreshListener(location, ...)` → `RefreshListeners.addOrNotify`：若位置已可见就同步回调，否则挂起等下一次 refresh；挂满则 `forceRefresh.run()` 在当前线程强制刷并回调 true。`IMMEDIATE` 走 `immediate` → `indexShard.externalRefresh(FORCED_REFRESH_AFTER_INDEX, listener)`，直接强制一次外部刷新，不等调度器。`NONE` 直接回调 false。
+`run()` 在写完调用 `PostWriteRefresh.refreshShard(policy, shard, location, listener, timeout)`。`WAIT_UNTIL` 走 `waitUntil` → `indexShard.addRefreshListener(location, ...)` → `RefreshListeners.addOrNotify`：若位置已可见就同步回调，否则挂起等下一次 refresh；挂满则 `forceRefresh.run()` 在当前线程强制刷并回调 true。`IMMEDIATE` 走 `immediate` → `indexShard.externalRefresh(FORCED_REFRESH_AFTER_INDEX, listener)`，直接强制一次外部刷新，不等调度器。`NONE` 直接回调 false。
 
 ### 第八步：失败路径展开
 

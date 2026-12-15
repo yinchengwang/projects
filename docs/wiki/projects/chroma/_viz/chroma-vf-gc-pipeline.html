@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>GC 从版本文件到删除集</title>
+<!-- viz: project=chroma feature=version-file-lineage
+     source: rust/garbage_collector/src/garbage_collector_orchestrator_v2.rs#file_ref_counts
+     source: rust/garbage_collector/src/operators/compute_versions_to_delete.rs#ComputeVersionsToDeleteOperator
+     source: rust/garbage_collector/src/types.rs#FilePathRefCountSet
+     kind: flow-chart
+     steps: 6 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+ --box:#eef4f2;--boxline:#b8ccc6;--dec:#fdf3e7;--decline:#d9b98a;
+ --yes:#3ba17f;--no:#c8705c;--hot:#e0a020;--accent:#176b55}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+ font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}
+.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+svg{display:block;width:100%;height:auto}
+.n-box rect{fill:var(--box);stroke:var(--boxline);stroke-width:1.4;rx:6}
+.n-box text{font-size:11px;fill:#173d37}
+.n-dec rect{fill:var(--dec);stroke:var(--decline);stroke-width:1.4}
+.n-dec text{font-size:10.5px;fill:#6b4f28}
+.n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.4;rx:14}
+.n-term text{font-size:11px;fill:#14513f;font-weight:600}
+.cur rect{stroke:var(--hot);stroke-width:2.8;filter:drop-shadow(0 0 3px rgba(224,160,32,.5))}
+.cur text{font-weight:700}
+.edge{fill:none;stroke:#a8c4be;stroke-width:1.3}
+.edge.hot{stroke:var(--hot);stroke-width:2.4}
+.elab{font-size:9.5px;fill:#7b8f8b;font-family:Consolas,monospace}
+.controls{display:flex;align-items:center;gap:8px;margin-top:11px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+ padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:var(--a);border-color:var(--a);color:#fff}
+.controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+.controls button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+.stepno b{color:#14705a;font-size:13px}
+.explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+ padding:10px 13px;min-height:74px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+.explain .body{font-size:11.5px;line-height:1.7}
+.explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+ background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>GC：从版本文件算出「无人引用」的文件</h2>
+<div class="sub">沿流程走一遍：两遍扫描标记待删版本 → 展开文件 → 按存活状态加权计数 → 计数归零即删除。点「下一步」逐个节点。</div>
+<svg id="f" viewBox="0 0 760 430"></svg>
+<div class="controls">
+ <button id="prev">上一步</button><button id="next" class="primary">下一步</button>
+ <button id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="tot">6</span> 步</span>
+</div>
+<div class="explain" id="ex"></div>
+<script>
+var N=[
+ {id:"fetch",k:"term",x:278,y:12,w:190,h:38,t:"fetch + validate 版本文件"},
+ {id:"first",k:"box",x:275,y:80,w:196,h:46,t:"第一遍：从后往前数唯一版本",s:"oldest_version_to_keep"},
+ {id:"second",k:"box",x:275,y:154,w:196,h:46,t:"第二遍：标记待删版本",s:"marked_for_deletion=true"},
+ {id:"list",k:"box",x:275,y:228,w:196,h:46,t:"展开各版本的 file_paths",s:"ListFilesAtVersionsOperator"},
+ {id:"count",k:"dec",x:262,y:302,w:222,h:56,t:"按存活状态加权计数",s:"保留=1 / 待删=0"},
+ {id:"zero",k:"term",x:290,y:386,w:166,h:38,t:"as_set(0) → 删除集"}
+];
+var E=[
+ {f:"fetch",t:"first"},{f:"first",t:"second"},{f:"second",t:"list"},{f:"list",t:"count"},{f:"count",t:"zero"}
+];
+var S=[
+ {n:"fetch",t:"取回并校验",b:"fetch 从 collection.version_file_path 读取 protobuf 并解码；validate 校验集合 ID、末版本与段文件列表。版本文件是一份完整的版本历史快照。",s:"VersionFileManager::fetch"},
+ {n:"first",t:"第一遍：定保留下界",b:"从 versions 数组末尾往前数 min_versions_to_keep 个唯一版本号（用 last_version 去重），数到的那个就是 oldest_version_to_keep。",s:"for v in versions.iter().rev()"},
+ {n:"second",t:"第二遍：标记待删",b:"三重跳过：version==0、version >= oldest_version_to_keep、created_at_secs >= cutoff。剩下的标记 marked_for_deletion=true。",s:"version.marked_for_deletion = true"},
+ {n:"list",t:"把版本展开成文件集合",b:"每个版本的 file_paths 按类型展开：HNSW 用 format_key 展开多个 key，布隆过滤器直接收路径，稀疏索引用 get_all_block_ids 展开成块。结果为 FilePathSet。",s:"ListFilesAtVersionsOperator::run"},
+ {n:"count",t:"引用计数归零了吗",b:"保留版本的每个文件计数 +1，待删版本的每个文件计数 +0，merge 求和。只有计数为 0 的路径才是「只被待删版本引用」的文件。",s:"FilePathRefCountSet::as_set(0)"},
+ {n:"zero",t:"得到删除集",b:"as_set(0) 挑出计数为 0 的路径。被保留版本和待删版本同时引用的块计数为 1，会留下——这就是「准确算出哪些文件已无人引用」。",s:"file_paths_to_delete = ref_counts.as_set(0)"}
+];
+var f=document.getElementById("f"),NS="http://www.w3.org/2000/svg",cur=0;
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e}
+function nd(id){for(var i=0;i<N.length;i++)if(N[i].id===id)return N[i]}
+function anchor(n,side){if(side==="b")return{x:n.x+n.w/2,y:n.y+n.h};return{x:n.x+n.w/2,y:n.y}}
+function render(){
+ while(f.firstChild)f.removeChild(f.firstChild);
+ var cn=S[cur].n;
+ E.forEach(function(e,i){
+  var a=nd(e.f),b=nd(e.t),p=anchor(a,"b"),q=anchor(b,"t");
+  f.appendChild(el("path",{d:"M"+p.x+","+p.y+" L"+q.x+","+q.y,"class":"edge"+((e.f===cn||e.t===cn)?" hot":"")}));
+ });
+ N.forEach(function(n){
+  var g=el("g",{"class":"n-"+n.k+(n.id===cn?" cur":"")});
+  if(n.k==="dec"){
+   var cx=n.x+n.w/2,cy=n.y+n.h/2;
+   g.appendChild(el("rect",{x:n.x+18,y:n.y,width:n.w-36,height:n.h,rx:8}));
+   g.appendChild(el("text",{x:cx,y:cy-4,"text-anchor":"middle"},n.t));
+   g.appendChild(el("text",{x:cx,y:cy+13,"text-anchor":"middle","font-size":9.5,fill:"#6b4f28"},n.s));
+  }else{
+   g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:n.k==="term"?14:6}));
+   g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+(n.s?n.h/2-3:n.h/2+4),"text-anchor":"middle"},n.t));
+   if(n.s)g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+n.h/2+13,"text-anchor":"middle","font-size":9.5,fill:"#5d716e","font-family":"Consolas,monospace"},n.s));
+  }
+  f.appendChild(g);
+ });
+ var s=S[cur];
+ document.getElementById("ex").innerHTML='<div class="title">'+s.t+'</div><div class="body">'+s.b+'</div><div class="sym">'+s.s+'</div>';
+ document.getElementById("cur").textContent=cur+1;
+ document.getElementById("prev").disabled=cur===0;
+ document.getElementById("next").disabled=cur===S.length-1;
+}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render()}};
+document.getElementById("next").onclick=function(){if(cur<S.length-1){cur++;render()}};
+document.getElementById("reset").onclick=function(){cur=0;render()};
+document.getElementById("tot").textContent=S.length;
+render();
+window.__viz={nodes:N,edges:E,steps:S,set:function(i){cur=Math.max(0,Math.min(S.length-1,i));render()},get:function(){return cur}};
+</script>
+</body>
+</html>

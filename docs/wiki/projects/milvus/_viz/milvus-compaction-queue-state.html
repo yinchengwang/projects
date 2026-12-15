@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>任务池队列当前状态</title>
+<!-- viz: project=milvus feature=compaction-executor-pool
+     source: internal/datanode/compactor/executor.go#executor
+     kind: collection-state
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --slot:#eef4f2;--slotline:#c9dcd6;--used:#c3e3d6;--best:#176b55;
+    --hot:#d0604f;--empty:#f8faf9;--run:#dcebe4;--wait:#fdf3e7;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);
+         padding:9px 11px;margin-bottom:8px}
+  .panel .hd{display:flex;align-items:baseline;gap:8px;margin-bottom:6px}
+  .panel .hd b{font-size:11.5px;color:#123f39}
+  .panel .hd span{font-size:10px;color:#8a9a98;font-family:Consolas,monospace}
+  .slots{display:flex;gap:3px;flex-wrap:wrap}
+  .slot{width:62px;height:44px;border:1px solid var(--slotline);border-radius:5px;
+        background:var(--slot);display:flex;flex-direction:column;
+        align-items:center;justify-content:center;font-size:9px;
+        font-family:Consolas,monospace;color:#5d716e;position:relative}
+  .slot .id{font-size:11.5px;font-weight:700;color:#14513f}
+  .slot.used{background:var(--used)}
+  .slot.empty{background:var(--empty);color:#c0ccc9}
+  .slot.wait{background:var(--wait);color:#6b4f28}
+  .slot.run{background:var(--run)}
+  .slot.hot{box-shadow:inset 0 0 0 2px var(--hot);background:#f8e3dd}
+  .meter{margin-top:5px;font-size:10px;color:#5d716e;font-family:Consolas,monospace}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>任务池此刻装了什么</h2>
+<div class="sub">queue 是待执行，worker 是已开工；池满时新任务进 queue 而不是被拒绝。</div>
+
+<div class="panel">
+  <div class="hd"><b>taskCh（容量 1024）</b><span>等待被 Start 取走的 Compactor</span></div>
+  <div class="slots" id="queue"></div>
+  <div class="meter" id="queueMeter"></div>
+</div>
+
+<div class="panel">
+  <div class="hd"><b>exec pool（worker = 2）</b><span>同时在跑的 executeTask</span></div>
+  <div class="slots" id="pool"></div>
+  <div class="meter" id="poolMeter"></div>
+</div>
+
+<div class="panel">
+  <div class="hd"><b>usingSlots（记账）</b><span>给 DataCoord 看的占用，非并发上限</span></div>
+  <div class="meter" id="slotMeter"></div>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>为什么池满还能入队</b>：<code>Enqueue</code> 只拒绝停机与重复 planID；池满时是 <code>Start</code> 里的
+  <code>Submit</code> 阻塞，不是 RPC 被拒。<b>取消</b>只结算 queue 里 <code>queuedAt</code> 非零的项，
+  已进 worker 的靠任务自身 ctx 检查退出。
+</div>
+
+<script>
+var STEPS = [
+  {
+    title: "① 收到 101（L0，1 slot）",
+    queue: [{ id: "101" }], pool: [],
+    body: "compactionV2 构造好 task 后调 Enqueue：按 planID 去重、把 getTaskSlotUsage 与 resource 记账，然后送进 taskCh。此刻还没开工。",
+    sym: "Enqueue(task101, resource101) → usingSlots=1", hot: "101"
+  },
+  {
+    title: "② 收到 102（Mix，2 slot）",
+    queue: [{ id: "101" }, { id: "102" }], pool: [],
+    body: "第二个计划同样入队成功。usingSlots 涨到 3，但它只是记账口径，还没有任何 goroutine 在跑。",
+    sym: "usingSlots=3 · taskCh=[101,102]", hot: "102"
+  },
+  {
+    title: "③ Start 取 101 与 102 投递到池",
+    queue: [], pool: [{ id: "101" }, { id: "102" }],
+    body: "executeTask 把两者的 queuedAt 清零，经 GetExecPool().Submit 投到 2 个 worker 上。池占满 2/2。",
+    sym: "GetExecPool().Submit(executeTask)", hot: "101"
+  },
+  {
+    title: "④ 收到 103（聚类，4 slot）时池已满",
+    queue: [{ id: "103" }], pool: [{ id: "101" }, { id: "102" }],
+    body: "usingSlots 涨到 7，池也满了，但 Enqueue 依然成功——103 只是排在 taskCh 里等 worker 空出来，不会被拒。",
+    sym: "usingSlots=7 · taskCh=[103] · 池 2/2", hot: "103"
+  },
+  {
+    title: "⑤ 101 完成，腾出 worker 给 103",
+    queue: [], pool: [{ id: "102" }, { id: "103" }],
+    body: "completeTask 精确减掉入队时记的 1 slot，task101 变 completed；worker 空出后 Start 取走 103。慢任务没有饿死它。",
+    sym: "completeTask(101) → usingSlots=6", hot: "103"
+  }
+];
+
+var cur = 0;
+function renderSlots(el, items, cap, hot, meterEl, label) {
+  var html = "";
+  for (var i = 0; i < cap; i++) {
+    var it = items[i];
+    var cls = "slot " + (it ? (el.id === "pool" ? "run" : "wait") : "empty");
+    if (it && it.id === hot) cls += " hot";
+    html += '<div class="' + cls + '">' +
+      (it ? '<span class="id">' + it.id + "</span><span>任务</span>" : '<span>空</span>') + "</div>";
+  }
+  el.innerHTML = html;
+  meterEl.textContent = label + "：" + items.length + " / " + cap;
+}
+function render() {
+  var s = STEPS[cur];
+  renderSlots(document.getElementById("queue"), s.queue, 5, s.hot,
+    document.getElementById("queueMeter"), "排队");
+  renderSlots(document.getElementById("pool"), s.pool, 2, s.hot,
+    document.getElementById("poolMeter"), "执行中");
+  document.getElementById("slotMeter").textContent =
+    "usingSlots = " + [1, 3, 3, 7, 6][cur] + "  （记账值，不是并发上限）";
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    '<div class="sym">' + s.sym + "</div>";
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+render();
+window.__viz = {
+  steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>

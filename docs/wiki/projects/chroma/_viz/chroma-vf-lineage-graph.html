@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>版本文件、版本图与分叉谱系</title>
+<!-- viz: project=chroma feature=version-file-lineage
+     source: rust/garbage_collector/src/types.rs#version_graph_to_collection_dependency_graph
+     source: idl/chromadb/proto/coordinator.proto#CollectionVersionDependency
+     kind: graph-relate
+     steps: 5 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+ --a:#176b55;--b:#c8705c;--c:#3d6b9e;--dim:#a8c4be;--hot:#e0a020}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+ font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}
+.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+svg{display:block;width:100%;height:auto}
+.edge{stroke:var(--dim);stroke-width:1.4;fill:none}
+.edge.version{stroke-dasharray:4 3}
+.edge.lineage{stroke-width:2}
+.edge.hot{stroke:var(--hot);stroke-width:3}
+.node circle{fill:#eef4f2;stroke:#8fbfa8;stroke-width:1.6}
+.node.A circle{fill:#dceee6}
+.node.B circle{fill:#f6e0d9}
+.node.C circle{fill:#dce8f4}
+.node.hot circle{fill:var(--hot);stroke:#a06a00;stroke-width:2.6}
+.node.ghost circle{fill:#f2f2f2;stroke:#bbb;stroke-dasharray:3 2}
+.node text{font-size:10px;fill:#173d37;text-anchor:middle;font-weight:600}
+.node .lab{font-size:9px;fill:#5d716e;font-weight:400}
+.edge-lab{font-size:9px;fill:#7b8f8b;font-family:Consolas,monospace}
+.controls{display:flex;align-items:center;gap:8px;margin-top:10px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+ padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button:hover{border-color:#bfe4d7;color:var(--a)}
+.controls button.primary{background:var(--a);border-color:var(--a);color:#fff}
+.controls button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+.stepno b{color:#14705a;font-size:13px}
+.explain{margin-top:10px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+ padding:10px 13px;min-height:72px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+.explain .body{font-size:11.5px;line-height:1.7}
+.explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+ background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+.legend{display:flex;gap:14px;margin-top:10px;font-size:10.5px;color:#5d716e;flex-wrap:wrap}
+.legend i{display:inline-block;width:16px;height:0;border-top:2px solid var(--dim);vertical-align:middle;margin-right:4px}
+.legend i.ver{border-top:2px dashed var(--dim)}
+.legend i.lin{border-top:2px solid var(--b)}
+</style>
+</head>
+<body>
+<h2>版本图 + 分叉谱系：谁指向谁</h2>
+<div class="sub">版本文件给每个 (集合, 版本) 建节点并按版本号连虚线边；lineage 文件再补跨集合的实线边。点「下一步」看 GC 如何建图。</div>
+<svg id="g" viewBox="0 0 760 380"></svg>
+<div class="controls">
+ <button id="prev">上一步</button><button id="next" class="primary">下一步</button>
+ <button id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="tot">5</span> 步</span>
+</div>
+<div class="explain" id="ex"></div>
+<div class="legend">
+ <span><i class="ver"></i>集合内版本边（数组顺序）</span>
+ <span><i class="lin"></i>跨集合分叉边（lineage）</span>
+ <span style="color:#999">虚线圈 = VersionStatus::Deleted 补点</span>
+</div>
+<script>
+var N=[
+ {id:"a0",x:110,y:110,c:"A",t:"A · v0",g:0},{id:"a1",x:250,y:110,c:"A",t:"A · v1",g:0},
+ {id:"a2",x:390,y:110,c:"A",t:"A · v2",g:0},{id:"b0",x:250,y:255,c:"B",t:"B · v0",g:0},
+ {id:"c0",x:560,y:255,c:"C",t:"C · v0",g:0},{id:"a9",x:300,y:320,c:"A",t:"A · v3(已删)",g:1}
+];
+var E=[
+ {f:"a0",t:"a1",k:"version"},{f:"a1",t:"a2",k:"version"},{f:"a2",t:"a9",k:"version"},
+ {f:"a1",t:"b0",k:"lineage"},{f:"b0",t:"c0",k:"lineage"}
+];
+var S=[
+ {t:"从版本文件建节点",b:"每个 CollectionVersionFile 的 version_history 提供若干 (collection_id, version)。GC 为每个建一个 VersionGraphNode，状态Alive。",sym:"VersionGraphNode { collection_id, version, status }",hot:["a0","a1","a2"],edges:[]},
+ {t:"集合内按版本号连边",b:"同一集合的版本按 version 升序，两两之间连一条边（虚线）。链 a0→a1→a2 表达「v1 在 v0 之后」。注意：版本文件里没有 parent 字段，先后靠数组顺序。",sym:"graph.add_edge(prev, node, ())",hot:["a0","a1","a2"],edges:["a0>a1","a1>a2"]},
+ {t:"lineage 补跨集合边",b:"CollectionLineageFile 的每条 CollectionVersionDependency 变成一条实线：源端是 (source_collection_id, source_collection_version)，目标端是 (target_collection_id, 0)。B 从 A 的 v1 分叉，C 从 B 的 v0 分叉。",sym:"source_collection_version → target_collection_id · v0",hot:["a1","b0","c0"],edges:["a1>b0","b0>c0"]},
+ {t:"悬空版本补 Deleted 节点",b:"lineage 提到 A 的 v3，但版本文件里已经找不到它。GC 不报错，而是补一个 VersionStatus::Deleted 节点（虚线圈），让「已知但已删除」在图上可见。",sym:"versions_by_collection_id.entry(...).push((v, VersionStatus::Deleted))",hot:["a9","a2"],edges:["a2>a9"]},
+ {t:"折叠成集合依赖图",b:"version_graph_to_collection_dependency_graph 忽略集合内部边，只保留跨集合边并去重，得到 A→B→C。GC 硬删前对这张图做拓扑排序，下游还有存活分叉集合时不允许删源集合。",sym:"toposort(&collection_dependency_graph, None)",hot:["a1","b0","c0"],edges:["a1>b0","b0>c0"]}
+];
+var g=document.getElementById("g"),NS="http://www.w3.org/2000/svg",cur=0;
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e}
+function nd(id){for(var i=0;i<N.length;i++)if(N[i].id===id)return N[i];return null}
+function render(){
+ while(g.firstChild)g.removeChild(g.firstChild);
+ var s=S[cur],he=s.edges||[];
+ E.forEach(function(e){
+  var a=nd(e.f),b=nd(e.t),hot=he.indexOf(e.f+">"+e.t)>=0;
+  var mx=(a.x+b.x)/2,my=(a.y+b.y)/2;
+  g.appendChild(el("line",{x1:a.x,y1:a.y,x2:b.x,y2:b.y,
+   "class":"edge "+e.k+(hot?" hot":"")}));
+  g.appendChild(el("text",{x:mx,y:my-5,"class":"edge-lab","text-anchor":"middle"},
+   e.k==="version"?"version":"lineage"));
+ });
+ N.forEach(function(n){
+  var hot=s.hot.indexOf(n.id)>=0;
+  var gr=el("g",{"class":"node "+n.c+(hot?" hot":"")+(n.g?" ghost":"")});
+  gr.appendChild(el("circle",{cx:n.x,cy:n.y,r:24}));
+  gr.appendChild(el("text",{x:n.x,y:n.y+3},n.t.split(" · ")[0]));
+  gr.appendChild(el("text",{x:n.x,y:n.y+40,"class":"lab"},n.t.split(" · ")[1]));
+  g.appendChild(gr);
+ });
+ document.getElementById("ex").innerHTML='<div class="title">'+s.t+'</div><div class="body">'+s.b+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;
+ document.getElementById("prev").disabled=cur===0;
+ document.getElementById("next").disabled=cur===S.length-1;
+}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render()}};
+document.getElementById("next").onclick=function(){if(cur<S.length-1){cur++;render()}};
+document.getElementById("reset").onclick=function(){cur=0;render()};
+document.getElementById("tot").textContent=S.length;
+render();
+window.__viz={nodes:N,edges:E,steps:S,set:function(i){cur=Math.max(0,Math.min(S.length-1,i));render()},get:function(){return cur}};
+</script>
+</body>
+</html>

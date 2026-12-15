@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>shrink_if_needed 前后邻接表状态</title>
+<!-- viz: project=vespa feature=hnsw-insert-connect-prune
+     source: searchlib/src/vespa/searchlib/tensor/hnsw_index.cpp#shrink_if_needed
+     source: searchlib/src/vespa/searchlib/tensor/hnsw_index.cpp#remove_link_to
+     kind: collection-state
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --slot:#eef4f2;--slotline:#c9dcd6;--used:#c3e3d6;--best:#176b55;--hot:#d0604f;
+    --drop:#eadfe2;--empty:#f8faf9}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 11px;margin-bottom:7px}
+  .panel .hd{display:flex;align-items:baseline;gap:8px;margin-bottom:6px}
+  .panel .hd b{font-size:11.5px;color:#123f39}
+  .panel .hd span{font-size:10px;color:#8a9a98;font-family:Consolas,monospace}
+  .slots{display:flex;gap:4px;flex-wrap:wrap}
+  .slot{width:46px;height:40px;border:1px solid var(--slotline);border-radius:5px;background:var(--slot);
+        display:flex;flex-direction:column;align-items:center;justify-content:center;font-size:9px;
+        font-family:Consolas,monospace;color:#5d716e;position:relative}
+  .slot .id{font-size:12px;font-weight:700;color:#14513f}
+  .slot.used{background:var(--used)}
+  .slot.hot{box-shadow:inset 0 0 0 2px var(--hot);background:#f8e3dd}
+  .slot.drop{background:var(--drop);color:#9a6b73;text-decoration:line-through}
+  .slot.new{background:#d8ecdf;box-shadow:inset 0 0 0 2px var(--best)}
+  .slot .tag{position:absolute;top:-1px;right:2px;font-size:7px;color:var(--hot)}
+  .meter{margin-top:5px;font-size:10px;color:#5d716e;font-family:Consolas,monospace}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+           padding:10px 12px;min-height:76px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;
+         background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:var(--best);border-color:var(--best);color:#fff}
+  .stepno{margin-left:auto;font-size:11px;color:var(--muted)}
+  .stepno b{color:var(--best);font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>收缩不是截断，是重评估 + 双向删除</h2>
+<div class="sub">A 节点第 0 层上界为 3。点下一步看它从超限到恢复的过程。</div>
+
+<div class="panel"><div class="hd"><b>A 的邻居链表（第 0 层）</b><span id="limit">上界 3</span></div>
+  <div class="slots" id="alist"></div><div class="meter" id="ameter"></div></div>
+<div class="panel"><div class="hd"><b>对端 19 的邻居链表</b><span>反向边检查</span></div>
+  <div class="slots" id="nineteen"></div><div class="meter" id="mmeter"></div></div>
+
+<div class="explain" id="explain"></div>
+<div class="controls">
+  <button id="prev">上一步</button><button id="next" class="primary">下一步</button>
+  <button id="auto">自动播放</button><button id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="note">被淘汰的边不只从 A 移除，还用 remove_link_to 从对端反向删除——图始终保持对称。</div>
+
+<script>
+var MAX=3;
+var STEPS=[
+  {title:"起点：A 未超限",body:"A 有 7、12 两条边，加上反向补边前的状态，邻居数还在上界之内。shrink_if_needed 读 old_links 与 max_links_for_level(level)，只有超过上界才动手。",sym:"old_links.size() > max_links ?",a:[7,12],n:[2,5,42],drop:"",newHot:"",tag:""},
+  {title:"第 1 步：补反向边让 A 超限",body:"connect_new_node 的第二轮遍历里，add_link_to 给 A 追加了指向新节点 N 的边。A 从 2 条涨到 4 条，跨过上界 3——这正是要收缩的原因。",sym:"add_link_to(A, level, old_links, N)",a:[7,12,19,"N"],n:[2,5,42,"A"],drop:"",newHot:"new",tag:"N"},
+  {title:"第 2 步：重算全部旧边距离",body:"shrink_if_needed 不信任旧边顺序：它以 A 的向量构造距离函数，对 7、12、19、N 四条旧边逐一 calc_distance，装进候选向量——包括刚刚加进来的 N。",sym:"for (id : old_links) neighbors.emplace_back(id, dist)",a:[7,12,19,"N"],n:[2,5,42,"A"],drop:"",newHot:"hot",tag:""},
+  {title:"第 3 步：用同一规则重选",body:"把候选交给 select_neighbors(max_links=3)。启发式按遮挡规则挑空间分散的邻居：19 被更近的 12 遮住，进入 unused；7、12、N 留下。注意——不是截掉尾部，而是重新评估。",sym:"auto split = select_neighbors(neighbors, 3)",a:[7,12,"N"],n:[2,5,42,"A"],drop:"19",newHot:"drop",tag:""},
+  {title:"第 4 步：写回 + 双向删除",body:"选中的写成 new_links 写回 A；被淘汰的 19 通过 remove_link_to 从 A 删掉，同时把 19 数组里指向 A 的边也删掉。A 恢复 3 条且图对称，插入收尾。",sym:"remove_link_to(19, A, level)",a:[7,12,"N"],n:[2,5,42],drop:"19",newHot:"drop",tag:""}
+];
+var cur=0,timer=null;
+function renderSlots(id,vals,drop,newHot,tag){
+  var box=document.getElementById(id);box.innerHTML="";
+  vals.forEach(function(v){
+    var cls="slot";
+    if(v==="N") cls+=" used";
+    if(v===19 && drop==="19") cls+=" drop";
+    if(v==="N" && newHot==="new") cls+=" new";
+    var s=document.createElement("div");s.className=cls;
+    s.innerHTML='<span class="id">'+v+'</span>';
+    if(v==="N" && tag) s.innerHTML+='<span class="tag">新</span>';
+    box.appendChild(s);
+  });
+}
+function render(){
+  var s=STEPS[cur];
+  renderSlots("alist",s.a,s.drop,s.newHot,s.tag);
+  renderSlots("nineteen",s.n,s.drop,"","");
+  document.getElementById("ameter").textContent="边数 "+(cur===0?2:cur===2?4:3)+" / 上界 "+MAX;
+  document.getElementById("mmeter").textContent=cur===4?"19 指向 A 的反向边已删除":"19 → A 仍在（尚未删除）";
+  document.getElementById("explain").innerHTML=
+    '<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=(cur+1);
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+function stop(){if(timer){clearInterval(timer);timer=null;}document.getElementById("auto").textContent="自动播放";}
+document.getElementById("prev").addEventListener("click",function(){stop();if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){stop();if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){stop();cur=0;render();});
+document.getElementById("auto").addEventListener("click",function(){if(timer){stop();return;}if(cur>=STEPS.length-1){cur=0;render();}
+  this.textContent="暂停";timer=setInterval(function(){if(cur>=STEPS.length-1){stop();return;}cur++;render();},1900);});
+document.getElementById("total").textContent=STEPS.length;
+render();
+window.__viz={steps:STEPS,go:function(i){cur=i;render();}};
+</script>
+</body>
+</html>

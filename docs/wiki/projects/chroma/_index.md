@@ -98,6 +98,7 @@ refs:
 - **v2 新增**：[`f27-ordered-blockfile-writer.md`](f27-ordered-blockfile-writer.md) —— OrderedBlockfileWriter 有序块写入：靠块栈与单向游标维持块间键序
 
 - **v2 新增**：[`f28-blockfile-provider.md`](f28-blockfile-provider.md) —— BlockfileProvider 统一入口：枚举分派本地与 Arrow 两种读取器
+- **v2 新增**：[`f29-version-file-lineage.md`](f29-version-file-lineage.md) —— VersionFile 版本文件与谱系：每版自包含文件清单 + 独立 lineage 谱系，GC 靠引用计数算出无人引用的文件
 
 ## 关键取舍
 

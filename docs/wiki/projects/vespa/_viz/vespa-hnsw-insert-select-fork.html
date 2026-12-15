@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>select_neighbors 两条选边路径</title>
+<!-- viz: project=vespa feature=hnsw-insert-connect-prune
+     source: searchlib/src/vespa/searchlib/tensor/hnsw_index.cpp#select_neighbors
+     source: searchlib/src/vespa/searchlib/tensor/hnsw_index.cpp#select_neighbors_heuristic
+     kind: flow-chart
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --box:#eef4f2;--boxline:#b8ccc6;--dec:#fdf3e7;--decline:#d9b98a;--term:#dcebe4;
+    --yes:#3ba17f;--no:#c8705c;--hot:#176b55;--used:#c3e3d6;--drop:#eadfe2}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:var(--boxline);stroke-width:1.4}
+  .n-box text{font-size:10.5px;fill:#173d37}
+  .n-dec rect{fill:var(--dec);stroke:var(--decline);stroke-width:1.4}
+  .n-dec text{font-size:10px;fill:#6b4f28}
+  .n-term rect{fill:var(--term);stroke:#8fbfa8;stroke-width:1.4}
+  .n-term text{font-size:10.5px;fill:#14513f;font-weight:600}
+  .n-cur rect{stroke:var(--hot);stroke-width:2.6;filter:drop-shadow(0 0 3px #9fd8c4)}
+  .n-cur text{font-weight:700}
+  .edge{fill:none;stroke:#9db9b1;stroke-width:1.4}
+  .edge.hot{stroke:var(--hot);stroke-width:2.6}
+  .edge-lab{font-size:9px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .edge-lab.yes{fill:var(--yes)}.edge-lab.no{fill:var(--no)}
+  .controls{display:flex;gap:8px;align-items:center;margin-top:11px;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;
+         background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:var(--hot);border-color:var(--hot);color:#fff}
+  .stepno{margin-left:auto;font-size:11px;color:var(--muted)}
+  .stepno b{color:var(--hot);font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:78px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .pills{margin-top:8px;font-size:10.5px;font-family:Consolas,monospace}
+  .pill{display:inline-block;padding:2px 6px;margin:1px;border-radius:4px;background:#eef2f1;color:#5d716e}
+  .pill.used{background:var(--used);color:#14513f;font-weight:700}
+  .pill.drop{background:var(--drop);color:#8a6068;text-decoration:line-through}
+  .note{margin-top:9px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>同一份候选，两种选法</h2>
+<div class="sub">候选按距离标了数值。点下一步看开关怎么分叉、两种路径各留下哪些边。</div>
+
+<svg id="svg" viewBox="0 0 760 410" xmlns="http://www.w3.org/2000/svg"></svg>
+<div class="explain" id="explain"></div>
+<div class="controls">
+  <button id="prev">上一步</button><button id="next" class="primary">下一步</button>
+  <button id="auto">自动播放</button>
+  <span class="stepno">步 <b id="stepno">1</b>/5</span>
+</div>
+<div class="note">工厂把 heuristic_select_neighbors 写死为 true，线上永远走启发式；简单法只在改 C++ 重编译后才走到。</div>
+
+<script>
+var NS="http://www.w3.org/2000/svg";
+var NODES=[
+  {id:"entry",x:300,y:12,w:170,h:40,cls:"n-box",t:"同一份候选 neighbors"},
+  {id:"dec",  x:285,y:80,w:200,h:44,cls:"n-dec",t:"heuristic_select_neighbors ?"},
+  {id:"simple",x:35,y:170,w:240,h:54,cls:"n-box",t:"select_neighbors_simple\n按距离排序取前 max_links"},
+  {id:"heur",  x:475,y:170,w:245,h:54,cls:"n-box",t:"select_neighbors_heuristic\nNearestPriQ + 遮挡判定"},
+  {id:"sres",  x:35,y:270,w:240,h:50,cls:"n-term",t:"used: 距离最近的 k 个"},
+  {id:"hres",  x:475,y:270,w:245,h:50,cls:"n-term",t:"used: 空间分散的 k 个"},
+  {id:"end",   x:300,y:350,w:170,h:38,cls:"n-term",t:"SelectResult"}
+];
+var EDGES=[
+  {a:"entry",b:"dec",lab:"",kind:"edge"},
+  {a:"dec",b:"simple",lab:"false",kind:"no"},
+  {a:"dec",b:"heur",lab:"true",kind:"yes"},
+  {a:"simple",b:"sres",lab:"",kind:"edge"},
+  {a:"heur",b:"hres",lab:"",kind:"edge"},
+  {a:"sres",b:"end",lab:"",kind:"edge"},
+  {a:"hres",b:"end",lab:"",kind:"edge"}
+];
+var STEPS=[
+  {cur:["entry","dec"],edge:[0],
+   t:"第 1 步：分发点只有一句 if",
+   b:"select_neighbors 自己没有任何筛选逻辑，只按配置布尔二选一转发。prepare 探索与 shrink 收缩都调它，因此两处共用同一套选边口径。",
+   m:"if (_cfg.heuristic_select_neighbors()) ... else ...",
+   pills:[["A",1,"used"],["B",2,"used"],["C",3,"used"],["D",8,"used"]]},
+  {cur:["dec","simple"],edge:[1],
+   t:"第 2 步：简单法——排序截断",
+   b:"select_neighbors_simple 复制一份候选，用 LesserDistance 按距离升序排，前 max_links 个进 used，其余只要 nodeid 进 unused。它不重新算距离。",
+   m:"std::sort(sorted.begin(), sorted.end(), LesserDistance())",
+   pills:[["A",1,"used"],["B",2,"used"],["C",3,"used"],["D",8,"drop"]]},
+  {cur:["simple","sres"],edge:[3],
+   t:"第 3 步：简单法的边挤在一侧",
+   b:"A/B/C 是绝对最近的三个，但它们可能全在空间的同一方向——图在那个方向过密、反方向过疏。这就是启发式要修的问题。",
+   m:"result.used.push_back(candidate)  // 前 max_links 个",
+   pills:[["A",1,"used"],["B",2,"used"],["C",3,"used"],["D",8,"drop"]]},
+  {cur:["dec","heur","hres"],edge:[2,4],
+   t:"第 4 步：启发式——遮挡判定",
+   b:"候选压进 NearestPriQ 逐个弹最近者；have_closer_distance 检查已选邻居里有没有更近的把它遮住。被遮住就丢进 unused，否则收下，收满就停止。",
+   m:"if (have_closer_distance(candidate, result.used)) ...",
+   pills:[["A",1,"used"],["B",2,"used"],["C",3,"drop"],["D",8,"used"]]},
+  {cur:["hres","end","sres"],edge:[5,6],
+   t:"第 5 步：同一份候选，边集不同",
+   b:"简单法留下 A/B/C，启发式留下 A/B/D——C 被更近的 B 遮住，D 因方向分散反而入选。两种路径返回同样的 SelectResult 结构，但 used/unused 的内容完全不同。",
+   m:"SelectResult { used; unused; }",
+   pills:[["simple",0,"used"],["A,B,C",0,"used"],["heur",0,"used"],["A,B,D",0,"used"]]}
+];
+var step=0,timer=null;
+function el(tag,attrs){var e=document.createElementNS(NS,tag);Object.keys(attrs).forEach(function(k){e.setAttribute(k,attrs[k]);});return e;}
+function center(n){return{x:n.x+n.w/2,y:n.y+n.h/2,top:n.y,bot:n.y+n.h,left:n.x,right:n.x+n.w};}
+function render(){
+  var svg=document.getElementById("svg");svg.innerHTML="";
+  EDGES.forEach(function(edge,ei){
+    var a=center(NODES.filter(function(n){return n.id===edge.a;})[0]);
+    var b=center(NODES.filter(function(n){return n.id===edge.b;})[0]);
+    var d;
+    if(edge.a==="dec"&&edge.b==="simple"){
+      d="M "+a.left+" "+a.y+" C "+(a.left-70)+" "+a.y+" "+b.x+" "+b.y+" "+b.right+" "+b.y;
+    }else if(edge.a==="dec"&&edge.b==="heur"){
+      d="M "+a.right+" "+a.y+" C "+(a.right+70)+" "+a.y+" "+b.x+" "+b.y+" "+b.left+" "+b.y;
+    }else{
+      d="M "+a.x+" "+a.bot+" C "+a.x+" "+((a.bot+b.top)/2)+" "+b.x+" "+((a.bot+b.top)/2)+" "+b.x+" "+b.top;
+    }
+    svg.appendChild(el("path",{d:d,class:"edge"+(STEPS[step].edge.indexOf(ei)>=0?" hot":"")}));
+    var lab=el("text",{x:edge.a==="dec"?(edge.b==="simple"?a.left-38:a.right+30):((a.x+b.x)/2+8),
+                       y:edge.a==="dec"?a.y-7:(a.bot+b.top)/2,
+                       class:"edge-lab "+(edge.kind==="yes"?"yes":edge.kind==="no"?"no":"")});
+    lab.textContent=edge.lab;svg.appendChild(lab);
+  });
+  NODES.forEach(function(n){
+    var g=el("g",{class:n.cls+(STEPS[step].cur.indexOf(n.id)>=0?" n-cur":"")});
+    g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:6}));
+    var lines=n.t.split("\n");
+    lines.forEach(function(line,i){var t=el("text",{x:n.x+n.w/2,y:n.y+n.h/2-(lines.length-1)*7+i*14+4,"text-anchor":"middle"});
+      t.textContent=line;g.appendChild(t);});
+    svg.appendChild(g);
+  });
+  var s=STEPS[step];
+  document.getElementById("explain").innerHTML=
+    '<div class="title">'+s.t+'</div><div class="body">'+s.b+'</div><div class="sym">'+s.m+'</div>'+
+    '<div class="pills">'+s.pills.map(function(p){return '<span class="pill '+p[2]+'">'+p[0]+(p[1]?'('+p[1]+')':'')+'</span>';}).join("")+'</div>';
+  document.getElementById("stepno").textContent=(step+1);
+}
+function stop(){if(timer){clearInterval(timer);timer=null;}document.getElementById("auto").textContent="自动播放";}
+document.getElementById("prev").addEventListener("click",function(){stop();step=(step+STEPS.length-1)%STEPS.length;render();});
+document.getElementById("next").addEventListener("click",function(){stop();step=(step+1)%STEPS.length;render();});
+document.getElementById("auto").addEventListener("click",function(){if(timer){stop();return;}this.textContent="暂停";
+  timer=setInterval(function(){step=(step+1)%STEPS.length;render();},2000);});
+render();
+window.__viz={kind:"flow-chart",nodes:NODES,edges:EDGES,steps:STEPS,step:step};
+</script>
+</body>
+</html>
