@@ -73,6 +73,22 @@ refs:
 
 `build_read_context` 返回 `(Vec<ShardSnapshot>, HashMap<Uuid, InMemoryMemTables>)`：前者是每个分片的快照（当前代次 + 未收敛 SSTable），后者是活动分片与冻结分片的内存表。快照由 `snapshot_from_manifest` 构造，带 spec id 与 current generation，跳过水位以下的 SSTable。WAL-only 模式（`enable_memtable=false`）没有内存表，跳过 live-writer 快照——这也是 Lance 禁止在 WAL-only 模式下维护索引的原因，那种模式只有普通扫描能到读路径。
 
+### 写入侧的常量与确定性派生
+
+`merge/lsm.rs` 顶部一组常量把分片约定固定下来。`SHARDING_SPEC_ID = 1` 必须与 Lance 的 `InitializeMemWalBuilder` 一致，写入器配置默认带着它；三个 transform 名 `BUCKET_TRANSFORM = "bucket"`、`IDENTITY_TRANSFORM = "identity"`、`UNSHARDED_TRANSFORM = "unsharded"` 与 `NUM_BUCKETS_PARAM = "num_buckets"` 是 lancedb 与内核之间的字符串契约——`resolve_lsm_mode` 靠它们把落盘的规格还原成 `LsmMode`。`SHARD_NAMESPACE` 是一个写死的 UUID（`Uuid::from_u128(0x4c53_4d57_5249_5445_5f53_4841_5244_3031)`），用它派生的 bucket/identity 分片 id 因此跨进程稳定。这组常量解释了为什么分片规格装上后不能改：规格 id 与目录绑定，旧 SSTable 都归在它下面。
+
+### 读侧快照的构造细节
+
+`snapshot_from_manifest` 把一个 `ShardManifest` 变成 `ShardSnapshot`：先 `ShardSnapshot::new(shard_id)`，带上 manifest 的 `shard_spec_id` 与 `current_generation`，再遍历 manifest 里的 SSTable，跳过代次小于等于 compaction 水位的那些，把剩下的挂进快照。水位来自 `exclusion_watermarks`，它按分片取「compaction 水位与每个依赖索引 catch-up 水位的最小值」——注释强调不能少算任何一个索引，否则基准臂是 index-only 时那条 arm 会静默少返回行。注意这里的快照是「当前 + 尚未收敛」的集合，与基准表是并列关系而非替代关系。
+
+### 结果投影的收尾
+
+`restore_projection(plan, &query, &pk_columns)` 是 RTE 读计划的最后一步。Lance 为了去重会在内部把主键列追加进结果并保持在那里，而调用方的 `select` 未必请求了这些列；这个函数把没被请求的主键列丢掉，让输出列与查询投影严格一致。`with_pk_fallback` 那条 hybrid 分支也有对称的 `strip`（`PkFusion` 的方法），把代理 `_rowid` 与注入的主键列一并移除。两处「内部加列、返回前去掉」的设计说明：主键与代理 id 只是执行期的 join 材料，不是给用户的数据。
+
+### 向量臂的过取因子
+
+`LSM_OVERFETCH_FACTOR = 2.0` 是向量/FTS 臂的过取倍数。默认 1.0 时，一个因跨代次主键去重而被挡掉的候选会让源恰好取满 k、却返回少于 k 个活行；upsert 经常制造这种被挡候选，所以每路多取一些来填满结果页。这个常量是「去重发生在合并阶段」这一事实的直接后果——扫描器只在最后按主键挑新一代，前面各臂无法预知哪些候选会被挡掉。
+
 <figure class="wiki-viz" data-viz="lancedb-rte-read-merge-sequence" data-kind="sequence-diagram" data-title="读请求先查追加层再合并基准表的时序"></figure>
 
 ## 怎么实现的

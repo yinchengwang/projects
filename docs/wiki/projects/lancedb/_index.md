@@ -83,6 +83,8 @@ refs:
 
 - **v2 新增**：[`f20-unenforced-primary-key-metadata.md`](f20-unenforced-primary-key-metadata.md) —— 未强制主键：单列登记只写字段元数据，不校验唯一性，供 merge/RTE 去重/融合代理 id 消费
 
+- **v2 新增**：[`f21-rte-write-lsm-single-shard.md`](f21-rte-write-lsm-single-shard.md) —— RTE 写路径：upsert 经 LSM 单分片追加层、读合并基准表并按主键去重，不支持形态报错回退
+
 ## 关键取舍
 
 **LanceDB 最重要的取舍是「不可变分片 + 版本指针」**。每次写入产生新版本，时间旅行只需换 manifest 指针；代价是查询句柄必须处理「看到哪个版本」的一致性策略。

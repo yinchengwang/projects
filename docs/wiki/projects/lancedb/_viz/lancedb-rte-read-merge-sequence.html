@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>读请求合并追加层与基准表时序</title>
+<!-- viz: project=lancedb feature=rte-write-lsm-single-shard
+     source: rust/lancedb/src/table/query/lsm.rs#create_lsm_plan
+     kind: sequence-diagram
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --life:#c9dcd6;--act:#eef4f2;--act-line:#b8ccc6;--hot:#176b55;--back:#d0604f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .life{stroke:var(--life);stroke-width:1.2;stroke-dasharray:4 4;fill:none}
+  .actor rect{fill:var(--act);stroke:var(--act-line);stroke-width:1.3;rx:5}
+  .actor text{font-size:10.5px;fill:#173d37;font-weight:600}
+  .msg{stroke:#8aa8a2;stroke-width:1.3;fill:none;marker-end:url(#ar)}
+  .msg.hot{stroke:var(--hot);stroke-width:2.4;marker-end:url(#arh)}
+  .msg-lab{font-size:9.5px;fill:#456863}
+  .num-bg{fill:#7b8f8b}
+  .num-bg.hot{fill:var(--hot)}
+  .num{font-size:8px;fill:#fff}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>读请求合并追加层与基准表时序</h2>
+<div class="sub">两路结果按主键去重、新代次胜出——未收敛的数据也能被读到。</div>
+<svg id="seq" viewBox="0 0 720 400">
+  <defs>
+    <marker id="ar" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#8aa8a2"/></marker>
+    <marker id="arh" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#176b55"/></marker>
+  </defs>
+</svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>顺序不是固定的物理读序</b>：这里画的是逻辑依赖——先定路由与上下文，再让各 arm 产出候选，最后统一去重。</div>
+
+<script>
+var ACTORS=[{id:"q",label:"查询请求",x:70},{id:"plan",label:"create_lsm_plan",x:230},{id:"ctx",label:"读上下文",x:390},{id:"scan",label:"LsmScanner",x:550}];
+var MSGS=[
+  {from:"q",to:"plan",lab:"query(use_rte 未关)",sym:"create_plan -> create_lsm_plan"},
+  {from:"plan",to:"plan",lab:"形态校验 / 时间旅行检查",sym:"reject_unsupported(&query)"},
+  {from:"plan",to:"ctx",lab:"快照 + 内存表",sym:"build_read_context(table, ds, details)"},
+  {from:"ctx",to:"scan",lab:"base ∪ SSTable ∪ memtable",sym:"LsmScanner::new(dataset, snapshots, pk)"},
+  {from:"scan",to:"q",lab:"按主键去重后的结果",sym:"dedup by pk · newest generation wins"}
+];
+var cur=0,svg=document.getElementById("seq"),NS="http://www.w3.org/2000/svg";
+function el(t,a,tx){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(tx!=null)e.textContent=tx;return e;}
+function ax(id){for(var i=0;i<ACTORS.length;i++)if(ACTORS[i].id===id)return ACTORS[i].x+55;return 0;}
+function render(){
+  while(svg.firstChild && svg.firstChild.nodeName!=="defs") svg.removeChild(svg.firstChild);
+  ACTORS.forEach(function(a){
+    svg.appendChild(el("line",{x1:a.x+55,y1:52,x2:a.x+55,y2:370,"class":"life"}));
+    var g=el("g",{"class":"actor"});
+    g.appendChild(el("rect",{x:a.x,y:16,width:110,height:34,rx:5}));
+    g.appendChild(el("text",{x:a.x+55,y:38,"text-anchor":"middle"},a.label));
+    svg.appendChild(g);
+  });
+  var y=90;
+  MSGS.forEach(function(m,i){
+    var x1=ax(m.from),x2=ax(m.to);
+    var hot=i===cur;
+    if(m.from===m.to){
+      svg.appendChild(el("path",{d:"M"+(x1-40)+","+y+" h30 v18 h-30","class":"msg"+(hot?" hot":"")}));
+    }else{
+      svg.appendChild(el("line",{x1:x1,y1:y,x2:x2,y2:y,"class":"msg"+(hot?" hot":"")}));
+    }
+    var labX=m.from===m.to?x1+15:(x1+x2)/2;
+    svg.appendChild(el("text",{x:labX,y:y-6,"text-anchor":"middle","class":"msg-lab"},m.lab));
+    var nb=el("circle",{cx:x1,cy:y,r:8,"class":"num-bg"+(hot?" hot":"")});
+    svg.appendChild(nb);
+    svg.appendChild(el("text",{x:x1,y:y+3,"text-anchor":"middle","class":"num"},i+1));
+    y+=62;
+  });
+  var s=MSGS[cur];
+  document.getElementById("explain").innerHTML='<div class="title">第 '+(cur+1)+' 步：'+s.lab+'</div><div class="body">'+[
+    "查询没有显式关掉实时路径，create_plan 把它路由到 create_lsm_plan。",
+    "先拒不支持的形态（hybrid / with_row_id / order_by / postfilter 等），并核对句柄不是钉住版本——否则活 WAL 与旧版本混读。",
+    "从各分片磁盘 manifest 组装快照，再用会话缓存写入器的内存视图覆盖活动分片；水位以下的 SSTable 跳过。",
+    "三路 arm（普通扫描 / 全文 / 向量）都经同一个 LsmScanner，过滤器统一作为预过滤器下推。",
+    "多来源候选在扫描器内按主键去重，新代次胜出；结果投影会把内部追加的主键列去掉。"
+  ][cur]+'</div>'+(s.sym?'<div class="sym">'+s.sym+'</div>':'');
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=MSGS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===MSGS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<MSGS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={actors:ACTORS,msgs:MSGS,set:function(i){cur=Math.max(0,Math.min(MSGS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

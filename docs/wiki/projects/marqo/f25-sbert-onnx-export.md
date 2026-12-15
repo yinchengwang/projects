@@ -127,7 +127,7 @@ self.export_model_name = os.path.join(self.onnx_folder, self.onnx_model_name)
 
 ### 第四步：load 的第一步 _prepare 加载 tokenizer 与 torch 模型
 
-`load()` 的函数体只有四行：依次调 `_prepare()`、`_convert_to_onnx()`、`_load_sbert_session()`，最后 `logger.info(f"loaded {self.onnx_model_name} succesfully")`。`_prepare` 用 `AutoTokenizer.from_pretrained(self.model_name_or_path, do_lower_case=self.do_lower_case)` 建 tokenizer，用 `AutoModel.from_pretrained(self.model_name_or_path)` 建 torch 模型，然后 `self.model.eval()`。`eval()` 把模型切到推理模式——这对导出很关键，因为 dropout 与 batch normalization 在训练模式下会引入随机性。注意这里用的是 `AutoModel` 而不是 `AutoModelForSequenceClassification` 之类，导出的图是裸 transformer 的输出，这也解释了后面为什么要用 `start`/`end` 两个输出名去套问答模型的命名习惯。
+`load()` 的函数体只有四行：依次调 `_prepare()`、`_convert_to_onnx()`、`_load_sbert_session()`，最后 `logger.info(f"loaded {self.onnx_model_name} succesfully")`。`_prepare` 用 `AutoTokenizer.from_pretrained(self.model_name_or_path, do_lower_case=self.do_lower_case)` 建 tokenizer，用 `AutoModel.from_pretrained(self.model_name_or_path)` 建 torch 模型，然后 `self.model.eval()`。`eval()` 把模型切到推理模式——这对导出很关键，因为 dropout 与 batch normalization 在训练模式下会引入随机性。注意这里用的是 `AutoModel` 而非任何带任务头的模型类，导出的图是裸 transformer 的输出，这也解释了后面为什么要用 `start`/`end` 两个输出名去套问答模型的命名习惯。
 
 ### 第五步：_convert_to_onnx 用写死样例句追踪计算图
 
@@ -153,9 +153,27 @@ self.export_model_name = os.path.join(self.onnx_folder, self.onnx_model_name)
 
 `result = self.mean_pooling(token_embeddings=torch.FloatTensor(ort_outputs[0]), attention_mask=inputs.get('attention_mask'))`。这里只取 `ort_outputs[0]`——对应导出时的 `start` 输出——把它当 token 级嵌入；`end` 输出被完全丢弃。结合前面 `output_names=['start','end']` 的问答命名，可以看出这套代码是从问答模型改造而来，输出名没有跟着语义改。`mean_pooling` 静态方法与 `hf_utils.py` 里的同名实现一致：`input_mask_expanded = attention_mask.unsqueeze(-1).expand(token_embeddings.size()).float()`，再 `torch.sum(token_embeddings * input_mask_expanded, 1) / torch.clamp(input_mask_expanded.sum(1), min=1e-9)`。最后 `if normalize: return self.normalize(result)`，`normalize` 用 `outputs / outputs.norm(dim=-1, keepdim=True)` 按行缩放成单位向量。
 
-### 第十一步：三个辅助类在本版快照里未接入
+### 第十一步：导出被跳过时的三种静默
 
-`BaseTransformerModels.names` 是一长串 transformer 模型名元组，`Invalid.paths` 是几个无效路径常量，`Ignore.files` 列了 `flax_model.msgpack`、`rust_model.ot`、`tf_model.h5` 三个文件名。它们看起来像是要做"模型名白名单"或"忽略非 torch 权重文件"的过滤，但在本版 `sbert_onnx_utils.py` 全文里，`SBERT_ONNX` 的任何方法都没有引用这三个类——既不校验模型名在不在 `names` 里，也不按 `Ignore.files` 跳过文件。写这一页时刻意不把它们描述成生效机制：源码里定义了不等于运行期会用。同样未生效的还有 `self.model_path`，它在构造期置 `None` 后从未被读写。
+把前几步的静默点放在一起看，才能理解为什么同一份配置在不同机器上行为不同。第一处静默在 provider：`self.device='cuda:0'` 但缺 CUDA provider 时，`_get_onnx_provider` 只把 `fast_onnxprovider` 设成 CPU，`self.device` 保持原值，info 日志是唯一线索。第二处在导出：`enable_overwrite=False` 且文件已存在时，`_convert_to_onnx` 的 `if` 不成立，整个 `with torch.no_grad()` 块不执行，连 `Model exported at: ...` 都不打——用户看不到"这次没导出"。第三处在输出名：`output_names=['start','end']` 沿用了问答模型命名，但 `encode` 只读第一个输出，第二个被丢弃，读代码时极易误判图里有"起止位置"语义。三处都不是错误，都不抛异常，也都不会出现在返回给调用方的任何字段里。
+
+### 第十二步：导出被跳过时的三种静默
+
+把前几步的静默点放在一起看，才能理解为什么同一份配置在不同机器上行为不同。第一处静默在 provider：`self.device='cuda:0'` 但缺 CUDA provider 时，`_get_onnx_provider` 只把 `fast_onnxprovider` 设成 CPU，`self.device` 保持原值，info 日志是唯一线索。第二处在导出：`enable_overwrite=False` 且文件已存在时，`_convert_to_onnx` 的 `if` 不成立，整个 `with torch.no_grad()` 块不执行，连 `Model exported at: ...` 都不打——用户看不到"这次没导出"。第三处在输出名：`output_names=['start','end']` 沿用了问答模型命名，但 `encode` 只读第一个输出，第二个被丢弃，读代码时极易误判图里有"起止位置"语义。三处都不是错误，都不抛异常，也都不会出现在返回给调用方的任何字段里。
+
+### 第十三步：从构造到首次编码的三次形状变换
+
+把整条链的形状串起来，才能看清第一次请求与后续请求的分界。构造期只有字符串与布尔量：`model_name_or_path`、`export_model_name` 的路径、`fast_onnxprovider` 的名字——没有张量。导出期出现第一组张量：写死样例句 tokenize 成 `(1, L)` 的三个输入，`torch.onnx.export` 追踪出一张把第 0、1 维当符号的图，之后这些张量就被丢弃，图上只留下算子与动态轴声明。首次 `encode` 才出现用户数据的张量：N 句输入经 tokenizer 成 `(N, L)` 的三个张量，转 numpy 喂会话，得 `ort_outputs[0]` 形状 `(N, L, hidden)`；`mean_pooling` 沿第 1 维归一成 `(N, hidden)`，`normalize` 按行缩放仍是 `(N, hidden)`。最后 `vectorise` 的 `_convert_vectorized_output` 看到二维张量直接 `detach().to('cpu').tolist()`，变成 `N × hidden` 的 Python 列表写入 `__chunks`。后续同键请求跳过第二、三、四步（构造、导出、建会话），只重复这最后一次变换——所谓"第一次慢、之后快"，拆开看就是这张形状表里前两行的成本只在首次支付。
+
+### 第十四步：辅助类与遗留字段在本版快照里未接入
+
+`BaseTransformerModels.names` 是一长串 transformer 模型名元组，`Invalid.paths` 是几个无效路径常量，`Ignore.files` 列了 `flax_model.msgpack`、`rust_model.ot`、`tf_model.h5` 三个文件名。它们看起来像是要做"模型名白名单"或"忽略非 torch 权重文件"的过滤，但在本版 `sbert_onnx_utils.py` 全文里，`SBERT_ONNX` 的任何方法都没有引用这三个类——既不校验模型名在不在 `names` 里，也不按 `Ignore.files` 跳过文件。写这一页时刻意不把它们描述成生效机制：源码里定义了不等于运行期会用。同样未生效的还有 `self.model_path`，它在构造期置 `None` 后从未被读写；`cache_folder` 被 `_get_paths` 赋值成 `ModelCache.torch_cache_path` 后也不再被引用，tokenizer 实际走的是 `AutoTokenizer.from_pretrained` 自己的缓存。这些都是阅读这份快照时能观察到、但没有接进主流程的遗留，与上面那些"静默但生效"的行为要区分开——判断某个字段是否真的参与运行，唯一可靠的方法是顺着 `load` 与 `encode` 的调用链找引用，而不是看类里定义了什么。
+
+### 第十五步：把四条失败模式连成一张清单
+
+排障时最有用的是把"看起来正常但结果不对"的几条路并列：`cuda:0` 却跑在 CPU（看 info 日志）、文件已存在却加载旧权重（看 `enable_overwrite` 与文件时间戳）、`end` 输出被丢弃导致只拿到一半输出（看 `ort_outputs[0]` 的下标）、辅助类看着像过滤却没生效（看 `load`/`encode` 里有没有引用）。四条都不会抛异常，三条连日志都没有。它们共同的错误模式是"状态与意图分离"：`self.device` 记录意图而 `fast_onnxprovider` 记录实际，`export_model_name` 记录路径而文件内容是另一份权重，`output_names` 记录名字而 `encode` 只取一个。再加第五条容易被算进来的：`enable_overwrite` 为假时跳过导出不是 bug，而是"文件存在即视为可复用"的设计取舍——但这份复用判断没有任何内容凭证，所以一旦模型换了却没开覆盖，它就从省时策略变成静默错误。把这五条放在一起，排障路径就很清楚：先看 provider 日志确定实际设备，再核对导出文件时间戳与当前权重是否一致，接着确认 `encode` 用的是 `ort_outputs[0]`，最后检查有没有字段只是"定义了却没接进调用链"。
+
+对上层调用方而言，还有一层间接性要留意：这些状态全都藏在 `SBERT_ONNX` 实例内部，而实例又被 `vectorise` 藏在 `available_models[(model_name, device)]` 这个字典里。也就是说，想确认某个 ONNX 推理到底跑在哪个 provider、用的是哪份导出文件，调用方得先知道缓存键、再取出实例、再读它的 `fast_onnxprovider` 与 `export_model_name`——这三步都不是公开接口，而是对内部结构的直接窥探。`vectorise` 的返回值只有向量列表，`encode` 的返回值只有张量，谁都不把"我实际在哪执行"作为结果的一部分交出来。这正是"状态不可查"的完整含义：不是状态不存在，而是它存在于对象里却不在可观察的返回契约里。主核的"状态可查、路径可解释"在这里有直接对照——一个只能靠读日志与时间戳推断运行位置的库，很难让自动化调用方信任它的输出。
 
 <figure class="wiki-viz" data-viz="marqo-onnx-load-sequence" data-kind="sequence-diagram" data-title="load 里 prepare 到 convert 到 session 三步时序"></figure>
 

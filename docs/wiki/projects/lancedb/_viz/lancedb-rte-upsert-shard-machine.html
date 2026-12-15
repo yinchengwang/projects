@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>upsert 在追加写层内的推进</title>
+<!-- viz: project=lancedb feature=rte-write-lsm-single-shard
+     source: rust/lancedb/src/table/merge/lsm.rs#execute_lsm_merge_insert
+     kind: step-machine
+     steps: 7 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --slot:#eef4f2;--slotline:#c9dcd6;--cur:#f6cdbe;--hot:#d0604f;--ok:#d8ecdf;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .machine{display:flex;gap:5px;flex-wrap:wrap;margin-bottom:10px}
+  .st{min-width:88px;flex:1;border:1px solid var(--slotline);border-radius:6px;background:var(--slot);
+      padding:7px 6px;text-align:center;position:relative}
+  .st .n{font-size:9px;color:#8a9a98;font-family:Consolas,monospace}
+  .st .t{font-size:10.5px;color:#14513f;margin-top:3px}
+  .st.done{background:var(--ok)}
+  .st.cur{background:var(--cur);box-shadow:inset 0 0 0 2px var(--hot)}
+  .st.cur .t{font-weight:700;color:#8a3a28}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>upsert 在追加写层内的推进</h2>
+<div class="sub">先按分片规则算目标分片，再取该分片写入器，最后原子追加；跨分片在任何写入之前被拒。</div>
+<div class="machine" id="machine"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">7</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>单分片约束</b>：一个数据集一次只写一个分片，写入器缓存一次只绑定一个 shard_id——这是结构性限制，不是随意的策略。</div>
+
+<script>
+var STEPS = [
+  { t:"分派判断", body:"lsm_dispatch_decision 先看 use_rte：显式 false 走标准路径；有 MemWAL 规格且形态为纯 upsert 才继续，否则报错或回退。", sym:"lsm_dispatch_decision(table, params) -> LsmDispatch" },
+  { t:"攒批对齐", body:"遍历 new_data 流，跳过空批；含 JSON 字段先转成物理类型，再按目标 schema 对齐，累加总行数。此时还没写任何东西。", sym:"align_batch_schema(batch, target_schema)" },
+  { t:"算目标分片", body:"resolve_batch_shard 按 LsmMode 路由：bucket 评估哈希取桶号、identity 编码路由列原值、unsharded 固定分片 id。", sym:"evaluate_lsm_shard_values / encode_scalar" },
+  { t:"校验单分片", body:"逐行比对是否都路由到同一分片。bucket 报「row 0 hashes to bucket A but row N to B」；identity 报「differing values for identity-sharding column」。", sym:"resolve_input_shard(..., validate_single_shard)" },
+  { t:"取写入器", body:"writer_for_shard 从 ShardWriterCache 取出（必要时打开）绑定该 shard 的写入器；配置由 writer_config_defaults 构造。", sym:"shard_writer().writer_for_shard(dir_id, shard_id, config)" },
+  { t:"原子追加", body:"writer.put(batches) 一次写入整批，对批向量是原子的——前面任何校验失败都不会留下半写。", sym:"writer.put(batches).await?" },
+  { t:"返回统计", body:"lsm_merge_result(total_rows) 只有 num_rows 有效，version 与插入/更新/删除 breakdown 都是 0，等 compaction 才知道。", sym:"MergeResult { num_rows, version: 0, ... }" }
+];
+var cur=0, machine=document.getElementById("machine");
+STEPS.forEach(function(s,i){var d=document.createElement("div");d.className="st";d.innerHTML='<div class="n">'+(i+1)+'</div><div class="t">'+s.t+'</div>';machine.appendChild(d);});
+function render(){
+  var nodes=machine.children;
+  for(var i=0;i<nodes.length;i++){nodes[i].className="st"+(i<cur?" done":i===cur?" cur":"");}
+  var s=STEPS[cur];
+  document.getElementById("explain").innerHTML='<div class="title">第 '+(cur+1)+' 步：'+s.t+'</div><div class="body">'+s.body+'</div>'+(s.sym?'<div class="sym">'+s.sym+'</div>':'');
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

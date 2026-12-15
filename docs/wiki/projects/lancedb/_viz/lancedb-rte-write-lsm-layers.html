@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>RTE 追加层与基准表分层</title>
+<!-- viz: project=lancedb feature=rte-write-lsm-single-shard
+     source: rust/lancedb/src/table/merge/lsm.rs#enable_rte
+     kind: layer-graph
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --base:#c3e3d6;--fresh:#a8d5c3;--sst:#8cc7b0;--edge:#9ab8b1;
+    --hot:#d0604f;--hit:#176b55;--dim:#dfe8e5;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .band{fill:#f7faf9;stroke:#e4ece9;stroke-width:1}
+  .band-lab{font-size:11px;fill:#5d716e;font-family:"Microsoft YaHei",sans-serif}
+  .edge{stroke:var(--edge);stroke-width:1.3;fill:none;marker-end:url(#ar)}
+  .edge.hot{stroke:var(--hit);stroke-width:2.4}
+  .box rect{fill:var(--base);stroke:#8fbfa8;stroke-width:1.3;rx:6}
+  .box.fresh rect{fill:var(--fresh)}
+  .box.sst rect{fill:var(--sst)}
+  .box.hot rect{fill:#f6cdbe;stroke:var(--hot);stroke-width:2.6}
+  .box text{font-size:10.5px;fill:#14513f;text-anchor:middle}
+  .box.hot text{font-weight:700}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>RTE 追加写层与基准表分层</h2>
+<div class="sub">新写先进内存表与 SSTable 追加层，基准表保持不动；读时两处一起看并按主键去重。</div>
+<svg id="cg" viewBox="0 0 720 340">
+  <defs><marker id="ar" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#9ab8b1"/></marker></defs>
+</svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>基准表不是被抹掉</b>：它一直保留旧行，直到外部 compaction 把追加层的行收进去。未收敛期间读请求同时看两层。</div>
+
+<script>
+var BOXES = [
+  { id:"client",  x:30,  y:130, w:120, h:44, cls:"",       t:"merge_insert 调用" },
+  { id:"mem",     x:210, y:52,  w:150, h:52, cls:"fresh",  t:"活动 / 冻结内存表" },
+  { id:"sst",     x:210, y:132, w:150, h:52, cls:"sst",    t:"未收敛 SSTable" },
+  { id:"base",    x:210, y:230, w:150, h:52, cls:"",       t:"基准表（不动）" },
+  { id:"reader",  x:470, y:130, w:180, h:52, cls:"",       t:"LsmScanner 读合并" }
+];
+var EDGES = [
+  { a:"client", b:"mem",  lab:"put" },
+  { a:"client", b:"sst",  lab:"flush" },
+  { a:"mem",    b:"reader", lab:"内存表" },
+  { a:"sst",    b:"reader", lab:"SSTable" },
+  { a:"base",   b:"reader", lab:"基准" }
+];
+var STEPS = [
+  { title:"① 三层数据并存", hot:["client"], body:"装了 RTE 写规格后，行分散在活动/冻结内存表、未收敛 SSTable 与基准表三处。基准表在这次写里完全没动。", sym:"enable_rte -> initialize_mem_wal" },
+  { title:"② 新写先进追加层", hot:["mem","sst"], body:"ShardWriter::put 把批写进会话缓存的内存表；flush 之后成为磁盘 SSTable。写不触碰基准表分片，写放大与重写被避免。", sym:"writer.put(batches)" },
+  { title:"③ 读同时看三处", hot:["mem","sst","base","reader"], body:"build_read_context 从各分片 manifest 组装快照，再用缓存写入器的内存视图覆盖活动分片，让还没 flush 的写也可读。", sym:"build_read_context -> ShardSnapshot + InMemoryMemTables" },
+  { title:"④ 按主键去重收敛", hot:["reader"], body:"三路结果在 LsmScanner 内按主键去重，新代次胜出。compaction 水位以下的 SSTable 被跳过，因为那些行已进基准表。", sym:"exclusion_watermarks -> dedup by primary key" }
+];
+var svg=document.getElementById("cg"),NS="http://www.w3.org/2000/svg",cur=0;
+function el(tag,attrs,text){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e;}
+function byId(id){for(var i=0;i<BOXES.length;i++)if(BOXES[i].id===id)return BOXES[i];return null;}
+function render(){
+  while(svg.firstChild && svg.firstChild.nodeName!=="defs") svg.removeChild(svg.firstChild);
+  svg.appendChild(el("rect",{x:10,y:16,width:650,height:210,rx:8,"class":"band"}));
+  svg.appendChild(el("text",{x:20,y:34,"class":"band-lab"},"追加写层（MemWAL：内存表 + SSTable）"));
+  svg.appendChild(el("rect",{x:10,y:216,width:650,height:110,rx:8,"class":"band"}));
+  svg.appendChild(el("text",{x:20,y:236,"class":"band-lab"},"基准表（外部 compaction 才把追加层收进来）"));
+  var s=STEPS[cur];
+  EDGES.forEach(function(e){
+    var a=byId(e.a),b=byId(e.b);
+    var x1=a.x+a.w,y1=a.y+a.h/2,x2=b.x,y2=b.y+b.h/2;
+    var hot=s.hot.indexOf(e.a)>=0&&s.hot.indexOf(e.b)>=0;
+    svg.appendChild(el("path",{d:"M"+x1+","+y1+" C"+((x1+x2)/2)+","+y1+" "+((x1+x2)/2)+","+y2+" "+x2+","+y2,"class":"edge"+(hot?" hot":"")}));
+    svg.appendChild(el("text",{x:(x1+x2)/2,y:(y1+y2)/2-5,"class":"band-lab","text-anchor":"middle"},e.lab));
+  });
+  BOXES.forEach(function(b){
+    var g=el("g",{"class":"box "+b.cls+(s.hot.indexOf(b.id)>=0?" hot":"")});
+    g.appendChild(el("rect",{x:b.x,y:b.y,width:b.w,height:b.h,rx:6}));
+    g.appendChild(el("text",{x:b.x+b.w/2,y:b.y+b.h/2+4},b.t));
+    svg.appendChild(g);
+  });
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div>'+(s.sym?'<div class="sym">'+s.sym+'</div>':'');
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={boxes:BOXES,edges:EDGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>
