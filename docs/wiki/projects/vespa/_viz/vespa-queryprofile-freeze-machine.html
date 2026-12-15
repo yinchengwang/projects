@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>QueryProfile 冻结推进</title>
+<!-- viz: project=vespa feature=query-profile-freeze-variants
+     source: container-search/src/main/java/com/yahoo/search/query/profile/QueryProfile.java#freeze
+     kind: step-machine
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--used:#c3e3d6;--hot:#d0604f;--ok:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .stations{display:flex;gap:4px;flex-wrap:wrap;align-items:stretch;margin-bottom:8px}
+  .st{border:1px solid #c9dcd6;border-radius:6px;background:#eef4f2;min-width:88px;padding:6px 8px;text-align:center;font-size:10px;color:#5d716e;position:relative}
+  .st b{display:block;font-size:11px;color:#14513f}
+  .st .idx{font-size:9px;color:#8a9a98;font-family:Consolas,monospace}
+  .st.done{background:var(--used);border-color:#8fbfa8}
+  .st.current{box-shadow:inset 0 0 0 2px var(--ok);background:#d8ecdf}
+  .state{margin:4px 0;font-size:11px;color:#5d716e;font-family:Consolas,monospace}
+  .state b{color:var(--ok);font-size:13px}
+  .state .frozen{color:var(--hot);font-weight:700}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>从构造可改到 freeze 之后只读</h2>
+<div class="sub">冻结是一次不可逆的状态跃迁：先记维度，再依次冻结变体、继承、内容，最后封存自身。</div>
+<div class="stations" id="stations"></div>
+<div class="state">当前状态：<b id="state">WRITABLE（可写）</b></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>改档案要重建</b>：冻结后所有 setter 先 <code>ensureNotFrozen()</code> 抛异常；要改只能解析一份新档案、设值、冻结、编译，然后整体替换注册表里的 <code>CompiledQueryProfile</code>。</div>
+<script>
+var names=["构造可写","记下维度","冻结变体","冻结继承与内容","super.freeze"];
+var STEPS=[
+ {title:"① 构造期：WRITABLE",cur:0,done:0,state:"WRITABLE（可写）",
+  body:"构造器只定下 source/owner/id，档案可自由调 set/addInherited/setDimensions。所有写操作要求未冻结——这段自由是表达继承与变体的前提。",
+  sym:"QueryProfile(id, sourceName, owner) → FreezableSimpleComponent(id)"},
+ {title:"② 冻结第一步：记下 resolvedDimensions",cur:1,done:1,state:"FREEZING（记维度）",
+  body:"freeze() 是 synchronized；若已冻结直接返回。先 resolvedDimensions = getDimensions()，把当前维度定格——冻结后 getDimensions() 返回的就是这份快照。",
+  sym:"resolvedDimensions = getDimensions();"},
+ {title:"③ 冻结变体：排序 + copyOf",cur:2,done:2,state:"FREEZING（变体已封存）",
+  body:"variants.freeze() 逐个冻结 FieldValues，Map.copyOf(fieldValuesByName)，冻结 inheritedProfiles，Collections.sort(variants) 后逐个冻结并 List.copyOf。三张索引一次封存。",
+  sym:"for (FieldValues fv : fieldValuesByName.values()) fv.freeze(); fieldValuesByName = Map.copyOf(...);"},
+ {title:"④ 冻结继承与内容",cur:3,done:3,state:"FREEZING（继承与内容已封存）",
+  body:"对每个 inherited 档案递归 freeze()——连父档案也封存；content.freeze() 把可写 map 包成 unmodifiableMap 并递归冻结值里的子档案；inherited 转 List.copyOf。",
+  sym:"inherited.forEach(QueryProfile::freeze); content.freeze(); inherited = List.copyOf(inherited);"},
+ {title:"⑤ super.freeze()：终身只读",cur:-1,done:5,state:"FROZEN（只读，可安全共享）",
+  body:"super.freeze() 完成跃迁。此后 setter 抛 IllegalStateException、clone() 直接返回 this 共享只读对象，运行期由 CompiledQueryProfile 按上下文查值，直到档案不再被引用。",
+  sym:"if (isFrozen()) return; ... super.freeze();"}
+];
+function render(){
+  var s=STEPS[cur],html="";
+  for(var i=0;i<names.length;i++){
+    var cls="st"+(i<s.done?" done":"")+(i===s.cur?" current":"");
+    html+='<div class="'+cls+'"><span class="idx">#'+i+"</span><b>"+names[i]+"</b></div>";
+  }
+  document.getElementById("stations").innerHTML=html;
+  var frozen=s.state.indexOf("FROZEN")>=0;
+  document.getElementById("state").innerHTML="<b"+(frozen?' class="frozen"':"")+">"+s.state+"</b>";
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+"</div>";
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

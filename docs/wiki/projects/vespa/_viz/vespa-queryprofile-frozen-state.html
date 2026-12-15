@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>冻结后查询档案状态</title>
+<!-- viz: project=vespa feature=query-profile-freeze-variants
+     source: container-search/src/main/java/com/yahoo/search/query/profile/QueryProfile.java#freeze
+     kind: collection-state
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --slot:#eef4f2;--slotline:#c9dcd6;--used:#c3e3d6;--a:#176b55;--b:#c98a2e;--c:#5a6fb0;
+    --hot:#d0604f;--empty:#f8faf9}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 11px;margin-bottom:8px}
+  .panel .hd{display:flex;align-items:baseline;gap:8px;margin-bottom:6px;flex-wrap:wrap}
+  .panel .hd b{font-size:11.5px;color:#123f39}
+  .panel .hd span{font-size:10px;color:#8a9a98;font-family:Consolas,monospace}
+  .slots{display:flex;gap:4px;flex-wrap:wrap}
+  .slot{border:1px solid var(--slotline);border-radius:5px;background:var(--slot);min-width:66px;
+    padding:4px 6px;font-size:9.5px;font-family:Consolas,monospace;color:#5d716e;text-align:center}
+  .slot .k{display:block;color:#14513f;font-weight:700;font-size:10.5px}
+  .slot.a{background:#dceee5;border-color:#8fbfa8}
+  .slot.b{background:#f6e7c8;border-color:#d9b678}
+  .slot.c{background:#e2e7f6;border-color:#a8b6dd}
+  .slot.hot{box-shadow:inset 0 0 0 2px var(--hot)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>冻结后查询档案里三块内容并存</h2>
+<div class="sub">content 装主值、variants 装按维度声明的虚拟档案、inherited 装父档案；冻结后三块一起变为只读。</div>
+
+<div class="panel">
+  <div class="hd"><b>content（CopyOnWriteContent）</b><span>FROZEN · unmodifiableMap</span></div>
+  <div class="slots" id="content"></div>
+</div>
+<div class="panel">
+  <div class="hd"><b>variants（QueryProfileVariants）</b><span>维度 device · 按 specificity 排序</span></div>
+  <div class="slots" id="variants"></div>
+</div>
+<div class="panel">
+  <div class="hd"><b>inherited（List&lt;QueryProfile&gt;）</b><span>冻结后 List.copyOf，顺序 = 解析优先级</span></div>
+  <div class="slots" id="inherited"></div>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>为什么要冻结</b>：同一份档案被成千上万条查询并发只读共享，写入会撕裂状态。<code>freeze()</code> 级联冻结 variants、inherited 与 content 里嵌入的子档案——一处冻结，整棵可达图都封存。</div>
+<script>
+var STEPS=[
+ {title:"① 构造期：三块内容逐一装填",steps:["hits=5","sources=my","—"],var:["ios→3","android→4"],inh:["default"],hot:"c0",
+  body:"mobile 档案构造：content 里放主值 hits=5、sources=my；setDimensions(['device']) 后声明两个变体；addInherited 把 default 加进继承列表。此时档案处于 WRITABLE，可读可写。",
+  sym:"set(name, value, context, registry) → localPut(...)"},
+ {title:"② 变体只存显式设置的值",steps:["hits=5","sources=my","—"],var:["ios→3","android→4"],inh:["default"],hot:"v0",
+  body:"QueryProfileVariants 不为每个维度组合造对象，只在 fieldValuesByName 里存实际设置的值。FieldValue 用 DimensionValues 标记维度，compareTo 按特异性排序，matches 判断请求是否命中。",
+  sym:"fieldValuesByName: Map<String, FieldValues> · variants: List<QueryProfileVariant>"},
+ {title:"③ freeze 级联封存三块",steps:["hits=5","sources=my","—"],var:["ios→3","android→4"],inh:["default"],hot:"i0",
+  body:"freeze() 记下 resolvedDimensions，依次冻结 variants（排序并 Map.copyOf）、递归冻结 inherited 里的 default、冻结 content（map 包成 unmodifiableMap），inherited 转 List.copyOf，最后 super.freeze()。",
+  sym:"variants.freeze(); inherited.forEach(QueryProfile::freeze); content.freeze(); inherited = List.copyOf(inherited);"},
+ {title:"④ 冻结后：只读、可并发共享",steps:["hits=5","sources=my","—"],var:["ios→3","android→4"],inh:["default"],hot:"c0",
+  body:"所有 setter 的 ensureNotFrozen() 会抛 IllegalStateException；clone() 直接返回 this，安全共享。运行期由编译后的 CompiledQueryProfile 按上下文查值，同一档案对 ios/android/无维度请求分别给出 3/4/5。",
+  sym:"if (isFrozen()) return this;  // QueryProfile.clone()"}
+];
+var cur=0;
+function row(el,items,prefix,hot){
+  var html="";
+  items.forEach(function(v,i){html+='<div class="slot '+prefix+(hot===prefix+i?" hot":"")+'"><span class="k">'+v+"</span></div>";});
+  el.innerHTML=html;
+}
+function render(){
+  var s=STEPS[cur];
+  row(document.getElementById("content"),s.steps,"c",s.hot);
+  row(document.getElementById("variants"),s.var,"v",s.hot);
+  row(document.getElementById("inherited"),s.inh,"i",s.hot);
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+"</div>";
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>
