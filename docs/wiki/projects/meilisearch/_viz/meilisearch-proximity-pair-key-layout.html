@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>词对邻近索引的键布局</title>
+<!-- viz: project=meilisearch feature=proximity-rule-adjacency-position
+     source: crates/milli/src/update/new/extract/searchable/extract_word_pair_proximity_docids.rs#WordPairProximityDocidsExtractor
+     kind: struct-layout
+     steps: 1 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --field:#cfe8de;--field-alt:#b8dcce;--pad:#f0d9a8;--hole:#f2f4f3;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 4px;letter-spacing:.01em}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:14px}
+  .ruler{position:relative;height:20px;border-bottom:1px solid var(--line);margin-bottom:2px}
+  .tick{position:absolute;top:0;bottom:0;border-left:1px solid #cdd9d6;font-size:9.5px;
+        color:#8a9a98;padding-left:3px;line-height:18px;transform:translateX(-1px)}
+  .row{position:relative;height:56px;border:1px solid #c9dcd6;border-radius:6px;
+       background:var(--paper);overflow:hidden;display:flex;margin-bottom:9px}
+  .cell{position:relative;height:100%;border-right:1px solid #b8ccc6;
+        display:flex;flex-direction:column;justify-content:center;padding:0 6px;
+        overflow:hidden;cursor:default;transition:background .12s}
+  .cell:last-child{border-right:0}
+  .cell .name{font-weight:600;font-size:11.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .cell .type{font-size:10px;color:#5d716e;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .cell.field{background:var(--field)}
+  .cell.field-alt{background:var(--field-alt)}
+  .cell.pad{background:repeating-linear-gradient(45deg,#f7ecd2,#f7ecd2 5px,#f3e2bd 5px,#f3e2bd 10px)}
+  .cell:hover{outline:2px solid #3ba17f;outline-offset:-2px;z-index:2}
+  .detail{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:11px 13px;min-height:74px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}
+  .detail .meta{color:var(--muted);font-size:11px;margin-top:3px}
+  .note{margin-top:12px;font-size:11px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>word_pair_proximity_docids 的键：距离 + 词1 + 词2 → 位图</h2>
+<div class="sub">把词对与距离编进同一个键，邻近查询就退化成一次精确取值。点任一格看来源。</div>
+
+<div class="ruler" id="ruler"></div>
+<div class="row" id="row"></div>
+<div class="row" id="row2"></div>
+<div class="detail" id="detail"><span class="k">选一个字段</span></div>
+
+<div class="note">
+  骨架说明：键编码 U8StrStrCodec，值是 CboRoaringBitmapCodec。距离档从 1 起，档 4 不入键，
+  由查询期的兜底边覆盖。两张前缀变体库把其中一端换成前缀。
+</div>
+
+<script>
+var FIELDS = [
+  { name: "distance", type: "u8 · 距离档 1..3", size: 1, offset: 0,
+    note: "index_proximity 算出的邻近距离，钳在 1..3。档 4 不写进键：距离超限的文档由查询期成本最高的 Term 边兜底放行。" },
+  { name: "word1", type: "Str · 左词 UTF-8", size: 9, offset: 1,
+    note: "查询顺序中的左词。抽取器在滑动窗口里取先出现的词，放进键的前半段。" },
+  { name: "sep", type: "0x00 · 分隔符", size: 1, offset: 10,
+    note: "分词不产生 0 字节，用它把两个词可靠切开。与 word_fid_docids 的哨兵是同一手法。" },
+  { name: "word2", type: "Str · 右词 UTF-8", size: 10, offset: 11,
+    note: "查询顺序中的右词。反序命中由 index_proximity 的 +1 规则体现为更大的距离档，而不是交换词序。" },
+  { name: "value", type: "CboRoaringBitmap", size: 12, offset: 21,
+    note: "满足「词1 与词2 相距该档」的文档位图。条件压缩编码：小于等于 7 个元素存原始数组，否则存压缩位图。" }
+];
+var FIELDS2 = [
+  { name: "prefix_variant", type: "word_prefix / prefix_word", size: 10, offset: 0,
+    note: "两张变体库 word_prefix_pair_proximity_docids 与 prefix_word_pair_proximity_docids：一端是完整词、另一端是前缀，让前缀查询也能享受邻近打分。" },
+  { name: "value", type: "CboRoaringBitmap", size: 18, offset: 10,
+    note: "查询期 compute_prefix_edges 分别用正向与反向距离查两张库；短语节点不做反向交换。" }
+];
+var TOTAL = 34;
+
+var row = document.getElementById("row");
+var row2 = document.getElementById("row2");
+var detail = document.getElementById("detail");
+
+function putCells(container, fields, total) {
+  fields.forEach(function (f, index) {
+    var cell = document.createElement("div");
+    cell.className = "cell " + (index % 2 ? "field-alt" : "field");
+    cell.style.width = (f.size / total * 100) + "%";
+    cell.innerHTML = '<span class="name">' + f.name + '</span><span class="type">' + f.type + "</span>";
+    cell.addEventListener("mouseenter", function () { show(f); });
+    cell.addEventListener("click", function () { show(f); });
+    container.appendChild(cell);
+  });
+}
+function show(f) {
+  detail.innerHTML =
+    '<span class="k">' + f.name + "</span>" +
+    '<div class="meta">' + f.type + " · 偏移 " + f.offset + " – " + (f.offset + f.size - 1) + "</div>" +
+    "<div>" + f.note + "</div>";
+}
+
+putCells(row, FIELDS, TOTAL);
+putCells(row2, FIELDS2, 28);
+
+var ruler = document.getElementById("ruler");
+for (var off = 0; off <= TOTAL; off += 4) {
+  var tick = document.createElement("div");
+  tick.className = "tick";
+  tick.style.left = (off / TOTAL * 100) + "%";
+  tick.textContent = off;
+  ruler.appendChild(tick);
+}
+
+show(FIELDS[0]);
+window.__viz = { fields: FIELDS, variants: FIELDS2, total: TOTAL };
+</script>
+</body>
+</html>

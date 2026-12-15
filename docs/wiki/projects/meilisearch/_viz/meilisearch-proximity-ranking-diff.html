@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>邻近分桶前后的顺序差异</title>
+<!-- viz: project=meilisearch feature=proximity-rule-adjacency-position
+     source: crates/milli/src/search/new/ranking_rule_graph/proximity/compute_docids.rs#compute_docids
+     kind: state-diff
+     steps: 3 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --cell:#eef4f2;--cell-line:#c9dcd6;--chg:#f8dfd7;--chg-line:#d0604f;
+    --add:#d8ecdf;--add-line:#4f9d78;--del:#e8e5e2;--del-line:#9aaba7;
+    --accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .pair{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  @media (max-width:720px){.pair{grid-template-columns:1fr}}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 10px}
+  .panel h3{margin:0 0 7px;font-size:11.5px;color:#3c5250;font-weight:700}
+  .panel .when{font-size:9.5px;color:#9aa8a5;font-family:Consolas,monospace;margin-bottom:6px}
+  .rows{display:flex;flex-direction:column;gap:4px}
+  .drow{display:flex;align-items:center;gap:8px;border:1px solid var(--cell-line);border-radius:5px;
+        background:#fff;padding:6px 9px;font-size:11px}
+  .drow .rank{font-family:Consolas,monospace;color:#8a9a98;width:18px}
+  .drow .doc{font-weight:700;color:#2c4a44;flex:1}
+  .drow .dist{font-family:Consolas,monospace;font-size:10px;color:#5d716e}
+  .drow.chg{background:var(--chg);box-shadow:inset 0 -2px 0 var(--chg-line)}
+  .drow.chg .doc{color:#8a3a28}
+  .drow.add{background:var(--add);box-shadow:inset 0 -2px 0 var(--add-line)}
+  .legend{display:flex;gap:11px;margin-top:9px;font-size:9.5px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--cell-line)}
+  .sw.chg{background:var(--chg);border-color:var(--chg-line)}
+  .sw.add{background:var(--add);border-color:var(--add-line)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .stat{margin-top:6px;font-size:10.5px;color:#5d716e;font-family:Consolas,monospace}
+</style>
+</head>
+<body>
+<h2>两段文档经 Proximity 分桶后的顺序</h2>
+<div class="sub">查询 sun flowers：A 里两词紧挨，B 里隔着三个词。Words 与 Typo 同档，Proximity 决定先后。</div>
+
+<div class="pair">
+  <div class="panel">
+    <h3>Proximity 之前</h3>
+    <div class="when" id="beforeWhen"></div>
+    <div class="rows" id="before"></div>
+  </div>
+  <div class="panel">
+    <h3>Proximity 之后</h3>
+    <div class="when" id="afterWhen"></div>
+    <div class="rows" id="after"></div>
+  </div>
+</div>
+
+<div class="legend">
+  <span><i class="sw chg"></i>被提前</span>
+  <span><i class="sw add"></i>被压到末桶</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+
+<script>
+var STEPS = [
+  {
+    title: "起点：Words 与 Typo 无法区分",
+    before: [
+      { rank: "1", doc: "文档 A · sun flowers 相邻", dist: "—" },
+      { rank: "2", doc: "文档 B · sun … flowers 相隔", dist: "—" }
+    ],
+    after: [
+      { rank: "1", doc: "文档 A · sun flowers 相邻", dist: "—", cls: "" },
+      { rank: "2", doc: "文档 B · sun … flowers 相隔", dist: "—", cls: "" }
+    ],
+    body: "两段文档都精确命中两个词、都没用容错，进同一个桶。此时顺序由文档号或插入次序决定，与用户关心的短语质量无关。",
+    stat: "Words 档位相同 · Typo 档位相同 · 顺序未定"
+  },
+  {
+    title: "成本 0 的边命中 A",
+    before: [
+      { rank: "1", doc: "文档 A · sun flowers 相邻", dist: "—" },
+      { rank: "2", doc: "文档 B · sun … flowers 相隔", dist: "—" }
+    ],
+    after: [
+      { rank: "1", doc: "文档 A · sun flowers 相邻", dist: "d=1 · rank 最高", cls: "chg" },
+      { rank: "2", doc: "文档 B · sun … flowers 相隔", dist: "未命中距离档", cls: "" }
+    ],
+    body: "建边循环的成本 0 边换算成 forward_proximity=1，查 get_db_word_pair_proximity_docids(sun→flowers, 1) 命中位图 {A}。A 进第一桶，rank 最高。",
+    stat: "cost=0 → forward=1 → 位图 {A}"
+  },
+  {
+    title: "兜底 Term 边收下 B",
+    before: [
+      { rank: "1", doc: "文档 A · sun flowers 相邻", dist: "d=1" },
+      { rank: "2", doc: "文档 B · sun … flowers 相隔", dist: "—" }
+    ],
+    after: [
+      { rank: "1", doc: "文档 A · sun flowers 相邻", dist: "d=1 · rank 最高", cls: "" },
+      { rank: "2", doc: "文档 B · sun … flowers 相隔", dist: "d=4 · rank 最低", cls: "add" }
+    ],
+    body: "B 的两个词隔了 4 格，写期只写 prox<4 的档，所以任何距离档都查不到它。成本 4 的 Term 边无条件放行，把 B 收进最后一桶——不丢召回，只排后面。",
+    stat: "cost=4 → Term 边 → 位图 {B}"
+  }
+];
+
+var cur = 0;
+function renderRows(container, items) {
+  container.innerHTML = items.map(function (it) {
+    var cls = "drow" + (it.cls ? " " + it.cls : "");
+    return '<div class="' + cls + '"><span class="rank">' + it.rank + '</span>' +
+      '<span class="doc">' + it.doc + '</span><span class="dist">' + it.dist + '</span></div>';
+  }).join("");
+}
+function render() {
+  var s = STEPS[cur];
+  renderRows(document.getElementById("before"), s.before);
+  renderRows(document.getElementById("after"), s.after);
+  document.getElementById("beforeWhen").textContent = "step " + (cur + 1) + " · before";
+  document.getElementById("afterWhen").textContent = "step " + (cur + 1) + " · after";
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    '<div class="stat">' + s.stat + "</div>";
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+
+render();
+window.__viz = {
+  steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>

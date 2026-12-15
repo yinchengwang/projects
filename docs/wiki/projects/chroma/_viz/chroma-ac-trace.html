@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>AsyncClient 一次实际轨迹</title>
+<!-- viz: project=chroma feature=async-client-asyncio
+     source: chromadb/api/models/AsyncCollection.py#query
+     source: chromadb/api/async_client.py#_query
+     source: chromadb/api/async_fastapi.py#_make_request
+     kind: trace-path
+     steps: 4 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#dfe8e6;--bg:#fff;--paper:#f7faf9;--hit:#176b55;--skip:#eef1f0;--wait:#fdf3e7;--hot:#d0604f}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}
+.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+svg{display:block;width:100%;height:auto}
+.node rect{fill:#eef4f2;stroke:#a9cfc2}.node text{font-size:10px;fill:#1b3f39;pointer-events:none}
+.node .sub-t{font-size:8.5px;fill:#5d716e}
+.node.hit rect{fill:#d8ecdf;stroke:var(--hit);stroke-width:2}
+.node.wait rect{fill:var(--wait);stroke:var(--hot);stroke-width:2}
+.node.cur rect{stroke:var(--hot);stroke-width:3}
+.edge{stroke:#9ab8b1;stroke-width:1.3;fill:none}.edge.hot{stroke:var(--hit);stroke-width:2.4}
+.edge-lab{font-size:8.5px;fill:#7b8f8b}
+.controls{display:flex;gap:9px;align-items:center;margin-top:10px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+.controls button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+.stepno b{color:#14705a;font-size:13px}
+.explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:68px;font-size:11.5px;line-height:1.7}
+.explain .t{font-weight:700;color:#123f39;margin-bottom:4px}
+</style>
+</head>
+<body>
+<h2>三次并发查询沿等待点与汇合点的实际轨迹</h2>
+<div class="sub">同一条调用链被三条协程各自走一遍：绿框=已走过，橙框=正在等待网络，灰框=尚未到达。点下一步推进。</div>
+<svg id="svg" viewBox="0 0 720 300" width="100%" height="300"></svg>
+<div class="controls">
+<button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+<span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var W=720,H=300;
+var NODES=[
+ {id:"q",label:"AsyncCollection.query",sub:"校验+embedding",x:14,y:110,w:120,h:40,g:0},
+ {id:"facade",label:"await _query",sub:"门面转发",x:154,y:110,w:110,h:40,g:0},
+ {id:"make",label:"await _make_request",sub:"序列化",x:284,y:110,w:125,h:40,g:1},
+ {id:"wait",label:"await request",sub:"等待点·让出循环",x:428,y:110,w:125,h:40,g:2},
+ {id:"parse",label:"orjson.loads",sub:"恢复后解析",x:572,y:110,w:130,h:40,g:3},
+ {id:"result",label:"QueryResult",sub:"组装结果",x:572,y:210,w:130,h:40,g:3},
+ {id:"gather",label:"asyncio.gather",sub:"调用方汇合（保序）",x:284,y:210,w:130,h:40,g:3}
+];
+var EDGES=[["q","facade"],["facade","make"],["make","wait"],["wait","parse"],["parse","result"],["result","gather"]];
+var STEPS=[
+ {t:"① 三条协程各自校验并转发",b:"col.query 先同步做参数校验与 embedding，再 await 门面。三条查询各走各的，没有共享状态，也没有开线程。"},
+ {t:"② 都抵达 _make_request",b:"门面把请求交给 AsyncFastAPI._make_request，orjson 序列化后准备 POST。此时仍在各自协程里，事件循环按顺序推进它们。"},
+ {t:"③ 都停在 await request 等待点",b:"三条查询的 httpx 请求都发出，协程在 await request 处让出控制权。事件循环在三者之间轮转，网络空闲时间被充分利用——这是「省去线程开销」的实质。"},
+ {t:"④ 响应到达后恢复、解析、汇合",b:"响应到达：_raise_chroma_error 检查、orjson.loads 解析、组装 QueryResult。gather 在调用方把三条结果按输入顺序汇成列表，即使完成顺序不同。"}
+];
+var cur=0;
+function byId(id){return NODES.filter(function(n){return n.id===id;})[0];}
+function render(){var s=STEPS[cur],svg=document.getElementById("svg");while(svg.firstChild)svg.removeChild(svg.firstChild);
+ var NS="http://www.w3.org/2000/svg";
+ EDGES.forEach(function(e){var a=byId(e[0]),b=byId(e[1]);var p=document.createElementNS(NS,"path");
+  p.setAttribute("d","M"+(a.x+a.w)+","+(a.y+a.h/2)+" L"+b.x+","+(b.y+b.h/2));
+  p.setAttribute("class","edge"+(b.g<=cur?" hot":""));svg.appendChild(p);});
+ NODES.forEach(function(n){var cls="node"+(n.g<cur?" hit":(n.g===cur?(n.id==="wait"?" wait cur":" cur"):""));
+  var g=document.createElementNS(NS,"g");g.setAttribute("class",cls);
+  var r=document.createElementNS(NS,"rect");r.setAttribute("x",n.x);r.setAttribute("y",n.y);r.setAttribute("width",n.w);r.setAttribute("height",n.h);r.setAttribute("rx","6");g.appendChild(r);
+  var t=document.createElementNS(NS,"text");t.setAttribute("x",n.x+8);t.setAttribute("y",n.y+16);t.textContent=n.label;g.appendChild(t);
+  var st=document.createElementNS(NS,"text");st.setAttribute("class","sub-t");st.setAttribute("x",n.x+8);st.setAttribute("y",n.y+31);st.textContent=n.sub;g.appendChild(st);
+  svg.appendChild(g);});
+ document.getElementById("explain").innerHTML='<div class="t">'+s.t+"</div>"+s.b;
+ document.getElementById("cur").textContent=cur+1;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===3;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<3){cur++;render();}});
+document.getElementById("total").textContent="4";
+render();
+window.__viz={nodes:NODES,edges:EDGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(3,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>
