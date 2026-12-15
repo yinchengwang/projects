@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>布尔表达式树求值</title>
+<!-- viz: project=milvus feature=fulltext-phrase-bool
+     source: internal/core/src/exec/expression/LogicalBinaryExpr.cpp#Eval
+     kind: tree-ops
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --node:#eef4f2;--node-line:#a8c4be;--key:#d8ecdf;--key-line:#4f9d78;
+    --cur:#176b55;--hit:#c8705c;--done:#9aa8a5;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  svg{display:block;width:100%;height:auto}
+  .edge{stroke:#a8c4be;stroke-width:1.4;fill:none}
+  .edge.hot{stroke:var(--cur);stroke-width:2.4}
+  .box rect{fill:var(--node);stroke:var(--node-line);stroke-width:1.4}
+  .box.cur rect{stroke:var(--cur);stroke-width:2.6;fill:#e2f0ea}
+  .box.hit rect{stroke:var(--hit);stroke-width:2.6;fill:#f8e3dd}
+  .box.done rect{stroke:var(--done);stroke-dasharray:4 3}
+  .box text{font-size:11px;fill:#173d37}
+  .cell rect{fill:var(--key);stroke:var(--key-line);stroke-width:1}
+  .cell text{font-size:10px;fill:#14513f;font-family:Consolas,monospace}
+  .cell.hot rect{fill:#f6cdbe;stroke:var(--hit);stroke-width:1.8}
+  .cell.hot text{fill:#8a3a28;font-weight:700}
+  .tag{font-size:9px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;
+                display:inline-block}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>布尔表达式树的求值下切路径</h2>
+<div class="sub">点「下一步」看两个 text_match 子树各自算出命中位图，再由 AND 节点按位与。橙色表示当前正在求值的节点。</div>
+
+<svg id="tree" viewBox="0 0 720 330"></svg>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  骨架说明：<b>AND 走两子集合的交、OR 走并</b>。两个子树都完整求值，没有短路——
+  真正的代价优化在上层的按代价重排与两阶段搜索里。
+</div>
+
+<script>
+var NODES = [
+  { id: "root", label: "LogicalBinaryExpr (And)", x: 270, y: 18, w: 180, h: 42, kind: "box" },
+  { id: "left", label: "text_match(body, 向量)", x: 60, y: 120, w: 200, h: 42, kind: "box" },
+  { id: "right", label: "text_match(body, 数据库)", x: 460, y: 120, w: 210, h: 42, kind: "box" },
+  { id: "lb", label: "hit {1,3,5,7}", x: 85, y: 220, w: 150, h: 38, kind: "cell" },
+  { id: "rb", label: "hit {3,4,7}", x: 490, y: 220, w: 150, h: 38, kind: "cell" },
+  { id: "out", label: "AND → {3,7}", x: 290, y: 220, w: 140, h: 38, kind: "cell" }
+];
+var EDGES = [
+  { from: "root", to: "left", label: "Left" },
+  { from: "root", to: "right", label: "Right" },
+  { from: "left", to: "lb", label: "命中位图" },
+  { from: "right", to: "rb", label: "命中位图" },
+  { from: "lb", to: "out", label: "inplace_and" },
+  { from: "rb", to: "out", label: "" }
+];
+var STEPS = [
+  { node: "root", title: "① 进入 AND 节点", body: "PhyLogicalBinaryExpr::Eval 断言恰好两个输入。它先递归求左子树，再求右子树——两者都完整求值，不短路。", sym: "Eval(EvalCtx& context, VectorPtr& result)" },
+  { node: "left", title: "② 左子树：text_match(向量)", body: "词项「向量」构造多词 OR 查询，DirectBitsetCollector 读倒排链批量置位，得到命中位图 {1,3,5,7}。", sym: "MatchQuery(query, min_should_match)" },
+  { node: "right", title: "③ 右子树：text_match(数据库)", body: "词项「数据库」走同样路径，得到命中位图 {3,4,7}。两张位图结构相同，可以按位运算组合。", sym: "MatchQuery(query, min_should_match)" },
+  { node: "out", title: "④ AND 位运算", body: "LogicalElementFunc<And> 对两张 TargetBitmapView 调 inplace_and，交集是 {3,7}。有效位图用 Or 合并，区分「没命中」与「无法判断」。", sym: "LogicalElementFunc<LogicalOpType::And> func; func(lview, rview, size);" },
+  { node: "out", title: "⑤ 交给下游", body: "结果复用左 vector 返回。若后面是向量检索，位图转成 BitsetView 让 ANN 扫描跳过未命中行；若是查询，直接取回命中行。", sym: "result = std::move(left);" }
+];
+var svg = document.getElementById("tree");
+var NS = "http://www.w3.org/2000/svg";
+var cur = 0;
+function el(tag, attrs, text) {
+  var e = document.createElementNS(NS, tag);
+  for (var k in attrs) e.setAttribute(k, attrs[k]);
+  if (text != null) e.textContent = text;
+  return e;
+}
+function byId(id) { return NODES.filter(function (n) { return n.id === id; })[0]; }
+function center(n, side) {
+  if (side === "l") return { x: n.x, y: n.y + n.h / 2 };
+  if (side === "r") return { x: n.x + n.w, y: n.y + n.h / 2 };
+  if (side === "t") return { x: n.x + n.w / 2, y: n.y };
+  return { x: n.x + n.w / 2, y: n.y + n.h };
+}
+function edgePath(a, b) {
+  var dx = (b.x + b.w / 2) - (a.x + a.w / 2);
+  var dy = (b.y + b.h / 2) - (a.y + a.h / 2);
+  var from, to;
+  if (Math.abs(dx) >= Math.abs(dy)) {
+    from = center(a, dx >= 0 ? "r" : "l");
+    to = center(b, dx >= 0 ? "l" : "r");
+  } else {
+    from = center(a, dy >= 0 ? "b" : "t");
+    to = center(b, dy >= 0 ? "t" : "b");
+  }
+  return { d: "M" + from.x + "," + from.y + " L" + to.x + "," + to.y,
+           mid: { x: (from.x + to.x) / 2, y: (from.y + to.y) / 2 } };
+}
+function render() {
+  while (svg.firstChild) svg.removeChild(svg.firstChild);
+  var hotId = STEPS[cur].node;
+  EDGES.forEach(function (e) {
+    var a = byId(e.from), b = byId(e.to);
+    var p = edgePath(a, b);
+    var hot = e.to === hotId || e.from === hotId;
+    svg.appendChild(el("path", { d: p.d, "class": "edge" + (hot ? " hot" : "") }));
+    if (e.label) {
+      svg.appendChild(el("text", { x: p.mid.x, y: p.mid.y - 4, "text-anchor": "middle",
+                                   "class": "tag" }, e.label));
+    }
+  });
+  NODES.forEach(function (n) {
+    var cls = n.id === hotId ? " cur" : "";
+    var g = el("g", { "class": (n.kind === "cell" ? "cell" : "box") + cls });
+    g.appendChild(el("rect", { x: n.x, y: n.y, width: n.w, height: n.h, rx: 5 }));
+    g.appendChild(el("text", { x: n.x + n.w / 2, y: n.y + n.h / 2 + 4, "text-anchor": "middle" }, n.label));
+    svg.appendChild(g);
+  });
+  var s = STEPS[cur];
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    '<div class="sym">' + s.sym + "</div>";
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+render();
+window.__viz = { nodes: NODES, edges: EDGES, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; } };
+</script>
+</body>
+</html>

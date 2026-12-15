@@ -155,6 +155,8 @@ Milvus 是分布式向量数据库：协调层管 DDL、段元数据与加载调
 
 - **v2 新增**：[`f52-group-aggregate-query.md`](f52-group-aggregate-query.md) —— 分组与聚合查询：五算子双槽位 avg、可归并局部状态、哈希桶按组相加与输出重组
 
+- **v2 新增**：[`f53-fulltext-phrase-bool.md`](f53-fulltext-phrase-bool.md) —— 全文短语与布尔查询：Tantivy 切词置位、PhraseQuery 位置/slop 校验、位图按位组合与 sealed 段缓存
+
 ## 关键取舍
 
 **源码事实：** `internal/storage/binlog_writer.go`（313 行）定义 `BinlogType` 与 `MagicNumber int32 = 0xfffabc`，`Finish` 按事件循环 `SetOffset`/`Finish`/`Write`；`internal/querynodev2/segments/search_reduce.go`（522 行）的 `getSearchResultDedupKey` 在元素级结果中返回 `elementSearchResultKey{pk, elementIndex}`；`internal/datanode/compactor/l0_compactor.go`（567 行）注释写“batchSize controls the expansion ratio of deltadata in memory”；`internal/rootcoord/broker.go`（243 行）的 `UnwatchChannels` 只有 `TODO: release flowgraph on datanodes.` 与 `return nil`。

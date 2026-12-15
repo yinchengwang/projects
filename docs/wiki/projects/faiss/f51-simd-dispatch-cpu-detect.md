@@ -167,6 +167,30 @@ DD 模式下 `SIMDConfig::set_level(l)` 只检查 `is_simd_level_available(l)`�
 
 所有档位共享同一个数学定义：`fvec_L2sqr<SL>` 的 AVX2 版用 8 个 lanes 累加，AVX512 版用 16 个，标量版用 1 个；结果都是平方欧氏距离。累加顺序不同会带来浮点舍入的末位差异，faiss 的约定是「数值一致到可接受精度」，而不是逐位相同。所以 `state-diff` 图里两条路径的柱状高度几乎一样，差异只在最末几位——这正是「分派对正确性透明」的真实含义，不要把它读成「逐位完全相同」。
 
+### 第十一步：`compiled_simd_levels` 必须与分派 case 镜像
+
+`faiss/utils/simd_levels.cpp` 里 `compiled_simd_levels()` 用一组 `#ifdef COMPILE_SIMD_XXX` 逐位构造掩码，注释写着「必须与 `with_selected_simd_levels` 里的 case 标签镜像」。它不只是为静态模式服务——即使在 DD 模式，强制环境变量那条路也靠它判断「请求的档位是否编进了本二进制」。注释解释静态构建会为**每个**编了源码的档位定义宏，而不只是 `SINGLE_SIMD_LEVEL`，所以这个函数在两种模式下都返回正确的集合，而不是单一档位。这条镜像约束是维护时最易踩的坑：给分派器加一个新档位的 case，却忘了在 `compiled_simd_levels` 里加对应的 `#ifdef`，强制该档位时就会被误判成「没编进去」而回退。
+
+### 第十二步：微架构标记用原始 cpuid 读厂商字符串
+
+`detect_x86_uarch_flags()` 在任何指令集编译等级下都能安全运行，因为它只用原始 `cpuid`。先 `cpuid_count(0, 0, regs)` 读厂商字符串——判断 `regs[1] == 0x68747541u`（"Auth"）、`regs[3] == 0x69746e65u`（"enti"）、`regs[2] == 0x444d4163u`（"cAMD"）三者同时成立来识别 AuthenticAMD。再 `cpuid_count(1, 0, regs)` 读 EAX 的 base family 与 extended family，算出 display family。Zen 4（family 0x19）把 AVX512 拆成两条 256 位通路，于是 `avx512_split = is_amd && display_family == 0x19u`；Zen 5（family 0x1A）有原生 512 位通路，被显式排除。`scalar_gather` 在 Milan、Bergamo(0x19)、Turin(0x1A) 上实测标量查表更快，于是对 0x19/0x1A 置位；`sq_avx512_4_accumulators` 直接赋成 `scalar_gather`。三个标记都来自实测而非推断，注释把测试机型号写进代码，这类信息对后来调参的人价值极高。
+
+### 第十三步：字符串与枚举的双向映射
+
+`to_string(SIMDLevel)` 用一个穷举 switch 把每个枚举值转成大写字符串，`COUNT` 与非法值抛 `FaissException("Invalid SIMDLevel")`。`to_simd_level(const std::string&)` 做反向解析，供环境变量路径使用——`FAISS_SIMD_LEVEL` 必须是 "AVX512_SPR"、"AVX2" 这类精确字符串，写成小写 "avx2" 会解析失败。这也解释了上一节为什么强调环境变量要在进程启动前设好：解析发生在 `SIMDConfig` 构造期，而构造期由静态初始化器在库加载时就跑完了。
+
+### 第十四步：`get_dispatched_level` 实际跑一次分派来自检
+
+`SIMDConfig::get_dispatched_level()` 的实现是 `with_selected_simd_levels<AVAILABLE_SIMD_LEVELS_ALL>([&]<SIMDLevel SL>() { return get_dispatched_level_impl<SL>(); })`，`get_dispatched_level_impl<Level>` 直接返回模板参数 Level。它用 `ALL = -1` 掩码把当前运行时等级走一遍完整分派链，返回真正会被执行的档位。文档把它定位成「验证 `get_level()` 是否生效」的工具：DD 模式下 `get_level()` 可能因掩码过滤而在实际调用里落到更低档，两者不一致就说明有函数把当前档排除在外。静态模式下它直接 `return get_level()`，因为没有运行时分派可跑。
+
+### 第十五步：公开 API 与内联分派入口的分层
+
+`faiss/utils/distances_dispatch.h` 的注释把这一层的分工写得很清楚：公开距离函数（`fvec_L2sqr`、`fvec_inner_product` 等）在 `distances.cpp` 里是普通 extern 函数，函数体转调同名 `_dispatch` 内联包装；内部热点模块 include 这个私有头后直接调 `_dispatch` 变体，省掉一次函数调用。`fvec_L1_dispatch`、`fvec_norm_L2sqr_dispatch`、`fvec_L2sqr_dispatch`、`fvec_inner_product_dispatch` 都用 `AVAILABLE_SIMD_LEVELS_BASE_WITH_SVE`；而同一头文件后半部分的几个函数用 `BASE_NO_AVX512`——因为它们没有 AVX512 特化，若错误地包含 AVX512 档，分派器会把 AVX512 机器降回 AVX2。文件末尾还有一个 `dsub2_mask`，按子维度把掩码进一步收窄。同一套距离库里不同函数挑不同掩码，正是「可选档 opt-in」纪律的落地：掩码不是全局配置，而是这个函数实现集合的编译期描述。
+
+### 第十六步：三条容易踩的维护纪律
+
+把前面十几步收束成维护层面的三条规则。第一，新增一个 `SIMDLevel` 枚举值时，必须同时做四件事：在 `to_string` / `to_simd_level` 里加映射、在 `get_simd_fallback` 里定回退目标、在 `compiled_simd_levels` 里加编译检测、在需要的分派包装里 opt-in 掩码——漏任何一处都会让该档「检测到了却走不到」。第二，给某个距离函数写新特化时，要确认它所在的翻译单元真的用对应 `-m` 标志编译（`FAISS_SIMD_TU(AVX512)` 这类宏就是干这个的），否则 `if constexpr` 认为档位可用、链接期却没有符号。第三，改累加顺序（例如把 8 个 lanes 换成 4 个累加器）必须同步更新跨档数值一致性测试，否则「分派对正确性透明」这条契约会被悄悄破坏。faiss 把这套纪律写进注释和常量，而不是靠人记住——这正是这份机制能跨 11 年架构演进仍保持可用的原因。
+
 <figure class="wiki-viz" data-viz="faiss-simd-path-consistency" data-kind="state-diff" data-title="同一距离函数在 AVX512 与 NONE 两条路径上的结果对照：数值一致、只差通道数与吞吐"></figure>
 
 ## 一次操作里数据怎么变

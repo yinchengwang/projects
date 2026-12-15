@@ -25,7 +25,7 @@ refs:
 
 ## 先讲个场景
 
-你在读 HNSW 的建图代码时，看到 `search_neighbors_to_add_dispatch` 一路走到 `merge_reverse_links_impl`，函数签名里传进来一个 `DistanceComputer& dis`，循环里反复写 `dis.symmetric_dis(sink, hnsw.neighbors[k])` 和 `dis.symmetric_dis(k.second, cand.second)`。你本能地去找「距离矩阵在哪」——按教科书写法，图算法先把所有点对距离算好存成一张大表，然后查表。但整个 `faiss/impl/HNSW.cpp` 里没有这样一张表。
+你在读 HNSW 的建图代码时，看到 `search_neighbors_to_add_dispatch` 一路走到 `merge_reverse_links_impl`，函数签名里传进来一个 `DistanceComputer& dis`，循环里反复写 `dis.symmetric_dis(k.second, cand.second)` 这类调用你本能地去找「距离矩阵在哪」——按教科书写法，图算法先把所有点对距离算好存成一张大表，然后查表。但整个 `faiss/impl/HNSW.cpp` 里没有这样一张表。
 
 同样奇怪的是搜索侧：`hnsw_search` 里查询向量用 `dis(v)` 这样带一个编号的调用，而节点之间用 `dis.symmetric_dis(i, j)` 带两个编号。同一个对象，两种语义。你再往上追一层，`dis` 来自 `storage_distance_computer(storage)`，实际是 `storage->get_distance_computer()` 返回的裸指针，每个线程自己持有一份 `std::unique_ptr<DistanceComputer>`。
 
@@ -122,7 +122,7 @@ refs:
 
 ### 第五步：`distances_batch_4` 是可选的速度插槽
 
-基类给 `distances_batch_4` 留了空默认实现，注释说某些 DistanceComputer 会从中「获益很大」。`FlatCodesDistanceComputer` 覆盖了它：把四个编号各自翻译成码指针，再调虚的 `distance_to_code_batch_4`。后者默认循环四次 `distance_to_code`，但 SIMD 特化会跨四条展开内层循环、共享已经装进寄存器的查询状态。`ScalarQuantizer` 的实现有专门的 `query_to_codes_batch_4`，并有测试常量检查它与四次单独调用数值一致。调用方（如 `expanded_scanners.h` 里的 `iterate_codes_batch`）按批调用，把虚调用次数从四次降到一次。
+基类给 `distances_batch_4` 留了空默认实现，注释说某些 DistanceComputer 会从中「获益很大」。`FlatCodesDistanceComputer` 覆盖了它：把四个编号各自翻译成码指针，再调虚的 `distance_to_code_batch_4`。后者默认循环四次 `distance_to_code`，但 SIMD 特化会跨四条展开内层循环、共享已经装进寄存器的查询状态。`ScalarQuantizer` 的实现有专门的 `query_to_codes_batch_4`，并有测试常量检查它与四次单独调用数值一致。调用方（如 `expanded_scanners.h` 里的 `distance_to_codes_batch_4`）按批调用，把虚调用次数从四次降到一次。
 
 ### 第六步：`symmetric_dis(i, j)` 为图构建服务
 
@@ -143,6 +143,32 @@ HNSW 的 `merge_reverse_links_impl` 在筛选候选邻居时，对每个候选 `
 ### 第十步：与 `InvertedListScanner` 的职责边界
 
 头文件注释把 IVF 的等价物叫 `InvertedListScanner`，它有额外的倒排列表上下文方法。两者的共同点是「按需逐条算距、持有底层存储引用」；区别是 `DistanceComputer` 只认全局编号 i，而 scanner 还要 `set_list(list_no, coarse_dis)` 才能在当前桶里遍历。读 IVF 搜索代码时看到的是 `scanner->scan_codes` 或 `iterate_codes_range`，不是 `dis(i)`——同一思想换了接口形态。把这个边界记清楚，就不会在 IVF 实现里硬找 `DistanceComputer`。
+
+### 第十一步：搜索期计算机与建图期计算机的分工
+
+`IndexHNSW::search` 内部把查询向量包成一个 `DistanceComputer`，从顶层 entry point 开始逐层下降。搜索期它主要用非对称路径：`dis(v)` 算查询到候选节点的距离，只有比较「候选与当前最近点谁更近」时才用 `dis.symmetric_dis(v2.id, v1.id)`。建图期（`add_links_starting_from`、`merge_reverse_links_impl`）则几乎只用对称路径，因为图上两点之间的相对远近与查询无关。两条路径共享同一个 storage 表示，所以可以在同一个对象上切换；HNSW.h 把 `make_distance_computer()` 设计成工厂而不是直接持有对象，正是为了让搜索和建图各自拿一份独立实例，互不污染查询状态。
+
+### 第十二步：`use_sel` 与选择器在扫描里的位置
+
+`expanded_scanners.h` 的 `run_scan_codes1` / `run_scan_codes4` 展示了 IVF scanner 侧如何把「选择器过滤」与「算距」编排起来：单码路径里，若 `use_sel` 为真，先判 `sel_dispatch.is_member(id, ...)`，不在集合内就 `codes += code_size; continue;`，**连距离都不算**。批量路径 `run_scan_codes4` 的注释更直接：「with use_sel, the selector is tested only on codes that beat the threshold」——先算四个距离、过阈值门槛，再对门槛内的候选判选择器。两种顺序不同但结果一致：前者省算距、后者省选择器调用，按各自场景选。这与 DistanceComputer 的「惰性」是同一思想在 scanner 侧的延伸——能不算就不算。
+
+### 第十三步：为什么 `DistanceComputer` 不提供 `search` 本身
+
+接口只有四个算距方法，没有任何「返回 TopK」的方法。查找、堆维护、访问标记这些属于算法层，由 HNSW、NSG 等自己实现；计算机只回答「这两点距离多少」。这条职责切分让同一个存储表示能被不同图算法复用，也让每个算法能自由选择堆结构、束宽与早停策略。若把 search 塞进计算机，图算法就被绑死在一种搜索策略上——这正是 faiss 极力避免的。
+
+### 第十四步：组合索引的计算机更像装饰器而非简单转发
+
+`IndexPreTransform::get_distance_computer()` 在 `IndexPreTransform.cpp` 里并不是一句裸转发：当变换链 `chain` 为空时才直接返回内层计算机；否则返回一个 `PreTransformDistanceComputer`。这个对象持有 `const IndexPreTransform* index`、一个 `std::unique_ptr<DistanceComputer> sub_dc`（构造时由内层 `get_distance_computer()` 生成）以及一个 `std::unique_ptr<const float[]> query`。`set_query(x)` 先 `index->apply_chain(1, x)` 把查询过一遍变换链，若返回的指针仍是 x（链是恒等变换）就直接转发，否则把变换结果存进 `query` 再 `sub_dc->set_query(xt)`——这里 `query` 成员的作用就是延长变换后临时数组的生命周期，让 `sub_dc` 在本次查询期间始终有有效指针。`operator()`、`symmetric_dis`、`distances_batch_4` 都只是转发给 `sub_dc`。这解释了一个关键事实：**变换只作用在查询侧、一次；库向量在 add 时已变换过并存在内层索引里**，所以建图期的对称距离不需要再过链。
+
+`Index2Layer` 的实现又是另一种形态：`Distance2Level` 用 `storage.reconstruct(i, buf)` 现解码两条向量到 `2*d` 的缓冲，`symmetric_dis` 直接算两段 L2；子类 `DistanceXPQ4` 再针对粗量化器是 `IndexFlat` 的情形缓存 `pq_l1_tab`、`pq_l2_tab` 做两级查表。同一个基类接口，既能装「转发+查询变换」的装饰器，也能装「现解码+多级查表」的特化——这正是窄接口的价值。
+
+### 第十五步：距离计算机与组合索引的生命周期链
+
+把所有权串起来看一遍：`IndexHNSW::search` 拿到的 `storage` 是索引里长期存活的成员；`storage_distance_computer(storage)` 调用 `storage->get_distance_computer()` 返回一个新对象；调用方用 `std::unique_ptr` 接管，搜索结束一并释放。`IndexPreTransform` 的情况多一层：`PreTransformDistanceComputer` 自己又用 `unique_ptr` 持有一个 `sub_dc`，析构时先释放 `sub_dc`（成员按声明逆序析构）再释放自己的 `query` 缓冲。`NegativeDistanceComputer` 则相反，它持有裸指针并在自己析构时 `delete basedis`。三层包裹里，索引始终不被计算机持有所有权——计算机只是借用 `const Index&` 或裸指针读数据。理解这条链，就不会写出「把计算机返回给上层后索引已经析构」这类悬空引用 bug。
+
+### 第十六步：与 IVF scanner 接口的继承关系
+
+`InvertedListScanner` 和 `DistanceComputer` 在 `faiss/IndexIVF.h` 里是并列的两个接口，但若干具体 scanner 复用了 `FlatCodesDistanceComputer` 的实现。例如 `IndexIVFFlat.h` 的 scanner 把 `distance_to_code` 声明成 `final`，把查表逻辑固定下来，让 `expanded_scanners.h` 里的 `run_scan_codes1` 能内联它——注释写得很直白：「把 distance_to_code 设为 final 就能内联，对 SQ/Flat 这种极小距离计算速度差异很重要」。这就是惰性接口的另一面：虚调用本身是开销，若上层算法已经把 scanner 类型静态确定下来，就用 `final` + 模板 inline 把虚拟化抹掉。所以 faiss 同时提供「运行时多态」的 `DistanceComputer*`（跨存储复用）和「编译期内联」的 scanner 模板（热点扫描）——按调用频率选择层级，而不是一律虚拟化或一律模板化。
 
 <figure class="wiki-viz" data-viz="faiss-dc-symmetric-fork" data-kind="flow-chart" data-title="对称距离与非对称距离的分叉：查询路径查距离表、图构建路径查 SDC 表"></figure>
 

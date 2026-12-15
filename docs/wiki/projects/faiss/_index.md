@@ -152,6 +152,8 @@ Meta 开源的向量相似性检索库：把「高维向量 → 近似最近邻�
 
 - **v2 新增**：[`f53-kmeans-1d-bucket.md`](f53-kmeans-1d-bucket.md) —— k-means 1d 一维精确聚类：排序后 DP 与 SMAWK 加速分段
 
+- **v2 新增**：[`f54-threaded-index-worker-thread.md`](f54-threaded-index-worker-thread.md) —— ThreadedIndex 线程池底座：一索引一专属线程，runOnIndex 先派后等，WorkerThread 队列空则睡、关停先冲刷残留再退出
+
 ## 关键取舍
 
 **faiss 最重要的取舍是「精度/速度旋钮全部显式暴露」。** `nprobe`、`k_factor`、`efSearch`、`nbits`、`M` 都是调用方可调参数，库不替你决定——**把权衡交给使用者，是 faiss 的灵魂**。

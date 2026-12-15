@@ -89,7 +89,7 @@ DP 过程中 `T[k][m]` 记录 `D[k][m]` 取最小值时的 i（第 k 段的起�
 
 ### SMAWK 的辅助结构
 
-`reduce` 用 `std::vector<idx_t> output_col` 当栈，`lookup(row, col)` 是代价查询函数，`LookUpFunc = std::function<float(idx_t, idx_t)>`。`interpolate` 用 `std::unordered_map<idx_t, idx_t> idx_to_col` 把列值反查到列索引，便于用相邻奇数行的结果夹住搜索区间。`smawk(n, n, C, argmins.data())` 的重载接收矩阵式查找函数，另一个重载接收显式 `const float* x` 并构造 `lookup = [&x,&ncols](i,j){ return x[i*ncols+j]; }`——后者是为测试开放的接口。
+`reduce` 用 `std::vector<idx_t> output_cols` 当栈，`lookup(row, col)` 是代价查询函数，`LookUpFunc = std::function<float(idx_t, idx_t)>`。`interpolate` 用 `std::unordered_map<idx_t, idx_t> idx_to_col` 把列值反查到列索引，便于用相邻奇数行的结果夹住搜索区间。`smawk(n, n, C, argmins.data())` 的重载接收矩阵式查找函数，另一个重载接收显式 `const float* x` 并构造 `lookup = [&x,&ncols](i,j){ return x[i*ncols+j]; }`——后者是为测试开放的接口。
 
 ### 继承来的参数与统计字段
 
