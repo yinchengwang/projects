@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>容器组装查询项到核内图搜索时序</title>
+<!-- viz: project=vespa feature=nearest-neighbor-item
+     source: container-search/src/main/java/com/yahoo/search/yql/YqlParser.java#buildNearestNeighbor
+     source: searchlib/src/vespa/searchlib/attribute/attribute_blueprint_factory.cpp#visit
+     kind: sequence-diagram
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --life:#cfe4df;--life2:#e6f0ec;--msg:#176b55;--hot:#d0604f;--name:#d9a441}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .life rect{fill:var(--life);stroke:#8fbfa8;stroke-width:1.4}
+  .life text{font-size:10.5px;fill:#14513f;font-weight:600}
+  .msg{stroke:var(--msg);stroke-width:1.6;fill:none}
+  .msg.ref{stroke:var(--name);stroke-dasharray:5 3}
+  .msg.hot{stroke:var(--hot);stroke-width:2.6}
+  .msg-lab{font-size:9.5px;fill:#5d716e;font-family:Consolas,monospace}
+  .act rect{fill:var(--life2);stroke:#8fbfa8;stroke-width:1.2}
+  .act text{font-size:9.5px;fill:#26453f}
+  .controls{display:flex;gap:8px;align-items:center;margin-top:10px;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;
+         background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:var(--msg);border-color:var(--msg);color:#fff}
+  .stepno{margin-left:auto;font-size:11px;color:var(--muted)}
+  .stepno b{color:var(--msg);font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:80px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:9px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>名字下发，值在核内汇合</h2>
+<div class="sub">六步时序：容器组装 → 校验 → 序列化 → 转换 → 按名取值 → 图搜索。橙色为本步激活的箭头。</div>
+
+<svg id="svg" viewBox="0 0 900 430" xmlns="http://www.w3.org/2000/svg"></svg>
+<div class="explain" id="explain"></div>
+<div class="controls">
+  <button id="prev">上一步</button><button id="next" class="primary">下一步</button>
+  <button id="auto">自动播放</button>
+  <span class="stepno">步 <b id="stepno">1</b>/6</span>
+</div>
+<div class="note">张量类型必须在两边一致：容器校验层用 isCompatible 判一次，核内 make_with_validation 再判一次。</div>
+
+<script>
+var NS="http://www.w3.org/2000/svg";
+var LANES=[{id:"yql",x:70,t:"YQL 解析"},{id:"val",x:255,t:"校验 Searcher"},{id:"proto",x:440,t:"序列化"},{id:"conv",x:625,t:"核内转换"},{id:"bp",x:810,t:"蓝图/图"}];
+var MSGS=[
+  {a:"yql",b:"val",y:110,lab:"项 + query(q) 特征",type:"msg"},
+  {a:"val",b:"proto",y:160,lab:"校验通过",type:"msg"},
+  {a:"proto",b:"conv",y:210,lab:"ItemNearestNeighbor(name)",type:"msg"},
+  {a:"conv",b:"bp",y:260,lab:"NearestNeighborTerm(name)",type:"msg"},
+  {a:"bp",b:"conv",y:310,lab:"get_query_tensor(name)",type:"ref"},
+  {a:"bp",b:"bp",y:360,lab:"find_top_k(df, k)",type:"msg"}
+];
+var STEPS=[
+  {hot:0,t:"第 1 步：YQL 解析成项",b:"buildNearestNeighbor 从 AST 取字段名与张量名，构造 NearestNeighborItem；请求里另有 query(q) 排序特征向量。",m:"new NearestNeighborItem(canonicName(field), property)"},
+  {hot:0,t:"第 2 步：校验层同时看到名与值",b:"ValidateNearestNeighborSearcher 拼 query(q) 从 getTensor 取值，查形状、字段类型、维度兼容；不通过就直接返回带错误的 Result。",m:"isCompatible(fieldType, queryTensor.type())"},
+  {hot:1,t:"第 3 步：序列化下发",b:"encode / toProtobuf 只写名字与参数；向量走独立的排序特征通道。两项在内容节点才汇合。",m:"setQueryTensorName(queryTensorName)"},
+  {hot:2,t:"第 4 步：核内转换成查询节点",b:"proto_tree_converter 的 handle 读 query_tensor_name，add_nearest_neighbor_term 造 NearestNeighborTerm，把名字一路传下去。",m:"add_nearest_neighbor_term(item.query_tensor_name(), ...)"},
+  {hot:3,t:"第 5 步：蓝图按名字取回向量",b:"attribute_blueprint_factory 的 visit 调 get_query_tensor(name)；取不到就 fail_nearest_neighbor_term 返回空蓝图，取到则造距离计算器与蓝图。",m:"getRequestContext().get_query_tensor(name)"},
+  {hot:4,t:"第 6 步：执行图搜索",b:"perform_top_k 用距离函数走 find_top_k 或 find_top_k_with_filter。名字与值在核内首次汇合，开始真正的近邻搜索。",m:"nns_index->find_top_k(stats, k, df, ...)"}
+];
+function el(tag,attrs){var e=document.createElementNS(NS,tag);Object.keys(attrs).forEach(function(k){e.setAttribute(k,attrs[k]);});return e;}
+function xOf(id){return LANES.filter(function(l){return l.id===id;})[0].x;}
+function render(){
+  var svg=document.getElementById("svg");svg.innerHTML="";var s=STEPS[step];
+  LANES.forEach(function(l){var g=el("g",{class:"life"});g.appendChild(el("rect",{x:l.x-52,y:30,width:104,height:30,rx:5}));
+    var t=el("text",{x:l.x,y:49,"text-anchor":"middle"});t.textContent=l.t;g.appendChild(t);svg.appendChild(g);
+    svg.appendChild(el("line",{x1:l.x,y1:62,x2:l.x,y2:400,stroke:"#d5e2de","stroke-width":1,"stroke-dasharray":"3 4"}));});
+  MSGS.forEach(function(m,i){
+    var x1=xOf(m.a),x2=xOf(m.b),y=m.y;
+    if(m.a===m.b){var g=el("g",{class:"act"});g.appendChild(el("rect",{x:x1-50,y:y-14,width:100,height:28,rx:5}));
+      var t=el("text",{x:x1,y:y+4,"text-anchor":"middle"});t.textContent=m.lab;g.appendChild(t);svg.appendChild(g);return;}
+    var dir=x2>x1?1:-1;
+    var path=el("path",{d:"M "+x1+" "+y+" L "+(x2-dir*8)+" "+y,class:"msg"+(m.type==="ref"?" ref":"")+(s.hot===i?" hot":"")});
+    svg.appendChild(path);
+    var head=el("path",{d:"M "+(x2-dir*8)+" "+(y-4)+" L "+x2+" "+y+" L "+(x2-dir*8)+" "+(y+4)+" Z",
+      fill:s.hot===i?"#d0604f":(m.type==="ref"?"#d9a441":"#176b55")});svg.appendChild(head);
+    var lab=el("text",{x:(x1+x2)/2,y:y-5,"text-anchor":"middle",class:"msg-lab"});lab.textContent=m.lab;svg.appendChild(lab);
+  });
+  document.getElementById("explain").innerHTML=
+    '<div class="title">'+s.t+'</div><div class="body">'+s.b+'</div><div class="sym">'+s.m+'</div>';
+  document.getElementById("stepno").textContent=(step+1);
+}
+function stop(){if(timer){clearInterval(timer);timer=null;}document.getElementById("auto").textContent="自动播放";}
+document.getElementById("prev").addEventListener("click",function(){stop();step=(step+STEPS.length-1)%STEPS.length;render();});
+document.getElementById("next").addEventListener("click",function(){stop();step=(step+1)%STEPS.length;render();});
+document.getElementById("auto").addEventListener("click",function(){if(timer){stop();return;}this.textContent="暂停";
+  timer=setInterval(function(){step=(step+1)%STEPS.length;render();},2200);});
+render();
+window.__viz={kind:"sequence-diagram",lanes:LANES,msgs:MSGS,steps:STEPS,step:step};
+</script>
+</body>
+</html>

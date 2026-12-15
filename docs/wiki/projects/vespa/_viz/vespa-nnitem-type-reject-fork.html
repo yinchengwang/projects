@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>张量名无对应特征时的拒绝分叉</title>
+<!-- viz: project=vespa feature=nearest-neighbor-item
+     source: container-search/src/main/java/com/yahoo/search/searchers/ValidateNearestNeighborSearcher.java#validate
+     kind: flow-chart
+     steps: 7 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --box:#eef4f2;--boxline:#b8ccc6;--dec:#fdf3e7;--decline:#d9b98a;--term:#dcebe4;
+    --err:#f5dfe1;--errline:#c8705c;--yes:#3ba17f;--no:#c8705c;--hot:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:var(--boxline);stroke-width:1.4}
+  .n-box text{font-size:10px;fill:#173d37}
+  .n-dec rect{fill:var(--dec);stroke:var(--decline);stroke-width:1.4}
+  .n-dec text{font-size:9.5px;fill:#6b4f28}
+  .n-term rect{fill:var(--term);stroke:#8fbfa8;stroke-width:1.4}
+  .n-term text{font-size:10px;fill:#14513f;font-weight:600}
+  .n-err rect{fill:var(--err);stroke:var(--errline);stroke-width:1.4}
+  .n-err text{font-size:9.5px;fill:#9a4b4b}
+  .n-cur rect{stroke:var(--hot);stroke-width:2.6;filter:drop-shadow(0 0 3px #9fd8c4)}
+  .n-cur text{font-weight:700}
+  .edge{fill:none;stroke:#9db9b1;stroke-width:1.4}
+  .edge.hot{stroke:var(--hot);stroke-width:2.6}
+  .edge-lab{font-size:8.5px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .edge-lab.yes{fill:var(--yes)}.edge-lab.no{fill:var(--no)}
+  .controls{display:flex;gap:8px;align-items:center;margin-top:10px;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;
+         background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:var(--hot);border-color:var(--hot);color:#fff}
+  .stepno{margin-left:auto;font-size:11px;color:var(--muted)}
+  .stepno b{color:var(--hot);font-size:13px}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:10px 12px;min-height:76px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.68}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>下发前拒绝：不会拿空向量去搜</h2>
+<div class="sub">七个判定依次过，任一失败就返回带错误的 Result，查询不下发。点下一步逐个看。</div>
+
+<svg id="svg" viewBox="0 0 900 500" xmlns="http://www.w3.org/2000/svg"></svg>
+<div class="explain" id="explain"></div>
+<div class="controls">
+  <button id="prev">上一步</button><button id="next" class="primary">下一步</button>
+  <button id="auto">自动播放</button>
+  <span class="stepno">步 <b id="stepno">1</b>/7</span>
+</div>
+<div class="note">容器层用 isCompatible 判一次，核内 make_with_validation 再判一次——两道防线口径要一致。</div>
+
+<script>
+var NS="http://www.w3.org/2000/svg";
+var NODES=[
+  {id:"start",x:360,y:8,w:180,h:34,cls:"n-box",t:"NNVisitor.validate"},
+  {id:"hits",x:340,y:66,w:220,h:40,cls:"n-dec",t:"targetHits / total 互斥且≥1 ?"},
+  {id:"e1",x:20,y:66,w:230,h:40,cls:"n-err",t:"命中数错误 · 拒绝"},
+  {id:"feat",x:340,y:130,w:220,h:40,cls:"n-dec",t:"query(q) 特征存在 ?"},
+  {id:"e2",x:20,y:130,w:230,h:40,cls:"n-err",t:"特征缺失 · 拒绝"},
+  {id:"shape",x:340,y:194,w:220,h:40,cls:"n-dec",t:"查询张量单 indexed 维 ?"},
+  {id:"e3",x:20,y:194,w:230,h:40,cls:"n-err",t:"形状不符 · 拒绝"},
+  {id:"field",x:340,y:258,w:220,h:40,cls:"n-dec",t:"字段是张量属性 ?"},
+  {id:"e4",x:20,y:258,w:230,h:40,cls:"n-err",t:"字段非属性 · 拒绝"},
+  {id:"type",x:340,y:322,w:220,h:40,cls:"n-dec",t:"字段/查询类型兼容 ?"},
+  {id:"e5",x:20,y:322,w:230,h:40,cls:"n-err",t:"类型不匹配 · 拒绝"},
+  {id:"ok",x:340,y:400,w:220,h:40,cls:"n-term",t:"通过 · 下发查询"}
+];
+var EDGES=[
+  {a:"start",b:"hits",lab:"",yes:false},
+  {a:"hits",b:"e1",lab:"否",yes:false,bad:true},
+  {a:"hits",b:"feat",lab:"是",yes:true},
+  {a:"feat",b:"e2",lab:"否",yes:false,bad:true},
+  {a:"feat",b:"shape",lab:"是",yes:true},
+  {a:"shape",b:"e3",lab:"否",yes:false,bad:true},
+  {a:"shape",b:"field",lab:"是",yes:true},
+  {a:"field",b:"e4",lab:"否",yes:false,bad:true},
+  {a:"field",b:"type",lab:"是",yes:true},
+  {a:"type",b:"e5",lab:"否",yes:false,bad:true},
+  {a:"type",b:"ok",lab:"是",yes:true}
+];
+var STEPS=[
+  {cur:["start","hits"],edge:[0],t:"起点：遍历到近邻项",b:"ToolBox.visit 遍历查询树，遇到 NearestNeighborItem 就调 validate。先查命中数参数。",m:"ToolBox.visit(visitor, queryTree.getRoot())"},
+  {cur:["hits","e1"],edge:[1],t:"拒绝一：命中数参数非法",b:"targetHits 与 totalTargetHits 不能同时设、不能都不设，值须 ≥1，minTargetHits 不能大于 total。任一违反就返回错误。",m:"item + \" cannot have both ... set\""},
+  {cur:["feat","e2"],edge:[2,3],t:"拒绝二：query(q) 特征缺失",b:"拼出 queryFeatureName=query(q)，从 RankFeatures.getTensor 取；为空就报 requires a tensor rank feature named 'query(q)' but this is not present。",m:"getTensor(\"query(q)\").isEmpty()"},
+  {cur:["shape","e3"],edge:[4,5],t:"拒绝三：查询张量形状不符",b:"badQueryTensorType 要求恰好一个 indexed 维；多一个维、少一个维或唯一维是 mapped 都拒绝。",m:"badQueryTensorType(queryTensor.type())"},
+  {cur:["field","e4"],edge:[6,7],t:"拒绝四：字段不是张量属性",b:"从 AttributesConfig 建的 validAttributes 里查 indexName；不在表里说明不是属性，报 field is not an attribute。",m:"!validAttributes.containsKey(item.getIndexName())"},
+  {cur:["type","e5"],edge:[8,9],t:"拒绝五：类型不兼容",b:"字段 indexedSubtype 须 rank=1 且全为 bound 维；再与查询维 equals 比较。不支持报 not supported，不匹配报 does not match。",m:"isCompatible(fieldType, queryTensor.type())"},
+  {cur:["type","ok"],edge:[10],t:"全部通过：才下发",b:"任一条拒绝都让 search 直接返回带错误的 Result，不再走 execution.search。只有五道全过，项才被序列化下发，不会拿空向量去搜。",m:"e.isEmpty() ? execution.search(query) : new Result(query, e.get())"}
+];
+var step=0,timer=null;
+function el(tag,attrs){var e=document.createElementNS(NS,tag);Object.keys(attrs).forEach(function(k){e.setAttribute(k,attrs[k]);});return e;}
+function ctr(n){return{x:n.x+n.w/2,y:n.y+n.h/2,left:n.x,right:n.x+n.w,top:n.y,bot:n.y+n.h};}
+function render(){
+  var svg=document.getElementById("svg");svg.innerHTML="";var s=STEPS[step];
+  EDGES.forEach(function(e,ei){
+    var a=ctr(NODES.filter(function(n){return n.id===e.a;})[0]);
+    var b=ctr(NODES.filter(function(n){return n.id===e.b;})[0]);
+    if(e.bad){var d="M "+a.left+" "+a.y+" C "+(a.left-60)+" "+a.y+" "+(b.right+60)+" "+b.y+" "+b.right+" "+b.y;
+      svg.appendChild(el("path",{d:d,class:"edge"+(s.edge.indexOf(ei)>=0?" hot":"")}));
+      var lab=el("text",{x:(a.left+b.right)/2,y:a.y-6,class:"edge-lab no"});lab.textContent=e.lab;svg.appendChild(lab);
+    }else{
+      svg.appendChild(el("path",{d:"M "+a.x+" "+a.bot+" L "+b.x+" "+b.top,class:"edge"+(s.edge.indexOf(ei)>=0?" hot":"")}));
+      var lab2=el("text",{x:a.x+9,y:(a.bot+b.top)/2,class:"edge-lab yes"});lab2.textContent=e.lab;svg.appendChild(lab2);
+    }
+  });
+  NODES.forEach(function(n){
+    var g=el("g",{class:n.cls+(s.cur.indexOf(n.id)>=0?" n-cur":"")});
+    g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:5}));
+    var t=el("text",{x:n.x+n.w/2,y:n.y+n.h/2+3,"text-anchor":"middle"});t.textContent=n.t;g.appendChild(t);
+    svg.appendChild(g);
+  });
+  document.getElementById("explain").innerHTML=
+    '<div class="title">'+s.t+'</div><div class="body">'+s.b+'</div><div class="sym">'+s.m+'</div>';
+  document.getElementById("stepno").textContent=(step+1);
+}
+function stop(){if(timer){clearInterval(timer);timer=null;}document.getElementById("auto").textContent="自动播放";}
+document.getElementById("prev").addEventListener("click",function(){stop();step=(step+STEPS.length-1)%STEPS.length;render();});
+document.getElementById("next").addEventListener("click",function(){stop();step=(step+1)%STEPS.length;render();});
+document.getElementById("auto").addEventListener("click",function(){if(timer){stop();return;}this.textContent="暂停";
+  timer=setInterval(function(){step=(step+1)%STEPS.length;render();},2200);});
+render();
+window.__viz={kind:"flow-chart",nodes:NODES,edges:EDGES,steps:STEPS,step:step};
+</script>
+</body>
+</html>
