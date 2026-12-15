@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>块级判定不合直接跳过的分支</title>
+<!-- viz: project=milvus feature=skip-index-block-prune
+     source: internal/core/src/index/SkipIndex.h#FieldSkipMetricsView
+     kind: flow-chart
+     steps: 4 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--cur:#176b55;--skip:#d0604f;--scan:#8fbfa8}
+*{box-sizing:border-box}body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+svg{display:block;width:100%;height:auto}.edge{stroke:#b4c6c2;stroke-width:1.5;fill:none}.edge.hot{stroke:var(--cur);stroke-width:2.8}
+node rect{fill:#eef4f2;stroke:#a8c4be;stroke-width:1.5}.node text{font-size:10.5px;fill:#173d37}
+.node{}.node rect{fill:#eef4f2;stroke:#a8c4be;stroke-width:1.5}
+.node.hot rect{fill:#dcefe6;stroke:var(--cur);stroke-width:2.6}.node.skip rect{fill:#f8e3dd;stroke:var(--skip);stroke-width:2.4}.node.scan rect{fill:#dff0e7;stroke:var(--scan);stroke-width:2.4}
+.node .t{font-size:11px;fill:#173d37;font-weight:600}.node .s{font-size:9px;fill:#7b8f8b;font-family:Consolas,monospace}
+.controls{display:flex;gap:9px;margin-top:12px;flex-wrap:wrap;align-items:center}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}.controls button:disabled{opacity:.4}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+.explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:74px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+.explain .sym{font:10.5px Consolas,monospace;color:var(--muted);margin-top:6px;display:inline-block}
+.note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>块级判定：不合整块跳，界内逐行验</h2>
+<div class="sub">两级过滤：先 Precheck 元数据短路，再按 op_type 比边界；只有确定不相交才跳，其余一律 fail open 进逐行。</div>
+<svg id="g" viewBox="0 0 780 360"></svg>
+<div class="controls">
+<button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button>
+<span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>读法：</b>红色出口=整块跳过（省整块扫描），绿色出口=照常逐行验证。SkipIndex 只有"确定可跳"与"不敢跳"两种答复，绝不产生"确定命中"。</div>
+<script>
+var N=[
+ {id:"in",x:20,y:155,w:120,h:50,t:"每块判定",s:"chunk_id + op_type"},
+ {id:"view",x:175,y:155,w:140,h:50,t:"MetricsAt(chunk)",s:"永不返回 null"},
+ {id:"pre",x:350,y:155,w:150,h:50,t:"Precheck",s:"元数据短路"},
+ {id:"allnull",x:350,y:30,w:150,h:44,t:"AllNulls?",s:"全空块",cls:"skip"},
+ {id:"nostat",x:350,y:270,w:150,h:44,t:"无统计?",s:"fail open",cls:"scan"},
+ {id:"range",x:540,y:95,w:150,h:50,t:"RangeShouldSkip",s:"按 op_type 比边界"},
+ {id:"skip",x:610,y:20,w:130,h:44,t:"整块跳过",s:"不读行数据",cls:"skip"},
+ {id:"scan",x:610,y:180,w:130,h:44,t:"逐行验证",s:"照常扫描",cls:"scan"},
+ {id:"bloom",x:540,y:270,w:150,h:50,t:"Equal + bloom",s:"Test 逐值"}
+];
+var E=[
+ {f:"in",t:"view"},{f:"view",t:"pre"},{f:"pre",t:"allnull"},{f:"pre",t:"nostat"},{f:"pre",t:"range"},
+ {f:"range",t:"skip"},{f:"range",t:"scan"},{f:"nostat",t:"scan"},{f:"range",t:"bloom"}
+];
+var STEPS=[
+ {hot:["in","view"],title:"① 每块一次判定入口",body:"执行表达式时按 chunk_id 逐个询问，视图先用 MetricsAt 取该块统计。列表路径按块号索引，缺失/越界/空项都落到 defaultFieldChunkMetrics，保证取值永不为空。",sym:"FieldSkipMetricsView::MetricsAt(chunk_id)"},
+ {hot:["pre","allnull"],title:"② Precheck 第一短路：AllNulls 直接跳",body:"全空块对任何比较都不可能命中，Precheck 直接返回真——连边界都不查就整块跳过。注意它与'统计缺失'是相反方向：AllNulls 是确定可跳，缺失统计是不敢跳。",sym:"GetNullState() == NullState::AllNulls → true"},
+ {hot:["nostat","pre"],title:"③ 第二短路：无可用统计 fail open",body:"若 !HasUsableStats()（未绑定字段、空列表、provider 返回 null），Precheck 返回假——照常逐行扫描。SkipIndex 的纪律是只有假阳性（多扫）没有假阴性（漏行）。",sym:"!HasUsableStats() → false"},
+ {hot:["range","bloom","skip","scan"],title:"④ 边界判定与等值 bloom 分叉",body:"两道短路都不命中才按 op_type 比边界：不相交→跳过，相交→逐行验。Equal 且带 bloom 时走 Test 逐值判断，Test 为假才跳（假阳性只多扫）。",sym:"RangeShouldSkip / bloom_filter_->Test"}
+];
+var svg=document.getElementById("g"),NS="http://www.w3.org/2000/svg",cur=0;
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e;}
+function byId(id){for(var i=0;i<N.length;i++)if(N[i].id===id)return N[i];return null;}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);var s=STEPS[cur];
+ E.forEach(function(e){var a=byId(e.f),b=byId(e.t);var hot=s.hot.indexOf(e.f)>=0&&s.hot.indexOf(e.t)>=0;
+  var x1=a.x+a.w/2,y1=a.y+a.h/2,x2=b.x+b.w/2,y2=b.y+b.h/2;
+  svg.appendChild(el("line",{x1:x1,y1:y1,x2:x2,y2:y2,"class":"edge"+(hot?" hot":"")}));});
+ N.forEach(function(n){var g=el("g",{"class":"node"+(s.hot.indexOf(n.id)>=0?" hot":"")+(n.cls?" "+n.cls:"")});
+  g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:7}));
+  g.appendChild(el("text",{x:n.x+8,y:n.y+20,"class":"t"},n.t));
+  g.appendChild(el("text",{x:n.x+8,y:n.y+38,"class":"s"},n.s));svg.appendChild(g);});
+ document.getElementById("explain").innerHTML="<div class=\"title\">"+s.title+"</div><div class=\"body\">"+s.body+"</div><div class=\"sym\">"+s.sym+"</div>";
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();window.__viz={nodes:N,edges:E,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

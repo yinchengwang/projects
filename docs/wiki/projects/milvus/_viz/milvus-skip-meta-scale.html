@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>跳过索引元数据相对块数据的体量</title>
+<!-- viz: project=milvus feature=skip-index-block-prune
+     source: internal/core/src/index/skipindex_stats/SkipIndexStats.h#FieldChunkMetrics
+     kind: space-scale
+     steps: 3 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--meta:#d8ecdf;--metal:#8fbfa8;--data:#8fc9b6;--bloom:#e5d9f2;--null:#f8dfd7}
+*{box-sizing:border-box}body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:14px}
+.controls{display:flex;gap:8px;align-items:center;margin-bottom:12px;flex-wrap:wrap;font-size:11.5px}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+.track{position:relative;height:96px;border:1px solid #c9dcd6;border-radius:8px;background:var(--paper);display:flex;overflow:hidden}
+.seg{position:relative;height:100%;display:flex;flex-direction:column;justify-content:center;align-items:center;font-size:10.5px;color:#2c4a44;border-right:1px solid #b8ccc6;transition:flex-basis .25s ease;overflow:hidden;text-align:center;padding:0 3px}
+.seg:last-child{border-right:0}.seg .lbl{font-weight:600;white-space:nowrap}.seg .num{font-size:9.5px;color:#5d716e;white-space:nowrap}
+.seg.meta{background:var(--meta)}.seg.bloom{background:var(--bloom)}.seg.nulls{background:var(--null)}.seg.data{background:var(--data)}
+.seg.grow{outline:2px solid #d98b3f;outline-offset:-2px;z-index:2}
+.axis{display:flex;justify-content:space-between;font-size:9.5px;color:#8a9a98;margin-top:5px}
+.explain{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:11px 13px;min-height:74px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+.explain .sym{font:10px Consolas,monospace;color:var(--muted);margin-top:5px;display:inline-block}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+.note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>跳过索引的体积：元数据 vs 块数据</h2>
+<div class="sub">每块只多存几十字节的上下界/位图，换来整块数据不被换入——这就是粗筛便宜的根源。</div>
+<div class="controls">
+<button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button>
+<span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="track" id="track"></div>
+<div class="axis"><span>0</span><span>一块的总占用（示意，非等比例）</span></div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>注意：</b>条形宽度是<b>示意</b>，真实占比取决于值与 bloom 开关；源码用 <code>CellByteSize()</code> / <code>SetCellSize()</code> 以 <code>cachinglayer::ResourceUsage</code> 记账每 cell 字节，而不是画固定比例。</div>
+<script>
+// 三帧：仅 min/max、加布隆、加 null 状态。width 是示意占比（总和 100）
+var FRAMES=[
+ {title:"① 最小形态：只有 min / max",body:"关掉 bloom 时，整型/字符串每块统计只留 min_ 与 max_ 两个边界值。判定一次只比边界，不读任何一行；元数据相对整块列数据小到几乎看不见。",sym:"FloatFieldChunkMetrics<T>{min_,max_}",seg:[
+   {k:"meta",l:"min/max 边界",n:"几个字节",w:3},{k:"data",l:"整块行数据",n:"数千~数万行",w:97}]},
+ {title:"② 打开 bloom：多一枚位图",body:"enable_bloom_filter_ 打开时，等值查询用布隆过滤器排除。整型按 unique_values_ 建 BloomFilterPtr，字符串还能多一枚 ngram_bloom_filter_ 支持前缀/包含/后缀匹配。位图仍远小于行数据。",sym:"IntFieldChunkMetrics<T>{min_,max_,bloom_filter_}",seg:[
+   {k:"meta",l:"min/max",n:"2 个值",w:3},{k:"bloom",l:"bloom / ngram",n:"按 unique 值数",w:7},{k:"data",l:"整块行数据",n:"数千~数万行",w:90}]},
+ {title:"③ 叠加 null 四态：边界与空值正交",body:"FieldChunkMetrics 另记 NullState（Unknown/NoNulls/SomeNulls/AllNulls）。AllNulls 在 Precheck 里直接短路为真——全空块连边界都不用查就跳过；null 状态与边界可用性是两套独立信息。",sym:"Precheck(): AllNulls → true",seg:[
+   {k:"nulls",l:"null_state_",n:"1 字节枚举",w:2},{k:"meta",l:"min/max",n:"2 个值",w:3},{k:"bloom",l:"bloom",n:"可选",w:6},{k:"data",l:"整块行数据",n:"数千~数万行",w:89}]}
+];
+var cur=0;
+function render(){var f=FRAMES[cur];
+ document.getElementById("track").innerHTML=f.seg.map(function(s){return "<div class=\"seg "+s.k+"\"><span class=\"lbl\">"+s.l+"</span><span class=\"num\">"+s.n+"</span></div>";}).join("");
+ // 应用示意宽度
+ var segs=document.querySelectorAll("#track .seg");f.seg.forEach(function(s,i){segs[i].style.flexBasis=s.w+"%";});
+ document.getElementById("explain").innerHTML="<div class=\"title\">"+f.title+"</div><div class=\"body\">"+f.body+"</div><div class=\"sym\">"+f.sym+"</div>";
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=FRAMES.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===FRAMES.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<FRAMES.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();window.__viz={frames:FRAMES,set:function(i){cur=Math.max(0,Math.min(FRAMES.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>
