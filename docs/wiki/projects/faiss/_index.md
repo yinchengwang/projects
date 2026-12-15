@@ -134,6 +134,8 @@ Meta 开源的向量相似性检索库：把「高维向量 → 近似最近邻�
 
 - **v2 新增**：[`f44-index-io-serialization.md`](f44-index-io-serialization.md) —— 索引 IO 序列化：fourcc 标签分派、父类/子类字段顺序、递归写读与五道反序列化防御
 
+- **v2 新增**：[`f45-mmap-zero-copy.md`](f45-mmap-zero-copy.md) —— mmap 零拷贝加载：MappedFileIOReader 准读、MaybeOwnedVector 视图替换、缺页按需调页与页缓存共享
+
 ## 关键取舍
 
 **faiss 最重要的取舍是「精度/速度旋钮全部显式暴露」。** `nprobe`、`k_factor`、`efSearch`、`nbits`、`M` 都是调用方可调参数，库不替你决定——**把权衡交给使用者，是 faiss 的灵魂**。

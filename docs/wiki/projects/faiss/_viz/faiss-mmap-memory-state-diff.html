@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>全量读入与映射加载的内存差异</title>
+<!-- viz: project=faiss feature=mmap-zero-copy
+     source: faiss/impl/maybe_owned_vector.h#create_view
+     kind: state-diff -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --left:#e7eef2;--right:#dff0e6;--hot:#d0604f;--ok:#3ba17f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .cols{display:flex;gap:12px}
+  .col{flex:1;border:1px solid var(--line);border-radius:8px;padding:10px 12px;min-height:250px}
+  .col.load{background:var(--left)}
+  .col.mmap{background:var(--right)}
+  .col h3{font-size:12px;margin:0 0 8px;color:#123f39}
+  .row{display:flex;justify-content:space-between;align-items:center;
+       font-size:11px;padding:5px 0;border-bottom:1px dashed #cdd9d4}
+  .row:last-child{border-bottom:0}
+  .row .k{color:#4a625e}
+  .row .v{font-family:Consolas,monospace;font-weight:700;color:#1c4c43}
+  .col.load .row .v.bad{color:var(--hot)}
+  .col.mmap .row .v.good{color:var(--ok)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:80px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>全量读入 vs mmap 映射：同一份索引，两种内存账</h2>
+<div class="sub">点「下一步」切换对比维度。左列是默认 read_index，右列是 IO_FLAG_MMAP_IFC 映射加载。</div>
+
+<div class="cols">
+  <div class="col load">
+    <h3>默认 read_index（全量读入堆）</h3>
+    <div id="left"></div>
+  </div>
+  <div class="col mmap">
+    <h3>IO_FLAG_MMAP_IFC（映射加载）</h3>
+    <div id="right"></div>
+  </div>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">数值为示意：索引文件 180 GB，查询实际触及约 3 GB 数据。映射加载的驻留内存随访问增长，不等于文件大小。</div>
+
+<script>
+var DIM = [
+  { title:"① 打开索引时的耗时",
+    left:[["动作","逐字段 resize + 读入"],["耗时","分钟级","bad"],["堆分配","180 GB","bad"]],
+    right:[["动作","只建映射 + 读头部"],["耗时","毫秒级","good"],["堆分配","≈0","good"]],
+    body:"默认路径要把所有 codes/ids 从文件读进堆；映射路径在入口只做 mmap 建映射，字节仍在盘上，所以打开飞快。" },
+  { title:"② 稳态内存占用",
+    left:[["用户堆副本","180 GB","bad"],["页缓存","180 GB"],["合计","≈360 GB","bad"]],
+    right:[["用户堆副本","无（视图）","good"],["页缓存驻留","≈3 GB","good"],["虚拟地址","180 GB"]],
+    body:"默认路径同一份字节在页缓存和堆里各一份；映射后虚拟地址直接指向页缓存的物理页，堆副本消失，驻留只随实际触碰增长。" },
+  { title:"③ 首次查询触发的 IO",
+    left:[["缺页","无（已全读入）"],["磁盘 IO","加载时一次做完"],["查询延迟","低但内存高"]],
+    right:[["缺页","首次触碰逐页","good"],["磁盘 IO","按需调入","good"],["查询延迟","首查略高"]],
+    body:"默认路径把 IO 成本集中在加载；映射路径把它摊到查询过程。MADV_RANDOM 抑制顺序预读，驻留贴近真实访问。" },
+  { title:"④ 能不能原地写入",
+    left:[["codes 状态","is_owned = true"],["add / resize","允许"],["可写性","可写"]],
+    right:[["codes 状态","is_owned = false","good"],["add / resize","FAISS_ASSERT 拒绝","good"],["可写性","只读"]],
+    body:"映射视图的写操作全部被 FAISS_ASSERT_MSG(is_owned) 挡住，换来共享映射的安全；要改数据得先让字段重新 owning。" }
+];
+var cur = 0;
+function rows(list) {
+  return list.map(function (r) {
+    var cls = r[2] ? " " + r[2] : "";
+    return '<div class="row"><span class="k">' + r[0] +
+      '</span><span class="v' + cls + '">' + r[1] + "</span></div>";
+  }).join("");
+}
+function render() {
+  var d = DIM[cur];
+  document.getElementById("left").innerHTML = rows(d.left);
+  document.getElementById("right").innerHTML = rows(d.right);
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + d.title + "</div>" +
+    '<div class="body">' + d.body + "</div>";
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = DIM.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === DIM.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < DIM.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+render();
+window.__viz = { dim:DIM, set:function (i) { cur = Math.max(0, Math.min(DIM.length - 1, i)); render(); }, get:function () { return cur; } };
+</script>
+</body>
+</html>
