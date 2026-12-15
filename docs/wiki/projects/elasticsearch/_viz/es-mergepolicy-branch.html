@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>合并策略选择伙伴的分支</title>
+<!-- viz: project=elasticsearch feature=merge-policy-role
+     source: server/src/main/java/org/elasticsearch/index/MergePolicyConfig.java#getMergePolicy
+     kind: flow-chart
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#d8e6e2;--bg:#fff;--paper:#f6faf8;--ok:#176b55;--node:#eef5f2;--hot:#fde9e2;--bad:#d0604f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;max-width:760px;height:auto;margin:0 auto}
+  .node rect{fill:var(--node);stroke:var(--line);stroke-width:1.5}
+  .node.ok rect{fill:#c3e3d6;stroke:var(--ok)}.node.bad rect{fill:var(--hot);stroke:var(--bad)}
+  .node text{font-size:10.5px;fill:#24403a;font-family:"Microsoft YaHei",sans-serif;text-anchor:middle}
+  .node.bad text{fill:#8c3d2c}.node.ok text{fill:#0f5340}
+  .edge{stroke:#9aafa9;stroke-width:1.6;fill:none}.edge.on{stroke:var(--ok);stroke-width:2.4}.edge.off{opacity:.3}
+  .lab{font-size:10px;fill:#728182;font-family:Consolas,monospace}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--ok);border-color:var(--ok);color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:var(--ok);font-size:13px}
+</style>
+</head>
+<body>
+<h2>合并策略选择伙伴的分支</h2>
+<div class="sub">每步点亮一条决策路径：总开关 → 策略类型 → 是否时间序列 → 引擎包装链。</div>
+<svg id="flow" viewBox="0 0 760 350"></svg>
+<div class="explain" id="explain"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<script>
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("flow"),cur=0;
+var NODES=[
+ {id:"a",x:300,y:18,w:170,h:36,t:"getMergePolicy(isTimeBased)"},
+ {id:"b",x:300,y:88,w:170,h:36,t:"mergesEnabled?",bad:true},
+ {id:"c",x:300,y:158,w:170,h:36,t:"mergePolicyType?"},
+ {id:"d",x:60,y:228,w:160,h:36,t:"NoMergePolicy",bad:true},
+ {id:"e",x:250,y:298,w:150,h:36,t:"TieredMergePolicy",ok:true},
+ {id:"f",x:430,y:298,w:160,h:36,t:"LogByteSize（相邻）",ok:true},
+ {id:"g",x:590,y:228,w:150,h:36,t:"显式策略覆盖",ok:true}
+];
+var EDGES=[
+ {f:"a",t:"b",lab:"入口"},
+ {f:"b",t:"d",lab:"false → 禁用",bad:true},
+ {f:"b",t:"c",lab:"true"},
+ {f:"c",t:"e",lab:"UNSET/非时间序列"},
+ {f:"c",t:"f",lab:"UNSET/时间序列"},
+ {f:"c",t:"g",lab:"TIERED/TIME_BASED"}
+];
+var STEPS=[
+ {title:"总开关优先",body:"getMergePolicy 先检查 mergesEnabled。若为 false 直接返回 NoMergePolicy.INSTANCE——这是合并的总开关，优先级高于任何策略选择。构造函数在 false 时会打 warn 说只应用于测试。",sym:"if (mergesEnabled == false) return NoMergePolicy.INSTANCE",on:[0,1]},
+ {title:"UNSET：按是否时间序列分流",body:"Type.UNSET 是默认。非时间序列 → TieredMergePolicy（按大小分层、允许跨段合并）；时间序列 → LogByteSizeMergePolicy（只并相邻段）。分流的理由是相邻合并让时间范围互不重叠、范围查询可整段命中或跳过。",sym:"UNSET → isTimeBasedIndex ? timeBased : tiered",on:[0,2,3,4]},
+ {title:"显式策略覆盖默认分流",body:"TIERED 与 TIME_BASED 两个枚举值忽略 isTimeBasedIndex，无条件返回各自实例。用户可通过 index.merge.policy.type 覆盖 UNSET 的自动判断——默认给最佳猜测，逃生舱留给特殊负载。",sym:"Type.TIERED / Type.TIME_BASED.getMergePolicy(...)",on:[0,2,5]},
+ {title:"引擎侧再套包装链",body:"无论基础策略是谁，InternalEngine.getIndexWriterConfig 都会依次套上 PruningMergePolicy、SoftDeletesRetentionMergePolicy、PrunePostingsMergePolicy、ShuffleForcedMergePolicy 与 SizeTrackingOneMerge。基础策略只决定并哪些段，包装链决定并的时候裁掉什么。",sym:"iwc.setMergePolicy(wrapMergePolicy(mergePolicy))",on:[0,2,3,4,5]}
+];
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e}
+function ctr(n){return{x:n.x+n.w/2,y:n.y+n.h/2}}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);var on=STEPS[cur].on,lit={};on.forEach(function(i){lit[EDGES[i].f]=1;lit[EDGES[i].t]=1});
+ EDGES.forEach(function(e,i){var a=ctr(NODES.filter(function(n){return n.id===e.f})[0]),b=ctr(NODES.filter(function(n){return n.id===e.t})[0]);
+  var yes=on.indexOf(i)>=0;svg.appendChild(el("line",{x1:a.x,y1:a.y+18,x2:b.x,y2:b.y-18,"class":"edge "+(yes?"on":e.bad?"bad":"off")}));
+  svg.appendChild(el("text",{x:(a.x+b.x)/2,y:(a.y+b.y)/2-3,"class":"lab",opacity:yes?1:.4},e.lab))});
+ NODES.forEach(function(n){var g=el("g",{"class":"node"+(lit[n.id]?(n.ok?" ok":n.bad?" bad":""):"")});g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:5}));g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+n.h/2+4},n.t));svg.appendChild(g)});
+ var s=STEPS[cur];document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render()}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render()}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render()});
+render();window.__viz={steps:STEPS,nodes:NODES,edges:EDGES,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render()},get:function(){return cur}};
+</script>
+</body>
+</html>

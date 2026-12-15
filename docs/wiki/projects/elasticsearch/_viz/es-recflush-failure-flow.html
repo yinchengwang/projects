@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>flush 失败的恢复路径</title>
+<!-- viz: project=elasticsearch feature=recovery-post-flush
+     source: server/src/main/java/org/elasticsearch/index/engine/InternalEngine.java#recoverFromTranslog
+     kind: flow-chart
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#d8e6e2;--bg:#fff;--paper:#f6faf8;--ok:#176b55;--bad:#d0604f;--node:#eef5f2;--hot:#fde9e2}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;max-width:760px;height:auto;margin:0 auto}
+  .node rect{fill:var(--node);stroke:var(--line);stroke-width:1.5}
+  .node.bad rect{fill:var(--hot);stroke:var(--bad)}
+  .node.ok rect{fill:#c3e3d6;stroke:var(--ok)}
+  .node text{font-size:10.5px;fill:#24403a;font-family:"Microsoft YaHei",sans-serif;text-anchor:middle}
+  .node.bad text{fill:#8c3d2c}.node.ok text{fill:#0f5340}
+  .edge{stroke:#9aafa9;stroke-width:1.6;fill:none}
+  .edge.bad{stroke:var(--bad);stroke-dasharray:5 3}.edge.ok{stroke:var(--ok)}
+  .edge-lab{font-size:10px;fill:#728182;font-family:Consolas,monospace}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--ok);border-color:var(--ok);color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:var(--ok);font-size:13px}
+</style>
+</head>
+<body>
+<h2>恢复收尾的分叉：成功固化 vs 失败下线</h2>
+<div class="sub">绿色 = 成功路径持续推进；红色虚线 = 失败时重新立屏障并关闭引擎。每一步点亮一条决策分叉。</div>
+<svg id="flow" viewBox="0 0 760 340"></svg>
+<div class="explain" id="explain"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<script>
+var NS="http://www.w3.org/2000/svg";
+var NODES=[
+ {id:"n0",x:380,y:28,w:190,h:38,t:"recoverFromTranslog 入口"},
+ {id:"n1",x:380,y:100,w:190,h:38,t:"重放 translog 快照"},
+ {id:"n2",x:225,y:172,w:190,h:38,t:"set(false) 解禁屏障"},
+ {id:"n3",x:225,y:244,w:190,h:38,t:"flush(false,true,...) 固化"},
+ {id:"e0",x:545,y:172,w:190,h:38,t:"set(true) + failEngine",bad:true},
+ {id:"e1",x:545,y:244,w:190,h:38,t:"异常透传 · 分片下线",bad:true},
+ {id:"s1",x:60,y:244,w:130,h:38,t:"trim + onResponse",ok:true}
+];
+var EDGES=[
+ {from:"n0",to:"n1",lab:"pendingRecovery==true"},
+ {from:"n1",to:"n2",lab:"重放成功"},
+ {from:"n1",to:"e0",lab:"异常",bad:true},
+ {from:"e0",to:"e1",lab:"failEngine"},
+ {from:"n2",to:"n3",lab:"flush"},
+ {from:"n3",to:"s1",lab:"成功续接"}
+];
+var STEPS=[
+ {title:"入口：一次性恢复校验",body:"recoverFromTranslog 用 acquireEnsureOpenRef 保证引擎未关闭，并检查 pendingTranslogRecovery 为 true。若为 false 说明已恢复过，抛 IllegalStateException。失败分支在任何一步都可能触发。",sym:"if (pendingTranslogRecovery.get() == false) throw ...",edges:[0]},
+ {title:"重放：成功与失败的第一次分叉",body:"newTranslogSnapshot(localCheckpoint+1, upTo) 交给 TranslogRecoveryRunner.run。成功则继续解禁；抛异常则包成 EngineException，进入 delegateResponse 的失败分支。",sym:"translogRecoveryRunner.run(this, snapshot)",edges:[1,2]},
+ {title:"成功路径：解禁并强制 flush",body:"pendingTranslogRecovery.set(false) 后发起 flush(false,true,...)。flush 内部完成 rollGeneration、commitIndexWriter、refresh、trim。结果经 SubscribableListener fork 回通用线程池续接恢复。",sym:"set(false) → flush(false,true,...)",edges:[0,4,5]},
+ {title:"失败路径：闭闸并下线",body:"任何异常都被 delegateResponse 捕获：先 pendingTranslogRecovery.set(true) 重新立起屏障，再 failEngine(\"failed to recover from translog\", e)，最后把原始异常透传。分片下线，不提供带病服务。",sym:"pendingTranslogRecovery.set(true); failEngine(...)",edges:[2,3]}
+];
+var svg=document.getElementById("flow"),cur=0;
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e}
+function center(n){return {x:n.x+n.w/2,y:n.y+n.h/2}}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);var s=STEPS[cur],lit={};s.edges.forEach(function(i){lit[EDGES[i].from]=1;lit[EDGES[i].to]=1});
+ EDGES.forEach(function(e,i){var a=center(NODES.filter(function(n){return n.id===e.from})[0]),b=center(NODES.filter(function(n){return n.id===e.to})[0]);
+  var on=s.edges.indexOf(i)>=0;svg.appendChild(el("line",{x1:a.x,y1:a.y+19,x2:b.x,y2:b.y-19,"class":"edge"+(e.bad?" bad":"")+(on?" ok":""),opacity:on?1:.28}));
+  svg.appendChild(el("text",{x:(a.x+b.x)/2,y:(a.y+b.y)/2-4,"class":"edge-lab",opacity:on?1:.35},e.lab))});
+ NODES.forEach(function(n){var g=el("g",{"class":"node"+(lit[n.id]?(n.bad?" bad":" ok"):"")}),r=el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:6}),tx=el("text",{x:n.x+n.w/2,y:n.y+n.h/2+4},n.t);g.appendChild(r);g.appendChild(tx);svg.appendChild(g)});
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render()}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render()}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render()});
+render();window.__viz={steps:STEPS,nodes:NODES,edges:EDGES,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render()},get:function(){return cur}};
+</script>
+</body>
+</html>

@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>非法语法产生 QueryParserError 的分支</title>
+<!-- viz: project=tantivy feature=query-parser-ast
+     source: src/query/query_parser/query_parser.rs#QueryParserError
+     kind: flow-chart
+     steps: 5 -->
+<style>
+  :root{--ink:#1e2b36;--muted:#6b7f88;--line:#dbe6e6;--bg:#fff;--paper:#f5f9fa;--cur:#1f7a6b;--hit:#b9563e;--gold:#a8813d}
+  *{box-sizing:border-box}
+  body{margin:0;padding:15px;background:var(--bg);color:var(--ink);font:13px/1.55 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .chart{display:flex;flex-direction:column;align-items:center;gap:5px}
+  .row{display:flex;align-items:center;gap:6px;flex-wrap:wrap;justify-content:center}
+  .node{border:1.5px solid var(--line);border-radius:8px;padding:7px 10px;background:var(--paper);min-width:104px;text-align:center;font-size:11px;transition:.2s}
+  .node .k{font:9.5px Consolas,monospace;color:var(--muted);display:block}
+  .node.decide{border-radius:5px;border-color:var(--gold);background:#fdf6e8}
+  .node.err{border-color:var(--hit);background:#fae9e1;color:#8a3a28}
+  .node.ok{border-color:var(--cur);background:#eaf8f2}
+  .node.hot{border-color:var(--cur);box-shadow:0 0 0 3px #d7efe8;background:#edf8f4}
+  .node.hit{border-color:var(--hit);box-shadow:0 0 0 3px #f6e0d7;background:#fae9e1}
+  .arr{color:#9bb2ae;font-size:13px}.arr.hot{color:var(--cur);font-weight:700}.arr.hit{color:var(--hit);font-weight:700}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:13px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#1f7a6b;border-color:#1f7a6b;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:80px}
+  .explain .t{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .b{font-size:11.5px;line-height:1.7}
+  .explain .s{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>坏查询在哪一层被拦住</h2>
+<div class="sub">红色分支=错误在构造 scorer 之前返回；绿色分支=合法查询才会进入执行阶段。</div>
+<div class="chart" id="chart"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var NODES=[
+ {id:"in",k:"输入",v:"查询字符串",cls:""},
+ {id:"grammar",k:"判定1",v:"语法合法?",cls:"decide"},
+ {id:"syntax",k:"错误",v:"SyntaxError",cls:"err"},
+ {id:"bind",k:"判定2",v:"字段/类型合法?",cls:"decide"},
+ {id:"field",k:"错误",v:"FieldNotIndexed / ExpectedInt / …",cls:"err"},
+ {id:"neg",k:"判定3",v:"全负查询?",cls:"decide"},
+ {id:"negerr",k:"错误",v:"AllButQueryForbidden",cls:"err"},
+ {id:"query",k:"通过",v:"Box<dyn Query>",cls:"ok"},
+ {id:"exec",k:"执行",v:"Weight → Scorer",cls:"ok"}
+];
+var STEPS=[
+ {t:"语法层先拦括号与转义错误",b:"query_grammar::parse_query 失败就映射成 SyntaxError，整条链在接触 schema 之前就结束。此时没有任何 Query 对象被创建。",s:"query_grammar::parse_query(query) → Err",path:["in","grammar","syntax"],branch:"hit"},
+ {t:"字段与类型错误在降级层拦截",b:"compute_boundary_term 按 FieldType 解析字面量：字段没索引报 FieldNotIndexed，整数解析失败报 ExpectedInt，日期格式错误报 DateFormatError，未知 tokenizer 报 UnknownTokenizer。",s:"compute_boundary_term(field, json_path, phrase)?",path:["in","grammar","bind","field"],branch:"hit"},
+ {t:"全负查询：修补并报错",b:"all_negative 判定为全负时，lenient 模式给顶层 Clause 补一个 Should 的 All 叶子，同时返回 AllButQueryForbidden；严格模式只保留错误。",s:"err.push(AllButQueryForbidden); make_non_negative(&mut ast)",path:["in","grammar","bind","neg","negerr"],branch:"hit"},
+ {t:"合法输入产出 Query 树",b:"所有叶子成功、且非全负时，convert_to_query 递归翻译出 Box<dyn Query>；lenient 模式里局部坏叶子已被换成空查询，错误作为诊断列表一并返回。",s:"convert_to_query(&fuzzy, logical_ast)",path:["in","grammar","bind","neg","query"],branch:"hot"},
+ {t:"只有拿到 Query 后才进入执行",b:"Searcher.search 才调用 Query::weight 编译 Weight、再生成 Scorer。任何解析错误都不会走到这一步——坏查询不会在搜索线程跑到一半才失败。",s:"searcher.search(&query, &collector)",path:["in","grammar","bind","neg","query","exec"],branch:"hot"}
+];
+var chart=document.getElementById("chart");
+function nodeEl(n){
+ var d=document.createElement("div");d.className="node "+n.cls;d.id="node-"+n.id;
+ d.innerHTML='<span class="k">'+n.k+'</span>'+n.v;return d;
+}
+function arrowEl(id){var a=document.createElement("span");a.className="arr";a.id="arr-"+id;a.textContent="↓";return a}
+chart.appendChild(nodeEl(NODES[0]));
+chart.appendChild(arrowEl("in-grammar"));chart.appendChild(nodeEl(NODES[1]));
+var row1=document.createElement("div");row1.className="row";
+row1.appendChild(nodeEl(NODES[2]));
+chart.appendChild(row1);
+chart.appendChild(arrowEl("grammar-bind"));chart.appendChild(nodeEl(NODES[3]));
+var row2=document.createElement("div");row2.className="row";
+row2.appendChild(nodeEl(NODES[4]));chart.appendChild(row2);
+chart.appendChild(arrowEl("bind-neg"));chart.appendChild(nodeEl(NODES[5]));
+var row3=document.createElement("div");row3.className="row";
+row3.appendChild(nodeEl(NODES[6]));chart.appendChild(row3);
+chart.appendChild(arrowEl("neg-query"));chart.appendChild(nodeEl(NODES[7]));
+chart.appendChild(arrowEl("query-exec"));chart.appendChild(nodeEl(NODES[8]));
+var cur=0;
+function draw(){
+ var s=STEPS[cur],p=s.path,hit=s.branch==="hit";
+ NODES.forEach(function(n){
+  var d=document.getElementById("node-"+n.id),on=p.indexOf(n.id)>=0;
+  var cls="node "+n.cls+(on?(hit&&(n.cls==="err"||n.cls==="decide")?" hit":" hot"):"");
+  d.className=cls;
+ });
+ var edges=[["in-grammar","in"],["grammar-bind","grammar"],["bind-neg","bind"],["neg-query","neg"],["query-exec","query"]];
+ edges.forEach(function(e){
+  var a=document.getElementById("arr-"+e[0]),on=p.indexOf(e[1])>=0;
+  if(a)a.className="arr"+(on?(hit?" hit":" hot"):"");
+ });
+ document.getElementById("explain").innerHTML='<div class="t">'+s.t+'</div><div class="b">'+s.b+'</div><div class="s">'+s.s+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;draw()}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;draw()}};
+document.getElementById("reset").onclick=function(){cur=0;draw()};
+draw();
+window.__viz={nodes:NODES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));draw()},get:function(){return cur}};
+</script>
+</body>
+</html>

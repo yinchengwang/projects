@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>从词法 token 到 Query 对象的构造步骤</title>
+<!-- viz: project=tantivy feature=query-parser-ast
+     source: src/query/query_parser/query_parser.rs#parse_query
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{--ink:#1e2b36;--muted:#6b7f88;--line:#dbe6e6;--bg:#fff;--paper:#f5f9fa;--cur:#1f7a6b;--hit:#c27054}
+  *{box-sizing:border-box}
+  body{margin:0;padding:15px;background:var(--bg);color:var(--ink);font:13px/1.55 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .machine{display:flex;gap:5px;flex-wrap:wrap;align-items:center;justify-content:center}
+  .stage{border:1.5px solid var(--line);border-radius:9px;padding:8px 9px;background:var(--paper);min-width:96px;text-align:center;transition:.2s;position:relative}
+  .stage .no{font:10px Consolas,monospace;color:var(--muted);display:block}
+  .stage .k{font-size:11.5px;font-weight:700;color:#244a46}
+  .stage .v{font:10px Consolas,monospace;color:var(--muted);display:block;margin-top:3px}
+  .stage.active{border-color:var(--cur);box-shadow:0 0 0 3px #d7efe8;background:#eaf8f2}
+  .stage.done{border-color:#9ec9b7;background:#f0f8f3}
+  .stage .out{position:absolute;top:-9px;right:-8px;font:9px Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:1px 5px;color:var(--muted);display:none}
+  .stage.active .out{display:block;color:var(--cur);border-color:var(--cur)}
+  .arrow{color:#9bb2ae;font-size:13px}
+  .arrow.active{color:var(--cur);font-weight:700}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:13px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#1f7a6b;border-color:#1f7a6b;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:80px}
+  .explain .t{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .b{font-size:11.5px;line-height:1.7}
+  .explain .s{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>parse_query 的六步构造流水线</h2>
+<div class="sub">每类 AST 节点分派给不同处理器；语法、字段绑定、term 生成、树翻译各司其职，扩展语法需要同步改四处。</div>
+<div class="machine" id="machine"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var STAGES=[
+ {no:"01",k:"grammar 解析",v:"UserInputAst"},
+ {no:"02",k:"Occur 降级",v:"LogicalAst::Clause"},
+ {no:"03",k:"叶子绑定字段",v:"(Field,path,phrase)"},
+ {no:"04",k:"分词成 Term",v:"LogicalLiteral"},
+ {no:"05",k:"修补与简化",v:"simplify/trim"},
+ {no:"06",k:"递归翻译",v:"Box<dyn Query>"}
+];
+var STEPS=[
+ {t:"语法解析产出 UserInputAst",b:"query_grammar::parse_query 先把字符串切成 Clause / Boost / Leaf 三类节点，AND 优先于 OR、括号形成子树都在这一层完成。失败直接映射成 SyntaxError。",s:"query_grammar::parse_query(query)?"},
+ {t:"递归降级补齐 Occur",b:"compute_logical_ast_with_occur_lenient 深度优先遍历；没有显式 +/- 的子句用 default_occur() 补齐，conjunction 模式给 Must，否则给 Should。",s:"occur_opt.unwrap_or(default_occur())"},
+ {t:"叶子解析确定目标字段",b:"compute_path_triplets_for_literal 解析 field_name 与 json_path；没写字段就用 default_fields，一个默认字段对应一个三元组；找不到字段再尝试 JSON 默认字段兜底。",s:"compute_path_triplets_for_literal(literal)"},
+ {t:"分词器把 phrase 切成 Term",b:"generate_literals_for_str 调 TextAnalyzer.token_stream，记录每个 token 的 position；一个 term 成 Term 叶子，多个 term 成带 slop/prefix 的 Phrase 叶子，数字/日期/布尔走 compute_boundary_term。",s:"Term::from_field_text(field, &token.text)"},
+ {t:"全负修补与 AST 简化",b:"all_negative 命中时追加 AllButQueryForbidden 并补一个 Should 的 All 叶子；simplify 拉平相同 Occur 的嵌套，trim_ast 删空子句，整树空则退化成 EmptyQuery。",s:"ast.simplify(); trim_ast(ast)"},
+ {t:"翻译成可组合的 Query 树",b:"convert_to_query 对每个 Clause 造 BooleanQuery::new，对叶子按 LogicalLiteral 变体造 TermQuery/PhraseQuery/RangeQuery/SetQuery/AllQuery/RegexQuery/ExistsQuery，对 Boost 包 BoostQuery。",s:"Box::new(BooleanQuery::new(occur_subqueries))"}
+];
+var m=document.getElementById("machine");
+STAGES.forEach(function(s,i){
+ if(i>0){var a=document.createElement("span");a.className="arrow";a.id="arrow"+i;a.textContent="→";m.appendChild(a)}
+ var d=document.createElement("div");d.className="stage";d.id="stage"+i;
+ d.innerHTML='<span class="no">'+s.no+'</span><span class="k">'+s.k+'</span><span class="v">'+s.v+'</span><span class="out">出：'+s.v+'</span>';
+ m.appendChild(d);
+});
+var cur=0;
+function draw(){
+ var s=STEPS[cur];
+ STAGES.forEach(function(_,i){
+  var d=document.getElementById("stage"+i);
+  d.className="stage"+(i===cur?" active":(i<cur?" done":""));
+ });
+ [1,2,3,4,5].forEach(function(i){var a=document.getElementById("arrow"+i);if(a)a.className="arrow"+(i<=cur?" active":"")});
+ document.getElementById("explain").innerHTML='<div class="t">'+s.t+'</div><div class="b">'+s.b+'</div><div class="s">'+s.s+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;draw()}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;draw()}};
+document.getElementById("reset").onclick=function(){cur=0;draw()};
+draw();
+window.__viz={stages:STAGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));draw()},get:function(){return cur}};
+</script>
+</body>
+</html>

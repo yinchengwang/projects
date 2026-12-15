@@ -8,7 +8,7 @@ refs:
   - path: rust/types/src/data_record.rs
     symbols: [DataRecord, get_size]
   - path: rust/segment/src/blockfile_record.rs
-    symbols: [RecordSegmentWriterShard, RecordSegmentFlusherShard, RecordSegmentReaderShard, id_to_data]
+    symbols: [RecordSegmentWriterShard, RecordSegmentFlusherShard, RecordSegmentReaderShard, construct_and_set_data_record]
   - path: rust/blockstore/src/arrow/block/value/data_record_value.rs
     symbols: [DataRecordStorageEntry, ArrowWriteableValue, ValueBuilderWrapper]
   - path: rust/blockstore/src/arrow/block/delta/data_record.rs
@@ -45,7 +45,7 @@ refs:
 
 ### 从物化日志合成一条记录
 
-`RecordSegmentWriterShard::apply_materialized_log_record` 不直接用日志里的原记录，而是先把变更合拢：`mat_record.merged_document_ref()` 给出最终文档（日志有更新就用日志的，否则回退段里的），`merged_embeddings_ref()` 给出最终向量，`merged_metadata()` 给出合并后的元数据。三步合成完才构造 `DataRecord { id: mat_record.get_user_id(), embedding: updated_embeddings, metadata: final_metadata_opt, document: updated_document }`，其中空元数据转成 `None`。随后 `id_to_data.set("", offset_id, &data_record)` 把整条写进记录段的 blockfile——键是 offset_id，值是 DataRecord。
+`RecordSegmentWriterShard::construct_and_set_data_record` 不直接用日志里的原记录，而是先把变更合拢：`mat_record.merged_document_ref()` 给出最终文档（日志有更新就用日志的，否则回退段里的），`merged_embeddings_ref()` 给出最终向量，`merged_metadata()` 给出合并后的元数据。三步合成完才构造 `DataRecord { id: mat_record.get_user_id(), embedding: updated_embeddings, metadata: final_metadata_opt, document: updated_document }`，其中空元数据转成 `None`。随后 `id_to_data.set("", offset_id, &data_record)` 把整条写进记录段的 blockfile——键是 offset_id，值是 DataRecord。
 
 `HydratedMaterializedLogRecord` 就是这个合拢过程的产物：它同时持有物化日志记录、可选的 `segment_data_record`（段里读出的旧 DataRecord）与 `logs: Chunk<LogRecord>`。`get_user_id()` 优先取日志里指向的 id，否则取段记录的 id；`document_ref_from_log()` / `document_ref_from_segment()` 分别给出两处来源的文档，`merged_document_ref()` 在两者间选。DataRecord 不是"一条日志"，而是"一份合拢后的最终状态"。
 

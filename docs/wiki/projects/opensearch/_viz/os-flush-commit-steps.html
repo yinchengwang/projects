@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>一次 flush 从提交到删日志的步骤</title>
+<!-- viz: project=opensearch feature=flush-and-translog-commit
+     source: server/src/main/java/org/opensearch/index/engine/InternalEngine.java#flush
+     kind: step-machine
+     steps: 6 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--acc:#176b55;--hot:#d0604f;--blue:#3b6fb5}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+svg{display:block;width:100%;height:auto}
+.node{fill:var(--paper);stroke:var(--line);stroke-width:1.3}.node.done{fill:#e3f1ea;stroke:var(--acc);stroke-width:1.6}
+.node.cur{fill:#fbe9e4;stroke:var(--hot);stroke-width:2.2}.node.todo{opacity:.42}
+.lab{font-size:10.5px;fill:#2c4a44}.lab.sm{font-size:8.5px;fill:#5d716e}
+.arrow{stroke:#8aa8a2;stroke-width:1.3;fill:none}.arrow.hot{stroke:var(--hot);stroke-width:2}
+.controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:var(--acc);border-color:var(--acc);color:#fff}
+.controls button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:var(--acc);font-size:13px}
+.explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:74px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+.note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>一次 flush 的六个步骤</h2>
+<div class="sub">从拿锁、判条件、轮转日志、写提交点到删旧文件——顺序不能颠倒，否则恢复范围变大或丢数据。</div>
+<svg id="s" viewBox="0 0 720 360"></svg>
+<div class="controls">
+<button type="button" id="prev">上一步</button>
+<button type="button" id="next" class="primary">下一步</button>
+<button type="button" id="reset">重来</button>
+<span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">绿色 = 已完成，红色 = 当前步骤，灰色 = 待执行。<b>先轮转再提交</b>是核心顺序：让提交点与日志边界对齐。</div>
+<script>
+var NODES=[
+ {id:"lock",t:"① 拿 readLock + flushLock",s:"force 时必须 waitIfOngoing",x:20,y:30,w:210,h:52},
+ {id:"cond",t:"② 判四条件",s:"未提交/强制/阈值/ckpt陈旧",x:255,y:30,w:210,h:52},
+ {id:"roll",t:"③ 轮转 translog",s:"冻旧代→拷检查点→开新代",x:490,y:30,w:210,h:52},
+ {id:"commit",t:"④ 写 Lucene 提交点",s:"commitIndexWriter + userData",x:490,y:210,w:210,h:52},
+ {id:"refresh",t:"⑤ 刷内部 reader",s:"version_table_flush 清旧版本",x:255,y:210,w:210,h:52},
+ {id:"trim",t:"⑥ 删未引用旧日志",s:"trimUnreferencedReaders",x:20,y:210,w:210,h:52}
+];
+var EDGES=[{a:"lock",b:"cond"},{a:"cond",b:"roll"},{a:"roll",b:"commit"},{a:"commit",b:"refresh"},{a:"refresh",b:"trim"}];
+var STEPS=[
+ {node:"lock",title:"拿锁",body:"flush 在 readLock 内抢独占的 flushLock。force=true 但 waitIfOngoing=false 会直接抛 IllegalArgumentException——强制 flush 不能不等待。抢不到锁时按 waitIfOngoing 决定阻塞还是直接返回。",sym:"try (ReleasableLock lock = readLock.acquire()) { flushLock.lock(); }"},
+ {node:"cond",title:"判断是否真要做",body:"收尾进行中的 translog 批次后，检查四个条件：Lucene 有未提交文档、调用方强制、shouldPeriodicallyFlush() 达阈值、或提交的 local checkpoint 已陈旧。任一成立才继续，否则空转返回。",sym:"hasUncommittedChanges || force || shouldPeriodicallyFlush || staleCheckpoint"},
+ {node:"roll",title:"先轮转 translog",body:"ensureCanFlush() 确认无挂起恢复。rollGeneration() 在锁外先 sync()，再把当前日志冻成只读 reader、把检查点拷成提交检查点、开新一代承接后续写入。注释强调：轮转并不提交 translog。",sym:"translogManager.rollTranslogGeneration()"},
+ {node:"commit",title:"写新提交点",body:"commitIndexWriter() 把 userData（TRANSLOG_UUID、LOCAL_CHECKPOINT、MAX_SEQ_NO 等）交给 Lucene，writer.commit() 把内存段固化成 segments_N。MAX_SEQ_NO 故意延迟到 commit 回调里算，避免偏小导致 seqno 复用。",sym:"writer.setLiveCommitData(...); writer.commit();"},
+ {node:"refresh",title:"刷内部 reader 清旧版本",body:"refresh(\"version_table_flush\", INTERNAL, true) 清掉版本表里的旧条目；随后 refreshLastCommittedSegmentInfos() 用 store.incRef() 保护地读回最新提交点，更新本地字段。",sym:"refresh(\"version_table_flush\", SearcherScope.INTERNAL, true)"},
+ {node:"trim",title:"删未引用的旧日志",body:"trimUnreferencedReaders() 按 getMinReferencedGen() 删除代号更小的旧 reader 与文件，每删一个 current.sync() 保证最多一个未引用代。最后释放 flushLock，锁外顺手 pruneDeletedTombstones()。",sym:"translogManager.trimUnreferencedReaders()"}
+];
+var svg=document.getElementById("s"),NS="http://www.w3.org/2000/svg";
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e}
+function byId(id){for(var i=0;i<NODES.length;i++)if(NODES[i].id===id)return NODES[i];return null}
+function geom(a,b){var dx=(b.x+b.w/2)-(a.x+a.w/2),dy=(b.y+b.h/2)-(a.y+a.h/2);
+ if(Math.abs(dx)>=Math.abs(dy)){var x1=dx>=0?a.x+a.w:a.x,x2=dx>=0?b.x:b.x+b.w;return"M"+x1+","+(a.y+a.h/2)+" L"+x2+","+(b.y+b.h/2)}
+ var y1=dy>=0?a.y+a.h:a.y,y2=dy>=0?b.y:b.y+b.h;return"M"+(a.x+a.w/2)+","+y1+" L"+(b.x+b.w/2)+","+y2}
+var cur=0;
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);
+ EDGES.forEach(function(e,i){var a=byId(e.a),b=byId(e.b);svg.appendChild(el("path",{d:geom(a,b),"class":"arrow"+(i<cur?" hot":"")}))});
+ NODES.forEach(function(n,i){var cls="node "+(i<cur?"done":i===cur?"cur":"todo");
+  svg.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:6,"class":cls}));
+  svg.appendChild(el("text",{x:n.x+n.w/2,y:n.y+21,"class":"lab","text-anchor":"middle"},n.t));
+  svg.appendChild(el("text",{x:n.x+n.w/2,y:n.y+38,"class":"lab sm","text-anchor":"middle"},n.s))});
+ var s=STEPS[cur];document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="note" style="margin-top:6px;font-family:Consolas,monospace">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render()}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render()}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render()});
+render();window.__viz={nodes:NODES,edges:EDGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render()},get:function(){return cur}};
+</script>
+</body>
+</html>

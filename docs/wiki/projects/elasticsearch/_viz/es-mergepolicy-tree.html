@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>多个小段被选中合并</title>
+<!-- viz: project=elasticsearch feature=merge-policy-role
+     source: server/src/main/java/org/elasticsearch/index/MergePolicyConfig.java#getMergePolicy
+     kind: tree-ops
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--node:#eef4f2;--node-line:#a8c4be;--key:#d8ecdf;--key-line:#4f9d78;--cur:#176b55;--hit:#c8705c;--new:#c9a227;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .edge{stroke:#a8c4be;stroke-width:1.4;fill:none}.edge.hot{stroke:var(--cur);stroke-width:2.4}
+  .box rect{fill:var(--node);stroke:var(--node-line);stroke-width:1.4}
+  .box.cur rect{stroke:var(--cur);stroke-width:2.6;fill:#e2f0ea}
+  .box.hit rect{stroke:var(--hit);stroke-width:2.6;fill:#f8e3dd}
+  .box.new rect{stroke:var(--new);stroke-width:2.6;fill:#fff3cd}
+  .box text{font-size:11px;fill:#173d37}.tag{font-size:9px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .info{font-size:9.5px;fill:#5d716e;font-family:Consolas,monospace}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:var(--accent);font-size:13px}
+</style>
+</head>
+<body>
+<h2>多个小段被选中合并的过程</h2>
+<div class="sub">橙色高亮 = 本步选中的段；黄色 = 合并生成的新段。观察 TieredMergePolicy 如何按大小相近挑伙伴，受 segments_per_tier 与 max_merge_at_once 约束。</div>
+<svg id="tree" viewBox="0 0 720 340"></svg>
+<div class="explain" id="explain"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<script>
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("tree"),cur=0;
+var SEGS=[
+ {id:"s1",x:36,y:44,w:120,t:"s1",info:"12MB"},
+ {id:"s2",x:180,y:44,w:120,t:"s2",info:"14MB"},
+ {id:"s3",x:324,y:44,w:120,t:"s3",info:"11MB"},
+ {id:"s4",x:468,y:44,w:120,t:"s4",info:"13MB"},
+ {id:"s5",x:612,y:44,w:90,t:"s5",info:"2GB"},
+ {id:"s6",x:36,y:170,w:120,t:"s6",info:"15MB"},
+ {id:"s7",x:180,y:170,w:120,t:"s7",info:"12MB"},
+ {id:"s8",x:324,y:170,w:120,t:"s8",info:"14MB"},
+ {id:"s9",x:250,y:266,w:220,t:"s9（合并后）",info:"约 90MB · 单段"}
+];
+var STEPS=[
+ {title:"八个相近的小段 + 一个大段",body:"refresh 留下 s1–s4、s6–s8 七个 11–15MB 的小段，另有 s5=2GB 的大段。segments_per_tier=8 的触发线已到，但 max_merged_segment=5GB 让 s5 不宜参与——分层策略只在大小相近的段之间挑伙伴。",sym:"segments_per_tier = 8.0；max_merged_segment = 5GB",hit:["s1","s2","s3","s4","s6","s7","s8"]},
+ {title:"按大小相近挑一组伙伴",body:"TieredMergePolicy 优先把大小相近的段凑成一组。七个 11–15MB 的段落在同一层，被选为一次合并的候选；2GB 的 s5 落在更高层，不参与本轮。floor_segment=16MB 保证这些小段按 16MB 计算层号，不会被极小尺寸撑深。",sym:"setFloorSegmentMB(16) → 小段同层",hit:["s1","s2","s3","s4","s6","s7","s8"],skip:["s5"]},
+ {title:"一次最多并 16 段，本轮取 7 段",body:"max_merge_at_once=16 是单轮上限，本轮实际只凑到 7 段，全部纳入。若小段更多，策略会按分数排序只取最优的一组，其余留到下一轮——这控制单次合并的写放大峰值。",sym:"setMaxMergeAtOnce(16)",hit:["s1","s2","s3","s4","s6","s7","s8"]},
+ {title:"合成新段，旧段退出",body:"合并线程把七个旧段重写成 s9。写放大在这里发生：这些文档被重新读一遍、写一遍。合并后段数 8→2（s5 与 s9），查询要打开的 reader 减少；软删除文档在重写时被 PruningMergePolicy 裁掉。",sym:"PruningMergePolicy → 重写为 s9",newseg:"s9",done:["s1","s2","s3","s4","s6","s7","s8"]}
+];
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);var s=STEPS[cur];
+ SEGS.forEach(function(g){var cls="box";if(s.newseg===g.id)cls+=" new";else if((s.hit||[]).indexOf(g.id)>=0)cls+=" hit";else if((s.done||[]).indexOf(g.id)>=0)cls+=" cur";else if((s.skip||[]).indexOf(g.id)>=0)cls+="";
+  var grp=el("g",{"class":cls});grp.appendChild(el("rect",{x:g.x,y:g.y,width:g.w,height:44,rx:5}));
+  grp.appendChild(el("text",{x:g.x+8,y:g.y+19,"class":"tag"},g.t));grp.appendChild(el("text",{x:g.x+8,y:g.y+35,"class":"info"},g.info));svg.appendChild(grp)});
+ if(cur>=2){svg.appendChild(el("text",{x:360,y:140,"class":"info","text-anchor":"middle"},"↓ 按大小相近分组 → 重写"));svg.appendChild(el("path",{d:"M360,150 C360,190 360,210 360,262",stroke:"#176b55","stroke-width":2,fill:"none"}))}
+ var ex=document.getElementById("explain");ex.innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render()}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render()}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render()});
+render();window.__viz={segments:SEGS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render()},get:function(){return cur}};
+</script>
+</body>
+</html>

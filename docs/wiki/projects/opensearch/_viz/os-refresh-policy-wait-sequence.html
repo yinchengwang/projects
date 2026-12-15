@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>WAIT_UNTIL 写请求的等待时序</title>
+<!-- viz: project=opensearch feature=refresh-policy
+     source: server/src/main/java/org/opensearch/index/shard/RefreshListeners.java#addOrNotify
+     kind: sequence-diagram
+     steps: 5 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--life:#c9dcd6;--act:#eef4f2;--act-line:#b8ccc6;--acc:#176b55;--hot:#176b55;--back:#d0604f}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+svg{display:block;width:100%;height:auto}
+.life{stroke:var(--life);stroke-width:1.2;stroke-dasharray:4 4;fill:none}
+.actor rect{fill:var(--act);stroke:var(--act-line);stroke-width:1.3;rx:5}
+.actor text{font-size:10.5px;fill:#173d37;font-weight:600}
+.msg{stroke:#8aa8a2;stroke-width:1.3;fill:none;marker-end:url(#arrow)}
+.msg.back{stroke:var(--back);stroke-dasharray:5 3;marker-end:url(#arrow-back)}
+.msg.hot{stroke:var(--hot);stroke-width:2.4}
+.msg.dim{opacity:.25}
+.msg-lab{font-size:9.5px;fill:#456863}.msg-lab.back{fill:var(--back)}
+.num{font-size:9px;fill:#fff}.num-bg{fill:#7b8f8b}.num-bg.hot{fill:var(--hot)}
+.controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:var(--acc);border-color:var(--acc);color:#fff}
+.controls button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:var(--acc);font-size:13px}
+.explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:74px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+.explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+.note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>WAIT_UNTIL 的等待时序</h2>
+<div class="sub">一条带 refresh=wait_for 的写，从落盘到挂起、被 refresh 唤醒、回响应经历的完整往返。</div>
+<svg id="seq" viewBox="0 0 720 410">
+<defs>
+<marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#8aa8a2"/></marker>
+<marker id="arrow-back" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#d0604f"/></marker>
+</defs>
+</svg>
+<div class="controls">
+<button type="button" id="prev">上一步</button>
+<button type="button" id="next" class="primary">下一步</button>
+<button type="button" id="reset">重来</button>
+<span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">实线向右 = 请求/调用，虚线向左 = 返回。<b>请求在第 3 步挂起，直到后台 refresh 的第 4 步才被唤醒</b>——这段时间里它不占用写线程。</div>
+<script>
+var ACTORS=[{id:"client",label:"客户端"},{id:"shard",label:"主分片 IndexShard"},{id:"awl",label:"AsyncAfterWriteAction"},{id:"rfl",label:"RefreshListeners"},{id:"bg",label:"后台 refresh"}];
+var MSGS=[
+ {from:"client",to:"shard",label:"POST ?refresh=wait_for",kind:"fwd",step:0},
+ {from:"shard",to:"awl",label:"写完成 + location=1200",kind:"fwd",step:1},
+ {from:"awl",to:"rfl",label:"addRefreshListener(1200, cb)",kind:"fwd",step:2},
+ {from:"rfl",to:"rfl",label:"排队挂起（等待）",kind:"self",step:2},
+ {from:"bg",to:"rfl",label:"afterRefresh 覆盖 1200",kind:"fwd",step:3},
+ {from:"rfl",to:"awl",label:"cb → maybeFinish() 归零",kind:"back",step:3},
+ {from:"awl",to:"client",label:"响应 forcedRefresh=false",kind:"back",step:4}
+];
+var STEPS=[
+ {title:"写请求带 wait_for 到达",body:"REST 层把参数解析成 RefreshPolicy.WAIT_UNTIL，随请求发到主分片。此时数据还没写——策略只是随请求携带的一个枚举值。",sym:"setRefreshPolicy(RefreshPolicy.parse(\"wait_for\"))"},
+ {title:"写完成，构造等待动作",body:"主分片写完后进入复制；复制完成才构造 AsyncAfterWriteAction。构造期 WAIT_UNTIL 分支看到 location 非空，把 waitUntilRefresh 置 true、pendingOps 加到 2，但不做 refresh。",sym:"case WAIT_UNTIL: waitUntilRefresh = true; pendingOps.incrementAndGet();"},
+ {title:"挂起监听，请求暂停",body:"run() 里 maybeFinish() 把 pendingOps 减到 1（不归零，不回包），然后调 addRefreshListener(location, cb)。RefreshListeners 检查 lastRefreshedLocation 还没覆盖 1200，把 (location, cb) 排进队列，请求挂起。",sym:"indexShard.addRefreshListener(location, cb)"},
+ {title:"后台 refresh 唤醒",body:"周期 refresh 触发：beforeRefresh 快照位置，Lucene 翻出可搜索的新 segment。afterRefresh 把 lastRefreshedLocation 推进，遍历候选发现 location=1200 ≤ 快照位置，fire 回调。",sym:"afterRefresh(didRefresh) → location.compareTo(currentRefreshLocation) <= 0"},
+ {title:"计数归零，回响应",body:"回调里 maybeFinish() 把 pendingOps 减到 0，respond.onSuccess(refreshed.get())。副本侧几乎并行地走同样流程，协调节点收齐后回包。此时搜索一定能查到这条写。",sym:"respond.onSuccess(refreshed.get()) → setForcedRefresh(false)"}
+];
+var X0=58,DX=128,TOP=14,AH=30,Y0=72,DY=48;
+var svg=document.getElementById("seq"),NS="http://www.w3.org/2000/svg",cur=0;
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e}
+function xOf(id){for(var i=0;i<ACTORS.length;i++)if(ACTORS[i].id===id)return X0+i*DX+DX/2;return X0}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);
+ var defs=svg.querySelector("defs");if(!defs){defs=el("defs");svg.appendChild(defs)}
+ defs.appendChild(el("marker",{id:"arrow",viewBox:"0 0 8 8",refX:"7",refY:"4",markerWidth:"7",markerHeight:"7",orient:"auto"}));
+ var ar=defs.lastChild;ar.appendChild(el("path",{d:"M0,0 L8,4 L0,8 z",fill:"#8aa8a2"}));
+ defs.appendChild(el("marker",{id:"arrow-back",viewBox:"0 0 8 8",refX:"7",refY:"4",markerWidth:"7",markerHeight:"7",orient:"auto"}));
+ var ab=defs.lastChild;ab.appendChild(el("path",{d:"M0,0 L8,4 L0,8 z",fill:"#d0604f"}));
+ ACTORS.forEach(function(a,i){var x=X0+i*DX;svg.appendChild(el("rect",{x:x,y:TOP,width:DX-8,height:AH,rx:5}));svg.appendChild(el("text",{x:x+(DX-8)/2,y:TOP+19,"text-anchor":"middle",cls:""},a.label));
+  svg.appendChild(el("line",{x1:x+(DX-8)/2,y1:TOP+AH,x2:x+(DX-8)/2,y2:400,"class":"life"}))});
+ MSGS.forEach(function(m,i){var step=m.step,y=Y0+i*DY,dim=step>cur?" msg dim":"",cls="msg"+(m.kind==="back"?" back":"")+(step===cur?" hot":"")+dim;
+  if(m.kind==="self"){var x=xOf(m.from);svg.appendChild(el("path",{d:"M"+x+","+y+" q22,0 22,14 q0,14 -22,14","class":cls}));svg.appendChild(el("text",{x:x+6,y:y+36,"class":"msg-lab"},m.label));return}
+  var a=xOf(m.from),b=xOf(m.to),rev=b<a,x1=rev?a-4:a+4,x2=rev?b+4:b-4;
+  svg.appendChild(el("line",{x1:x1,y1:y,x2:x2,y2:y,"class":cls}));
+  svg.appendChild(el("text",{x:(a+b)/2,y:y-6,"class":"msg-lab"+(m.kind==="back"?" back":""),"text-anchor":"middle"},m.label));
+  svg.appendChild(el("circle",{cx:(a+b)/2,cy:y,r:8,"class":"num-bg"+(step===cur?" hot":"")}));
+  svg.appendChild(el("text",{x:(a+b)/2,y:y+3,"class":"num","text-anchor":"middle"},i+1))});
+ var s=STEPS[cur];document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render()}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render()}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render()});
+render();window.__viz={actors:ACTORS,msgs:MSGS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render()},get:function(){return cur}};
+</script>
+</body>
+</html>

@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>查询语句被拆成逻辑 AST 的节点形状</title>
+<!-- viz: project=tantivy feature=query-parser-ast
+     source: src/query/query_parser/logical_ast.rs#LogicalAst
+     kind: tree-ops
+     steps: 5 -->
+<style>
+  :root{--ink:#1e2b36;--muted:#6b7f88;--line:#dbe6e6;--bg:#fff;--paper:#f5f9fa;--cur:#1f7a6b;--hit:#c27054;--gold:#b08b46}
+  *{box-sizing:border-box}
+  body{margin:0;padding:15px;background:var(--bg);color:var(--ink);font:13px/1.55 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .tree{display:flex;justify-content:center;gap:7px;align-items:flex-start;min-height:150px}
+  .branch{display:flex;flex-direction:column;align-items:center;gap:4px}
+  .row{display:flex;gap:10px;justify-content:center;align-items:flex-start}
+  .node{border:1.5px solid var(--line);border-radius:8px;padding:7px 9px;background:var(--paper);min-width:104px;text-align:center;font-size:11px;transition:.2s}
+  .node .k{font:9.5px Consolas,monospace;color:var(--muted);display:block}
+  .node.op{border-color:var(--gold);background:#fdf6e8}
+  .node.leaf{border-color:#98b4b0}
+  .node.hot{border-color:var(--cur);box-shadow:0 0 0 3px #d7efe8;background:#edf8f4}
+  .node.hit{border-color:var(--hit);box-shadow:0 0 0 3px #f6e0d7;background:#fae9e1}
+  .edge{height:11px;width:1.5px;background:var(--line);margin:0 auto;transition:.2s}.edge.hot{background:var(--cur);width:2.5px}.edge.hit{background:var(--hit);width:2.5px}
+  .tag{font:10px Consolas,monospace;color:var(--muted);border:1px dashed var(--line);border-radius:5px;padding:3px 7px;margin-bottom:3px}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#1f7a6b;border-color:#1f7a6b;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:76px}
+  .explain .t{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .b{font-size:11.5px;line-height:1.7}
+  .explain .s{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>title:rust AND (systems OR programming) 的 AST 形状</h2>
+<div class="sub">绿色=当前高亮节点；括号内的 OR 自然成为右子树，优先级由树形而不是字符串顺序表达。</div>
+<div class="tree" id="tree"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var NODES=[
+ {id:0,k:"根 Clause",v:"AND → 两个 Must 孩子",cls:"op"},
+ {id:1,k:"叶 Leaf",v:"Term(title, rust)",cls:"leaf"},
+ {id:2,k:"子 Clause",v:"OR → 两个 Should 孩子",cls:"op"},
+ {id:3,k:"叶 Leaf",v:"Term(title, systems)",cls:"leaf"},
+ {id:4,k:"叶 Leaf",v:"Term(title, programming)",cls:"leaf"}
+];
+var STEPS=[
+ {t:"整句先成为 Clause 根",b:"query_grammar 把 AND 解析成两个 Must 子句：左边一个 leaf、右边一个括号子表达式。根节点是 LogicalAst::Clause，尚未绑定 term。",s:"LogicalAst::Clause(vec![(Must, ..), (Must, ..)])",path:[0]},
+ {t:"左孩子绑定字段与 term",b:"title:rust 经 compute_path_triplets_for_literal 得到字段 title，再由 TextAnalyzer 分词得到单个 Term(title, rust)，成为 LogicalLiteral::Term 叶子。",s:"LogicalLiteral::Term(Term::from_field_text(title, \"rust\"))",path:[0,1]},
+ {t:"括号成为右子树",b:"括号内的 systems OR programming 被解析成一个子 Clause，两个孩子的 Occur 都是 Should。括号在这里直接对应 AST 的子树边界，不需要额外的括号节点。",s:"LogicalAst::Clause(vec![(Should, ..), (Should, ..)])",path:[0,2]},
+ {t:"右子树叶子绑定 term",b:"两个裸词没有字段前缀，走默认字段 title，各自分词成一个 Term。多默认字段时这里会展开成多个叶子的 Should 集合。",s:"Term(title, systems) / Term(title, programming)",path:[0,2,3,4]},
+ {t:"AND 优先于 OR",b:"如果写成 a OR b AND c，grammar 得到 (?a ?(+b +c))：AND 把 b、c 绑进同一个 Must 组，OR 只是外层 Should 组。优先级由树的嵌套表达，而不是从左到右。",s:"\"a OR b AND c\" → (?a ?(+b +c))",path:[0,2,3,4],note:1}
+];
+var tree=document.getElementById("tree");
+var rootWrap=document.createElement("div");rootWrap.className="branch";
+var n0=document.createElement("div");n0.className="node "+NODES[0].cls;n0.id="node0";n0.innerHTML='<span class="k">'+NODES[0].k+'</span>'+NODES[0].v;rootWrap.appendChild(n0);
+var tag=document.createElement("div");tag.className="tag";tag.textContent="Occur::Must × 2";rootWrap.appendChild(tag);
+var eRoot=document.createElement("div");eRoot.className="edge";eRoot.id="edge0";eRoot.style.width="220px";rootWrap.appendChild(eRoot);
+var row=document.createElement("div");row.className="row";
+function leafNode(n){var d=document.createElement("div");d.className="node "+n.cls;d.id="node"+n.id;d.innerHTML='<span class="k">'+n.k+'</span>'+n.v;return d}
+var left=document.createElement("div");left.className="branch";
+var e1=document.createElement("div");e1.className="edge";e1.id="edge1";left.appendChild(e1);left.appendChild(leafNode(NODES[1]));
+var right=document.createElement("div");right.className="branch";
+var e2=document.createElement("div");e2.className="edge";e2.id="edge2";right.appendChild(e2);
+var n2=document.createElement("div");n2.className="node op";n2.id="node2";n2.innerHTML='<span class="k">'+NODES[2].k+'</span>'+NODES[2].v;right.appendChild(n2);
+var tag2=document.createElement("div");tag2.className="tag";tag2.textContent="Occur::Should × 2";right.appendChild(tag2);
+var e3=document.createElement("div");e3.className="edge";e3.id="edge3";e3.style.width="180px";right.appendChild(e3);
+var row2=document.createElement("div");row2.className="row";row2.appendChild(leafNode(NODES[3]));row2.appendChild(leafNode(NODES[4]));right.appendChild(row2);
+row.appendChild(left);row.appendChild(right);rootWrap.appendChild(row);tree.appendChild(rootWrap);
+var cur=0;
+function draw(){
+ var s=STEPS[cur],p=s.path,mode=s.note?"hit":"hot";
+ NODES.forEach(function(n){
+  var d=document.getElementById("node"+n.id);
+  d.className="node "+n.cls+(p.indexOf(n.id)>=0?" "+mode:"");
+ });
+ [0,1,2,3].forEach(function(i){var e=document.getElementById("edge"+i);if(e)e.className="edge"+(p.indexOf(i+1)>=0&&p.indexOf(0)>=0?mode:"")});
+ document.getElementById("explain").innerHTML='<div class="t">'+s.t+'</div><div class="b">'+s.b+'</div><div class="s">'+s.s+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;draw()}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;draw()}};
+document.getElementById("reset").onclick=function(){cur=0;draw()};
+draw();
+window.__viz={nodes:NODES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));draw()},get:function(){return cur}};
+</script>
+</body>
+</html>

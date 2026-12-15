@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>压缩前后索引文件体积的量化变化</title>
+<!-- viz: project=manticoresearch feature=compress-space-reclaim
+     source: src/sphinxrt.cpp#CompressOneChunk
+     kind: state-diff
+     steps: 3 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --cell-line:#c9dcd6;--chg:#f8dfd7;--chg-line:#d0604f;--add:#d8ecdf;--add-line:#4f9d78;
+    --del:#e8e5e2;--del-line:#9aaba7;--accent:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .pair{display:grid;grid-template-columns:1fr 1fr;gap:14px}@media(max-width:720px){.pair{grid-template-columns:1fr}}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 10px}
+  .panel h3{margin:0 0 7px;font-size:11.5px;color:#3c5250;font-weight:700}
+  .panel .when{font-size:9.5px;color:#9aa8a5;font-family:Consolas,monospace;margin-bottom:6px}
+  .bytes{display:flex;flex-wrap:wrap;gap:0;border:1px solid var(--cell-line);border-radius:5px;overflow:hidden;background:#fff;min-height:34px}
+  .byte{min-width:96px;height:34px;padding:0 8px;display:flex;align-items:center;justify-content:center;font:10px/1.2 Consolas,monospace;color:#3d5a55;border-right:1px solid var(--cell-line);position:relative}
+  .byte:last-child{border-right:0}
+  .byte.chg{background:var(--chg);box-shadow:inset 0 -2px 0 var(--chg-line);color:#8a3a28;font-weight:700}
+  .byte.add{background:var(--add);box-shadow:inset 0 -2px 0 var(--add-line);color:#215c42;font-weight:700}
+  .byte.del{background:var(--del);color:#8f9f9b;text-decoration:line-through}
+  .byte .off{position:absolute;top:-1px;left:2px;font-size:7px;color:#a8b6b3}
+  .byte.gap{background:repeating-linear-gradient(45deg,#f4f8f7,#f4f8f7 4px,#e9f1ef 4px,#e9f1ef 8px);color:#8aa8a2;font-size:9px}
+  .legend{display:flex;gap:11px;margin-top:9px;font-size:9.5px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}.sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--cell-line)}
+  .sw.chg{background:var(--chg);border-color:var(--chg-line)}.sw.add{background:var(--add);border-color:var(--add-line)}.sw.del{background:var(--del);border-color:var(--del-line)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:78px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+  .explain .stat{margin-top:6px;font-size:10.5px;color:#5d716e;font-family:Consolas,monospace}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>压缩前后：文件体积的量化变化</h2>
+<div class="sub">左为原始段，右为发布后的新段。死行被物理移除，空间在旧文件引用归零、unlink 之后才真正还给磁盘。</div>
+<div class="pair">
+  <div class="panel"><h3>压缩前（ victim 段）</h3><div class="when" id="beforeWhen"></div><div class="bytes" id="before"></div></div>
+  <div class="panel"><h3>压缩后（新段已发布）</h3><div class="when" id="afterWhen"></div><div class="bytes" id="after"></div></div>
+</div>
+<div class="legend">
+  <span><i class="sw"></i>存活数据</span><span><i class="sw chg"></i>重写后体积</span>
+  <span><i class="sw add"></i>新段正式文件</span><span><i class="sw del"></i>待回收的旧段</span>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">这里展示的是<b>体积口径与段清单的变化</b>，不是字节级 diff：旧段字节不搬运，只被新段替换并从命名空间移除；文件系统空间在旧段对象析构时才释放。</div>
+<script>
+var STEPS=[
+ {title:"判变：一半文档已删",before:[{v:"总文档 1,000,000",off:"total",cls:""},{v:"死行 500,000",off:"dead",cls:"del"},{v:"m_iDiskUse 100MB",off:"use",cls:""}],
+  after:[{v:"总文档 1,000,000",off:"total",cls:""},{v:"死行 500,000",off:"dead",cls:"del"},{v:"估算有效 ≈50MB",off:"eff",cls:"chg"}],
+  body:"SkipOrDrop 用 NumAliveDocs = total − m_iDead 判变：全死直接 DropDiskChunk，零死跳过，只有部分死才重写。GetEffectiveSize 按线性公式估算有效体积约 50MB。",stat:"dead/total = 0.5 → 有效体积 ≈ 50 MB（估算）"},
+ {title:"重写：sphMerge 生成新段",before:[{v:"victim 段 100MB",off:"old",cls:"del"},{v:"含死行字节",off:"killed",cls:"del"},{gap:"…"},{v:"SaveMeta 旧清单",off:"meta",cls:""}],
+  after:[{v:".tmp 预分配",off:"tmp",cls:"add"},{v:"sphMerge 存活行",off:"merge",cls:"add"},{v:"RenameOptimizedChunk",off:"rename",cls:"chg"},{v:"新段 ≈50MB",off:"new",cls:"add"}],
+  body:"ChangeDiskChunk 调 sphMerge 把存活文档写进 .tmp 新 chunk；重写期间的新 kill 与延后属性更新先收集，在 serial fiber 里对新段补 KillMulti 与 UpdateAttributesOffline。",stat:"峰值磁盘占用 ≈ 100MB + 50MB（旧段仍在）"},
+ {title:"发布与回收",before:[{v:"段清单含 victim",off:"set",cls:"del"},{v:"旧文件被引用",off:"ref",cls:"del"},{gap:"…"},{v:"df 未变",off:"df",cls:""}],
+  after:[{v:"PublishMergedChunks",off:"set",cls:"add"},{v:"SaveMeta + Preread",off:"meta",cls:"add"},{v:"m_bFinallyUnlink=true",off:"unlink",cls:"chg"},{v:"旧文件回收 → df 上升",off:"df",cls:"add"}],
+  body:"serial fiber 里用 changeset 整体替换段集合，SaveMeta 落盘、Preread 重建视图；旧段置 m_bFinallyUnlink，引用归零后 unlink，外部文件按差集清理。空间此刻才真正释放。",stat:"发布是瞬间动作 · 回收随引用归零发生"}
+];
+var cur=0;
+function renderBytes(container,items){container.innerHTML=items.map(function(it){
+ if(it.gap)return '<div class="byte gap">…</div>';
+ return '<div class="byte '+(it.cls||'')+'" title="'+it.off+'"><span class="off">'+it.off+'</span>'+it.v+'</div>';}).join('');}
+function render(){var s=STEPS[cur];renderBytes(document.getElementById("before"),s.before);renderBytes(document.getElementById("after"),s.after);
+ document.getElementById("beforeWhen").textContent="step "+(cur+1)+" · before";document.getElementById("afterWhen").textContent="step "+(cur+1)+" · after";
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="stat">'+s.stat+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render();}};
+document.getElementById("reset").onclick=function(){cur=0;render();};
+render();window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>三种 refresh 策略的处理分支</title>
+<!-- viz: project=opensearch feature=refresh-policy
+     source: server/src/main/java/org/opensearch/action/support/replication/TransportWriteAction.java#AsyncAfterWriteAction
+     kind: flow-chart
+     steps: 4 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--acc:#176b55;--hot:#d0604f;--blue:#3b6fb5}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+svg{display:block;width:100%;height:auto}
+.box{fill:var(--paper);stroke:var(--line);stroke-width:1.3}.box.hot{fill:#fbe9e4;stroke:var(--hot);stroke-width:2}
+.box.ok{fill:#dceee5;stroke:var(--acc);stroke-width:2}.box.blue{fill:#e5eefb;stroke:var(--blue);stroke-width:2}.box.dim{opacity:.4}
+.lab{font-size:10.5px;fill:#2c4a44}.lab.sm{font-size:8.5px}
+.edge{stroke:#8aa8a2;stroke-width:1.3;fill:none}.edge.hot{stroke:var(--hot);stroke-width:2}.edge.blue{stroke:var(--blue);stroke-width:2}
+.tag{font-size:9px;fill:#7b8f8b}
+.controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:var(--acc);border-color:var(--acc);color:#fff}
+.controls button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:var(--acc);font-size:13px}
+.explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:74px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+.note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>三种 refresh 策略的分支</h2>
+<div class="sub">同一个写请求，refresh 参数不同，在 AsyncAfterWriteAction 里走三条完全不同的路。</div>
+<svg id="s" viewBox="0 0 720 400"></svg>
+<div class="controls">
+<button type="button" id="prev">上一步</button>
+<button type="button" id="next" class="primary">下一步</button>
+<button type="button" id="reset">重来</button>
+<span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">绿色 = IMMEDIATE 自己同步强刷；蓝色 = WAIT_UNTIL 挂起等下一次 refresh；灰色 = NONE 立即返回。<b>没有"既强刷又等待"的重复路径</b>——三种策略互斥。</div>
+<script>
+var NODES=[
+ {id:"in",t:"写完成后进入 AsyncAfterWriteAction",s:"构造期读 request.getRefreshPolicy()",x:210,y:16,w:300,h:42,g:0},
+ {id:"dec",t:"switch (refreshPolicy)",s:"三值互斥 + default 抛异常",x:235,y:88,w:250,h:42,g:0},
+ {id:"none",t:"NONE（默认）",s:"空操作，pendingOps 保持 1",x:20,y:168,w:200,h:48,g:1},
+ {id:"imm",t:"IMMEDIATE",s:"indexShard.refresh() 同步强刷",x:260,y:168,w:200,h:48,g:2},
+ {id:"wait",t:"WAIT_UNTIL",s:"location 非空 → pendingOps+1",x:500,y:168,w:200,h:48,g:3},
+ {id:"ret",t:"run() 里 afterWriteOperation + maybeFinish",s:"计数归零就回响应",x:20,y:268,w:210,h:48,g:1},
+ {id:"flag",t:"refreshed=true → 响应 forcedRefresh=true",s:"setForcedRefresh",x:260,y:268,w:200,h:48,g:2},
+ {id:"list",t:"addRefreshListener(location, cb)",s:"挂起；可见后 cb → maybeFinish",x:500,y:268,w:200,h:48,g:3}
+];
+var EDGES=[
+ {a:"in",b:"dec",g:0,d:""},
+ {a:"dec",b:"none",g:1,d:"NONE"},
+ {a:"dec",b:"imm",g:2,d:"IMMEDIATE"},
+ {a:"dec",b:"wait",g:3,d:"WAIT_UNTIL"},
+ {a:"none",b:"ret",g:1,d:"sync=false 也无需等"},
+ {a:"imm",b:"flag",g:2,d:""},
+ {a:"wait",b:"list",g:3,d:"run() 中"}
+];
+var STEPS=[
+ {node:"in",title:"入口：写操作已完成",body:"复制完成之后才创建 AsyncAfterWriteAction——注释写明这是为了让主副分片并行等待 refresh，而不是串行累加。构造期就会读策略做一次 switch。",sym:"new AsyncAfterWriteAction(primary, replicaRequest, location, respond, logger)"},
+ {node:"dec",title:"按策略分三路",body:"NONE、IMMEDIATE、WAIT_UNTIL 三值互斥，default 分支抛 IllegalArgumentException。整个类用一个 switch 把'策略'翻译成'动作'。",sym:"switch (request.getRefreshPolicy())"},
+ {node:"imm",title:"IMMEDIATE：自己同步刷",body:"构造期直接调 indexShard.refresh(\"refresh_flag_index\") 并把 refreshed 置 true。refresh 完成才继续，所以返回时数据一定可见——代价是每次都翻 reader。",sym:"indexShard.refresh(\"refresh_flag_index\"); refreshed.set(true);"},
+ {node:"wait",title:"WAIT_UNTIL：排队等车",body:"只在 location 非空时把 waitUntilRefresh 置 true 并给 pendingOps 加一，不主动刷。run() 里才 addRefreshListener(location, cb)，借最近一次 refresh 唤醒；队列满时 forceRefresh 兜底。",sym:"indexShard.addRefreshListener(location, forcedRefresh -> { ... maybeFinish(); });"}
+];
+var svg=document.getElementById("s"),NS="http://www.w3.org/2000/svg";
+function el(tag,attrs,text){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e}
+function byId(id){for(var i=0;i<NODES.length;i++)if(NODES[i].id===id)return NODES[i];return null}
+function anchor(n,side){if(side==="l")return{x:n.x,y:n.y+n.h/2};if(side==="r")return{x:n.x+n.w,y:n.y+n.h/2};if(side==="t")return{x:n.x+n.w/2,y:n.y};return{x:n.x+n.w/2,y:n.y+n.h}}
+function geom(a,b){var dx=(b.x+b.w/2)-(a.x+a.w/2),dy=(b.y+b.h/2)-(a.y+a.h/2),from,to;
+ if(Math.abs(dx)>=Math.abs(dy)){from=anchor(a,dx>=0?"r":"l");to=anchor(b,dx>=0?"l":"r")}else{from=anchor(a,dy>=0?"b":"t");to=anchor(b,dy>=0?"t":"b")}
+ return{d:"M"+from.x+","+from.y+" L"+to.x+","+to.y,mid:{x:(from.x+to.x)/2,y:(from.y+to.y)/2}}}
+var cur=0;
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);
+ var cn=STEPS[cur].node,hot={};EDGES.forEach(function(e,i){if(e.a===cn)hot[i]=true});
+ EDGES.forEach(function(e,i){var a=byId(e.a),b=byId(e.b);if(!a||!b)return;var g=geom(a,b);
+  svg.appendChild(el("path",{d:g.d,"class":"edge"+(hot[i]?" hot":"")}));
+  if(e.d)svg.appendChild(el("text",{x:g.mid.x,y:g.mid.y-5,"class":"tag","text-anchor":"middle"},e.d))});
+ NODES.forEach(function(n){var cls="box"+(n.id===cn?" hot":"");if(n.id==="imm"||n.id==="flag")cls="box ok"+(n.id===cn?" hot":"");if(n.id==="wait"||n.id==="list")cls="box blue"+(n.id===cn?" hot":"");
+  var g=el("g",{});g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:6,"class":cls}));
+  g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+17,"class":"lab","text-anchor":"middle"},n.t));
+  g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+34,"class":"lab sm","text-anchor":"middle"},n.s));svg.appendChild(g)});
+ var s=STEPS[cur];document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="note" style="margin-top:6px;font-family:Consolas,monospace">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render()}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render()}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render()});
+render();window.__viz={nodes:NODES,edges:EDGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render()},get:function(){return cur}};
+</script>
+</body>
+</html>

@@ -85,6 +85,8 @@ Solr 把 Lucene 的段式倒排索引包装成一台可配置、可分布、可�
 
 - **v2 新增**：[`f16-dual-analysis-index-query.md`](f16-dual-analysis-index-query.md) —— 索引与查询双分析：两份分析器、三份缓存与多词项旁路的一致性
 
+- **v2 新增**：[`f17-reversed-wildcard-filter.md`](f17-reversed-wildcard-filter.md) —— 反转词项让后缀通配走倒排前缀扫描，含 shouldReverse 判定与范围防护
+
 ## 关键取舍
 
 **源码事实：** `ConfigSet` 类注释写 "Immutable" 但 `schema` 字段是 `volatile`；`IndexSchema.isMutable()` 直接 `return false;`；`DirectUpdateHandler2.doNormalUpdate` 的注释写 tlog 写在索引之后，理由是「if we log it, it's definitely been added to the index」；`SolrIndexConfig` 默认 `ramBufferSizeMB = 100`、`useCompoundFile = false`；`QueryResultKey` 的过滤器哈希是 `h += filt.hashCode()`，注释说这是为了让不同顺序得同一哈希；`ShardTerms.canBecomeLeader` 是 `values.getOrDefault(coreNodeName, 0L) == maxTerm`；`SolrConfig` 里 `maxWarmingSearchers` 默认 1、`useColdSearcher` 默认 false；`FacetParams.FACET_OVERREQUEST_RATIO` 默认 1.5、`FACET_OVERREQUEST_COUNT` 默认 10。

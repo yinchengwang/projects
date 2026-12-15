@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>flush 前后 translog 范围的变化</title>
+<!-- viz: project=elasticsearch feature=recovery-post-flush
+     source: server/src/main/java/org/elasticsearch/index/translog/Translog.java#trimUnreferencedReaders
+     kind: state-diff
+     steps: 3 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#d8e6e2;--bg:#fff;--paper:#f6faf8;--accent:#176b55;--hot:#d0604f;--old:#f3d6cd;--keep:#c3e3d6;--cur:#a8d5c3}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .panel{border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin-bottom:9px;background:var(--paper)}
+  .panel .lab{font-size:11px;font-weight:700;color:#123f39;margin-bottom:7px}
+  .gens{display:flex;gap:5px;flex-wrap:wrap;align-items:center}
+  .gen{min-width:46px;text-align:center;border:1px solid var(--line);border-radius:5px;padding:6px 5px;font-family:Consolas,monospace;font-size:11px;background:#fff}
+  .gen .g{font-size:10px;color:var(--muted);display:block}
+  .gen.removed{background:var(--old);color:#8c3d2c;text-decoration:line-through;opacity:.75}
+  .gen.kept{background:var(--keep)}
+  .gen.current{background:var(--cur);font-weight:700;border-color:var(--accent)}
+  .note{font-size:10.5px;color:var(--muted);margin-top:6px;font-family:Consolas,monospace}
+  .explain{border:1px solid var(--line);border-radius:8px;background:#fff;padding:10px 12px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:var(--accent);font-size:13px}
+</style>
+</head>
+<body>
+<h2>flush 前后 translog 代范围的变化</h2>
+<div class="sub">红色删除线 = 已被回收的代；绿色 = 被租约或安全提交保留的代；深绿 = 当前写入代。删除区间是 [minFileGeneration, minReferencedGen)。</div>
+<div class="panel"><div class="lab">状态 A · 恢复重放后、收尾 flush 前</div><div class="gens" id="before"></div><div class="note" id="beforeNote"></div></div>
+<div class="panel"><div class="lab">状态 B · rollGeneration + commit 之后</div><div class="gens" id="after"></div><div class="note" id="afterNote"></div></div>
+<div class="explain" id="explain"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<script>
+var STEPS=[
+ {title:"重放后：旧代仍全部在盘",body:"重放产生内存变更，但提交点仍停在现代 G。此时 translog 的代 G、G+1、G+2 都还保留着——G+1/G+2 里的操作刚被重放，却还没固化进 Lucene 提交。",sym:"localCheckpoint 提升；未提交变更已存在"},
+ {title:"flush 后：代前进，新提交指向新代",body:"flush 里 rollGeneration() 把当前代推进到 G+3，commitIndexWriter 生成指向新代的提交点。recoverUpToSeqNo 内的操作由此固化。此时还没删任何文件。",sym:"rollGeneration() → currentFileGeneration() = G+3"},
+ {title:"trim 后：旧代按区间回收",body:"getMinReferencedGen() 取租约下界与安全提交下界的较小值。区间 [G, minReferencedGen) 内的代被 deleteReaderFiles 删除（连同提交检查点），只保留仍被引用的代与当前代。",sym:"trimUnreferencedReaders() → 删除 [minFile, minReferencedGen)"}
+];
+var BEFORE=[
+ {g:"gen G",c:"old"},{g:"gen G+1",c:"old"},{g:"gen G+2",c:"old"},{g:"gen G+3",c:"current"}
+];
+var AFTER=[
+ {g:"gen G",c:"removed"},{g:"gen G+1",c:"removed"},{g:"gen G+2",c:"kept"},{g:"gen G+3",c:"current"}
+];
+function draw(el,gens){el.innerHTML="";gens.forEach(function(g){var d=document.createElement("div");d.className="gen "+g.c;d.innerHTML='<span class="g">'+g.g.split(" ")[0]+'</span>'+g.g.split(" ")[1];el.appendChild(d)})}
+var cur=0;
+function render(){var s=STEPS[cur];if(cur===0){draw(document.getElementById("before"),BEFORE);draw(document.getElementById("after"),BEFORE)}else if(cur===1){draw(document.getElementById("before"),BEFORE);draw(document.getElementById("after"),[{g:"gen G",c:"old"},{g:"gen G+1",c:"old"},{g:"gen G+2",c:"old"},{g:"gen G+3",c:"current"}])}else{draw(document.getElementById("before"),BEFORE);draw(document.getElementById("after"),AFTER)}
+ document.getElementById("beforeNote").textContent="提交点 generation = G（旧）";
+ document.getElementById("afterNote").textContent=cur===2?"minReferencedGen = G+2 → 删除 G, G+1":"minReferencedGen 尚未计算";
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="note">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render()}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render()}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render()});
+render();window.__viz={steps:STEPS,before:BEFORE,after:AFTER,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render()},get:function(){return cur}};
+</script>
+</body>
+</html>

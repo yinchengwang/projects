@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>不同策略下写入后立即查询的结果</title>
+<!-- viz: project=opensearch feature=refresh-policy
+     source: server/src/main/java/org/opensearch/index/shard/RefreshListeners.java#lastRefreshedLocation
+     kind: state-diff
+     steps: 3 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--acc:#176b55;--hot:#d0604f;--blue:#3b6fb5}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+svg{display:block;width:100%;height:auto}
+.cell{fill:var(--paper);stroke:var(--line);stroke-width:1.3}.cell.hot{fill:#e5eefb;stroke:var(--blue);stroke-width:2}.cell.ok{fill:#dceee5;stroke:var(--acc);stroke-width:2}.cell.dim{opacity:.4}
+.lab{font-size:11px;fill:#2c4a44}.lab.sm{font-size:9px;fill:#5d716e}
+.edge{stroke:#8aa8a2;stroke-width:1.3;fill:none}
+.controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:var(--acc);border-color:var(--acc);color:#fff}
+.controls button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:var(--acc);font-size:13px}
+.explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:74px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+.note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>写入后立即查询：三种策略的可见性</h2>
+<div class="sub">同一条写，三种策略下返回点时 translog location 的可见状态与搜索结果完全不同。</div>
+<svg id="s" viewBox="0 0 720 370"></svg>
+<div class="controls">
+<button type="button" id="prev">上一步</button>
+<button type="button" id="next" class="primary">下一步</button>
+<button type="button" id="reset">重来</button>
+<span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">关键比较：<b>lastRefreshedLocation ≥ 本次 location</b> 才算可见。NONE 返回时通常还没覆盖到；IMMEDIATE 靠自己强刷覆盖；WAIT_UNTIL 等到覆盖才返回。</div>
+<script>
+var COLS=[
+ {id:"loc",x:20,w:210,title:"本次写 location"},
+ {id:"vis",x:255,w:210,title:"返回时 lastRefreshedLocation"},
+ {id:"res",x:490,w:210,title:"立即搜索结果"}
+];
+var ROWS=[
+ {id:"none",y:90,cells:{loc:"generation=5, offset=1200",vis:"仍停在 1180（未覆盖）",res:"查不到（近实时窗口）"},state:"dim",why:"NONE：写完立即返回，等后台周期 refresh 把这条翻进 segment 之前，查询看不到它。"},
+ {id:"imm",y:190,cells:{loc:"generation=5, offset=1200",vis:"≥ 1200（已强刷覆盖）",res:"查得到（forcedRefresh=true）"},state:"ok",why:"IMMEDIATE：构造期就 indexShard.refresh() 同步强刷，refreshed=true 一路写到响应。"},
+ {id:"wait",y:290,cells:{loc:"generation=5, offset=1200",vis:"≥ 1200（等待后覆盖）",res:"查得到（forcedRefresh 看是否兜底）"},state:"hot",why:"WAIT_UNTIL：addRefreshListener(location) 挂起，等 afterRefresh 判定覆盖到 1200 才回调返回。"}
+];
+var svg=document.getElementById("s"),NS="http://www.w3.org/2000/svg";
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e}
+var cur=0;
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);
+ COLS.forEach(function(c){svg.appendChild(el("rect",{x:c.x,y:48,width:c.w,height:34,rx:5,"class":"cell"}));svg.appendChild(el("text",{x:c.x+c.w/2,y:69,"class":"lab","text-anchor":"middle"},c.title))});
+ ROWS.forEach(function(r,i){var active=(i===cur),cls=active?"cell "+r.state: "cell dim";
+  COLS.forEach(function(c){svg.appendChild(el("rect",{x:c.x,y:r.y,width:c.w,height:70,rx:6,"class":cls}));
+   var lines=String(r.cells[c.id]).split("（）");
+   svg.appendChild(el("text",{x:c.x+c.w/2,y:r.y+30,"class":"lab","text-anchor":"middle"},r.cells[c.id]));
+   if(c.id==="res")svg.appendChild(el("text",{x:c.x+c.w/2,y:r.y+50,"class":"lab sm","text-anchor":"middle"},active?"← 当前策略":""}))});
+  svg.appendChild(el("text",{x:20,y:r.y+84,"class":"lab sm"},["NONE（默认）","IMMEDIATE（refresh=true）","WAIT_UNTIL（wait_for）"][i]))});
+ var r=ROWS[cur];document.getElementById("explain").innerHTML='<div class="title">'+["NONE","IMMEDIATE","WAIT_UNTIL"][cur]+'</div><div class="body">'+r.why+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=ROWS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===ROWS.length-1}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render()}});
+document.getElementById("next").addEventListener("click",function(){if(cur<ROWS.length-1){cur++;render()}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render()});
+render();window.__viz={rows:ROWS,steps:ROWS,set:function(i){cur=Math.max(0,Math.min(ROWS.length-1,i));render()},get:function(){return cur}};
+</script>
+</body>
+</html>
