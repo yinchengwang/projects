@@ -195,7 +195,7 @@ Sort 用 facet 库按值分桶而不是对候选做比较排序。收益是排�
 
 **误解二：以为任何字段都能排序。** 不行。字段必须声明进 `sortable_fields`，且 `rankingRules` 里要有 `sort`，否则分别报 `InvalidSearchSortableAttribute` 与 `SortRankingRuleMissing`。
 
-**误解三：以为嵌套字段要单独声明。** 不必。`is_faceted_by` 让声明 `dog` 覆盖 `dog.race`、`dog.race.bouvier` 等子路径——但 `dogma` 不匹配，因为要求后面是点号或结束。
+**误解三：以为嵌套字段要单独声明。** 不必。`is_faceted_by` 让声明 `dog` 覆盖 `dog.race`、`dog.race.bouvier` 等子路径——但 `chien` 不匹配 `chat`，因为要求后面是点号或结束。
 
 **误解四：以为没有排序值的文档会被过滤掉。** 不会。它们进最后一个 `Value::Null` 桶，排在所有有值桶之后，但仍然会出现在结果里。
 

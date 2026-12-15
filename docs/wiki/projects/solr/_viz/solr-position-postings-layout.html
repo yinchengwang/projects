@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>倒排位置数组排布</title>
+<!-- viz: project=solr feature=position-increment-phrase-match
+     source: solr/core/src/java/org/apache/solr/handler/AnalysisRequestHandlerBase.java#analyzeTokenStream
+     kind: array-segments
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --lv0:#c3e3d6;--lv1:#a8d5c3;--lv2:#8cc7b0;--gap:#f0f4f2;
+    --idx:#fdf3e7;--idx-line:#d9b98a;--hot:#d0604f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .row{margin-bottom:9px}
+  .row .lbl{font-size:10.5px;color:#5d716e;margin-bottom:3px;font-family:Consolas,monospace}
+  .strip{display:flex;gap:1px;height:34px;border:1px solid var(--line);
+         border-radius:5px;overflow:hidden;background:#fff}
+  .cell{display:flex;align-items:center;justify-content:center;
+        font:9.5px/1 Consolas,monospace;color:#2c4a44;position:relative;
+        overflow:hidden;white-space:nowrap}
+  .cell.term{background:var(--idx);color:#7a5a2a;font-weight:700}
+  .cell.pos{background:var(--lv0)}
+  .cell.pos2{background:var(--lv1)}
+  .cell.empty{background:var(--gap);color:#b8c8c4}
+  .cell.hot{box-shadow:inset 0 0 0 2px var(--hot);font-weight:700;color:#8a3a28;z-index:2}
+  .bar{display:flex;gap:10px;align-items:center;margin-top:8px;font-size:10px;color:#7b8f8b;flex-wrap:wrap}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:68px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+</style>
+</head>
+<body>
+<h2>倒排里的词项 → 位置数组</h2>
+<div class="sub">每个词项后面跟一组位置。短语查询在文档的位置列表里找「dead 在 p、man 在 p+1」这样的一组相邻位置。</div>
+
+<div class="row">
+  <div class="lbl">原文切词（增量默认 1，位置逐词累加）</div>
+  <div class="strip" id="tokens"></div>
+</div>
+<div class="row">
+  <div class="lbl">dead 的倒排条目（文档 1 / 2 / 3 的位置）</div>
+  <div class="strip" id="dead"></div>
+</div>
+<div class="row">
+  <div class="lbl">man 的倒排条目（文档 1 / 2 / 3 的位置）</div>
+  <div class="strip" id="man"></div>
+</div>
+
+<div class="bar" id="bar"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>关键点</b>：位置对由 (文档编号, 位置) 组成。短语查询只在<b>同一篇文档</b>里比对位置——文档 1 的 dead=5、man=6 连续，所以命中 <code>"dead man"</code>。
+</div>
+<script>
+var TOKENS = [
+  { t: "the", p: 1 }, { t: "quick", p: 2 }, { t: "and", p: 3 },
+  { t: "the", p: 4 }, { t: "dead", p: 5 }, { t: "man", p: 6 }
+];
+var DEAD = [ { t: "d1:5", hot: 1 }, { t: "d2:11", hot: 0 }, { t: "d3:3", hot: 0 } ];
+var MAN  = [ { t: "d1:6", hot: 1 }, { t: "d2:12", hot: 0 }, { t: "d3:4", hot: 0 } ];
+var STEPS = [
+  { title: "切词并累加位置增量", body: "PositionIncrementAttribute 默认每词增量为 1，analyzeTokenStream 从 0 累加得到绝对位置：the=1、quick=2、…、man=6。", sym: "position += posIncrAtt.getPositionIncrement()", hot: { t: [0,1,2,3,4,5] } },
+  { title: "词项带位置写进倒排", body: "每个词项的倒排条目是「文档编号 → 位置列表」：dead 在文档 1 的位置 5，man 在文档 1 的位置 6。只有文档编号的倒排做不到顺序验证。", sym: "dead → [(1,[5]),(2,[…]),(3,[3])]", hot: { d: [0], m: [0] } },
+  { title: "短语查询取两个词项的位置", body: "解析 \"dead man\" 时先 assertPhrasesSupported，再构造 PhraseQuery(terms=[dead,man], positions=[5,6])。无位置的字段在这里就被拒绝。", sym: "assertPhrasesSupported(field)", hot: { d: [0], m: [0] } },
+  { title: "同一文档里位置连续才命中", body: "文档 1 里 dead=5、man=6 正好是 p 与 p+1，顺序正确，命中；若 man 落在 4 或 7，slop=0 时就失配。", sym: "builder.setSlop(0)", hot: { d: [0], m: [0] } }
+];
+function strip(elId, items, cls, hotSet) {
+  var el = document.getElementById(elId);
+  el.innerHTML = items.map(function (it, i) {
+    var c = "cell " + cls + (it.cls ? " " + it.cls : "") + (hotSet && hotSet.indexOf(i) >= 0 ? " hot" : "");
+    return '<div class="' + c + '">' + it.t + "</div>";
+  }).join("");
+}
+var cur = 0;
+function render() {
+  var s = STEPS[cur], h = s.hot || {};
+  strip("tokens", TOKENS.map(function (x) { return { t: x.t + "(" + x.p + ")" }; }), "pos", h.t);
+  strip("dead", DEAD, "pos", h.d);
+  strip("man", MAN, "pos2", h.m);
+  document.getElementById("bar").innerHTML =
+    "<span>文档 1：dead=5 · man=6 → 连续且顺序正确</span><span>·</span>" +
+    "<span>文档 3：dead=3 · man=4 → 同样命中</span>";
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div><div class=\"body\">" + s.body + "</div>" +
+    '<div class="sym">' + s.sym + "</div>";
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+render();
+window.__viz = { tokens: TOKENS, dead: DEAD, man: MAN, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; } };
+</script>
+</body>
+</html>

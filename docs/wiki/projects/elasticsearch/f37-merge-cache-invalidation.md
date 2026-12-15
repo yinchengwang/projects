@@ -12,7 +12,7 @@ refs:
   - path: server/src/main/java/org/elasticsearch/index/cache/bitset/BitsetFilterCache.java
     symbols: [onClose, getAndLoadIfNotPresent, onRemoval, loadedFilters, QueryWrapperBitSetProducer, addClosedListener]
   - path: server/src/main/java/org/elasticsearch/indices/IndicesQueryCache.java
-    symbols: [clearIndex, shardKeyMap, clearCoreCacheKey, getCacheSize, onRemoval]
+    symbols: [clearIndex, shardKeyMap, clearCoreCacheKey, getCacheSize]
 ---
 
 # Merge 后的缓存失效：段核心键、关闭监听与两级缓存清理
@@ -179,8 +179,6 @@ Lucene 的 `IndexReader.CacheHelper.getKey()` 返回 `IndexReader.CacheKey`。�
 ### 查询缓存没有引用计数也会错
 
 `ShardCoreKeyMap` 的类注释直接写"This is heavy. Avoid using this class unless absolutely required."——它维护两张表并给每段挂监听器，成本高。正因为昂贵，只有 `IndicesQueryCache.clearIndex` 这种"必须按索引找全部段"的场景才用它；`IndicesRequestCache` 与 `BitsetFilterCache` 都直接用 reader 上的 core key，不建全局映射。
-
-<figure class="wiki-viz" data-viz="es-mergebase-cache-path" data-kind="graph-relate" data-title="段变更到缓存失效的传递路径"></figure>
 
 ## 关键取舍
 
