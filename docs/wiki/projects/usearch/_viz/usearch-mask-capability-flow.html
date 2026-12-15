@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>能力掩码逐位与候选档位匹配的判定流程</title>
+<!-- viz: project=usearch feature=mask-capability
+     source: include/usearch/utilities/types.hpp#highest_kit
+     kind: flow-chart
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;
+        --yes:#3ba17f;--no:#c8705c;--hot:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:var(--box-line);stroke-width:1.4}
+  .n-box text{font-size:10.5px;fill:#173d37}
+  .n-dec rect{fill:var(--dec);stroke:var(--dec-line);stroke-width:1.4}
+  .n-dec text{font-size:10px;fill:#6b4f28}
+  .n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.4}
+  .n-term text{font-size:10.5px;fill:#14513f;font-weight:600}
+  .n-floor rect{fill:#f8dfd7;stroke:#d0604f;stroke-width:1.4}
+  .n-floor text{font-size:10px;fill:#8a3a28}
+  .n-cur rect{stroke:var(--hot);stroke-width:2.6}
+  .edge{fill:none;stroke:#a8c4be;stroke-width:1.3}
+  .edge.hot{stroke:var(--hot);stroke-width:2.2}
+  .edge-lab{font-size:9px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>掩码逐位与候选档位匹配的判定链</h2>
+<div class="sub">每档问两句：本构建编译了吗？掩码含它的能力位吗？两句都真就停；否则递归看下一档；候选耗尽返回 floor。全程不碰机器。</div>
+<svg id="flow" viewBox="0 0 720 460"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var NODES=[
+ {id:"start",kind:"term",x:270,y:12,w:180,h:36,text:"highest_kit<caps, floor, …>"},
+ {id:"compiled",kind:"dec",x:270,y:74,w:180,h:54,text:"kit_compiled<head>？"},
+ {id:"cap",kind:"dec",x:270,y:154,w:180,h:54,text:"(caps & cap_k) != 0？"},
+ {id:"pick",kind:"term",x:525,y:154,w:170,h:52,text:"选 head 为 kit_t"},
+ {id:"tail",kind:"box",x:270,y:236,w:180,h:44,text:"递归看 tail_"},
+ {id:"base",kind:"dec",x:270,y:308,w:180,h:54,text:"候选还剩吗？"},
+ {id:"floor",kind:"floor",x:525,y:308,w:170,h:52,text:"返回 floor = 串行 kit"},
+ {id:"test",kind:"box",x:270,y:390,w:300,h:44,text:"a_testable_dense_cell → 跳过或实测"}
+];
+var EDGES=[
+ {from:"start",to:"compiled"},
+ {from:"compiled",to:"cap",label:"是",kind:"yes"},
+ {from:"compiled",to:"tail",label:"否·空壳",kind:"no",curve:35},
+ {from:"cap",to:"pick",label:"是",kind:"yes"},
+ {from:"cap",to:"tail",label:"否·掩码不含",kind:"no",curve:30},
+ {from:"tail",to:"base"},
+ {from:"base",to:"compiled",label:"有·下一档",kind:"yes",curve:50},
+ {from:"base",to:"floor",label:"空·基例",kind:"no"},
+ {from:"pick",to:"test",label:"得到 kit",curve:-40},
+ {from:"floor",to:"test",label:"得到 floor",curve:40}
+];
+var STEPS=[
+ {node:"start",title:"① 入口：floor 不参与竞争",
+  body:"highest_kit 的第一个候选实参是 head_，floor 单独放第二个位置，只在候选全不命中时由基例返回。选核输入只有掩码与候选清单，没有机器探测。",
+  sym:"highest_kit<caps_, floor_, head_, tail_...>"},
+ {node:"compiled",title:"② 第一问：本构建编译了这档吗",
+  body:"正常 kit 没有 compiled_k 成员，kit_compiled 为真；未编译档留成空壳，带 compiled_k=false，第一问就被淘汰。空壳仍提供 capability_k，所以能被清单点名。",
+  sym:"kit_compiled = !requires { requires !kit_::compiled_k; }"},
+ {node:"cap",title:"③ 第二问：掩码含这档能力位吗",
+  body:"caps_ 来自调用方声明的 class，是编译期常量。caps_ & head_::capability_k 非零才命中。两问皆是时 std::conditional_t 选 head_，递归终止。",
+  sym:"(caps_ & head_::capability_k) != 0"},
+ {node:"floor",title:"④ 候选耗尽：必然回落到串行档",
+  body:"每份阶梯的 floor 都是串行 kit，它不受 NUMKONG_TARGET_* 保护、不经过 kit_compiled 判定，基例直接返回。这就是“兜底一定落在串行档”的结构性保证。",
+  sym:"template<auto caps_, typename floor_> struct highest_kit { using type = floor_; };"},
+ {node:"test",title:"⑤ 测试侧两道门禁分别报告失败原因",
+  body:"a_testable_dense_cell 判该 (标量,度量,掩码) 组合有没有可测 kit，否则 needs_kit_target_k；dense_cell_admitted 判同步原语是否可用，否则 needs_capabilities_k。两道门禁让“没编这档”与“机器能力不够”分开呈现。",
+  sym:"test_ram_scan_configuration<dtype_, kernel_, cpu_class_>"}
+];
+var svg=document.getElementById("flow"),NS="http://www.w3.org/2000/svg",cur=0;
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e;}
+function byId(id){for(var i=0;i<NODES.length;i++)if(NODES[i].id===id)return NODES[i];return null;}
+function anchor(n,s){if(s==="l")return{x:n.x,y:n.y+n.h/2};if(s==="r")return{x:n.x+n.w,y:n.y+n.h/2};if(s==="t")return{x:n.x+n.w/2,y:n.y};return{x:n.x+n.w/2,y:n.y+n.h};}
+function geom(a,b,cv){var dx=(b.x+b.w/2)-(a.x+a.w/2),dy=(b.y+b.h/2)-(a.y+a.h/2),f,t;
+ if(Math.abs(dx)>=Math.abs(dy)){f=anchor(a,dx>=0?"r":"l");t=anchor(b,dx>=0?"l":"r");}
+ else{f=anchor(a,dy>=0?"b":"t");t=anchor(b,dy>=0?"t":"b");}
+ if(!cv)return{d:"M"+f.x+","+f.y+" L"+t.x+","+t.y,mid:{x:(f.x+t.x)/2,y:(f.y+t.y)/2}};
+ var sg=dx>=0?1:-1,cx=(f.x+t.x)/2+cv*sg,cy=(f.y+t.y)/2;
+ return{d:"M"+f.x+","+f.y+" Q"+cx+","+cy+" "+t.x+","+t.y,mid:{x:(f.x+2*cx+t.x)/4,y:(f.y+2*cy+t.y)/4}};}
+function render(){
+ while(svg.firstChild)svg.removeChild(svg.firstChild);
+ var curNode=STEPS[cur].node,hot={};EDGES.forEach(function(e,i){if(e.from===curNode)hot[i]=true;});
+ EDGES.forEach(function(e,i){var a=byId(e.from),b=byId(e.to);if(!a||!b)return;
+  var g=geom(a,b,e.curve||0);svg.appendChild(el("path",{d:g.d,"class":"edge"+(hot[i]?" hot":"")}));
+  if(e.label)svg.appendChild(el("text",{x:g.mid.x,y:g.mid.y-4,"class":"edge-lab","text-anchor":"middle"},e.label));});
+ NODES.forEach(function(n){var g=el("g",{"class":"n-"+n.kind+(n.id===curNode?" n-cur":"")});
+  g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:n.kind==="term"?14:6}));
+  g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+n.h/2+4,"text-anchor":"middle"},n.text));
+  svg.appendChild(g);});
+ var s=STEPS[cur];
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={nodes:NODES,edges:EDGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

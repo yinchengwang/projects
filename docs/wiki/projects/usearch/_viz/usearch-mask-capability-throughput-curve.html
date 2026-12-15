@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>各档内核在维度增长下的吞吐曲线</title>
+<!-- viz: project=usearch feature=mask-capability
+     source: include/usearch/dense/ram_metric.hpp#step_dimensions
+     kind: curve-plot
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --c1:#176b55;--c2:#c8705c;--c3:#7b8f8b;--grid:#eef3f1}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .grid{stroke:var(--grid);stroke-width:1}
+  .axis{stroke:#b8ccc6;stroke-width:1.2}
+  .axis-lab{font-size:9.5px;fill:#8a9a98;font-family:Consolas,monospace}
+  .line1{stroke:var(--c1);stroke-width:2.2;fill:none}
+  .line2{stroke:var(--c2);stroke-width:2.2;fill:none;stroke-dasharray:6 3}
+  .line3{stroke:var(--c3);stroke-width:1.8;fill:none;stroke-dasharray:2 3}
+  .marker{fill:var(--c1)}
+  .marker2{fill:var(--c2)}
+  .marker-lab{font-size:9.5px;fill:var(--c1);font-weight:700}
+  .legend{display:flex;gap:16px;font-size:10.5px;color:#5d716e;margin-top:6px;flex-wrap:wrap}
+  .legend i{display:inline-block;width:18px;height:2px;vertical-align:middle;margin-right:4px}
+  .legend .l1 i{background:var(--c1)}
+  .legend .l2 i{background:var(--c2)}
+  .legend .l3 i{background:var(--c3)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>档位不是越强越合适：吞吐随维度的交叉</h2>
+<div class="sub">横轴是向量维度，纵轴是相对吞吐（示意）。宽向量档在高维拉开差距，低维时加载与归约的固定开销反而吃掉收益。</div>
+
+<svg id="plot" viewBox="0 0 700 300"></svg>
+<div class="legend">
+  <span class="l1"><i></i>Ice Lake 档（512 位向量）</span>
+  <span class="l2"><i></i>Haswell 档（256 位向量）</span>
+  <span class="l3"><i></i>串行档（128 位向量，floor）</span>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">曲线为示意趋势，用于说明为什么清单把最强档排在最前，却仍保留串行 floor 作为兜底：高维用强档，低维强档的固定开销未必划算。</div>
+
+<script>
+var XS=[8,16,32,64,128,256,512,1024];
+var ICELAKE=[0.9,1.1,1.5,2.2,3.4,5.1,7.4,9.6];
+var HASWELL=[1.0,1.3,1.8,2.5,3.3,4.2,5.0,5.6];
+var SERIAL =[1.0,1.1,1.2,1.3,1.4,1.5,1.6,1.7];
+var STEPS=[
+ {x:0,title:"① 低维（8–16）：强档优势不明显",
+  body:"维度很小时，宽向量档一轮就覆盖整个向量，加载 512 位与归约的固定开销占比高。串行档 step_dimensions=128 已经足够，强档的吞吐优势被开销吃掉。这也是清单仍要保留串行 floor 的原因之一。",
+  sym:"u1x8_serial_quads_kit_t::step_dimensions = 128"},
+ {x:2,title:"② 中维（32–64）：Haswell 档开始领先",
+  body:"向量变长后，256 位向量一轮能覆盖更多维度，循环次数下降。Haswell 档的累加器与加载函数按 AVX2 宽度工作，吞吐超过串行档；Ice Lake 档此时刚追上 Haswell，差距还没拉开。",
+  sym:"u1x8_haswell_quads_kit_t::capability_k = nk_cap_haswell_k"},
+ {x:4,title:"③ 高维（128–256）：Ice Lake 档拉开差距",
+  body:"512 位向量配合更大的累加状态，一轮处理更多打包位，内存带宽利用率上升。此时掩码里多给的 icelake 位真正转化为吞吐——但前提是这一档被编译进了二进制，否则 kit_compiled 会把它淘汰。",
+  sym:"u1x8_icelake_quads_kit_t::accumulator_t = nk_dot_u1x512_state_icelake_t"},
+ {x:7,title:"④ 交叉点的含义：按维度选档，不是一律最强",
+  body:"曲线说明“档位越强越好”是误解。清单顺序解决的是“给定掩码时谁先命中”，而掩码由调用方按机器与数据维度声明。低维数据即使跑在强机器上，也未必值得把 ceiling 提到最高档。",
+  sym:"pick_cpu_ceiling(ceiling_class) → ceiling.compute &= capabilities_of(capped)"}
+];
+var W=700,H=300,L=52,R=16,T=18,B=34,NS="http://www.w3.org/2000/svg";
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e;}
+function sx(i){return L+(W-L-R)*i/(XS.length-1);}
+function sy(v){return H-B-(H-B-T)*v/10;}
+function path(vals){return vals.map(function(v,i){return (i?"L":"M")+sx(i)+","+sy(v);}).join(" ");}
+function renderPlot(mark){
+ var svg=document.getElementById("plot");while(svg.firstChild)svg.removeChild(svg.firstChild);
+ for(var v=0;v<=10;v+=2){svg.appendChild(el("line",{x1:L,y1:sy(v),x2:W-R,y2:sy(v),"class":"grid"}));
+  svg.appendChild(el("text",{x:L-6,y:sy(v)+3,"class":"axis-lab","text-anchor":"end"},v));}
+ XS.forEach(function(d,i){svg.appendChild(el("text",{x:sx(i),y:H-B+14,"class":"axis-lab","text-anchor":"middle"},d));});
+ svg.appendChild(el("line",{x1:L,y1:T,x2:L,y2:H-B,"class":"axis"}));
+ svg.appendChild(el("line",{x1:L,y1:H-B,x2:W-R,y2:H-B,"class":"axis"}));
+ svg.appendChild(el("text",{x:L,y:H-2,"class":"axis-lab"},"维度"));
+ svg.appendChild(el("text",{x:L-4,y:T-6,"class":"axis-lab"},"吞吐"));
+ svg.appendChild(el("path",{d:path(SERIAL),"class":"line3"}));
+ svg.appendChild(el("path",{d:path(HASWELL),"class":"line2"}));
+ svg.appendChild(el("path",{d:path(ICELAKE),"class":"line1"}));
+ [[SERIAL,"marker"],[HASWELL,"marker2"],[ICELAKE,"marker"]].forEach(function(p){
+  svg.appendChild(el("circle",{cx:sx(mark),cy:sy(p[0][mark]),r:4,"class":p[1]}));});
+}
+var cur=0;
+function render(){
+ renderPlot(STEPS[cur].x);
+ var s=STEPS[cur];
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

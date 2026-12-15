@@ -77,6 +77,8 @@ refs:
 
 - **v2 新增**：[`f22-quads-ladder.md`](f22-quads-ladder.md) —— 量化阶梯 quads_ladder：floor 加有序候选清单，highest_kit 编译期筛第一个命中，未编译档留空壳
 
+- **v2 新增**：[`f23-mask-capability.md`](f23-mask-capability.md) —— highest_kit 与能力掩码的选核：只按显式掩码挑核、不探测机器，测试与基准可指定档位
+
 ## 关键取舍
 
 **最重要的取舍是「模板矩阵替代单一实现」。** 模态 × 驻留层 × CPU/GPU 能力全部在编译期展开，热路径零虚调用；代价是代码量与编译时间巨大（`ram_index.hpp` 单文件 6849 行）。
