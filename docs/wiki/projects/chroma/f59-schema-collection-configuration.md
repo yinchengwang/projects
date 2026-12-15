@@ -41,7 +41,7 @@ refs:
 
 ### Schema 的两层索引表
 
-`rust/types/src/collection_schema.rs` 里 `Schema` 结构体只有三个字段：`defaults: ValueTypes`、`keys: HashMap<String, ValueTypes>`（serde 重命名为 `keys`、别名 `key_overrides`）、`cmek: Option<Cmek>`。`ValueTypes` 按值类型分槽：`string`、`float_list`、`sparse_vector`、`int`、`float`、`boolean`，每个槽是 `Option<...ValueType>`，不配置就不序列化。字符串槽里可以有 `fts_index` 与 `string_inverted_index`；向量槽 `float_list` 里是 `vector_index: Option<VectorIndexType>`。
+`rust/types/src/collection_schema.rs` 里 `Schema` 结构体只有三个字段：`defaults: ValueTypes`、`keys: HashMap<String, ValueTypes>`（serde 重命名为 `keys`、别名 `key_overrides`）、`cmek: Option<Cmek>`。`ValueTypes` 按值类型分槽：`string`、`float_list`、`sparse_vector`、`int`、`float`、`boolean`，每个槽是一个可选的 `Option` 值类型配置，不配置就不序列化。字符串槽里可以有 `fts_index` 与 `string_inverted_index`；向量槽 `float_list` 里是 `vector_index: Option<VectorIndexType>`。
 
 `VectorIndexType` 里的 `config: VectorIndexConfig` 带着 `space: Option<Space>`、HNSW/SPANN 参数与 `embedding_function`——距离空间就存在这里。仓里有两个特殊键常量：`DOCUMENT_KEY = "#document"` 与 `EMBEDDING_KEY = "#embedding"`，它们既出现在 `keys` 表里，也得到 defaults 的兜底。`Schema::get_spann_config()` 先查 `keys[#embedding]` 的向量索引，再回退到 `defaults.float_list`——这正是"按 key 覆盖优先、全局默认兜底"的查找顺序。
 

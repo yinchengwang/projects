@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>租户从热到冷的活动状态冷热分层图</title>
+<!-- viz: project=weaviate feature=tenant-activity-tiers
+     source: entities/schema/multi_tenancy.go#ActivityStatus
+     source: adapters/repos/db/migrator_shard_status_ops.go#freeze
+     source: adapters/repos/db/index.go#readLocalShards
+     kind: layer-graph
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--hot:#d8ecdf;--cold:#f0ead4;--frozen:#e4e8f3;--accent:#176b55;--hotc:#176b55;--coldc:#9a7b1d;--frozenc:#4a5a9a;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .layer{border:1px solid var(--line);border-radius:9px;margin-bottom:9px;padding:9px 12px 12px;background:var(--paper)}
+  .layer.hot{background:#f1f8f4;border-left:4px solid var(--hotc)}
+  .layer.cold{background:#faf7ec;border-left:4px solid var(--coldc)}
+  .layer.frozen{background:#f1f3fa;border-left:4px solid var(--frozenc)}
+  .layer .lab{font-weight:700;font-size:11.5px;color:#123f39;margin-bottom:7px}
+  .layer .lab span{font-weight:400;color:var(--muted);font-size:10.5px;margin-left:8px}
+  .chips{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+  .chip{border:1px solid #6bb195;border-radius:7px;background:#fff;padding:6px 10px;font:11px Consolas,monospace;color:#0f5138}
+  .chip.cold{border-color:#c9b46b;color:#7a6415}
+  .chip.frozen{border-color:#8f9bd0;color:#3b4a85}
+  .chip.trans{border-style:dashed;border-color:#b3c0bd;color:#6b7d79}
+  .chip.hot-cur{box-shadow:0 0 0 3px #bfe4d7;font-weight:700}
+  .arrow{color:var(--muted);font-size:11px;margin:0 3px}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:66px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{font-family:Consolas,monospace;font-size:10.5px;color:var(--muted);margin-top:5px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>租户从热到冷的活动状态冷热分层</h2>
+<div class="sub">三档驻留层级：HOT=分片常驻内存、COLD=关闭但目录在本地、FROZEN=目录卸载到云端；层间靠 FREEZING/UNFREEZING 过渡态连接。</div>
+<div id="graph"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var LAYERS=[
+  {key:"hot",name:"HOT / ACTIVE —— 内存层",note:"分片对象常驻，查询零激活延迟",chips:[{t:"TenantA",hot:true},{t:"TenantB",hot:true},{t:"TenantC",hot:true}]},
+  {key:"cold",name:"COLD / INACTIVE —— 磁盘层",note:"分片关闭、目录保留，回热只需本地加载",chips:[{t:"TenantD",cold:true},{t:"TenantE",cold:true}]},
+  {key:"frozen",name:"FROZEN / OFFLOADED —— 云端层",note:"本地目录删除、数据上传远端，回热要下载",chips:[{t:"TenantF",frozen:true}]}
+];
+var STEPS=[
+  {title:"① 状态存在分片物理信息里",body:"每个租户 = sharding.State.Physical 中一条记录，Status 字段决定它落在哪一层。空状态经 ActivityStatus(\"\") 归一化为 HOT，所以非多租户分片天然在内存层。",sym:"ActivityStatus(p.Status): \"\" → HOT",focus:0},
+  {title:"② HOT → COLD：关闭分片但留本地目录",body:"DeactivateTenants 提交 COLD 后，readLocalShards 把该分片从 open 移到 cold 列表：不再加载进内存，但磁盘上的 LSMKV 桶仍在，回热只是一次本地装载。",sym:"readLocalShards → open / cold",focus:1},
+  {title:"③ COLD → FROZEN：FREEZING 过渡后卸载",body:"freeze 先把状态置为 FREEZING，HaltForTransfer 冻结写入、cloud.Upload 上传云端；成功后推到 FROZEN，frozen() 把分片 drop() 并 os.RemoveAll 目录。fail 则 OP_ABORT 回退。",sym:"metaClass.freeze → FREEZING → Migrator.freeze → FROZEN",focus:2},
+  {title:"④ FROZEN → HOT：UNFREEZING 下载回填",body:"unfreeze 重算分片落点、置 UNFREEZING，从云端 Download 并 AdoptArrivedMigrationRecords，成功后删云端副本，状态按凭证回到 HOT 或 COLD。层间箭头都是可逆的。",sym:"metaClass.unfreeze → UNFREEZING → HOT/COLD",focus:0}
+];
+var cur=0;
+function render(){
+  var s=STEPS[cur];
+  document.getElementById("graph").innerHTML=LAYERS.map(function(L,li){
+    var chips=L.chips.map(function(c){
+      var cls="chip "+L.key+(li===s.focus?" hot-cur":"");
+      return '<span class="'+cls+'">'+c.t+"</span>";
+    }).join('<span class="arrow">·</span>');
+    return '<div class="layer '+L.key+'"><div class="lab">'+L.name+'<span>'+L.note+'</span></div><div class="chips">'+chips+"</div></div>";
+  }).join('<div style="text-align:center;color:#9aa9a7;font-size:11px;margin:2px 0">↕ FREEZING / UNFREEZING 过渡态可逆</div>');
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div>"+'<div class="body">'+s.body+"</div>"+'<div class="sym">'+s.sym+"</div>";
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={layers:LAYERS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

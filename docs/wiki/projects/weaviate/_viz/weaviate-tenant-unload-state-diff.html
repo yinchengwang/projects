@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>租户激活与卸载时分片状态的差异对照图</title>
+<!-- viz: project=weaviate feature=tenant-activity-tiers
+     source: adapters/repos/db/migrator_shard_status_ops.go#frozen
+     source: adapters/repos/db/migrator_shard_status_ops.go#unfreeze
+     source: adapters/repos/db/index.go#readLocalShards
+     kind: state-diff
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--ok:#d8ecdf;--bad:#f8dfd7;--warn:#fdf3e7;--accent:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  table{border-collapse:collapse;width:100%;font-size:11px}
+  th,td{border:1px solid var(--line);padding:7px 9px;text-align:left;vertical-align:top}
+  th{background:var(--paper);color:#3c5250;font-weight:600}
+  td.rowh{font-weight:700;color:#123f39;background:#f7faf9;white-space:nowrap}
+  td.yes{background:var(--ok);color:#14513f}
+  td.no{background:var(--bad);color:#8a3a28}
+  td.mid{background:var(--warn);color:#6b4f28}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:66px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{font-family:Consolas,monospace;font-size:10.5px;color:var(--muted);margin-top:5px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>租户激活与卸载时分片状态的差异对照</h2>
+<div class="sub">同一租户在 HOT/COLD/FROZEN 及过渡态下：分片是否驻留内存、本地目录是否存在、能否直接查询——绿色=是，红色=否，黄色=过渡中。</div>
+<table id="diff"></table>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var COLS=["HOT / ACTIVE","COLD / INACTIVE","FROZEN / OFFLOADED","FREEZING / UNFREEZING"];
+// 每项: [值, 样式]
+var ROWS={
+  "分片对象在内存":[["是","yes"],["否","no"],["否","no"],["迁移中","mid"]],
+  "本地目录存在":[["是","yes"],["是","yes"],["否","no"],["迁移中","mid"]],
+  "向量索引可查":[["是","yes"],["否","no"],["否","no"],["否","no"]],
+  "回热成本":[["无需回热","yes"],["本地装载","mid"],["云端下载","no"],["等待完成","mid"]],
+  "状态提交":[["直接可读","yes"],["UpdateTenants→COLD","mid"],["OP_DONE→FROZEN","mid"],["OP_START/ABORT","mid"]]
+};
+var STEPS=[
+  {title:"① HOT：内存、目录、可查三者齐全",body:"HOT 分片由 readLocalShards 收进 open 列表，分片对象与向量索引常驻；tenantExistsAndIsActive 与 validateTenantStatus 都放行 HOT，查询零激活延迟。",col:0},
+  {title:"② COLD：关分片但留磁盘",body:"COLD 分片从 open 移到 cold 列表，不再加载进内存，但目录与 LSMKV 桶仍在本地。回热只需本地装载，不必走网络；状态不是 HOT，默认查询会被 tenant not active 拒绝。",col:1},
+  {title:"③ FROZEN：连本地目录也撤走",body:"状态推到 FROZEN 后 Migrator.frozen 把分片 LoadAndDelete、shard.drop()，原来就没打开的直接 os.RemoveAll 目录并注销 bucket registry。数据已在云端，本地只剩 schema 里那条状态记录。",col:2},
+  {title:"④ 过渡态：凭证在途，不许乱改",body:"FREEZING/UNFREEZING 时分片正在上传或下载：HaltForTransfer 已冻结写入或 cloud.Download 正在进行。metaClass.UpdateTenants 只接受与在途目标一致的状态变更，其余报 transitional state；失败则 OP_ABORT 回退。",col:3}
+];
+var cur=0;
+function render(){
+  var s=STEPS[cur];
+  var html="<thead><tr><th>维度</th>"+COLS.map(function(c,i){return '<th class="'+(s.col===i?'style="color:#176b55"':'')+'">'+c+"</th>";}).join("")+"</tr></thead>";
+  html+="<tbody>"+Object.keys(ROWS).map(function(k){
+    return '<tr><td class="rowh">'+k+"</td>"+ROWS[k].map(function(cell,i){
+      return '<td class="'+cell[1]+(s.col===i?' style="box-shadow:inset 0 0 0 2px #176b55"':'')+'">'+cell[0]+"</td>";
+    }).join("")+"</tr>";
+  }).join("")+"</tbody>";
+  document.getElementById("diff").innerHTML=html;
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div>"+'<div class="body">'+s.body+"</div>";
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={cols:COLS,rows:ROWS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

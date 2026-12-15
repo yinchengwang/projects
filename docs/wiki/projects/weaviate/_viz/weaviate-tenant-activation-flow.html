@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>访问租户时按活动状态决定是否先激活的分叉图</title>
+<!-- viz: project=weaviate feature=tenant-activity-tiers
+     source: cluster/router/router.go#tenantExistsAndIsActive
+     source: usecases/schema/manager.go#OptimisticTenantStatus
+     source: adapters/repos/db/multitenancy/validator.go#validateTenantStatus
+     source: usecases/schema/manager.go#activateTenantIfInactive
+     kind: flow-chart
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;
+    --yes:#3ba17f;--no:#c8705c;--accent:#176b55;--hot:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:var(--box-line);stroke-width:1.4;rx:6}
+  .n-box text{font-size:11px;fill:#173d37}
+  .n-dec rect{fill:var(--dec);stroke:var(--dec-line);stroke-width:1.4}
+  .n-dec text{font-size:10.5px;fill:#6b4f28}
+  .n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.4;rx:14}
+  .n-term text{font-size:11px;fill:#14513f;font-weight:600}
+  .n-cur rect{filter:drop-shadow(0 0 0 2px var(--hot));stroke:var(--hot);stroke-width:2.2}
+  .n-cur text{font-weight:700}
+  .edge{fill:none;stroke:#a8c4be;stroke-width:1.3}
+  .edge.hot{stroke:var(--hot);stroke-width:2.2}
+  .edge-lab{font-size:9.5px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .edge-lab.yes{fill:var(--yes)}.edge-lab.no{fill:var(--no)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>访问租户时按活动状态决定是否先激活</h2>
+<div class="sub">热租户直查；冷租户要么报 not active，要么在自动激活开关打开时先 UpdateTenants(HOT) 并装载分片，再继续查询。</div>
+<svg id="flow" viewBox="0 0 760 450"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">节点：<b>圆角</b>=进入/返回、<b>方框</b>=动作、<b>菱形</b>=判定。绿色=放行、红色=拒绝、黄色=多出来的激活步骤。</div>
+<script>
+var NODES=[
+  {id:"start",kind:"term",x:295,y:10,w:170,h:38,text:"多租户查询进入"},
+  {id:"quick",kind:"box",x:270,y:76,w:220,h:48,text:"OptimisticTenantStatus",sub:"读 Physical[tenant].Status"},
+  {id:"hot",kind:"dec",x:290,y:154,w:180,h:56,text:"状态是 HOT ?"},
+  {id:"route",kind:"box",x:525,y:232,w:205,h:50,text:"tenantExistsAndIsActive",sub:"+ multiTenantValidator"},
+  {id:"auto",kind:"dec",x:270,y:230,w:190,h:56,text:"自动激活开启 ?"},
+  {id:"act",kind:"box",x:35,y:236,w:195,h:54,text:"activateTenantIfInactive",sub:"UpdateTenants(HOT)"},
+  {id:"load",kind:"box",x:35,y:330,w:195,h:48,text:"分片装载",sub:"readLocalShards → open"},
+  {id:"reject",kind:"term",x:270,y:400,w:200,h:38,text:"tenant not active"},
+  {id:"done",kind:"term",x:525,y:400,w:205,h:38,text:"执行查询并返回"}
+];
+var EDGES=[
+  {from:"start",to:"quick",label:"",kind:"normal"},
+  {from:"quick",to:"hot",label:"",kind:"normal"},
+  {from:"hot",to:"route",label:"是",kind:"yes"},
+  {from:"hot",to:"auto",label:"否",kind:"no"},
+  {from:"auto",to:"act",label:"开",kind:"yes"},
+  {from:"auto",to:"reject",label:"关",kind:"no"},
+  {from:"act",to:"load",label:"状态提交 HOT",kind:"normal"},
+  {from:"load",to:"route",label:"分片已打开",kind:"normal",curve:120},
+  {from:"route",to:"done",label:"通过",kind:"yes"}
+];
+var STEPS=[
+  {title:"① 乐观检查：HOT 走快路径",body:"OptimisticTenantStatus 从 schemaReader 读 ss.Physical[tenant]，状态正好是 HOT 就直接返回 status map，连 leader 查询都不发。",sym:"foundTenant && status==HOT → return",node:"quick"},
+  {title:"② 非 HOT 要先过校验",body:"状态不是 HOT 时，tenantExistsAndIsActive 与 multiTenantValidator.validateTenantStatus 都只放行 HOT：不存在报 ErrTenantNotFound，非 HOT 报 ErrTenantNotActive。",sym:"status != HOT → ErrTenantNotActive",node:"hot"},
+  {title:"③ 自动激活开关决定命运",body:"若 AllowImplicitTenantActivation（即 AutoTenantActivation）为真，走激活路径；否则请求到此为止，应用会收到明确的 tenant not active 错误。",sym:"AutoTenantActivationEnabled(c)",node:"auto"},
+  {title:"④ 激活：隐式 UpdateTenants(HOT)",body:"activateTenantIfInactive 把所有非 HOT 租户塞进一个 UpdateTenantsRequest，打 ImplicitUpdateRequest=true，经 schemaManager.UpdateTenants 提交，成功后本地 status map 改写为 HOT。",sym:"ImplicitUpdateRequest: true",node:"act"},
+  {title:"⑤ 分片装载后查询才继续",body:"状态变 HOT 后，readLocalShards 才把分片列入 open，shardForStatusRead 才允许 preventShutdown 拿住它；若是 LazyLoadShard 还要等懒加载。冷租户因此比热租户多出一拍。",sym:"LazyLoadShard.currentShard()==nil → cold=true",node:"load"}
+];
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("flow"),cur=0;
+function el(t,a,tx){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(tx!=null)e.textContent=tx;return e;}
+function edgePath(a,b){
+  var x1=a.x+a.w/2,y1=a.y+a.h/2,x2=b.x+b.w/2,y2=b.y+b.h/2;
+  return "M"+x1+","+y1+" C"+x1+","+((y1+y2)/2)+" "+x2+","+((y1+y2)/2)+" "+x2+","+y2;
+}
+function render(){
+  while(svg.firstChild)svg.removeChild(svg.firstChild);var s=STEPS[cur];
+  EDGES.forEach(function(e){
+    var a=NODES.filter(function(n){return n.id===e.from;})[0],b=NODES.filter(function(n){return n.id===e.to;})[0];
+    var hot=(s.node===e.from||s.node===e.to);
+    svg.appendChild(el("path",{d:edgePath(a,b),"class":"edge"+(hot?" hot":"")}));
+    if(e.label){var mx=(a.x+a.w/2+b.x+b.w/2)/2,my=(a.y+a.h/2+b.y+b.h/2)/2;
+      svg.appendChild(el("text",{x:mx+4,y:my-4,"class":"edge-lab "+e.kind},e.label));}
+  });
+  NODES.forEach(function(n){
+    var g=el("g",{"class":"n-"+n.kind+(n.id===s.node?" n-cur":"")});
+    g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.height,rx:n.kind==="dec"?4:(n.kind==="term"?19:6)}));
+    g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+(n.sub?21:n.h/2+4),"text-anchor":"middle"},n.text));
+    if(n.sub)g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+37,"text-anchor":"middle","font-size":"9.5"},n.sub));
+    svg.appendChild(g);
+  });
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div>"+'<div class="body">'+s.body+"</div>"+'<div class="sym">'+s.sym+"</div>";
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={nodes:NODES,edges:EDGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>
