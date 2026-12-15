@@ -161,6 +161,8 @@ Qdrant 的价值在于**把一条向量查询从 API 入口到磁盘的全链路
 
 - **v2 新增**：[`f60-modifier-idf-reweight.md`](f60-modifier-idf-reweight.md) —— 稀疏向量Modifier开关与查询期IDF词权再加权
 
+- **v2 新增**：[`f61-bm25-sparse-interop.md`](f61-bm25-sparse-interop.md) —— BM25文本转稀疏向量与稠密稀疏混合查询融合
+
 ## 关键取舍
 
 **Qdrant 最重要的取舍是「分层可替换而非单体索引」。** 图结构、向量介质、量化编码、payload 索引各有独立 trait/枚举，HNSW 只是其中一种组装方式。

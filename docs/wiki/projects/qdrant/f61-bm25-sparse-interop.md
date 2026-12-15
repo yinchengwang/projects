@@ -115,6 +115,20 @@ pub struct Bm25Embedder {
 
 `Segment` 结构里 `vector_data: HashMap<VectorNameBuf, VectorData>` 按向量名存每一路，每个 `VectorData` 含 `vector_index`、`vector_storage`、`quantized_vectors`。稠密向量名与稀疏向量名是两个 key，各自持有自己的 `VectorStorageEnum` 与索引。稀疏那一路走到前面讲的 `SparseMmap`/`SparseVolatile`/`EmptySparse`，稠密那一路走 HNSW 或 Plain。两路在同一个段里并存，但数据、索引、打分路径各不相干。
 
+### 从文本到落盘的完整字段链
+
+把前面几节串起来，一条 BM25 文档向量从文本到落盘要经过这些字段形态：
+
+| 阶段 | 形态 | 下标 | 值 |
+|---|---|---|---|
+| 分词后 | `Vec<Cow<str>>` | token 字符串 | — |
+| `Bm25::embed_document` | `SparseEmbedding` | u32（`token_id` 哈希） | f32（TF 权重） |
+| `to_sparse_vector` | `SparseVector` | `Vec<DimId>` | `Vec<DimWeight>` |
+| `StoredSparseVector::from` | `StoredSparseVector` | `Vec<u8>`（`delta_pack`） | `Vec<DimWeight>` |
+| 建倒排 | `IndicesTracker` | 段内 `DimOffset` | 权重进 PostingList |
+
+每一阶段的下标与值都成对出现、按下标有序：`SparseEmbedding` 由 `BTreeMap` 保证有序，`SparseVector` 继承这个顺序，`StoredSparseVector` 再 `double_sort` 一次并差分打包。这条链上没有任何"BM25 专属"的存储或索引结构——BM25 的贡献只在第二阶段产出权重，之后的形态与手工稀疏向量逐字相同。理解这条链，就理解了为什么"BM25 向量即稀疏向量"不是比喻而是实现事实。
+
 <figure class="wiki-viz" data-viz="qdrant-bm25-sparse-arch-layers" data-kind="arch-layers" data-title="稠密路与稀疏路在同段并存的架构分层图"></figure>
 
 ## 怎么实现的
