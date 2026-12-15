@@ -170,6 +170,12 @@ HNSW 的 `merge_reverse_links_impl` 在筛选候选邻居时，对每个候选 `
 
 `InvertedListScanner` 和 `DistanceComputer` 在 `faiss/IndexIVF.h` 里是并列的两个接口，但若干具体 scanner 复用了 `FlatCodesDistanceComputer` 的实现。例如 `IndexIVFFlat.h` 的 scanner 把 `distance_to_code` 声明成 `final`，把查表逻辑固定下来，让 `expanded_scanners.h` 里的 `run_scan_codes1` 能内联它——注释写得很直白：「把 distance_to_code 设为 final 就能内联，对 SQ/Flat 这种极小距离计算速度差异很重要」。这就是惰性接口的另一面：虚调用本身是开销，若上层算法已经把 scanner 类型静态确定下来，就用 `final` + 模板 inline 把虚拟化抹掉。所以 faiss 同时提供「运行时多态」的 `DistanceComputer*`（跨存储复用）和「编译期内联」的 scanner 模板（热点扫描）——按调用频率选择层级，而不是一律虚拟化或一律模板化。
 
+### 第十七步：精排路径是多路查询复用一个对象的样板
+
+`IndexRefine::search` 把「惰性 + 局部状态」的优势体现得最直接：它先用 `base_index->search` 拿到 `k_base = k_factor * k` 个粗候选，然后在 `#pragma omp parallel` 块内为每个线程建一个 `std::unique_ptr<DistanceComputer> dc(refine_index->get_distance_computer())`。注意计算机建在并行区内部、循环外部——它跨该线程的所有查询复用，但不是全局共享。每个查询 `i` 只调一次 `dc->set_query(x + i * d)`，再对 `k_base` 个候选逐个 `(*dc)(idx)` 精确重算距离，结果写回 `base_distances`，最后按度量方向用 `reorder_2_heaps` 合并两个堆。
+
+这段代码的三个细节值得记：一，`set_query` 的调用次数是 n（查询数），不是 n × k_base；二，`distances_batch_4` 在这里没用上，因为候选来自粗索引、编号不连续，批量四连要求码在内存里连续；三，`refine_index` 通常是存原始向量的 `IndexFlat`，其 `FlatCodesDistanceComputer` 的 `distance_to_code` 就是一次 `fvec_L2sqr`——精排之所以「精确」，正是因为它绕开了粗索引的量化距离、回到原始表示。这也是 `DistanceComputer` 接口设计的一个隐藏收益：粗搜与精排可以来自完全不同的索引族，但精排只需要「给我一个能算精确距离的对象」这一项能力。
+
 <figure class="wiki-viz" data-viz="faiss-dc-symmetric-fork" data-kind="flow-chart" data-title="对称距离与非对称距离的分叉：查询路径查距离表、图构建路径查 SDC 表"></figure>
 
 ## 一次操作里数据怎么变
