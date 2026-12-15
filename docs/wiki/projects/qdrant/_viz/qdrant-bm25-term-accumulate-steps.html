@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>BM25 逐词项累分</title>
+<!-- viz: project=qdrant feature=bm25-full-text-scoring
+     source: lib/segment/src/index/field_index/full_text_index/inverted_index/bm25/mod.rs#term_score_with_norm
+     kind: step-machine
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --head:#cfe8de;--slot:#b8dcce;--data:#8fc9b6;--free:#eef4f2;
+    --hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .track{position:relative;height:74px;border:1px solid #c9dcd6;border-radius:8px;
+         background:var(--paper);display:flex;align-items:stretch;overflow:hidden}
+  .seg{position:relative;display:flex;flex-direction:column;justify-content:center;
+       align-items:center;font-size:10.5px;color:#2c4a44;border-right:1px solid #b8ccc6;
+       transition:background .18s;overflow:hidden;padding:0 3px;flex:1}
+  .seg:last-child{border-right:0}
+  .seg .lbl{font-weight:600;white-space:nowrap}
+  .seg .num{font-size:9.5px;color:#5d716e;white-space:nowrap}
+  .seg.idle{background:var(--free)}
+  .seg.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line)}
+  .seg.done{background:var(--data)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:12px 14px;min-height:96px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;
+                display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}.dot.cur{background:var(--ok)}
+  .note{margin-top:13px;font-size:11px;color:#8a9a98;line-height:1.65}
+</style>
+</head>
+<body>
+<h2>BM25 逐词项累分 —— 总分怎么堆出来</h2>
+<div class="sub">每步只推进一项：先看词项，再算 TF 饱和、长度归一，最后求和进 Top-k 堆。</div>
+<div class="track" id="track"></div>
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="auto">自动播放</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+<div class="note">公式：<code>term_score_with_norm = idf · tf · (k1+1) / (tf + norm)</code>，其中 <code>norm = doc_norm(len) = k1·(1-b+b·len/avg)</code>。本例 k1=1.2、b=0.75、avg=256，文档长 128 词 → norm=0.9。</div>
+<script>
+var STEPS = [
+  { title:"起点：文档命中两个查询词", body:"文档 d 命中 quick（tf=2）与 brown（tf=1），两项的 idf 分别是 1.5 与 0.8。此刻还没有分数，候选只是被游标 gather 出来。", sym:"TermCursors::current / tf", active:0 },
+  { title:"第 1 步：算文档长度归一项", body:"doc_norm 只在文档级算一次：k1·(1-b+b·len/avg)=1.2·(0.25+0.75·0.5)=0.9。它同时压两个词项的分，所以提到循环外是安全的。", sym:"Bm25Query::doc_norm(len)", active:1 },
+  { title:"第 2 步：quick 的词频饱和分", body:"quick 的 tf=2：1.5·2·2.2/(2+0.9)=2.276。tf 从 1 涨到 2 只涨 57%，而不是翻倍——分母里的 tf 让增长趋于饱和。", sym:"term_score_with_norm(idf=1.5, tf=2, norm=0.9) = 2.276", active:2 },
+  { title:"第 3 步：brown 的词项分", body:"brown 的 tf=1：0.8·1·2.2/(1+0.9)=0.926。与 quick 共用同一个 norm，但各自乘自己的 idf 与 tf。文档越短 norm 越小，两项一起被抬高。", sym:"term_score_with_norm(idf=0.8, tf=1, norm=0.9) = 0.926", active:3 },
+  { title:"第 4 步：求和进 Top-k 堆", body:"总分 2.276+0.926=3.202，超过当前阈值就进最小堆；堆满时堆顶成为新阈值，后续候选若「当前分 + 剩余词项上界」仍打不过它就跳过。", sym:"score_top_k → BinaryHeap<Reverse<ScoredPointOffset>>", active:4 }
+];
+var LABELS=["命中词项","doc_norm","quick 分","brown 分","Top-k 堆"];
+var index=0;
+var track=document.getElementById("track");
+function render(){
+  track.innerHTML=LABELS.map(function(l,i){
+    var cls=i<index?"done":(i===index?"hot":"idle");
+    return '<div class="seg '+cls+'"><span class="lbl">'+l+"</span><span class=\"num\">"+String(i+1)+"</span></div>";
+  }).join("");
+  var s=STEPS[index];
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div><div class=\"sym\">"+s.sym+"</div>";
+  document.getElementById("cur").textContent=String(index+1);
+  document.getElementById("total").textContent=String(STEPS.length);
+  document.getElementById("prev").disabled=index===0;
+  document.getElementById("next").disabled=index>=STEPS.length-1;
+  document.getElementById("dots").innerHTML=STEPS.map(function(_,i){
+    return '<div class="dot '+(i<index?"done":i===index?"cur":"")+'" data-go="'+i+'" title="第 '+(i+1)+' 步"></div>';
+  }).join("");
+}
+var timer=null;
+function stopAuto(){if(timer){clearInterval(timer);timer=null;}document.getElementById("auto").textContent="自动播放";}
+document.getElementById("prev").addEventListener("click",function(){stopAuto();if(index>0){index--;render();}});
+document.getElementById("next").addEventListener("click",function(){stopAuto();if(index<STEPS.length-1){index++;render();}});
+document.getElementById("reset").addEventListener("click",function(){stopAuto();index=0;render();});
+document.getElementById("auto").addEventListener("click",function(){
+  if(timer){stopAuto();return;}
+  if(index>=STEPS.length-1){index=0;render();}
+  this.textContent="暂停";
+  timer=setInterval(function(){if(index>=STEPS.length-1){stopAuto();return;}index++;render();},1600);
+});
+document.getElementById("dots").addEventListener("click",function(e){var g=e.target.dataset.go;if(g===undefined)return;stopAuto();index=parseInt(g,10);render();});
+render();
+window.__viz={steps:STEPS,go:function(i){stopAuto();index=Math.max(0,Math.min(STEPS.length-1,i));render();}};
+</script>
+</body>
+</html>

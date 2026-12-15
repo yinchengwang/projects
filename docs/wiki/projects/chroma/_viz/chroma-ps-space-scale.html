@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>PrefetchSegment 在不同分片规模下的预取清单</title>
+<!-- viz: project=chroma feature=prefetch-segment
+     source: rust/worker/src/execution/operators/prefetch_segment.rs#PrefetchSegmentOperator
+     source: rust/types/src/segment.rs#filepaths_to_prefetch
+     kind: space-scale
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --rec:#c3e3d6;--meta:#a8d5c3;--vec:#8cc7b0;--bloom:#f0d9d2;--free:#eef4f2;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .toolbar{display:flex;gap:8px;align-items:center;margin-bottom:11px;flex-wrap:wrap;font-size:11.5px}
+  .toolbar label{color:var(--muted)}
+  select,button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                padding:5px 9px;background:#fff;color:#3c5250;cursor:pointer}
+  .track{position:relative;height:66px;border:1px solid #c9dcd6;border-radius:8px;background:var(--paper);
+          display:flex;overflow:hidden}
+  .seg{position:relative;height:100%;display:flex;flex-direction:column;justify-content:center;
+        align-items:center;font-size:10px;color:#2c4a44;border-right:1px solid #b8ccc6;
+        overflow:hidden;text-align:center;padding:0 3px}
+  .seg:last-child{border-right:0}
+  .seg .lbl{font-weight:600;white-space:nowrap}
+  .seg .num{font-size:9px;color:#5d716e;white-space:nowrap}
+  .seg.rec{background:var(--rec)}.seg.meta{background:var(--meta)}
+  .seg.vec{background:var(--vec)}.seg.bloom{background:var(--bloom)}
+  .seg.hot{outline:2px solid #d0604f;outline-offset:-2px;z-index:2}
+  .axis{display:flex;justify-content:space-between;font-size:9.5px;color:#8a9a98;margin-top:5px}
+  .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:8px;margin-top:12px}
+  .stat{background:var(--paper);border:1px solid var(--line);border-radius:8px;padding:8px 10px}
+  .stat b{display:block;font-size:15px;color:#14705a}
+  .stat span{font-size:10.5px;color:var(--muted)}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:66px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>预取清单的规模对比</h2>
+<div class="sub">清单条目数 = 段类型里 <code>file_path</code> 的键数（每个键按分片号只取一个路径），不随分片数增长。切换段类型看清单构成。</div>
+
+<div class="toolbar">
+  <label>段类型：</label>
+  <select id="seg">
+    <option value="record">BlockfileRecord（4 键）</option>
+    <option value="metadata">BlockfileMetadata（4 键）</option>
+    <option value="spann">Spann（posting list）</option>
+    <option value="qspann">QuantizedSpann（3 键）</option>
+  </select>
+  <label>分片：</label>
+  <select id="shard">
+    <option value="0">Some(0)</option>
+    <option value="1">Some(1)</option>
+    <option value="none">None → last()</option>
+  </select>
+</div>
+
+<div class="track" id="track"></div>
+<div class="axis"><span>键 0</span><span>每个键贡献 1 条路径（当前分片）</span><span>键 n</span></div>
+
+<div class="toolbar" style="margin-top:10px">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span style="margin-left:auto;color:#728182">第 <b id="cur" style="color:#14705a">1</b> / <span id="tot">4</span> 步</span>
+</div>
+
+<div class="stats" id="stats"></div>
+
+<div class="explain" id="explain"></div>
+<div class="note"><b>关键点</b>：布隆过滤器键 <code>USER_ID_BLOOM_FILTER</code> 被明确跳过；预取量随「键数」而非「分片数」增长——单分片查询只搬自己那条路径。</div>
+
+<script>
+var DATA = {
+  record: { name:"BlockfileRecord", keys:["id_to_user_id","user_id_to_id","data","metadata","USER_ID_BLOOM_FILTER"], skip:["USER_ID_BLOOM_FILTER"], cls:"rec" },
+  metadata: { name:"BlockfileMetadata", keys:["metadata","index","string","USER_ID_BLOOM_FILTER"], skip:["USER_ID_BLOOM_FILTER"], cls:"meta" },
+  spann: { name:"Spann", keys:["POSTING_LIST_PATH"], skip:[], cls:"vec" },
+  qspann: { name:"QuantizedSpann", keys:["QUANTIZED_SPANN_CLUSTER","QUANTIZED_SPANN_EMBEDDING_METADATA","QUANTIZED_SPANN_SCALAR_METADATA"], skip:[], cls:"vec" }
+};
+var STEPS = [
+  { t:"清单来自段的 file_path 键", b:"filepaths_to_prefetch 按段类型从 file_path 里取键：记录段取四个数据键，元数据段取三个，量化 SPANN 取三个固定键，SPANN 只取 posting list 一个键。每个键贡献一条路径。", s:"segment.filepaths_to_prefetch(shard_index)" },
+  { t:"布隆过滤器键被跳过", b:"记录段与元数据段遍历 file_path 时明确 continue 掉 USER_ID_BLOOM_FILTER——布隆过滤器走独立的加载路径，不随 blockfile 一起预热。图中粉色格就是被跳过的键。", s:"if key == USER_ID_BLOOM_FILTER { continue; }" },
+  { t:"分片号决定每个键取哪条路径", b:"shard_index=Some(i) 时取 paths.get(i)，None 时取 paths.last()（活动分片）。无论哪种，每个键只取一条路径——预热范围收敛在一个分片内，不随总分片数增长。", s:"paths.get(index) / paths.last()" },
+  { t:"并发拉取并累计块数", b:"每条路径解析出 blockfile id 后交给 provider.prefetch，FuturesUnordered 并发执行。num_blocks_fetched 是拉入的块数总和——它只在测试里被断言，生产代码标了 #[allow(dead_code)] 不读。", s:"total_blocks_fetched += result?" }
+];
+var cur=0, segKey="record", shard="0";
+function render(){
+  var d=DATA[segKey];
+  var picked=d.keys.filter(function(k){return d.skip.indexOf(k)<0;});
+  var track=document.getElementById("track"); track.innerHTML="";
+  d.keys.forEach(function(k){
+    var el=document.createElement("div");
+    var skipped=d.skip.indexOf(k)>=0;
+    el.className="seg "+(skipped?"bloom":d.cls);
+    el.style.flex=(skipped?"0.7":"1");
+    el.innerHTML='<span class="lbl">'+k.replace("QUANTIZED_SPANN_","QS·").replace("_PATH","")+'</span><span class="num">'+(skipped?"跳过":"1 条路径")+'</span>';
+    track.appendChild(el);
+  });
+  var pathIdx = shard==="none"?"last()":"paths["+shard+"]";
+  document.getElementById("stats").innerHTML =
+    '<div class="stat"><b>'+picked.length+'</b><span>可预取键数（清单条目）</span></div>'+
+    '<div class="stat"><b>'+d.skip.length+'</b><span>跳过的布隆键</span></div>'+
+    '<div class="stat"><b>'+pathIdx+'</b><span>每个键取的路径</span></div>'+
+    '<div class="stat"><b>'+d.name+'</b><span>段类型</span></div>';
+  var s=STEPS[cur];
+  document.getElementById("explain").innerHTML='<div class="title">'+s.t+'</div><div class="body">'+s.b+'</div><div class="sym">'+s.s+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("tot").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("seg").addEventListener("change",function(e){segKey=e.target.value;render();});
+document.getElementById("shard").addEventListener("change",function(e){shard=e.target.value;render();});
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={data:DATA,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

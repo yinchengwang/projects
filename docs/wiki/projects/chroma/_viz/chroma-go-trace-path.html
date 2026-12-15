@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>一次 get 调用的实际轨迹</title>
+<!-- viz: project=chroma feature=get-orchestrator
+     source: rust/worker/src/execution/orchestration/get.rs#initial_tasks
+     source: rust/worker/src/execution/operators/projection.rs#run
+     kind: trace-path
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --vis:#c3e3d6;--cand:#fdf3e7;--candline:#d9b98a;--best:#176b55;
+    --skip:#eef1f0;--hot:#d0604f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  table{border-collapse:collapse;width:100%;font-size:11px}
+  th,td{border:1px solid var(--line);padding:4px 7px;text-align:left}
+  th{background:var(--paper);font-weight:600;font-size:10.5px;color:#3c5250}
+  td.num{font-family:Consolas,monospace;text-align:right}
+  tr.step-now{background:#fdf8f2}
+  tr.step-now td{font-weight:700}
+  tr.step-done td{color:#9aa8a5}
+  .tag{display:inline-block;padding:1px 6px;border-radius:3px;font-size:9.5px;font-family:Consolas,monospace}
+  .tag.new{background:var(--vis);color:#14513f}
+  .tag.push{background:var(--cand);color:#7a5a2a}
+  .tag.skip{background:var(--skip);color:#8a9a98}
+  .tag.best{background:var(--best);color:#fff}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>一次 get 调用的轨迹：走过哪些点，跳过哪些点</h2>
+<div class="sub">把一次真实 <code>get(ids=[a,b,d])</code> 沿 GetOrchestrator → Projection 的每一步列出来，观察两个预取任务如何在后台进行、哪些字段读取被跳过。</div>
+
+<table>
+  <thead>
+    <tr><th>阶段</th><th>访问点</th><th>动作</th><th>状态</th><th>说明</th></tr>
+  </thead>
+  <tbody id="rows"></tbody>
+</table>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>专治「链我看懂了但不知道实际怎么跑」</b>：每一行是一次真实阶段。
+  两个预取任务用 <code>parent: None</code> 的 span 脱离主链，但数据确实在后台装进缓存——这就是读延迟被挪走的地方。
+</div>
+
+<script>
+var ROWS = [
+  { ph:"起步", v:"PrefetchSegment ×2", act:"detach+spawn", tag:"push",
+    why:"预取记录段与元数据段，span 用 parent: None 脱离主链，只 add_link 关联" },
+  { ph:"起步", v:"FetchLogOperator", act:"spawn", tag:"new",
+    why:"第三个初始任务并行拉日志，与两个预取同时进行" },
+  { ph:"日志回", v:"FilterLogsForShard", act:"cache+send", tag:"new",
+    why:"按分片切日志，结果存进 fetched_logs，再派发 Filter" },
+  { ph:"过滤", v:"Filter → Limit", act:"narrow", tag:"push",
+    why:"Filter 算出 log_offset_ids 与 compact_offset_ids，Limit 截断成 offset_ids=[1,2,4]" },
+  { ph:"投影", v:"Projection::run", act:"needs_data=true", tag:"best",
+    why:"document 开关为真 → load_id_to_data 全量预取，走并发装配" },
+  { ph:"投影", v:"offset 1（段）", act:"get_data_for_offset_id", tag:"new",
+    why:"日志未命中 → 走段 reader，读到 doc/emb/meta" },
+  { ph:"投影", v:"offset 2（日志）", act:"hydrate", tag:"new",
+    why:"日志命中 → hydrate 合并 Upsert 后的最新 doc" },
+  { ph:"投影", v:"offset 4（日志）", act:"hydrate", tag:"new",
+    why:"未合拢的新增 → 日志命中，hydrate 合并" },
+  { ph:"装配", v:"document 字段", act:"filter(true)", tag:"best",
+    why:"请求要 document → 三个记录都填入 doc 值" },
+  { ph:"装配", v:"embedding 字段", act:"then_some(false)", tag:"skip",
+    why:"未请求 embedding → 读到了也置 None，整段序列化被跳过" },
+  { ph:"装配", v:"metadata 字段", act:"then_some(false)", tag:"skip",
+    why:"未请求 metadata → 置 None，空 metadata 也跳过" },
+  { ph:"收尾", v:"GetResult", act:"terminate", tag:"best",
+    why:"ProjectionOutput + pulled_log_bytes（按拉取日志字节求和）发回结果通道" }
+];
+
+var CUT=[2,4,8,11,12];
+var STEPS=[
+  { title:"① 起步：两个预取与一个拉日志并行", body:"initial_tasks 同时投出三个任务：预热记录段、预热元数据段、拉日志。前两个用 parent: None 的 span 脱离主链，注释写明是 detached——它们在后台把 blockfile 装进缓存，为后续投影铺路。", sym:"initial_tasks → [prefetch_record, prefetch_meta, fetch_log]", cut:2 },
+  { title:"② 日志回来后按分片过滤并缓存", body:"FetchLogOutput handler 把日志交给 FilterLogsForShardOperator 切成当前分片的子集，结果存进 fetched_logs，然后派发 Filter。Filter 算出两组 offset id，Limit 截断成最终要投影的 [1,2,4]。", sym:"self.fetched_logs = Some(partitioned.clone())", cut:4 },
+  { title:"③ 投影按来源分两条读取路径", body:"needs_data=true（document 开关为真）→ load_id_to_data 全量预取。对每个 offset id：命中 offset_id_to_log_record 就 hydrate（offset 2、4），未命中就走段 reader 的 get_data_for_offset_id（offset 1）。", sym:"offset_id_to_log_record.get(offset) / reader.get_data_for_offset_id(*offset)", cut:8 },
+  { title:"④ 装配时跳过未请求的字段", body:"虽然三条记录都读到了 embedding 与 metadata，但装配 ProjectionRecord 时两个开关都为 false：embedding.then_some(...) 与 metadata.then_some(...) 直接给 None。字段读了但没返回——这是投影裁剪真正发生的地方。", sym:"document.filter(|_| self.document) / embedding.then_some(false)", cut:11 },
+  { title:"⑤ 打包结果与计费", body:"最后一个 handler 把 ProjectionOutput 与 pulled_log_bytes 打包成 GetResult 发回结果通道。pulled_log_bytes 对所有拉回的日志求 size_bytes() 之和——包括最终没进结果的日志，按拉取量而非返回量计费。", sym:"GetResult { pulled_log_bytes, result: output }", cut:12 }
+];
+
+var cur=0;
+function render(){
+  var s=STEPS[cur],cut=s.cut;
+  document.getElementById("rows").innerHTML=ROWS.map(function(r,i){
+    var cls=i>=cut?"":(i===cut-1?"step-now":"step-done");
+    return '<tr class="'+cls+'"><td>'+r.ph+'</td><td>'+r.v+'</td><td>'+r.act+'</td>'+
+      '<td><span class="tag '+r.tag+'">'+r.tag+'</span></td><td>'+r.why+'</td></tr>';
+  }).join("");
+  document.getElementById("explain").innerHTML=
+    '<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div>'+
+    '<div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={rows:ROWS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

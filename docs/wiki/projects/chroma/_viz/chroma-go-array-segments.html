@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>GetOrchestrator 的 offset_ids 分段与投影装配</title>
+<!-- viz: project=chroma feature=get-orchestrator
+     source: rust/worker/src/execution/orchestration/get.rs#GetOrchestrator
+     source: rust/worker/src/execution/operators/projection.rs#ProjectionInput
+     kind: array-segments
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --log:#a8d5c3;--seg:#8cc7b0;--ghost:#f0d9d2;--on:#fdf3e7;--off:#eef1f0;
+    --gap:#f0f4f2;--hot:#d0604f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .row{margin-bottom:10px}
+  .row .lbl{font-size:10.5px;color:#5d716e;margin-bottom:3px;font-family:Consolas,monospace}
+  .strip{display:flex;gap:2px;min-height:42px;border:1px solid var(--line);
+         border-radius:5px;overflow:hidden;background:#fff}
+  .cell{display:flex;flex-direction:column;align-items:center;justify-content:center;
+        flex:1;font:9.5px/1.3 Consolas,monospace;color:#2c4a44;position:relative;
+        overflow:hidden;white-space:nowrap;padding:2px}
+  .cell.log{background:var(--log)}
+  .cell.seg{background:var(--seg)}
+  .cell.ghost{background:var(--ghost);color:#8a3a28}
+  .cell.on{background:var(--on);color:#7a5a2a;font-weight:700}
+  .cell.off{background:var(--off);color:#9aa8a5}
+  .cell.gap{background:var(--gap);color:#b8c8c4}
+  .cell.hot{box-shadow:inset 0 0 0 2px var(--hot);font-weight:700;z-index:2}
+  .cell .tick{position:absolute;bottom:0;left:0;right:0;height:2px;background:var(--accent)}
+  .bar{display:flex;gap:6px;align-items:center;margin-top:8px;font-size:10px;color:#7b8f8b;flex-wrap:wrap}
+  .bar span{padding:2px 7px;border-radius:3px;border:1px solid var(--line);background:#fbfdfc}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>offset_ids 的分段来源与投影字段装配</h2>
+<div class="sub">同一段 <code>offset_ids</code> 里混着日志命中、段命中与幽灵 id；三个投影开关逐字段决定哪些内容出现在结果里。点色块看细节，按「下一步」看装配推进。</div>
+
+<div class="row">
+  <div class="lbl">offset_ids[] —— Filter + Limit 之后要投影的 id（颜色 = 数据来源）</div>
+  <div class="strip" id="ids"></div>
+</div>
+<div class="row">
+  <div class="lbl">projection 开关 —— document / embedding / metadata</div>
+  <div class="strip" id="flags"></div>
+</div>
+<div class="row">
+  <div class="lbl">ProjectionRecord —— 按开关逐字段装配，未请求或缺失留空</div>
+  <div class="strip" id="fields"></div>
+</div>
+
+<div class="bar" id="bar"></div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>关键点</b>：投影读到的字段值未必返回——<code>document.filter(|_| self.document)</code> 这类开关在装配时才生效。
+  id 始终保留，缺失字段以 <code>None</code> 出现在结果里，而不是把整条记录丢掉。
+</div>
+
+<script>
+var IDS = [
+  { n:"1", src:"seg", t:"id:a · 段命中", d:"段里有完整记录，走 get_data_for_offset_id" },
+  { n:"2", src:"log", t:"id:b · 日志命中", d:"日志里被 Upsert 覆盖，走 hydrate 合并" },
+  { n:"4", src:"log", t:"id:d · 日志命中", d:"未合拢的新增，只有日志里有" },
+  { n:"5", src:"seg", t:"id:e · 段命中", d:"段里旧数据，metadata 为空" },
+  { n:"7", src:"ghost", t:"offset 7 · 幽灵", d:"日志与段都查不到 → RecordSegmentPhantomRecord" }
+];
+var FLAGS = [
+  { k:"document", on:true,  d:"请求要 document → 装配 document 字段" },
+  { k:"embedding", on:false, d:"未请求 embedding → 即便读到也置 None" },
+  { k:"metadata", on:false,  d:"未请求 metadata → 置 None（空也置 None）" }
+];
+var FIELDS = [
+  { k:"id", cls:"on", v:"String 必有" },
+  { k:"document", cls:"on", v:"Option" },
+  { k:"embedding", cls:"off", v:"None" },
+  { k:"metadata", cls:"off", v:"None" }
+];
+var STEPS = [
+  { title:"① offset_ids 是混合来源的连续段", body:"Filter 与 Limit 之后得到的 offset_ids 是一段 u32 数组：有的来自日志（刚写入未合拢），有的来自段（已合拢），极少数是幽灵 id（两处都查不到）。投影对每个 id 各自决定读取路径。", sym:"offset_ids: Vec<u32>  // 1,2,4,5,7", hot:[0,1,2,3,4], flags:[], fields:[] },
+  { title:"② 日志命中走 hydrate，段命中走 reader", body:"offset 2、4 命中日志，用 materialize_logs 建成的 offset_id_to_log_record 表找到记录并 hydrate；offset 1、5 未命中日志，走段 reader 的 get_data_for_offset_id。offset 7 两处都查不到，报 RecordSegmentPhantomRecord。", sym:"offset_id_to_log_record.get(offset) / reader.get_data_for_offset_id(*offset)", hot:[0,1,2,3,4], flags:[], fields:[] },
+  { title:"③ 三个布尔开关逐字段生效", body:"needs_data = document || embedding || metadata。本例只要 document，所以 document 开、embedding 与 metadata 关。即便记录里读到了 embedding，装配时 .then_some 因开关为 false 直接给 None——读到了不等于返回。", sym:"self.embedding.then_some(log.merged_embeddings_ref().to_vec())", hot:[], flags:[0,1,2], fields:[1,2,3] },
+  { title:"④ 装配出 ProjectionRecord，id 必留", body:"最终每条记录是 id + 三个 Option 字段：id 恒有值，document 按请求填入，未请求字段为 None。日志命中分支里空 metadata 也会被 .filter(|m| !m.is_empty()) 置 None。字段缺失不丢整条，调用方能区分「没这条记录」与「没这个字段」。", sym:"ProjectionRecord { id, document, embedding: None, metadata: None }", hot:[], flags:[], fields:[0,1,2,3] }
+];
+
+var cur = 0;
+function strip(el, items, kind, hotList, labelFn){
+  el.innerHTML = items.map(function(it,i){
+    var cls = "cell " + (it.cls || it.src || it.k && (it.on?"on":"off") || kind);
+    if (hotList && hotList.indexOf(i)>=0) cls += " hot";
+    return '<div class="'+cls+'" title="'+(it.d||it.t||it.v)+'"><span>'+(labelFn?labelFn(it):(it.n||it.k))+'</span><span>'+(it.t||it.v||"")+'</span></div>';
+  }).join("");
+}
+function render(){
+  var s = STEPS[cur];
+  strip(document.getElementById("ids"), IDS, "", s.hot, null);
+  strip(document.getElementById("flags"), FLAGS, "", s.flags, function(f){ return f.k+"="+(f.on?"1":"0"); });
+  strip(document.getElementById("fields"), FIELDS, "", s.fields, function(f){ return f.k; });
+  document.getElementById("bar").innerHTML =
+    '<span>offset_ids: '+IDS.length+' 个</span><span>·</span>' +
+    '<span>日志命中 2</span><span>段命中 2</span><span>幽灵 1</span><span>·</span>' +
+    '<span>needs_data=true</span>';
+  document.getElementById("explain").innerHTML =
+    '<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div>' +
+    (s.sym ? '<div class="sym">'+s.sym+'</div>' : "");
+  document.getElementById("cur").textContent = cur+1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur===0;
+  document.getElementById("next").disabled = cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click", function(){ if(cur>0){cur--;render();} });
+document.getElementById("next").addEventListener("click", function(){ if(cur<STEPS.length-1){cur++;render();} });
+document.getElementById("reset").addEventListener("click", function(){ cur=0;render(); });
+render();
+window.__viz = {
+  ids: IDS, flags: FLAGS, fields: FIELDS, steps: STEPS,
+  set: function(i){ cur=Math.max(0,Math.min(STEPS.length-1,i)); render(); },
+  get: function(){ return cur; }
+};
+</script>
+</body>
+</html>

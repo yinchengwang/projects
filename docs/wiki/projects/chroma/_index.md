@@ -137,6 +137,7 @@ refs:
 - **v2 新增**：[`f50-rank-group-by.md`](f50-rank-group-by.md) —— RankExpr 表达式树按 DFS 消费多路结果，RankDomain 的 support/default 决定缺席文档补位还是被过滤，RankedGroupBy 按元数据分组各取 MinK/MaxK 再摊平重排，每组条数可不一致
 - **v2 新增**：[`f51-idf-weighting.md`](f51-idf-weighting.md) —— Idf 算子在查询侧按 ln((n−n_t+0.5)/(n_t+0.5)+1) 加权，两个 reader 并行取 n 与 n_t、日志增删改修正计数，clamp 防稀疏索引高估，scaled_query 把常见词压下去
 - **v2 新增**：[`f52-count-records.md`](f52-count-records.md) —— CountOrchestrator 按 ReadLevel 三档决定是否拉日志，CountRecordsOperator 用段基数加三张 HashSet 的对账净值算 count，段未初始化回退纯日志，全程不碰向量与排序
+- **v2 新增**：[`f53-get-orchestrator.md`](f53-get-orchestrator.md) —— GetOrchestrator 并行预取两段与拉日志，经分片过滤、Filter、Limit 后由 Projection 按三个布尔开关逐字段装配，日志命中走 hydrate、段命中走 reader，未请求字段留空而非丢记录
 
 ## 关键取舍
 
