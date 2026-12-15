@@ -87,6 +87,12 @@ refs:
 
 - **v2 新增**：[`f22-replicated-fragment-manager.md`](f22-replicated-fragment-manager.md) —— 复制工厂装配仲裁写与读修复，write_quorum 校验三元组一致后才由 Spanner 登记成功区域
 
+- **v2 新增**：[`f23-segment-types.md`](f23-segment-types.md) —— 三类 Segment 按用途分存：record/metadata/vector 的枚举分派、文件族与读写依赖边，只查元数据碰不到向量段
+
+- **v2 新增**：[`f24-record-segment-flusher.md`](f24-record-segment-flusher.md) —— commit(self) 消费 writer、take() 转移 blockfile 所有权，flusher 不可变刷盘返回五个逻辑键路径，封段因此可被任意多读者无锁并发读
+
+- **v2 新增**：[`f25-metadata-segment-writer.md`](f25-metadata-segment-writer.md) —— 元数据按值类型分四棵倒排索引，set/delete 在内存位图累积，更新拆成删旧值与写新值，schema 决定哪些 key 建索引
+
 ## 关键取舍
 
 **源码事实：** `rust/wal3/src/writer.rs`（2085 行）第 32-35 行注释「An epoch goes unused→used→discarded」；第 13 行 `DEFAULT_MAX_ELEMENTS = 100`（rust/index/src/hnsw.rs），注释解释小容量是为了减少 S3 拉取字节数、把搬移代价留给后台 compaction；`rust/worker/src/server.rs`（1490 行）第 258 行 `fn is_ready(&self) -> bool { self.log.is_ready() }`；`rust/types/src/collection.rs` 第 101-139 行 `Collection` 有 9 个 `#[serde(skip)]` 运行期字段；`chromadb/api/shared_system_client.py` 第 114 行 `_release_system` 在最后一个引用时 `system.stop()`。

@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>字段三开关组合矩阵</title>
+<!-- viz: project=solr feature=field-storage-index-switches
+     source: solr/core/src/java/org/apache/solr/schema/SchemaField.java#calcProps
+     kind: matrix-grid
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --ok:#d8ecdf;--okline:#8fbfa8;--no:#f8dfd7;--noline:#d0604f;
+        --mid:#fdf3e7;--midline:#d9b98a}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .grid-wrap{overflow-x:auto}
+  table{border-collapse:collapse;font-size:10px}
+  th{background:var(--paper);border:1px solid var(--line);padding:5px 6px;
+     font-weight:600;color:#3c5250;white-space:nowrap}
+  th.colh{font-size:9.5px}
+  td{border:1px solid var(--line);padding:4px 5px;text-align:center;font-size:9.5px;color:#3d5a55}
+  td.ok{background:var(--ok);color:#14513f}
+  td.no{background:var(--no);color:#8a3a28}
+  td.mid{background:var(--mid);color:#7a5a28}
+  td.hotcol{box-shadow:inset 0 0 0 2px #176b55}
+  .legend{display:flex;gap:12px;margin-top:9px;font-size:9.5px;color:#5d716e;flex-wrap:wrap}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--line);display:inline-block;margin-right:4px}
+  .sw.ok{background:var(--ok);border-color:var(--okline)}
+  .sw.no{background:var(--no);border-color:var(--noline)}
+  .sw.mid{background:var(--mid);border-color:var(--midline)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:88px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>stored / indexed / docValues 的组合矩阵</h2>
+<div class="sub">三个开关决定字段能被哪些操作使用。点「下一步」逐列高亮每种操作依赖的开关组合，注意 indexed 关掉后还会连带关掉词向量与 uninvertible。</div>
+
+<div class="grid-wrap"><table id="tbl"></table></div>
+<div class="legend">
+  <span><i class="sw ok"></i>可用</span>
+  <span><i class="sw no"></i>不可用</span>
+  <span><i class="sw mid"></i>有条件可用</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>源码锚点</b>：矩阵对应 <code>indexed()</code>/<code>stored()</code>/<code>hasDocValues()</code> 三个位测试，<code>calcProps</code> 里的依赖规则会连带关掉相关位，<code>checkSortability()</code> 与 <code>checkFieldCacheSource()</code> 守查询侧能力。</div>
+
+<script>
+// 开关组合：每行 [stored, indexed, docValues]，各操作是否可用
+var ROWS = [
+  { combo: "全开 (T,T,T)", s:1, i:1, d:1 },
+  { combo: "仅索引 (F,T,F)", s:0, i:1, d:0 },
+  { combo: "仅存储 (T,F,F)", s:1, i:0, d:0 },
+  { combo: "仅 DocValues (F,F,T)", s:0, i:0, d:1 },
+  { combo: "全关 (F,F,F)", s:0, i:0, d:0 }
+];
+var OPS = ["查询命中", "取回原文", "排序/分面", "函数取值"];
+function cell(r, op) {
+  if (op === 0) return r.i ? "ok" : "no";
+  if (op === 1) return r.s ? "ok" : (r.d ? "mid" : "no");
+  if (op === 2) return r.d ? "ok" : (r.i ? "mid" : "no");
+  if (op === 3) return r.d ? "ok" : (r.i ? "mid" : "no");
+}
+var STEPS = [
+  { title: "① 查询命中：只有 indexed 管用", col: 0,
+    body: "倒排项只在 indexed=true 时生成。关掉 indexed，q=field:value 命中不了——这是唯一一个完全依赖 indexed 的操作，其他开关都替代不了。" },
+  { title: "② 取回原文：stored 为主，DocValues 可替", col: 1,
+    body: "stored=true 直接存原文；stored=false 但 useDocValuesAsStored=true 时可从 DocValues 补回，标为有条件可用。三个开关全关时值彻底消失。" },
+  { title: "③ 排序/分面：DocValues 为主，反反转可替", col: 2,
+    body: "有 DocValues 直接走列式；没有时 checkSortability 要求 indexed + uninvertible + getUninversionType != null 才允许，标为有条件可用。" },
+  { title: "④ 函数取值：与排序同构", col: 3,
+    body: "checkFieldCacheSource 的判据和 checkSortability 一样：要么有 DocValues，要么能反反转。StrField.getValueSource 第一步就调它，所以无 DocValues 又关了 uninvertible 的字段连函数取值都被拒。" }
+];
+var cur = 0;
+function render() {
+  var s = STEPS[cur];
+  var html = "<tr><th>开关组合</th>";
+  OPS.forEach(function(op, j){ html += '<th class="colh">' + op + '</th>'; });
+  html += "</tr>";
+  ROWS.forEach(function(r) {
+    html += "<tr><th>" + r.combo + "</th>";
+    OPS.forEach(function(op, j) {
+      var k = cell(r, j);
+      var lab = k === "ok" ? "可用" : (k === "mid" ? "有条件" : "不可用");
+      html += '<td class="' + k + (s.col === j ? ' hotcol' : '') + '">' + lab + "</td>";
+    });
+    html += "</tr>";
+  });
+  document.getElementById("tbl").innerHTML = html;
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + '</div><div class="body">' + s.body + '</div>';
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function(){ if(cur>0){cur--;render();} });
+document.getElementById("next").addEventListener("click", function(){ if(cur<STEPS.length-1){cur++;render();} });
+document.getElementById("reset").addEventListener("click", function(){ cur=0;render(); });
+render();
+window.__viz = { steps: STEPS, rows: ROWS, set: function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();}, get: function(){return cur;} };
+</script>
+</body>
+</html>

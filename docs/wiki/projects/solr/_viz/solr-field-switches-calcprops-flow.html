@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>calcProps 属性位计算流程</title>
+<!-- viz: project=solr feature=field-storage-index-switches
+     source: solr/core/src/java/org/apache/solr/schema/SchemaField.java#calcProps
+     kind: flow-chart
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --box:#eef4f2;--box-line:#c9dcd6;--hot:#dff0e8;--hot-line:#176b55;
+        --no:#f8dfd7;--no-line:#d0604f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .chart{display:flex;flex-direction:column;align-items:center}
+  .node{border:1px solid var(--box-line);background:var(--box);border-radius:7px;
+        padding:7px 12px;font-size:11px;text-align:center;min-width:300px;max-width:560px;line-height:1.5}
+  .node.hot{background:var(--hot);border-color:var(--hot-line);font-weight:700;color:#14513f}
+  .node.no{background:var(--no);border-color:var(--no-line)}
+  .node .mono{font-family:Consolas,monospace;font-size:10px;color:#5d716e;display:block;margin-top:2px}
+  .arrow{height:18px;border-left:1.5px solid #9bb8b0;position:relative}
+  .arrow:after{content:"";position:absolute;bottom:0;left:-4px;border:4px solid transparent;border-top-color:#9bb8b0}
+  .arrow span{position:absolute;left:10px;top:1px;font-size:9.5px;color:#7b908a;white-space:nowrap}
+  .hidden{opacity:.26}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:82px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+</style>
+</head>
+<body>
+<h2>calcProps 从默认到最终属性位的计算</h2>
+<div class="sub">高亮当前步处理的依赖规则。字段类型的默认属性位经过五道处理才成为 SchemaField 的最终 properties。</div>
+
+<div class="chart">
+  <div class="node hot" id="n1">起点：ft.properties（类型默认，含 STORED|INDEXED|DOC_VALUES ...）<span class="mono">FieldType.setArgs</span></div>
+  <div class="arrow"><span>显式 stored=false</span></div>
+  <div class="node" id="n2">清 STORED | BINARY | LARGE_FIELD；冲突则抛异常<span class="mono">on(falseProps, STORED)</span></div>
+  <div class="arrow"><span>显式 indexed=false</span></div>
+  <div class="node" id="n3">清 INDEXED | 四个词向量位 | UNINVERTIBLE；冲突则抛异常<span class="mono">on(falseProps, INDEXED)</span></div>
+  <div class="arrow"><span>UNINVERTIBLE 与 DOC_VALUES 都关</span></div>
+  <div class="node" id="n4">连带清 SORT_MISSING_FIRST/LAST<span class="mono">on(falseProps, UNINVERTIBLE) && on(falseProps, DOC_VALUES)</span></div>
+  <div class="arrow"><span>排序标志互斥 + 合并</span></div>
+  <div class="node hot" id="n5">p &amp;= ~falseProps; p |= trueProps → 最终 properties<span class="mono">SchemaField 构造器存下来并 checkSchemaField</span></div>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var STEPS = [
+  { title: "① 从类型默认出发", active: ["n1"], body: "FieldType.setArgs 先设 STORED|INDEXED，再按 schema 版本叠加 OMIT_TF_POSITIONS、USE_DOCVALUES_AS_STORED、DOC_VALUES 等。字段只写覆盖，不写全部。" },
+  { title: "② stored=false 的连带关闭", active: ["n2"], body: "binary 与 large 都是 stored 值的编码属性，没有 stored 就无意义。calcProps 把这三位一起清；若用户又显式打开 binary/large，抛 conflicting stored field options。" },
+  { title: "③ indexed=false 的连带关闭", active: ["n3"], body: "词向量与词位置依附倒排项，uninvertible 从倒排反推取值——一并清掉。若其中有显式 true，抛 conflicting 'true' field options for non-indexed field。" },
+  { title: "④ 排序标志的连带处理", active: ["n4"], body: "uninvertible 与 docValues 都显式关时，SORT_MISSING_FIRST/LAST 失去依据，连带清掉；若显式打开会抛 conflicting 'true' field options。" },
+  { title: "⑤ 显式覆盖优先的合并", active: ["n5"], body: "先处理 SORT_MISSING_FIRST/LAST 互斥，再 p &= ~falseProps 清掉显式关的位、p |= trueProps 打开显式开的位。结果存进 SchemaField.properties，构造器立刻 checkSchemaField。" }
+];
+var cur = 0;
+function render() {
+  var s = STEPS[cur];
+  ["n1","n2","n3","n4","n5"].forEach(function(id){
+    document.getElementById(id).classList.toggle("hidden", s.active.indexOf(id) < 0);
+  });
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + '</div><div class="body">' + s.body + '</div>';
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function(){ if(cur>0){cur--;render();} });
+document.getElementById("next").addEventListener("click", function(){ if(cur<STEPS.length-1){cur++;render();} });
+document.getElementById("reset").addEventListener("click", function(){ cur=0;render(); });
+render();
+window.__viz = { steps: STEPS, set: function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();}, get: function(){return cur;} };
+</script>
+</body>
+</html>

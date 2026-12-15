@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>多向量在索引里的分段</title>
+<!-- viz: project=solr feature=late-interaction-maxsim
+     source: solr/core/src/java/org/apache/solr/schema/StrFloatLateInteractionVectorField.java#createFields
+     kind: array-segments
+     steps: 3 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --v1:#c3e3d6;--v2:#a8d5c3;--v3:#8cc7b0;--gap:#f0f4f2;
+        --idx:#fdf3e7;--idx-line:#d9b98a;--hot:#d0604f;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .row{margin-bottom:11px}
+  .row .lbl{font-size:10.5px;color:#5d716e;margin-bottom:3px;font-family:Consolas,monospace}
+  .strip{display:flex;gap:1px;height:38px;border:1px solid var(--line);border-radius:5px;
+         overflow:hidden;background:var(--paper);align-items:stretch}
+  .seg{display:flex;align-items:center;justify-content:center;font:10px/1 Consolas,monospace;
+       border-right:1px solid rgba(0,0,0,.06)}
+  .seg.v1{background:var(--v1);color:#24564a}
+  .seg.v2{background:var(--v2);color:#24564a}
+  .seg.v3{background:var(--v3);color:#1f4d42}
+  .seg.stored{background:var(--idx);color:#7a5a28;border-color:var(--idx-line)}
+  .seg.hot{outline:2px solid var(--hot);outline-offset:-2px;font-weight:700}
+  .legend{display:flex;gap:12px;margin-top:9px;font-size:9.5px;color:#5d716e;flex-wrap:wrap}
+  .sw{width:11px;height:11px;border-radius:2px;display:inline-block;margin-right:4px;border:1px solid var(--line)}
+  .sw.v1{background:var(--v1)} .sw.v2{background:var(--v2)}
+  .sw.stored{background:var(--idx);border-color:var(--idx-line)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:80px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>多向量字段按文档分段存放</h2>
+<div class="sub">一篇文档的全部向量装进一个 LateInteractionField，段内向量个数不固定、每个向量宽度恒为 dimension。点「下一步」看三篇文档与 stored 原文如何排列。</div>
+
+<div id="rows"></div>
+<div class="legend">
+  <span><i class="sw v1"></i>文档向量（宽度=dimension）</span>
+  <span><i class="sw v2"></i>同一文档的另一个向量</span>
+  <span><i class="sw stored"></i>stored 原始字符串（可选）</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note"><b>源码对应</b>：<code>createFields</code> 对每个文档加一个 <code>LateInteractionField(name, float[][])</code>；若 <code>stored</code> 为真再加一个 <code>StoredField</code>。向量在 DocValues 里怎么编码由 Lucene 负责，Solr 只交出二维数组。</div>
+
+<script>
+var DOCS = [
+  { name: "doc-1 (lv_3_def)", vecs: ["[1,2,3]", "[4,5,6]"], stored: "[[1,2,3],[4,5,6]]" },
+  { name: "doc-2 (lv_3_def)", vecs: ["[0,0,0]"], stored: "[[0,0,0]]" },
+  { name: "doc-3 (lv_3_def)", vecs: ["[9,9,9]", "[1,1,1]", "[7,8,9]"], stored: "[[9,9,9],[1,1,1],[7,8,9]]" }
+];
+var STEPS = [
+  { title: "① 每篇文档一段，段内向量数不同", focus: -1,
+    body: "doc-1 有 2 个向量、doc-2 只有 1 个、doc-3 有 3 个。LateInteractionField 把整篇的 float[][] 当作一个字段值写入 DocValues，所以段长可变，但每个内层向量都恰好 dimension=3 宽。这正是它比单向量字段贵的地方。" },
+  { title: "② 看 doc-2：一个向量也是一段", focus: 1,
+    body: "doc-2 只有一个向量，段里只有一格。字段并没有为此声明 multiValued——多向量打包进单值，Solr 视角仍是单值字段。checkSchemaField 对 multiValued() 抛 SERVER_ERROR 就是在守这条规则。" },
+  { title: "③ 看 doc-3：stored 原文另存一份", focus: 2,
+    body: "stored=true 时，createFields 在 LateInteractionField 之外再加一个 StoredField，存的是原始字符串。取回时 toExternal 优先读 stored 字符串，没有才走 LateInteractionField.decode 解码——stored 既决定是否展示原文，也决定取回是否付解码开销。" }
+];
+var cur = 0;
+function render() {
+  var s = STEPS[cur];
+  var html = "";
+  DOCS.forEach(function(d, di) {
+    html += '<div class="row"><div class="lbl">' + d.name + '</div><div class="strip">';
+    d.vecs.forEach(function(v, vi) {
+      var cls = "seg " + (vi % 2 === 0 ? "v1" : "v2") + (s.focus === di ? " hot" : "");
+      html += '<div class="' + cls + '" style="flex:' + v.length + '">' + v + '</div>';
+    });
+    html += '<div class="seg stored" style="flex:9" title="stored 原文">' + d.stored + '</div>';
+    html += "</div></div>";
+  });
+  document.getElementById("rows").innerHTML = html;
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + '</div><div class="body">' + s.body + '</div>';
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function(){ if(cur>0){cur--;render();} });
+document.getElementById("next").addEventListener("click", function(){ if(cur<STEPS.length-1){cur++;render();} });
+document.getElementById("reset").addEventListener("click", function(){ cur=0;render(); });
+render();
+window.__viz = { steps: STEPS, docs: DOCS, set: function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();}, get: function(){return cur;} };
+</script>
+</body>
+</html>
