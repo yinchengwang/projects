@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>删除位图与行号对应布局</title>
+<!-- viz: project=milvus feature=deleted-record-bitmap-filter
+     source: internal/core/src/segcore/DeletedRecord.h#deleted_mask_
+     kind: struct-layout
+     steps: 3 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --field:#cfe8de;--field-alt:#b8dcce;--pad:#f0d9a8;--hole:#f2f4f3;--del:#f6cdbe;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 4px;letter-spacing:.01em}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:14px}
+  .ruler{position:relative;height:20px;border-bottom:1px solid var(--line);margin-bottom:2px}
+  .tick{position:absolute;top:0;bottom:0;border-left:1px solid #cdd9d6;font-size:9.5px;
+        color:#8a9a98;padding-left:3px;line-height:18px;transform:translateX(-1px)}
+  .row{position:relative;height:52px;border:1px solid #c9dcd6;border-radius:6px;
+       background:var(--paper);overflow:hidden;display:flex}
+  .cell{position:relative;height:100%;border-right:1px solid #b8ccc6;
+        display:flex;flex-direction:column;justify-content:center;padding:0 6px;
+        overflow:hidden;cursor:default;transition:background .12s}
+  .cell:last-child{border-right:0}
+  .cell .name{font-weight:600;font-size:11.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .cell .type{font-size:10px;color:#5d716e;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .cell.field{background:var(--field)}
+  .cell.field-alt{background:var(--field-alt)}
+  .cell.del{background:var(--del)}
+  .cell:hover{outline:2px solid #3ba17f;outline-offset:-2px;z-index:2}
+  .detail{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:11px 13px;min-height:62px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}
+  .legend{display:flex;gap:14px;margin-top:12px;font-size:11px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:5px}
+  .swatch{width:13px;height:13px;border-radius:3px;border:1px solid #c9dcd6}
+  .swatch.field{background:var(--field)} .swatch.del{background:var(--del)}
+  .controls{display:flex;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>deleted_mask_：一行一位，置位即删</h2>
+<div class="sub">位图下标 = 段内行号（SegOffset::get()）。点任一格看它是已删还是存活。用「下一步」切换删除阶段。</div>
+
+<div class="ruler" id="ruler"></div>
+<div class="row" id="row"></div>
+<div class="detail" id="detail"><span class="k">选一个行位</span></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+</div>
+<div class="legend">
+  <span><i class="swatch field"></i>存活行（位=0）</span>
+  <span><i class="swatch del"></i>已删行（位=1）</span>
+</div>
+<div class="note">
+  真值在 <code>deleted_lists_</code> 跳表里（按 (Timestamp, Offset) 排序），这张位图只做去重缓存——判断一行删过没有是 O(1) 位测试。
+  sealed 段 <code>set_sealed_row_count</code> 预 resize，growing 段每次删除前 resize 到当前行数。
+</div>
+
+<script>
+var ROW_IDS = [0,1,2,3,4,5,6,7];
+var STAGES = [
+  { del: [], title: "初始：全 0，没有删除", meta: "n_ = 0 · 跳表为空" },
+  { del: [3], title: "第一次删除：第 3 行 ts=100", meta: "deleted_mask_[3]=1 · 跳表 (100,3) · n_=1" },
+  { del: [3,5], title: "第二次删除：第 5 行 ts=90（乱序更早）", meta: "deleted_mask_[5]=1 · 快照失效重建 · n_=2" }
+];
+var cur = 0;
+function render() {
+  var s = STAGES[cur];
+  var ruler = document.getElementById("ruler"), row = document.getElementById("row");
+  ruler.innerHTML = ""; row.innerHTML = "";
+  ROW_IDS.forEach(function (id, i) {
+    var left = (i * 12.5) + "%";
+    var tick = document.createElement("div");
+    tick.className = "tick"; tick.style.left = left; tick.textContent = "row " + id;
+    ruler.appendChild(tick);
+    var isDel = s.del.indexOf(id) >= 0;
+    var cell = document.createElement("div");
+    cell.className = "cell " + (isDel ? "del" : "field");
+    cell.innerHTML = '<span class="name">' + id + '</span><span class="type">' + (isDel ? "删=1" : "活=0") + '</span>';
+    cell.onclick = function () {
+      document.getElementById("detail").innerHTML =
+        '<span class="k">row ' + id + '</span> · ' + (isDel ? '已删除：搜索跳过，不占 topk 名额' : '存活：参与距离计算') +
+        '<div class="meta">下标即 SegOffset，' + (isDel ? 'deleted_mask_[' + id + ']=1' : 'deleted_mask_[' + id + ']=0') + '</div>';
+    };
+    row.appendChild(cell);
+  });
+  document.getElementById("detail").innerHTML =
+    '<span class="k">' + s.title + '</span><div class="meta">' + s.meta + '</div>';
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STAGES.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function(){ if(cur>0){cur--;render();} });
+document.getElementById("next").addEventListener("click", function(){ if(cur<STAGES.length-1){cur++;render();} });
+document.getElementById("reset").addEventListener("click", function(){ cur=0;render(); });
+render();
+window.__viz = { rows: ROW_IDS, stages: STAGES,
+  set: function(i){ cur=Math.max(0,Math.min(STAGES.length-1,i)); render(); },
+  get: function(){ return cur; } };
+</script>
+</body>
+</html>

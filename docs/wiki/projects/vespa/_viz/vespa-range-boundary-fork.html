@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>范围上下界开闭判定</title>
+<!-- viz: project=vespa feature=prefix-range-filters
+     source: container-search/src/main/java/com/yahoo/prelude/query/IntItem.java#parseAndAssignLimits
+     kind: flow-chart
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;
+    --yes:#3ba17f;--no:#c8705c;--accent:#176b55;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:var(--box-line);stroke-width:1.4}
+  .n-box text{font-size:11.5px;fill:#173d37}
+  .n-dec rect{fill:var(--dec);stroke:var(--dec-line);stroke-width:1.4}
+  .n-dec text{font-size:11px;fill:#6b4f28}
+  .n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.4}
+  .n-term text{font-size:11.5px;fill:#14513f;font-weight:600}
+  .n-cur rect{stroke:var(--hot);stroke-width:2.4;filter:drop-shadow(0 0 0 2px var(--hot))}
+  .n-cur text{font-weight:700}
+  .edge{fill:none;stroke:#a8c4be;stroke-width:1.4}
+  .edge.hot{stroke:var(--hot);stroke-width:2.4}
+  .edge-lab{font-size:10px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .edge-lab.yes{fill:var(--yes)} .edge-lab.no{fill:var(--no)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>范围上下界开闭的判定分叉</h2>
+<div class="sub">闭区间含端点、开区间不含：边界归属由项上的 Limit 写死，一路传到匹配器，不由数据决定。</div>
+<svg id="flow" viewBox="0 0 720 430"></svg>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">
+  节点：<b>圆角</b>=入口/结果、<b>方框</b>=动作、<b>菱形</b>=判定。四条输入写法落在四种 Limit 组合上，
+  注意 <code>inclusiveEnd = e.startsWith("[")</code>——结束包含性由起始字符决定。
+</div>
+
+<script>
+var NODES=[
+  {id:"start",kind:"term", x:270,y:14,w:180,h:38,text:"parseAndAssignLimits"},
+  {id:"lt",   kind:"box",  x:20, y:86,w:160,h:44,text:"<n：负无穷到 n",sub:"不含 n"},
+  {id:"gt",   kind:"box",  x:200,y:86,w:150,h:44,text:">n：n 到正无穷",sub:"不含 n"},
+  {id:"brk",  kind:"dec",  x:370,y:80,w:180,h:58,text:"以 [ 还是 < 开头？"},
+  {id:"closed",kind:"box", x:20, y:172,w:170,h:44,text:"[a;b] 闭区间",sub:"两端 inclusive=true"},
+  {id:"open",  kind:"box", x:210,y:172,w:170,h:44,text:"<a;b> 开区间",sub:"两端 inclusive=false"},
+  {id:"flip",  kind:"dec",  x:410,y:172,w:180,h:56,text:"from > to？"},
+  {id:"limit", kind:"box",  x:230,y:264,w:240,h:44,text:"写进两个 Limit",sub:"infinite 端点强制 inclusive"},
+  {id:"proto", kind:"box",  x:230,y:338,w:240,h:44,text:"protobuf lower/upper_inclusive",sub:"→ NumericRangeSpec → match"},
+  {id:"result",kind:"term", x:270,y:410,w:180,h:0,text:""}
+];
+var EDGES=[
+  {from:"start",to:"lt",label:"<n",kind:"yes"},
+  {from:"start",to:"gt",label:">n",kind:"yes"},
+  {from:"start",to:"brk",label:"[ / <",kind:"normal"},
+  {from:"brk",to:"closed",label:"[",kind:"yes"},
+  {from:"brk",to:"open",label:"<",kind:"no"},
+  {from:"closed",to:"flip",label:"",kind:"normal"},
+  {from:"open",to:"flip",label:"",kind:"normal"},
+  {from:"flip",to:"limit",label:"是则翻转",kind:"yes"},
+  {from:"limit",to:"proto",label:"",kind:"normal"}
+];
+var STEPS=[
+  {node:"start",title:"① 解析表达式串",body:"IntItem.setNumber 调 parseAndAssignLimits，先看开头字符决定表达式类别。<n 与 >n 是半开区间，方括号/尖括号包裹的是完整区间。",sym:"IntItem.java#parseAndAssignLimits"},
+  {node:"lt",title:"② 半开区间 <n",body:"from = Limit(NEGATIVE_INFINITY,false)，to = Limit(n,false)。无穷端点在 Limit 构造里被强制 inclusive=true，但语义上表示无界；n 本身不含。",sym:"from = Limit.NEGATIVE_INFINITY"},
+  {node:"gt",title:"③ 半开区间 >n",body:"from = Limit(n,false)，to = Limit(POSITIVE_INFINITY,false)。>4 不含 4，这是尖括号写法的硬语义，与数据里有没有 4 无关。",sym:"to = Limit.POSITIVE_INFINITY"},
+  {node:"brk",title:"④ 完整区间的起始字符",body:"[a;b] 两端包含，<a;b> 两端不包含。源码里 inclusiveStart 与 inclusiveEnd 都取 e.startsWith(\"[\")——结束括号不单独判断，这是真实的反直觉写法。",sym:"boolean inclusiveEnd = e.startsWith(\"[\")"},
+  {node:"proto",title:"⑤ 开闭一路传到匹配器",body:"toProtobuf 把 from.isInclusive()/to.isInclusive() 写进 ItemIntegerRangeTerm；handle 还原进 NumericRangeSpec；NumericRangeMatcher.match 用 _low<=v && v<=_high。边界归属四次转换都没被重算。",sym:"lower_inclusive / upper_inclusive"}
+];
+var svg=document.getElementById("flow"),NS="http://www.w3.org/2000/svg",cur=0;
+function el(tag,attrs,text){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e;}
+function nodeById(id){for(var i=0;i<NODES.length;i++)if(NODES[i].id===id)return NODES[i];return null;}
+function anchor(n,side){if(side==="l")return{x:n.x,y:n.y+n.h/2};if(side==="r")return{x:n.x+n.w,y:n.y+n.h/2};if(side==="t")return{x:n.x+n.w/2,y:n.y};return{x:n.x+n.w/2,y:n.y+n.h};}
+function edgeGeom(a,b){var dx=(b.x+b.w/2)-(a.x+a.w/2),dy=(b.y+b.h/2)-(a.y+a.h/2);var from,to;
+  if(Math.abs(dx)>=Math.abs(dy)){from=anchor(a,dx>=0?"r":"l");to=anchor(b,dx>=0?"l":"r");}
+  else{from=anchor(a,dy>=0?"b":"t");to=anchor(b,dy>=0?"t":"b");}
+  return{d:"M"+from.x+","+from.y+" L"+to.x+","+to.y,mid:{x:(from.x+to.x)/2,y:(from.y+to.y)/2}};}
+function render(){
+  while(svg.firstChild)svg.removeChild(svg.firstChild);
+  var s=STEPS[cur],curNode=s.node,hot={};
+  EDGES.forEach(function(e,i){if(e.from===curNode)hot[i]=true;});
+  EDGES.forEach(function(e,i){
+    var a=nodeById(e.from),b=nodeById(e.to);if(!a||!b)return;
+    var g=edgeGeom(a,b);
+    svg.appendChild(el("path",{d:g.d,"class":"edge"+(hot[i]?" hot":"")}));
+    if(e.label)svg.appendChild(el("text",{x:g.mid.x,y:g.mid.y-4,"class":"edge-lab "+(e.kind==="yes"?"yes":e.kind==="no"?"no":""),"text-anchor":"middle"},e.label));
+  });
+  NODES.forEach(function(n){
+    if(n.h===0)return;
+    var g=el("g",{"class":"n-"+n.kind+(n.id===curNode?" n-cur":"")});
+    if(n.kind==="dec"){var cx=n.x+n.w/2,cy=n.y+n.h/2;
+      g.appendChild(el("rect",{x:n.x+14,y:n.y,width:n.w-28,height:n.h,rx:7}));
+      g.appendChild(el("text",{x:cx,y:cy+4,"text-anchor":"middle"},n.text));}
+    else{g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:n.kind==="term"?14:6}));
+      var ty=n.y+(n.sub?n.h/2-3:n.h/2+4);
+      g.appendChild(el("text",{x:n.x+n.w/2,y:ty,"text-anchor":"middle"},n.text));
+      if(n.sub)g.appendChild(el("text",{x:n.x+n.w/2,y:ty+15,"text-anchor":"middle","font-size":9.5,fill:"#5d716e","font-family":"Consolas,monospace"},n.sub));}
+    svg.appendChild(g);
+  });
+  document.getElementById("explain").innerHTML=
+    '<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div>'+
+    (s.sym?'<div class="sym">'+s.sym+'</div>':'');
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={nodes:NODES,edges:EDGES,steps:STEPS,
+  set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

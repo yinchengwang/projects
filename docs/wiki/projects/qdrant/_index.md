@@ -142,6 +142,10 @@ Qdrant 的价值在于**把一条向量查询从 API 入口到磁盘的全链路
 
 - **v2 新增**：[`f49-geo-radius-bounding-box.md`](f49-geo-radius-bounding-box.md) —— 地理过滤：GeoHash 分桶、范围到桶翻译与桶内精判的两段式查询
 
+- **v2 新增**：[`f50-bool-index-bitmap.md`](f50-bool-index-bitmap.md) —— BoolIndex 把布尔字段拆成真假两张 Roaring 位图，条件查真或假直接取对应位图迭代，与数值索引共用字段索引骨架
+
+- **v2 新增**：[`f51-nested-subobject-filter.md`](f51-nested-subobject-filter.md) —— Nested 条件把子对象数组当虚拟点查，任一子对象满足子条件即中心点命中，按元素索引可完全在索引上回答
+
 ## 关键取舍
 
 **Qdrant 最重要的取舍是「分层可替换而非单体索引」。** 图结构、向量介质、量化编码、payload 索引各有独立 trait/枚举，HNSW 只是其中一种组装方式。

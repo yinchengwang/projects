@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>BoolIndex 真假位图布局</title>
+<!-- viz: project=qdrant feature=bool-index-bitmap
+     source: lib/segment/src/index/field_index/bool_index/mutable_bool_index/mod.rs#MutableBoolIndex
+     kind: struct-layout
+     steps: 3 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --true:#cfe8de;--false:#f3d9c6;--both:#d9cdf0;--hole:#eef1f0}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 4px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:14px}
+  .rowhead{display:grid;grid-template-columns:120px 1fr;gap:10px;align-items:center;margin-bottom:4px}
+  .rowhead .lab{font-size:11px;color:#5d716e;text-align:right}
+  .bits{display:grid;grid-template-columns:repeat(12,1fr);gap:3px}
+  .bit{height:40px;border:1px solid var(--line);border-radius:5px;display:flex;
+       align-items:center;justify-content:center;font:11px Consolas,monospace;background:var(--hole)}
+  .bit.on{background:var(--true);color:#14513f;font-weight:700}
+  .bit.falseon{background:var(--false);color:#8a4a1f;font-weight:700}
+  .bit.both{background:var(--both);color:#4a357a;font-weight:700}
+  .bar{height:16px;border-radius:4px;background:#eff4f2;position:relative;overflow:hidden;margin-top:2px}
+  .bar > i{position:absolute;top:0;bottom:0;background:#c3e3d6;border-radius:4px;transition:width .35s}
+  .bar.f > i{background:#e7c2a3}
+  .detail{margin-top:14px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:11px 13px;min-height:72px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}
+  .controls{display:flex;gap:8px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .legend{display:flex;gap:12px;margin-top:12px;font-size:11px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:5px}
+  .sw{width:12px;height:12px;border-radius:3px;border:1px solid var(--line)}
+  .sw.t{background:var(--true)}.sw.f{background:var(--false)}.sw.b{background:var(--both)}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98}
+</style>
+</head>
+<body>
+<h2>BoolIndex 的真假两张位图</h2>
+<div class="sub">每个点按行号在真位图或假位图置位；多值点可以两张都置。点一格看它属于哪一类。</div>
+
+<div class="rowhead"><div class="lab">点行号</div><div class="bits" id="ids"></div></div>
+<div class="rowhead"><div class="lab">trues_flags</div><div class="bits" id="trues"></div></div>
+<div class="rowhead"><div class="lab">falses_flags</div><div class="bits" id="falses"></div></div>
+<div class="rowhead"><div class="lab">真位图基数</div><div class="bar" id="barT"><i></i></div></div>
+<div class="rowhead"><div class="lab">假位图基数</div><div class="bar f" id="barF"><i></i></div></div>
+
+<div class="detail" id="detail"><span class="k">点一格</span>：看它是只在真图、只在假图，还是两张都在。</div>
+<div class="controls">
+  <button class="primary" id="btnNext">下一步</button>
+  <button id="btnReset">复位</button>
+</div>
+<div class="legend">
+  <span><i class="sw t"></i>只在真位图</span>
+  <span><i class="sw f"></i>只在假位图</span>
+  <span><i class="sw b"></i>两张都置（多值）</span>
+</div>
+<div class="note">列的宽度是概念示意；真实位图是 RoaringFlags，按行号压缩存储，不是定长数组。</div>
+<script>
+var VALS = [
+  {id:0,t:1,f:0}, {id:1,t:0,f:1}, {id:2,t:1,f:1}, {id:3,t:1,f:0},
+  {id:4,t:0,f:1}, {id:5,t:1,f:1}, {id:6,t:0,f:0}, {id:7,t:1,f:0},
+  {id:8,t:0,f:1}, {id:9,t:1,f:1}, {id:10,t:1,f:0}, {id:11,t:0,f:1}
+];
+var STEPS = [
+  {title:'第一步：写入时分流', body:'add_many 扫值列表：有 true 就置真位图，有 false 就置假位图。点 6 没有布尔值，两张都不置。'},
+  {title:'第二步：三个计数', body:'indexed_count 用并集 |真∪假|=9；trues_count=6；falses_count=6。多值点只算一个并集点，却贡献两个位计数。'},
+  {title:'第三步：查询直取', body:'查真直接迭代真位图 0,2,3,5,7,9,10；查假直接迭代假位图 1,2,4,5,8,9,11。位图里的位置就是答案。'}
+];
+var step = 0;
+var ids = document.getElementById('ids');
+var trues = document.getElementById('trues');
+var falses = document.getElementById('falses');
+function cell(text, cls, handler){
+  var d = document.createElement('div');
+  d.className = 'bit' + (cls ? ' ' + cls : '');
+  d.textContent = text;
+  d.addEventListener('mouseenter', handler);
+  d.addEventListener('click', handler);
+  return d;
+}
+VALS.forEach(function(v){
+  ids.appendChild(cell(String(v.id), '', function(){ show(v); }));
+  var tc = v.t ? (v.f ? 'both' : 'on') : '';
+  var fc = v.f ? (v.t ? 'both' : 'falseon') : '';
+  trues.appendChild(cell(v.t ? '1' : '·', tc, function(){ show(v); }));
+  falses.appendChild(cell(v.f ? '1' : '·', fc, function(){ show(v); }));
+});
+var detail = document.getElementById('detail');
+function show(v){
+  var kind = v.t && v.f ? '两张都置（多值数组）' : v.t ? '只在真位图' : v.f ? '只在假位图' : '两张都不置（无布尔值）';
+  detail.innerHTML = '<span class="k">点 ' + v.id + '</span> · ' + kind +
+    '<div>真位图第 ' + v.id + ' 位=' + (v.t?'1':'0') + '，假位图第 ' + v.id + ' 位=' + (v.f?'1':'0') + '。</div>' +
+    '<div class="meta">查真查假各看一张位图，不逐点比 payload。</div>';
+}
+function render(){
+  document.getElementById('barT').firstElementChild.style.width = (6/12*100) + '%';
+  document.getElementById('barF').firstElementChild.style.width = (6/12*100) + '%';
+  detail.innerHTML = '<span class="k">' + STEPS[step].title + '</span><div>' + STEPS[step].body + '</div>';
+}
+document.getElementById('btnNext').addEventListener('click', function(){
+  step = (step + 1) % STEPS.length; render();
+});
+document.getElementById('btnReset').addEventListener('click', function(){ step = 0; render(); });
+show(VALS[2]); render();
+window.__viz = { vals: VALS, steps: STEPS, flags: {trues:6, falses:6, union:9} };
+</script>
+</body>
+</html>
