@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>health 逐层可达扩张</title>
+<!-- viz: project=usearch feature=health-reachability-audit
+     source: include/usearch/basic/ram_index.hpp#expand_
+     kind: tree-ops
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --node:#eef4f2;--node-line:#a8c4be;--key:#d8ecdf;--key-line:#4f9d78;
+    --cur:#176b55;--hit:#c8705c;--done:#9aa8a5;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  svg{display:block;width:100%;height:auto}
+  .edge{stroke:#a8c4be;stroke-width:1.4;fill:none}
+  .edge.hot{stroke:var(--cur);stroke-width:2.4}
+  .box rect{fill:var(--node);stroke:var(--node-line);stroke-width:1.4}
+  .box.cur rect{stroke:var(--cur);stroke-width:2.6;fill:#e2f0ea}
+  .box.done rect{stroke:var(--done);stroke-dasharray:4 3}
+  .box text{font-size:11px;fill:#173d37}
+  .tag{font-size:9px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .depthrow{font-size:10px;fill:#5d716e;font-family:Consolas,monospace}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>health 的逐层双向扩张</h2>
+<div class="sub">第 n 层只展开第 n-1 层够到的节点。深度写进 depths_from_root_，精确到跳数。</div>
+<svg id="tree" viewBox="0 0 720 300"></svg>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>关键</b>：每层任务处理一枚 64 位字，`advance_depth()` 等齐一层才推进。
+  第 n 层展开时顺手给目标累加浅层入边数，反向深度在 recheck 阶段反复压到不动点。
+</div>
+
+<script>
+var NODES=[
+  {id:"r", x:300,y:20, w:120,label:"0 (根)", sub:"depth 0"},
+  {id:"a", x:90, y:120,w:120,label:"1", sub:"depth 1"},
+  {id:"b", x:300,y:120,w:120,label:"2", sub:"depth 1"},
+  {id:"c", x:510,y:120,w:120,label:"3", sub:"depth 1"},
+  {id:"d", x:90, y:220,w:120,label:"4", sub:"depth 2"},
+  {id:"e", x:510,y:220,w:120,label:"5", sub:"岛 · 未到达"}
+];
+var EDGES=[
+  {from:"r",to:"a"},{from:"r",to:"b"},{from:"r",to:"c"},
+  {from:"a",to:"d"},{from:"c",to:"e"}
+];
+var STEPS=[
+  {cur:"r", reached:["r"], title:"start_from_：根双向标深度 0",
+   body:"seeded_bijection 抽出根 0。start_from_ 把 reached_k 与 reaches_root_k 两位都置上，双向深度写 0，step_ 置 expand_k。下一轮从深度 1 开始。",
+   sym:"start_from_(root) · reached_k=1 reaches_root_k=1"},
+  {cur:"r", reached:["r","a","b","c"], title:"第 1 层：展开根",
+   body:"expand_ 逐个读根 0 的邻居。1、2、3 第一次被到达，写深度 1、置 reached_k 位，各累加一个入边计数；同一趟里也记下它们回根的路线。",
+   sym:"expand_(task) · count_in_link_(target)"},
+  {cur:"a", reached:["r","a","b","c","d"], title:"第 2 层：只展开第 1 层够到的节点",
+   body:"advance_depth 把深度推到 1 后，只有深度正好为 1 的节点会被展开。节点 1 的边到达节点 4，写深度 2。节点 5 没有入边，始终进不了 reached_k。",
+   sym:"advance_depth() → depth_=1"},
+  {cur:"d", reached:["r","a","b","c","d"], title:"收敛：这一层没再到达新节点",
+   body:"第 2 层展开完，reached_in_depth_ 交换出来是零，advance_depth 切到 recheck_k。正向深度冻结：从 0 到 4 的最短路跳数已经是精确值。",
+   sym:"advance_depth() → step_=recheck_k"},
+  {cur:"e", reached:["r","a","b","c","d"], title:"复查到不动点，收岛",
+   body:"recheck_reaches_root_ 反复重读，直到没有节点的 depth_to_root 还能降。choose_root_ 随后 gather_islands_ 把没到达的节点 5 收进岛列，close_islands_ 找强分量。",
+   sym:"recheck_reaches_root_ → choose_root_()"}
+];
+var NS="http://www.w3.org/2000/svg";
+var svg=document.getElementById("tree");
+var cur=0;
+function el(tag,attrs,text){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e;}
+function byId(id){for(var i=0;i<NODES.length;i++)if(NODES[i].id===id)return NODES[i];return null;}
+function render(){
+  while(svg.firstChild)svg.removeChild(svg.firstChild);
+  var s=STEPS[cur];
+  EDGES.forEach(function(e){
+    var a=byId(e.from),b=byId(e.to);
+    var hot=s.reached.indexOf(e.from)>=0&&s.reached.indexOf(e.to)>=0;
+    svg.appendChild(el("path",{d:"M"+(a.x+a.w/2)+","+(a.y+44)+" C"+(a.x+a.w/2)+","+(a.y+64)+" "+(b.x+b.w/2)+","+(b.y-24)+" "+(b.x+b.w/2)+","+b.y,
+      "class":"edge"+(hot?" hot":"")}));
+  });
+  NODES.forEach(function(n){
+    var reached=s.reached.indexOf(n.id)>=0;
+    var g=el("g",{"class":"box"+(n.id===s.cur?" cur":"")+(reached?"":" done")});
+    g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:44,rx:4}));
+    g.appendChild(el("text",{x:n.x+8,y:n.y+18,"class":"tag"},n.sub));
+    g.appendChild(el("text",{x:n.x+8,y:n.y+34},n.label+(reached?"":"  ✗未到达")));
+    svg.appendChild(g);
+  });
+  [0,1,2].forEach(function(d){
+    svg.appendChild(el("text",{x:16,y:52+d*100,"class":"depthrow"},"depth " + d));
+  });
+  document.getElementById("explain").innerHTML=
+    '<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div>"+
+    (s.sym?'<div class="sym">'+s.sym+"</div>":"");
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={nodes:NODES,edges:EDGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>health 主分量与孤岛</title>
+<!-- viz: project=usearch feature=health-reachability-audit
+     source: include/usearch/basic/ram_index.hpp#health_plan
+     kind: graph-relate
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --node:#cfe8de;--node-alt:#f6dcd2;--edge:#8aa8a2;--hot:#d0604f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .canvas{position:relative;border:1px solid var(--line);border-radius:10px;background:var(--paper);
+          overflow:auto;min-height:330px}
+  svg{display:block}
+  .node-rect{cursor:pointer;transition:filter .12s}
+  .node-rect:hover{filter:brightness(1.06)}
+  .node-label{font-size:11.5px;font-weight:600;pointer-events:none;fill:#1b3f39}
+  .node-sub{font-size:9.5px;pointer-events:none;fill:#5d716e}
+  .edge-line{stroke:var(--edge);stroke-width:1.4;fill:none;transition:stroke .15s,stroke-width .15s}
+  .edge-line.hot{stroke:#d0604f;stroke-width:2.4}
+  .node-rect.hot{stroke:#d0604f;stroke-width:2}
+  .detail{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:10px 12px;min-height:88px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}
+  .detail .meta{color:var(--muted);font-size:10.5px;margin-top:2px;font-family:Consolas,monospace}
+  .detail ul{margin:5px 0 0;padding-left:18px}
+  .detail li{margin:2px 0}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>根所在强连通分量与两类游离孤岛</h2>
+<div class="sub">点节点看它的入边与出边。绿=root 的双向分量，橙=单向可达，红=无入边的孤岛簇。审计只读，不改任何一条边。</div>
+
+<div class="canvas" id="canvas"></div>
+<div class="detail" id="detail"><span class="k">点一个节点</span></div>
+
+<div class="note">
+  <b>判据</b>：只有 <code>reached_k</code> 与 <code>reaches_root_k</code> 两位都置位的节点才算进
+  <code>reachable_nodes</code>。节点 4 从根走得到却没有回边，节点 5/6 互相指向但没有外部入边——
+  两类都不会被计进根分量。
+</div>
+
+<script>
+var W = 660, H = 330;
+var NODES = [
+  { id:"n0", label:"0 (根)", sub:"reached+reaches_root", x:30,  y:130, w:118, h:48, kind:"comp",
+    detail:{title:"根 · 分量内", meta:"depth_from=0 depth_to=0", lines:["seeded_bijection 抽出，开合审计共用","两个方向都置位"]} },
+  { id:"n1", label:"1", sub:"分量内", x:210, y:44,  w:96, h:44, kind:"comp",
+    detail:{title:"双向可达", meta:"depth_from=1 depth_to=1", lines:["入边来自根，出边回到根"]} },
+  { id:"n2", label:"2", sub:"分量内", x:210, y:130, w:96, h:44, kind:"comp",
+    detail:{title:"双向可达", meta:"depth_from=1 depth_to=1", lines:["第 1 层展开根时到达"]} },
+  { id:"n3", label:"3", sub:"分量内", x:210, y:216, w:96, h:44, kind:"comp",
+    detail:{title:"双向可达", meta:"depth_from=1 depth_to=1", lines:[" heal 之前的最后一道连通边"]} },
+  { id:"n4", label:"4", sub:"单向可达", x:390, y:216, w:104, h:44, kind:"oneway",
+    detail:{title:"单向可达 · 不计入分量", meta:"reached=1 reaches_root=0", lines:["根走得到它，它回不到根","underlinked：入边少于出边"]} },
+  { id:"n5", label:"5", sub:"无入边岛", x:520, y:90,  w:104, h:44, kind:"island",
+    detail:{title:"孤岛首节点", meta:"unreached_island_k", lines:["没有任何外部节点指向它","与节点 6 成强连通分量"]} },
+  { id:"n6", label:"6", sub:"无入边岛", x:520, y:190, w:104, h:44, kind:"island",
+    detail:{title:"孤岛成员", meta:"island_components[6]=5", lines:["与 5 互相指向","无出边到主分量 → stranded"]} }
+];
+var EDGES = [
+  {from:"n0",to:"n1",label:"in+out",curve:0},
+  {from:"n0",to:"n2",label:"in+out",curve:0},
+  {from:"n0",to:"n3",label:"in+out",curve:0},
+  {from:"n1",to:"n0",label:"回根",curve:12},
+  {from:"n2",to:"n0",label:"回根",curve:-12},
+  {from:"n3",to:"n0",label:"回根",curve:14},
+  {from:"n0",to:"n4",label:"只有入边",curve:0},
+  {from:"n5",to:"n6",label:"岛内",curve:0},
+  {from:"n6",to:"n5",label:"岛内",curve:14}
+];
+function nodeById(id){return NODES.filter(function(n){return n.id===id;})[0];}
+function center(n,side){
+  if(side==="l")return{x:n.x,y:n.y+n.h/2};
+  if(side==="r")return{x:n.x+n.w,y:n.y+n.h/2};
+  if(side==="t")return{x:n.x+n.w/2,y:n.y};
+  return{x:n.x+n.w/2,y:n.y+n.h};
+}
+function edgePath(a,b,curve){
+  var dx=(b.x+b.w/2)-(a.x+a.w/2),dy=(b.y+b.h/2)-(a.y+a.h/2),from,to;
+  if(Math.abs(dx)>=Math.abs(dy)){from=center(a,dx>=0?"r":"l");to=center(b,dx>=0?"l":"r");}
+  else{from=center(a,dy>=0?"b":"t");to=center(b,dy>=0?"t":"b");}
+  if(!curve)return{d:"M"+from.x+","+from.y+" L"+to.x+","+to.y,mid:{x:(from.x+to.x)/2,y:(from.y+to.y)/2}};
+  var cx=(from.x+to.x)/2+curve,cy=(from.y+to.y)/2-Math.abs(curve)*0.4;
+  return{d:"M"+from.x+","+from.y+" Q"+cx+","+cy+" "+to.x+","+to.y,
+         mid:{x:(from.x+2*cx+to.x)/4,y:(from.y+2*cy+to.y)/4}};
+}
+var FILL={comp:"#cfe8de",oneway:"#f6e7c8",island:"#f6dcd2"};
+function render(){
+  var svg=['<svg viewBox="0 0 '+W+' '+H+'" width="100%" height="'+H+'" xmlns="http://www.w3.org/2000/svg">'];
+  EDGES.forEach(function(e,i){
+    var a=nodeById(e.from),b=nodeById(e.to);if(!a||!b)return;
+    var p=edgePath(a,b,e.curve);
+    svg.push('<path class="edge-line" data-edge="'+i+'" d="'+p.d+'"></path>');
+    svg.push('<text class="edge-label" x="'+p.mid.x+'" y="'+(p.mid.y-5)+
+             '" text-anchor="middle" style="font-size:9px;fill:#7b8f8b">'+e.label+'</text>');
+  });
+  NODES.forEach(function(n){
+    svg.push('<g data-node="'+n.id+'">');
+    svg.push('<rect class="node-rect" x="'+n.x+'" y="'+n.y+'" width="'+n.w+'" height="'+n.h+
+             '" rx="8" fill="'+FILL[n.kind]+'" stroke="#a9cfc2"></rect>');
+    svg.push('<text class="node-label" x="'+(n.x+n.w/2)+'" y="'+(n.y+20)+
+             '" text-anchor="middle">'+n.label+'</text>');
+    svg.push('<text class="node-sub" x="'+(n.x+n.w/2)+'" y="'+(n.y+34)+
+             '" text-anchor="middle">'+n.sub+'</text>');
+    svg.push("</g>");
+  });
+  svg.push("</svg>");
+  document.getElementById("canvas").innerHTML=svg.join("");bind();
+}
+function bind(){
+  document.querySelectorAll("[data-node]").forEach(function(g){
+    g.addEventListener("click",function(){
+      var n=nodeById(g.dataset.node);highlight(n.id);showNode(n);
+    });
+  });
+}
+function highlight(id){
+  document.querySelectorAll(".edge-line").forEach(function(line){
+    var e=EDGES[Number(line.dataset.edge)];
+    line.classList.toggle("hot",e.from===id||e.to===id);
+  });
+  document.querySelectorAll("[data-node]").forEach(function(g){
+    var related=g.dataset.node===id||EDGES.some(function(e){
+      return (e.from===id&&e.to===g.dataset.node)||(e.to===id&&e.from===g.dataset.node);
+    });
+    g.querySelector(".node-rect").classList.toggle("hot",g.dataset.node===id);
+    g.style.opacity=related?"1":"0.5";
+  });
+}
+function showNode(n){
+  var out=[];
+  out.push('<span class="k">'+n.detail.title+"</span>");
+  out.push('<div class="meta">'+n.detail.meta+"</div>");
+  out.push("<ul>"+n.detail.lines.map(function(l){return "<li>"+l+"</li>";}).join("")+"</ul>");
+  var into=EDGES.filter(function(e){return e.to===n.id;});
+  var outof=EDGES.filter(function(e){return e.from===n.id;});
+  if(into.length)out.push("<div style='margin-top:5px;font-size:11px;color:#5d716e'>入边：" +
+    into.map(function(e){return nodeById(e.from).label;}).join("、")+"</div>");
+  if(outof.length)out.push("<div style='font-size:11px;color:#5d716e'>出边：" +
+    outof.map(function(e){return nodeById(e.to).label;}).join("、")+"</div>");
+  document.getElementById("detail").innerHTML=out.join("");
+}
+render();
+window.__viz={nodes:NODES,edges:EDGES,show:function(id){highlight(id);showNode(nodeById(id));}};
+</script>
+</body>
+</html>

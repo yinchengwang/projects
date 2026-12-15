@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>SAMPLE 贪心路径与区域边界</title>
+<!-- viz: project=usearch feature=sample-roots-regions-projection
+     source: include/usearch/utilities/sample.hpp#sample_greedy_walk
+     kind: trace-path
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --shown:#c8705c;--root:#176b55;--draw:#8cc7b0;--region:#eef4f2;--skip:#eef1f0;--hot:#d0604f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .edge{stroke:#a8c4be;stroke-width:1.3;fill:none}
+  .edge.hot{stroke:var(--hot);stroke-width:2.6}
+  .region{fill:var(--region);stroke:#b8ccc6;stroke-dasharray:4 3;stroke-width:1}
+  .node{stroke:#8fbfa8;stroke-width:1.2}
+  .node.shown{fill:var(--shown);stroke:#b05a47}
+  .node.root{fill:var(--root)}
+  .node.draw{fill:var(--draw)}
+  .node.hot{stroke:var(--hot);stroke-width:2.6}
+  .lab{font-size:9px;fill:#3c5250;font-family:Consolas,monospace;pointer-events:none}
+  table{border-collapse:collapse;width:100%;font-size:11px;margin-top:8px}
+  th,td{border:1px solid var(--line);padding:3px 7px;text-align:left}
+  th{background:var(--paper);font-weight:600;font-size:10px;color:#3c5250}
+  td.mono{font-family:Consolas,monospace;text-align:right}
+  tr.now{background:#fdf8f2}tr.now td{font-weight:700}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>SAMPLE：贪心路径与区域边界</h2>
+<div class="sub">红=展示点（永不重抽），绿=根，浅绿=抽到的样本。虚线圈是每根到最近根距离为半径的区域。</div>
+<svg id="g" viewBox="0 0 700 300"></svg>
+<table><thead><tr><th>步</th><th>访问点</th><th class="mono">到父距离</th><th class="mono">到最近根</th><th>动作</th></tr></thead><tbody id="rows"></tbody></table>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>关键</b>：每根的区域半径是 <code>attach_root_</code> 记下的"到最近旧根的距离"，相邻根的区域刚好在中间相遇。候选按 <code>splitmix64_at(seed, key)</code> 排名取最低者，所以同 seed 可复现、小请求是大请求前缀。</div>
+<script>
+var NODES=[
+  {id:"s",x:60,y:150,kind:"shown",label:"S"},
+  {id:"r0",x:200,y:150,kind:"root",label:"根0"},
+  {id:"p1",x:300,y:110,kind:"draw",label:"p1"},
+  {id:"p2",x:380,y:80,kind:"draw",label:"p2"},
+  {id:"r1",x:470,y:150,kind:"root",label:"根1"},
+  {id:"p3",x:580,y:120,kind:"draw",label:"p3"},
+  {id:"p4",x:610,y:200,kind:"draw",label:"p4"},
+  {id:"r2",x:470,y:250,kind:"root",label:"根2"},
+  {id:"p5",x:340,y:230,kind:"draw",label:"p5"}
+];
+var EDGES=[{from:"s",to:"r0"},{from:"r0",to:"p1"},{from:"p1",to:"p2"},{from:"p2",to:"r1"},
+  {from:"r1",to:"p3"},{from:"r1",to:"p4"},{from:"r1",to:"r2"},{from:"r2",to:"p5"},{from:"r2",to:"r0"}];
+var REGIONS=[{cx:200,cy:150,r:70},{cx:470,cy:150,r:80},{cx:470,cy:250,r:60}];
+var ROWS=[
+  {step:"①",v:"根0",pd:"0.00",nr:"0",act:"file_root",why:"没给 focus，seeded_bijection 抽出入口，抽成根 0"},
+  {step:"①",v:"p1",pd:"0.42",nr:"0.35",act:"walk",why:"attach_root_ 从根 0 朝最近展示点 S 贪心走，p1 沿路抽成样本"},
+  {step:"②",v:"根1",pd:"0.61",nr:"0.61",act:"root",why:"quota=2，再抽两个根；attach_root_ 把根 1 接到最近的根 0"},
+  {step:"②",v:"p3",pd:"0.28",nr:"0.28",act:"region",why:"根 1 区域按哈希排名抽 p3，半径=到根 0 的距离"},
+  {step:"③",v:"p4",pd:"0.51",nr:"0.44",act:"region",why:"同一区域再抽 p4；draw_nearest_ 把它挂到最近的已有点"}
+];
+var CUT=[1,3,5,5,5];
+var STEPS=[
+  {title:"① 抽首根，朝展示点走",
+   body:"没给 focus 时用 seeded_bijection(0, total, seed) 抽入口，抽成根 0；attach_root_ 从根 0 朝最近展示点 S 贪心游走，沿途每点经 draw_after_ 抽成样本。",
+   sym:"seeded_bijection(0,total,seed) · sample_greedy_walk()"},
+  {title:"② 配额翻倍到 2，再抽两根并接好",
+   body:"attach_root_ 算新根到所有旧根的距离，取最近者接边，把这段距离写进两根的 root_radii_——这就是区域半径。新根还各朝最近展示点游走一次。",
+   sym:"attach_root_() · root_radii_[root] = min(..., distances_[nearest])"},
+  {title:"③ 每根扩一个区域",
+   body:"draw_region_ 从根广度扩张，只进离根不超过半径的点，候选按 splitmix64_at(seed, key_hash_(key)) 排名取最低 quota 个。半径让相邻根的区域在中间相遇。",
+   sym:"draw_region_(root, radius, quota, generation)"},
+  {title:"④ 区域边界：以到最近根的距离为半径",
+   body:"三个虚线圈分别是三个根的区域。半径正是 attach_root_ 记下的到最近旧根的距离，所以区域不会无限扩张、也不会完全重叠——点因此铺得开。",
+   sym:"for (head...) if (visited_distances_[head] > radius) continue;"},
+  {title:"⑤ 配额卡住时提前收工",
+   body:"一轮一个没抽到且 next==quota 时 break；written 少于 wanted 如实报告。wanted 只作停止条件，所以想要更多点的调用会完整重演前几轮的同一序列。",
+   sym:"next = min_of(2*quota, written_+1); if (!drawn && next==quota) break;"}
+];
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("g"),cur=0;
+function el(t,a,txt){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(txt!=null)e.textContent=txt;return e;}
+function byId(id){for(var i=0;i<NODES.length;i++)if(NODES[i].id===id)return NODES[i];return null;}
+function render(){
+  while(svg.firstChild)svg.removeChild(svg.firstChild);
+  var reachable={};
+  NODES.forEach(function(n){reachable[n.id]=cur>=1;});
+  REGIONS.forEach(function(r,i){if(cur>=3)svg.appendChild(el("ellipse",{cx:r.cx,cy:r.cy,rx:r.r,ry:r.r*0.6,"class":"region"}));});
+  EDGES.forEach(function(e){
+    var a=byId(e.from),b=byId(e.to);
+    svg.appendChild(el("line",{x1:a.x,y1:a.y,x2:b.x,y2:b.y,"class":"edge"+(reachable[e.to]&&reachable[e.from]?" hot":"")}));
+  });
+  NODES.forEach(function(n){
+    var vis=n.kind==="shown"||n.kind==="root"||reachable[n.id];
+    if(!vis)return;
+    svg.appendChild(el("circle",{cx:n.x,cy:n.y,r:n.kind==="root"?9:6,"class":"node "+n.kind}));
+    svg.appendChild(el("text",{x:n.x+10,y:n.y+3,"class":"lab"},n.label));
+  });
+  document.getElementById("rows").innerHTML=ROWS.slice(0,CUT[cur]).map(function(r,i){
+    var cls=i===CUT[cur]-1?"now":"";
+    return '<tr class="'+cls+'"><td>'+r.step+"</td><td>"+r.v+'</td><td class="mono">'+r.pd+'</td><td class="mono">'+r.nr+"</td><td>"+r.act+" · "+r.why+"</td></tr>";
+  }).join("");
+  var s=STEPS[cur];
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div>"+
+    '<div class="sym">'+s.sym+"</div>";
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={nodes:NODES,edges:EDGES,regions:REGIONS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

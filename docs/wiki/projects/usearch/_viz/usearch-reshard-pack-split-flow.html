@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>reshard 打包与拆分流程</title>
+<!-- viz: project=usearch feature=reshard-shard-pack-split
+     source: include/usearch/dense/ram_reshard.hpp#open_
+     kind: flow-chart
+     steps: 6 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;
+    --yes:#3ba17f;--no:#c8705c;--accent:#176b55;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:var(--box-line);stroke-width:1.4}
+  .n-box text{font-size:11px;fill:#173d37}
+  .n-dec rect{fill:var(--dec);stroke:var(--dec-line);stroke-width:1.4}
+  .n-dec text{font-size:10.5px;fill:#6b4f28}
+  .n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.4}
+  .n-term text{font-size:11px;fill:#14513f;font-weight:600}
+  .n-cur rect{stroke:var(--hot);stroke-width:2.6;filter:drop-shadow(0 0 3px rgba(23,107,85,.3))}
+  .n-dim{opacity:.32}
+  .edge{fill:none;stroke:#a8c4be;stroke-width:1.3}
+  .edge.hot{stroke:var(--hot);stroke-width:2.4}
+  .edge-lab{font-size:9px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .edge-lab.yes{fill:var(--yes)}.edge-lab.no{fill:var(--no)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:76px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>重分片：打包与拆分共用一套阶段</h2>
+<div class="sub">绿线=打包路线，橙线=拆分路线。两条只在"行怎么分"处分叉，搬运后都落到同一套 refine 接线轮次。</div>
+<svg id="flow" viewBox="0 0 720 420"></svg>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>关键</b>：打包按行数从大到小填（<code>rank_first_fit</code> / <code>rank_fewest_entries</code>），
+  拆分按图局部生长（<code>partition_</code>）。两者共用 <code>moves_ → rounds_</code> 的屏障骨架，
+  所以失败与取消的处理也完全一致。
+</div>
+
+<script>
+var NODES=[
+  {id:"start",kind:"term",x:275,y:14,w:170,h:38,text:"plan_reshard"},
+  {id:"dec",kind:"dec",x:265,y:80,w:190,h:60,text:"targets.size() > 1 ?"},
+  {id:"pack",kind:"box",x:30,y:170,w:180,h:48,text:"打包 open_pack_",sub:"N 源 → 1 目标"},
+  {id:"split",kind:"box",x:510,y:170,w:180,h:48,text:"拆分 open_split_",sub:"1 源 → N 目标"},
+  {id:"copym",kind:"box",x:30,y:250,w:180,h:48,text:"copy_k / move_in_",sub:"整片搬入 + base 偏移"},
+  {id:"partm",kind:"box",x:510,y:250,w:180,h:48,text:"partition_ → scatter_",sub:"图生长 + 边重定位"},
+  {id:"rounds",kind:"box",x:265,y:330,w:190,h:48,text:"每目标一轮 refine",sub:"health → heal → restitch → reach"},
+  {id:"done",kind:"term",x:295,y:398,w:130,h:18,text:"finish()"}
+];
+var EDGES=[
+  {from:"start",to:"dec",label:"",route:"both"},
+  {from:"dec",to:"pack",label:"否：1 目标",route:"pack",curve:24},
+  {from:"dec",to:"split",label:"是：N 目标",route:"split",curve:-24},
+  {from:"pack",to:"copym",label:"",route:"pack"},
+  {from:"split",to:"partm",label:"",route:"split"},
+  {from:"copym",to:"rounds",label:"搬完",route:"pack",curve:-20},
+  {from:"partm",to:"rounds",label:"搬完",route:"split",curve:20},
+  {from:"rounds",to:"done",label:"",route:"both"}
+];
+var STEPS=[
+  {node:"start",route:"both",title:"开计划：先判路线",
+   body:"plan_reshard 先校验源与目标列表、度量与几何是否一致，再按目标数分流：一个目标是打包，多个目标是拆分。所有可失败判定都在这里，进入 run 后不再分配。",
+   sym:"packing = targets.size()==1 && targets[0]==this"},
+  {node:"dec",route:"both",title:"判定打包还是拆分",
+   body:"目标只有一个且就是本索引 → 打包；本索引是首个源且目标多于一个 → 拆分；其余组合 config_mismatch_k。多片版 open_ 同样按 targets.size()>1 分流到 open_split_ 或 open_pack_。",
+   sym:"if (targets.size() > 1) open_split_() else open_pack_()"},
+  {node:"pack",route:"pack",title:"打包：按行数从大到小装箱",
+   body:"shard_set::pack 每次挑最大的未放源片，在有空位的目标片里按 rank 打分。rank_first_fit 让一个片填满才填下一个，rank_fewest_entries 让负载铺开。每个 shard_move_t 记 from→into，一行只落一个片。",
+   sym:"target.plan_moves_(..., rank_first_fit | rank_fewest_entries, moves_)"},
+  {node:"partm",route:"split",title:"拆分：按图局部长成一片一片",
+   body:"partition_ 给每个目标片用种子抽一个根，轮流沿源图边广度扩张收邻居，每片最多 part_capacity_ 行；剩下的塞进最小的片。scatter_ 把片内边按 part_slots_ 重定位，跨片边丢弃。",
+   sym:"partition_() · scatter_() · part_slots_[target] / capacity"},
+  {node:"copym",route:"pack",title:"搬运：整片搬入，键跟随，水印发布",
+   body:"copy_ 逐行 std::move 值、键、邻居表，邻居 ID 加 base 偏移，拓扑不变。publish_copied_ 一次 file 键列并把 last_visible_id_ 推到新行数，源随后 forget_ 清空。",
+   sym:"copy_(task) · publish_copied_() · neighbor += base"},
+  {node:"rounds",route:"both",title:"接线：每个目标跑一轮 refine",
+   body:"bind_target_ 把 refine plan 绑到目标，跑 health/heal/hubs/gather/restitch/reach 七阶段，把丢弃的跨片边补回。settle_target_ 折叠各目标报告，finish() 返回 reshard_report_t。",
+   sym:"bind_target_() · rounds_.run(...) · settle_target_()"}
+];
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("flow"),cur=0;
+function el(t,a,txt){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(txt!=null)e.textContent=txt;return e;}
+function byId(id){for(var i=0;i<NODES.length;i++)if(NODES[i].id===id)return NODES[i];return null;}
+function anchor(n,s){if(s==="l")return{x:n.x,y:n.y+n.h/2};if(s==="r")return{x:n.x+n.w,y:n.y+n.h/2};if(s==="t")return{x:n.x+n.w/2,y:n.y};return{x:n.x+n.w/2,y:n.y+n.h};}
+function edgePath(a,b,curve){
+  var dx=(b.x+b.w/2)-(a.x+a.w/2),dy=(b.y+b.h/2)-(a.y+a.h/2),from,to;
+  if(Math.abs(dx)>=Math.abs(dy)){from=anchor(a,dx>=0?"r":"l");to=anchor(b,dx>=0?"l":"r");}
+  else{from=anchor(a,dy>=0?"b":"t");to=anchor(b,dy>=0?"t":"b");}
+  if(!curve)return{d:"M"+from.x+","+from.y+" L"+to.x+","+to.y,mid:{x:(from.x+to.x)/2,y:(from.y+to.y)/2}};
+  var cx=(from.x+to.x)/2+curve,cy=(from.y+to.y)/2;
+  return{d:"M"+from.x+","+from.y+" Q"+cx+","+cy+" "+to.x+","+to.y,mid:{x:(from.x+2*cx+to.x)/4,y:(from.y+2*cy+to.y)/4}};
+}
+function render(){
+  while(svg.firstChild)svg.removeChild(svg.firstChild);
+  var s=STEPS[cur];
+  EDGES.forEach(function(e,i){
+    var a=byId(e.from),b=byId(e.to),p=edgePath(a,b,e.curve||0);
+    var active=(s.route==="both"||e.route===s.route||e.route==="both");
+    svg.appendChild(el("path",{d:p.d,"class":"edge"+(active?" hot":"")}));
+    if(e.label)svg.appendChild(el("text",{x:p.mid.x,y:p.mid.y-4,"text-anchor":"middle","class":"edge-lab"},e.label));
+  });
+  NODES.forEach(function(n){
+    var active=n.id===s.node;
+    var dim=(s.route!=="both"&&((n.id==="pack"||n.id==="copym")&&s.route==="split")||((n.id==="split"||n.id==="partm")&&s.route==="pack"));
+    var g=el("g",{"class":"n-"+n.kind+(active?" n-cur":"")+(dim?" n-dim":"")});
+    var h=n.kind==="term"&&n.h<30?n.h:n.h;
+    g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:h,rx:n.kind==="term"?12:6}));
+    g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+(n.sub?18:h/2+4),"text-anchor":"middle"},n.text));
+    if(n.sub)g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+32,"text-anchor":"middle","class":"edge-lab"},n.sub));
+    svg.appendChild(g);
+  });
+  document.getElementById("explain").innerHTML=
+    '<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div>"+
+    '<div class="sym">'+s.sym+"</div>";
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={nodes:NODES,edges:EDGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

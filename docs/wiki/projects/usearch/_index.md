@@ -65,6 +65,12 @@ refs:
 - **v2 新增**：[`f13-numa-domain-binding.md`](f13-numa-domain-binding.md) —— 内存域绑定：带域分配器在分配时落页，执行器按拓扑给每线程定家，主场按域相等选择
 - **v2 新增**：[`f14-refine-reachability-audit.md`](f14-refine-reachability-audit.md) —— refine 精修：七阶段重选邻居，锁内整行改写，开合两次审计修孤岛
 
+- **v2 新增**：[`f15-health-reachability-audit.md`](f15-health-reachability-audit.md) —— health 可达性审计：单向抽根双向逐层扫描，非递归 Tarjan 找孤岛，只读给出 reachability_t
+
+- **v2 新增**：[`f16-reshard-shard-pack-split.md`](f16-reshard-shard-pack-split.md) —— reshard 重分片：多源按行数装箱、单源按图局部切分，搬迁边重定位键跟随，每目标一轮 refine 接线
+
+- **v2 新增**：[`f17-sample-roots-regions-projection.md`](f17-sample-roots-regions-projection.md) —— SAMPLE 抽样：配额翻倍抽根、贪心路径与区域半径铺点，展示点拟合/随机投影/经典缩放三种坐标
+
 ## 关键取舍
 
 **最重要的取舍是「模板矩阵替代单一实现」。** 模态 × 驻留层 × CPU/GPU 能力全部在编译期展开，热路径零虚调用；代价是代码量与编译时间巨大（`ram_index.hpp` 单文件 6849 行）。

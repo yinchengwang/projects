@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>等待队列里挂起的请求状态</title>
+<!-- viz: project=elasticsearch feature=refresh-listeners
+     source: server/src/main/java/org/elasticsearch/index/shard/RefreshListeners.java#addOrNotify
+     kind: collection-state
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --slot:#eef4f2;--slotline:#c9dcd6;--used:#c3e3d6;--best:#176b55;
+    --hot:#d0604f;--empty:#f8faf9;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);
+         padding:9px 11px;margin-bottom:8px}
+  .panel .hd{display:flex;align-items:baseline;gap:8px;margin-bottom:6px}
+  .panel .hd b{font-size:11.5px;color:#123f39}
+  .panel .hd span{font-size:10px;color:#8a9a98;font-family:Consolas,monospace}
+  .slots{display:flex;gap:3px;flex-wrap:wrap}
+  .slot{width:52px;height:42px;border:1px solid var(--slotline);border-radius:5px;
+        background:var(--slot);display:flex;flex-direction:column;
+        align-items:center;justify-content:center;font-size:9px;
+        font-family:Consolas,monospace;color:#5d716e;position:relative}
+  .slot .id{font-size:11.5px;font-weight:700;color:#14513f}
+  .slot.used{background:var(--used)}
+  .slot.empty{background:var(--empty);color:#c0ccc9}
+  .slot.hot{box-shadow:inset 0 0 0 2px var(--hot);background:#f8e3dd}
+  .slot.top::after{content:"top";position:absolute;top:-1px;right:2px;
+                   font-size:7.5px;color:var(--hot);letter-spacing:.5px}
+  .slot.pick{box-shadow:inset 0 0 0 2px var(--best);background:#d8ecdf}
+  .meter{margin-top:5px;font-size:10px;color:#5d716e;font-family:Consolas,monospace}
+
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>等待队列里挂起的请求状态</h2>
+<div class="sub">两个等待列表按位置与 checkpoint 分开，共用一个容量上限（默认 1000）。</div>
+
+<div class="panel">
+  <div class="hd"><b>locationRefreshListeners</b><span>按 Translog.Location 等待，回调携带 forced 标志</span></div>
+  <div class="slots" id="cand"></div>
+  <div class="meter" id="candMeter"></div>
+</div>
+
+<div class="panel">
+  <div class="hd"><b>checkpointRefreshListeners</b><span>按 seqno checkpoint 等待，失败时返回明确异常</span></div>
+  <div class="slots" id="res"></div>
+  <div class="meter" id="resMeter"></div>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>两类等待共容量</b>：roomForListener 把两个列表的 size 相加后与 maxRefreshes 比较。
+  位置等待者可因槽位耗尽被强制刷新唤醒，checkpoint 等待者则当场拒绝——语义不同，退出策略也不同。
+</div>
+
+<script>
+// 每一步的两个集合状态
+var STEPS = [
+  {
+    title: "① 初始：两个列表都是 null（懒创建）",
+    cand: [], candCap: 6,
+    res: [], resCap: 3,
+    body: "locationRefreshListeners 与 checkpointRefreshListeners 默认是 null——大多数 refresh 周期根本不需要列表。第一个等待者到来时才 new ArrayList，容量上限由 index.max_refresh_listeners（默认 1000）约束。",
+    sym: "locationRefreshListeners == null && checkpointRefreshListeners == null",
+    hot: { cand: [], res: [] }
+  },
+  {
+    title: "② 三个写请求挂起：位置 42、43、45",
+    cand: [{ id: "42", d: "loc" }, { id: "43", d: "loc" }, { id: "45", d: "loc" }], candCap: 6,
+    res: [], resCap: 3,
+    body: "WAIT_UNTIL 写请求记下 translog location 并挂入 location 列表。每个元素还保存了调用方的 ThreadContext——refresh 回调在刷新线程执行，不恢复上下文会丢 header 与追踪信息。",
+    sym: "listeners.add(new Tuple<>(location, contextPreservingListener))",
+    hot: { cand: [0, 1, 2], res: [] }
+  },
+  {
+    title: "③ checkpoint 等待者加入，两类共容量",
+    cand: [{ id: "42", d: "loc" }, { id: "43", d: "loc" }, { id: "45", d: "loc" }], candCap: 6,
+    res: [{ id: "38", d: "ckpt" }, { id: "41", d: "ckpt" }], resCap: 3,
+    body: "checkpoint 等待者挂到另一个列表，roomForListener 把两类 size 相加后与上限比较。共容量让分片侧待处理监听器总量有硬上界，pendingCount() 一个数字就能反映压力。",
+    sym: "roomForListener(maxRefreshes, locationListeners, checkpointListeners)",
+    hot: { cand: [], res: [0, 1] }
+  },
+  {
+    title: "④ refresh 到 43：42/43 唤醒，45 保留",
+    cand: [{ id: "45", d: "loc" }, { id: "空", d: "" }, { id: "空", d: "" }], candCap: 6,
+    res: [{ id: "38", d: "ckpt" }, { id: "空", d: "" }, { id: "空", d: "" }], resCap: 3,
+    body: "afterRefresh 采样 currentRefreshLocation=43、checkpoint=38。位置 42/43 与 checkpoint 38 满足被唤醒；45 与 41 没到水位，在锁内被放回新列表，等下一次 refresh。",
+    sym: "location.compareTo(currentRefreshLocation) <= 0 → fire",
+    hot: { cand: [0], res: [0] }
+  }
+];
+
+var cur = 0;
+
+function renderSlots(el, items, cap, hotSet, meterEl, label) {
+  var html = "";
+  for (var i = 0; i < cap; i++) {
+    var it = items[i];
+    var cls = "slot";
+    if (!it) cls += " empty";
+    else {
+      cls += " used";
+      if (i === 0) cls += " top";
+      if (hotSet && hotSet.indexOf(i) >= 0) cls += " hot";
+    }
+    html += '<div class="' + cls + '">' +
+      (it ? '<span class="id">' + it.id + '</span><span>' + it.d.toFixed(2) + "</span>"
+          : '<span>空</span>') + "</div>";
+  }
+  el.innerHTML = html;
+  var used = items.filter(Boolean).length;
+  meterEl.textContent = label + "：" + used + " / " + cap +
+    (used ? " · 堆顶（要被踢的）= " + items[0].d.toFixed(2) : " · 空");
+}
+
+function render() {
+  var s = STEPS[cur];
+  renderSlots(document.getElementById("cand"), s.cand, s.candCap,
+    s.hot.cand, document.getElementById("candMeter"), "占用");
+  renderSlots(document.getElementById("res"), s.res, s.resCap,
+    s.hot.res, document.getElementById("resMeter"), "占用");
+
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    (s.sym ? '<div class="sym">' + s.sym + "</div>" : "");
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+
+render();
+window.__viz = {
+  steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>

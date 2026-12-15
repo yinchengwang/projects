@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>reshard 阶段与读者时间轴</title>
+<!-- viz: project=usearch feature=reshard-shard-pack-split
+     source: include/usearch/utilities/ram_shards.hpp#read_committed
+     kind: timeline-gantt
+     steps: 3 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --t1:#c3e3d6;--t2:#a8d5c3;--t3:#8cc7b0;--t4:#6fb69a;--wait:#eef4f2;
+    --lock:#f6cdbe;--hot:#d0604f;--grid:#eef3f1;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .grid{stroke:var(--grid);stroke-width:1}
+  .lane-lab{font-size:10px;fill:#5d716e;font-family:Consolas,monospace}
+  .task{stroke:#8fbfa8;stroke-width:1}
+  .task.t1{fill:var(--t1)}.task.t2{fill:var(--t2)}
+  .task.t3{fill:var(--t3)}.task.t4{fill:var(--t4)}
+  .task.wait{fill:var(--wait);stroke-dasharray:3 2}
+  .task.lock{fill:var(--lock);stroke:#d0604f}
+  .task.hot{stroke:var(--hot);stroke-width:2.4}
+  .task-lab{font-size:8px;fill:#2c4a44;font-family:Consolas,monospace}
+  .axis-lab{font-size:9px;fill:#8a9a98;font-family:Consolas,monospace}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>重分片各阶段与读者查询的时间轴</h2>
+<div class="sub">橙色=窗口/锁关闭 Readers，斜纹=读者重试等待，绿色=读者可正常查询。</div>
+<svg id="gantt" viewBox="0 0 720 320"></svg>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>窗口只在搬迁阶段关</b>：<code>read_committed</code> 保证跨片提交原子，
+  <code>begin_window</code>/<code>read_retrying_once</code> 让原地重排时读者看到整批或什么都没有；
+  接线阶段只改邻居表，读者照常走。
+</div>
+
+<script>
+var LANES=[
+  {name:"写入者",tasks:[
+    {s:0,e:2,label:"规划·关发放器",cls:"lock"},
+    {s:2,e:10,label:"搬迁 move_in_",cls:"t2"},
+    {s:10,e:18,label:"refine 轮次",cls:"t4"},
+    {s:18,e:20,label:"finish·reopen",cls:"t3"}]},
+  {name:"目标片",tasks:[
+    {s:2,e:10,label:"搬入行+键",cls:"t2"},
+    {s:6,e:8,label:"commit",cls:"lock"},
+    {s:10,e:18,label:"restitch 邻居",cls:"t4"}]},
+  {name:"读者查询",tasks:[
+    {s:0,e:2,label:"正常",cls:"t1"},
+    {s:2,e:6,label:"正常",cls:"t1"},
+    {s:6,e:8,label:"重试",cls:"wait"},
+    {s:8,e:10,label:"正常",cls:"t1"},
+    {s:10,e:20,label:"正常·整行拷贝",cls:"t1"}]},
+  {name:"源索引",tasks:[
+    {s:0,e:2,label:"独占",cls:"lock"},
+    {s:2,e:8,label:"搬出中",cls:"t2"},
+    {s:8,e:20,label:"reopen·可插入",cls:"t3"}]}
+];
+var STEPS=[
+  {title:"① 规划：关发放器，读者照常",
+   body:"plan_reshard 关掉目标与源的发放器，插入收到 contended_k；但查询不持发放器，仍正常走。可失败的事都在这里做完。",
+   sym:"close_gated_() · executor.claim()"},
+  {title:"② 搬迁：提交括号与窗口挡住读者",
+   body:"move_in_ 在 begin_commit/end_commit 里发布所有目标片，读者 read_committed 若撞上跨片提交就重读；原地重打包的 begin_window 让 read_retrying_once 重读一次。窗口只在搬迁阶段关。",
+   sym:"read_committed(read) · read_retrying_once(read)"},
+  {title:"③ 接线：读者恢复，源已放开",
+   body:"搬空后源立即 reopen 接收插入；每个目标跑一轮 refine，只改邻居表，读者在节点锁内整行拷贝，看到整版旧邻居或整版新邻居。",
+   sym:"rewrite_list_(node_id, connectivity, context) · copy_neighbors_"}
+];
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("gantt"),cur=0;
+var PAD={l:82,r:20,t:26,b:34},W=720,H=320,TMAX=20;
+function el(t,a,txt){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(txt!=null)e.textContent=txt;return e;}
+function tx(t){return PAD.l+t/TMAX*(W-PAD.l-PAD.r);}
+function render(){
+  while(svg.firstChild)svg.removeChild(svg.firstChild);
+  var s=STEPS[cur],laneH=(H-PAD.t-PAD.b)/LANES.length;
+  for(var t=0;t<=TMAX;t+=2){
+    svg.appendChild(el("line",{x1:tx(t),y1:PAD.t,x2:tx(t),y2:H-PAD.b,"class":"grid"}));
+    svg.appendChild(el("text",{x:tx(t),y:H-PAD.b+13,"text-anchor":"middle","class":"axis-lab"},String(t)));
+  }
+  LANES.forEach(function(lane,li){
+    var y=PAD.t+li*laneH;
+    svg.appendChild(el("text",{x:10,y:y+laneH/2+3,"class":"lane-lab"},lane.name));
+    lane.tasks.forEach(function(tk,ti){
+      var x=tx(tk.s),w=tx(tk.e)-tx(tk.s),th=Math.max(14,laneH-10),ty=y+5;
+      var hot=(cur===1&&tk.cls==="wait")||(cur===1&&tk.cls==="lock"&&li===1)||
+              (cur===2&&li===2&&tk.cls==="t1")||(cur===0&&li===0&&tk.cls==="lock");
+      svg.appendChild(el("rect",{x:x,y:ty,width:w,height:th,rx:3,"class":"task "+tk.cls+(hot?" hot":"")}));
+      if(w>40)svg.appendChild(el("text",{x:x+w/2,y:ty+th/2+3,"text-anchor":"middle","class":"task-lab"},tk.label));
+    });
+  });
+  document.getElementById("explain").innerHTML=
+    '<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div>"+
+    '<div class="sym">'+s.sym+"</div>";
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={lanes:LANES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>
