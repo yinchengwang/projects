@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>LUT 被复用的候选轨迹</title>
+<!-- viz: project=diskann feature=pq-lookup-distance
+     source: diskann-disk/src/search/provider/disk_provider.rs#pq_distances
+     kind: trace-path
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --vis:#c3e3d6;--cand:#fdf3e7;--candline:#d9b98a;--best:#176b55;
+    --skip:#eef1f0;--hot:#d0604f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  table{border-collapse:collapse;width:100%;font-size:11px}
+  th,td{border:1px solid var(--line);padding:4px 7px;text-align:left}
+  th{background:var(--paper);font-weight:600;font-size:10.5px;color:#3c5250}
+  td.num{font-family:Consolas,monospace;text-align:right}
+  tr.step-now{background:#fdf8f2}
+  tr.step-now td{font-weight:700}
+  tr.step-done td{color:#9aa8a5}
+  .tag{display:inline-block;padding:1px 6px;border-radius:3px;font-size:9.5px;font-family:Consolas,monospace}
+  .tag.reuse{background:var(--vis);color:#14513f}
+  .tag.build{background:var(--cand);color:#7a5a2a}
+  .tag.best{background:var(--best);color:#fff}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>同一张 LUT 服务整轮搜索</h2>
+<div class="sub">一次查询只预算一次 LUT（8 KB），之后一批又一批候选复用它查距离，直到下一次查询覆盖。</div>
+
+<table>
+  <thead><tr><th>阶段</th><th>候选 id</th><th class="num">查表次数</th><th>动作</th><th>说明</th></tr></thead>
+  <tbody id="rows"></tbody>
+</table>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>复用的意义</b>：预算 LUT 花约 8×256×16 = 32768 次乘加；之后每个候选只需 8 次查表加法。
+  若一轮评估 5000 个候选，前期成本摊到每候选约 6.5 次——而全精度距离每候选要 128 次乘加。
+  库越大，这张不随库规模增长的 8 KB 表就越值。
+</div>
+
+<script>
+var ROWS=[
+  {stage:"查询预处理",ids:"—",lookups:0,act:"build",tag:"build",
+   why:"prepare_query 调 process_into，把查询到 8 段×256 中心的距离写进 aligned_pqtable_dist_scratch。这张 8 KB 的 LUT 此后不再重算。"},
+  {stage:"批次 1",ids:"0, 3, 5, 7",lookups:32,act:"reuse ×4",tag:"reuse",
+   why:"distances_unordered 取 4 个 id，aggregate_coords 聚合它们的码，pq_dist_lookup 在同一张 LUT 上查 4×8=32 次。前 4 个距离回调给搜索。"},
+  {stage:"批次 2",ids:"9, 11, 12, 14",lookups:32,act:"reuse ×4",tag:"reuse",
+   why:"图游走到下一批邻居，仍是同一张 LUT。字节码换了，表没换——这正是「一次预算、整轮复用」。"},
+  {stage:"批次 3",ids:"18, 21, 25, 30",lookups:32,act:"reuse ×4",tag:"reuse",
+   why:"又一批候选复用同一张表。搜索继续扩展，LUT 始终常驻缓存；直到本次查询结束，下一条查询才覆盖它。"}
+];
+var CUT=[1,2,3,4];
+var STEPS=[
+  {title:"① 查询开始：只算一次 LUT",body:"prepare_query 把查询拷进 query_scratch，再按度量把距离预算进 LUT。这一步是本轮唯一的距离重活。",sym:"table.process_into::<SquaredL2, _>(&query_scratch, dst)",cut:1},
+  {title:"② 第一批候选：4 个 id 共用一张表",body:"每批最多 max_vectors() 个候选。4 个 id 的码聚合成连续缓冲，pq_dist_lookup 按段分块查表。每个候选 8 次查表加法，没有一次乘法。",sym:"compute_pq_distance(ids, ..., &pq_scratch.aligned_pqtable_dist_scratch, ...)",cut:2},
+  {title:"③ 第二批：换候选不换表",body:"图搜索扩展到新邻居，候选 id 变了，但 LUT 没变。这就是 ADC 的核心——昂贵计算与候选数解耦。",sym:"f(distance, *id)",cut:3},
+  {title:"④ 整轮结束前表一直有效",body:"一批又一批候选查同一张表，表始终 8 KB、始终缓存友好。下一条查询到来时 prepare_query 覆盖它，开始新的复用周期。",sym:"self.set(query)?; self.preprocess_query(pq_data, metric)",cut:4}
+];
+var cur=0;
+function render(){
+  var s=STEPS[cur],cut=s.cut;
+  document.getElementById("rows").innerHTML=ROWS.slice(0,cut).map(function(r,i){
+    var cls=i===cut-1?"step-now":"step-done";
+    return '<tr class="'+cls+'"><td>'+r.stage+'</td><td>'+r.ids+'</td>'+
+      '<td class="num">'+r.lookups+'</td><td><span class="tag '+r.tag+'">'+r.act+'</span></td>'+
+      '<td>'+r.why+'</td></tr>';
+  }).join("");
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div>'+
+    '<div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render();}};
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};
+document.getElementById("reset").onclick=function(){cur=0;render();};
+render();
+window.__viz={kind:"trace-path",rows:ROWS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

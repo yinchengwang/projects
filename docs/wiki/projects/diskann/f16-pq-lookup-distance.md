@@ -148,6 +148,18 @@ pub struct DotAndNorm { dot: f32, square_norm: f32 }
 
 `InvalidLength` 表示 `indices.len() != data.nrows()`——码长与段数不符；`OutOfBounds` 表示某个 `indices[i] >= data.ncols()`——中心编号越界。有个微妙细节：`u8::try_from(data.ncols())` 失败（即列数 ≥ 256）时**不检查越界**，因为所有 u8 下标必然在 0..255 内、对 ≥256 列都合法。这不是疏漏，而是对"256 中心刚好用满 u8"这一事实的利用。
 
+### `NUM_PQ_CENTROIDS`：把 256 写成编译期常量
+
+`diskann-providers/src/model/pq` 里定义了全局常量 `NUM_PQ_CENTROIDS = 256`，`pq_dist_lookup` 用 `const { assert!(NUM_PQ_CENTROIDS == 256, "...") }` 在单态化后检查它。这不是普通断言——它发生在编译期，若常量被改成别的值，含这个函数的二进制直接编译失败。配合 `u8` 字节码，"中心编号一定落在表列范围内"成为类型层面的事实，热循环才能放心用三个 `unchecked`。这个常量还决定 LUT 的物理宽度：`distances` 视图固定 `NUM_PQ_CENTROIDS` 列，`pq_dist_lookup` 用 `&pq_dists[..NUM_PQ_CENTROIDS * pq_nchunks]` 截出有效区间，多余槽位不参与查表。
+
+### 对齐分配器 A128：让缓冲首地址对齐缓存线
+
+四块缓冲都用 `Poly::broadcast(value, len, AlignedAllocator::A128)` 分配，测试 `test_pq_scratch` 逐块断言地址模 128 为 0。128 字节对齐不是随便选的：它让 LUT 每行 1 KB 的边界与缓存线对齐，SIMD 加载与 tiling 分块都不会跨线撕裂。`query_scratch` 是唯一的例外——它是普通 `Vec<f32>`，因为查询只在预算阶段被顺序读取一次，不进热循环，不需要对齐。这个差异说明对齐是按需的：热路径上的缓冲才值得为对齐付出分配器的复杂性。
+
+### `distances` 的两种视图与 `get_unchecked` 的前提
+
+`pq_dist_lookup` 内部把 LUT 解释成 `rowmajor::Ref<f32>`，外层 `quantizer_preprocess` 则把它解释成 `rowmajor::Mut<f32>`——同一段内存，写时按可变视图、读时按只读视图。三个 `unchecked` 调用的安全前提由四件事共同保证：其一，`NUM_PQ_CENTROIDS == 256` 的编译期断言；其二，`pq_dist_lookup` 开头对 `pq_coordinates` 与 `pq_dists` 的 `try_from_data` 形状校验；其三，`dists_out` 的长度检查；其四，`centroid` 类型是 `u8`，取值范围天然被 `0..=255` 覆盖。缺任何一条，热循环的裸访问都可能越界——这也是这个函数不对外暴露任意输入的原因。
+
 <figure class="wiki-viz" data-viz="diskann-pqlookup-reuse-trace" data-kind="trace-path" data-title="一次搜索里距离表被复用到的那些候选"></figure>
 
 ## 怎么实现的
@@ -196,7 +208,9 @@ pub struct DotAndNorm { dot: f32, square_norm: f32 }
 
 `DiskAccessor::pq_distances(ids, f)` 调完 `compute_pq_distance` 后，`for (i, id) in ids.iter().enumerate()` 把 `aligned_dist_scratch[i]` 与 id 配对回调。`DistancesUnordered::distances_unordered` 每次取 `scratch.pq_scratch.max_vectors()` 个 id 组成一批，批内调 `pq_distances`。所以一张 LUT 服务的不是一个候选，而是整轮搜索里一批又一批的候选——直到下一次查询调 `prepare_query` 覆盖它。
 
-### 一次操作里数据怎么变
+## 一次操作里数据怎么变
+
+下面把一次查询从到达直到候选距离回调的数据流逐阶段列出。注意 LUT 只在第三阶段出现一次，此后所有候选阶段都只读它、不写它——这是"一次预算、整轮复用"的结构性保证，而不是靠调用方自觉。
 
 | 阶段 | 数据形态 | 驻留位置 |
 |---|---|---|
@@ -208,7 +222,13 @@ pub struct DotAndNorm { dot: f32, square_norm: f32 }
 | 查表累加 | 每候选一个 f32，按段加 | `aligned_dist_scratch` |
 | 回调 | `(distance, id)` 逐个交给搜索 | `FnMut(f32, u32)` |
 
-### 关键取舍
+整个流程里只有两个"写密集"点：第三阶段把 LUT 填满，第六阶段把每个候选的累加和写进 scratch。其余都是拷贝或读取。字节码从 `pq_compressed_data` 到 `pq_coordinate_scratch` 是一次按 id 的重排拷贝，目的是把散在整张码表里的若干行聚成连续块——如果跳过这一步直接查，`element_unchecked` 就要跨大步长访存，缓存局部性会退化。聚合这一步看似多余，实则是把"随机 id"换成"顺序扫描"的关键过渡。
+
+另一个值得注意的边界是批大小。`max_vectors()` 返回 `aligned_dist_scratch.len()`，即图度数；如果它为 0，`distances_unordered` 直接返回 `IndexError`（"pq scratch must support at least one vector"），不会进入查表。批内 id 数可以小于 `max_vectors()`，此时只有前 `n_pts` 个输出槽被读写——PQScratch 按最大批一次性分配，按实际批使用，避免了每批重新分配。这种"按上界分配、按实际使用"的模式在图搜索里很常见，代价是少量内存闲置，换来的是稳定的零分配延迟。
+
+最后要强调表与候选的顺序解耦。`aggregate_coords` 严格按 `ids` 的顺序把码写进连续缓冲，`pq_dist_lookup` 也按同样的行顺序累加，`DiskAccessor::pq_distances` 最后又按 `ids.iter().enumerate()` 把输出配对回调。三次"同序"保证了一个看似平凡却关键的性质：批次里第 i 个距离一定属于第 i 个 id。图搜索拿到 `(distance, id)` 后直接更新 Top-k，不需要额外的 id→距离映射表。把顺序约定贯穿三段代码，比在每段之间传递映射更省内存也更不容易出错——代价是任何一段擅自重排都会静默污染结果，所以这三处都不做并行排序，只按输入序推进。
+
+## 关键取舍
 
 **取舍一：预算一次 vs 逐候选算。** 8 KB 的 LUT 一次算 32768 次乘加，换来每候选 8 次查表加法。库越大越划算；小库上可能不值。这是 ADC 的固有前提，不是实现缺陷。
 

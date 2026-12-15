@@ -101,6 +101,8 @@ refs:
 
 - **v2 新增**：[`f15-pq-codebook-training.md`](f15-pq-codebook-training.md) —— PQ 码本训练：逐段独立跑 kmeans++ 与 Lloyd's，中心拼回一张 BasicTable
 
+- **v2 新增**：[`f16-pq-lookup-distance.md`](f16-pq-lookup-distance.md) —— PQ 距离表与查表求距：一次预算 8 KB LUT，整轮搜索按段查表累加
+
 ## 关键取舍
 
 **源码事实：** `diskann/src/graph/config/defaults.rs` 写 `ALPHA = 1.2`、`GRAPH_SLACK_FACTOR = 1.3`、`MAX_OCCLUSION_SIZE = 750`；`graph/pipnn/mod.rs` 声明 build 不选起点、不量化、不序列化、不搜索；`diskann-disk/src/search/provider/disk_sector_graph.rs` 的扇区寻址为 `i / num_nodes_per_sector`；`diskann-inmem/src/epoch.rs` 警告长寿命读者会无限延迟回收；`diskann-garnet/docs/ffi-design.rs` 声明「not compiled」但必须随 lib.rs 同步。

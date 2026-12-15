@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>查表求距推进</title>
+<!-- viz: project=diskann feature=pq-lookup-distance
+     source: diskann-providers/src/model/pq/fixed_chunk_pq_table.rs#pq_dist_lookup
+     kind: step-machine
+     steps: 7 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --code:#cfe8de;--lut:#b8dcce;--acc:#8fc9b6;--idle:#eef4f2;
+    --hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .lane{display:flex;align-items:center;gap:8px;margin-bottom:8px}
+  .lane .tag{width:88px;flex:0 0 88px;font:10.5px Consolas,monospace;color:#3c5250;text-align:right}
+  .cells{display:flex;gap:3px;flex:1}
+  .cell{width:30px;height:34px;border-radius:4px;display:flex;align-items:center;justify-content:center;
+        font:10px Consolas,monospace;border:1px solid #c9dcd6;background:var(--idle);transition:background .15s}
+  .cell.code{background:var(--code)}.cell.lut{background:var(--lut)}.cell.acc{background:var(--acc)}
+  .cell.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line);font-weight:700}
+  .cell.dim{background:#f4f6f5;color:#b0bcb9}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:12px 14px;min-height:96px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}.dot.cur{background:var(--ok)}
+  .note{margin-top:13px;font-size:11px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>一次查表求距：从 8 个字节到 1 个距离</h2>
+<div class="sub">一个候选的 8 段码，逐段在 LUT 里寻址、累加。橙色标出这一步动的那一段。</div>
+
+<div class="lane"><div class="tag">候选字节码</div><div class="cells" id="code"></div></div>
+<div class="lane"><div class="tag">LUT[chunk]</div><div class="cells" id="lut"></div></div>
+<div class="lane"><div class="tag">累加器 d</div><div class="cells" id="acc"></div></div>
+
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="auto">自动播放</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">7</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+<div class="note">
+  <b>看懂这张图</b>：每段只做一次 <code>centroid = code[chunk]</code>（u8 直接当下标）、
+  一次 <code>row = LUT[chunk]</code>、一次 <code>d += row[centroid]</code>。
+  全程没有乘法、没有解码、没有分支——乘加工作已在 <code>prepare_query</code> 阶段一次性做进 LUT。
+</div>
+
+<script>
+var CHUNKS=8;
+var CODES=[12,200,7,63,145,88,3,231];        // 候选的 8 个字节码（中心编号）
+var LUTVAL=[0.42,3.10,1.75,0.88,2.36,1.02,0.55,4.11]; // 每次查表读到的距离（示意）
+var STEPS=[
+  {title:"① 起点：LUT 已预算好，候选码就绪",body:"prepare_query 已把查询到 8 段所有中心的距离写进 LUT（8×256 f32）。本候选的 8 个字节码已由 aggregate_coords 聚合到连续缓冲。dists_out 的前 n_pts 个位置刚被 fill(0.0) 清零。",sym:"d.fill(0.0)",active:-1,upto:0},
+  {title:"② 段 0：取码 12，查 LUT[0][12]",body:"centroid = coordinates[point][0] = 12（u8）。row = distances.row_unchecked(0)，读 row.get_unchecked(12) = 0.42，加到 d。u8 天然 0..255，配合 256 中心的 const assert，索引一定安全。",sym:"*d += distances.row_unchecked(chunk).get_unchecked(centroid)",active:0,upto:1},
+  {title:"③ 段 1：取码 200，加 3.10",body:"第二段码是 200，查 LUT[1][200] = 3.10。LUT 的每一行连续排布（256 个 f32 = 1 KB），按 u8 取元素只是行内偏移，缓存友好。",sym:"centroid = *coordinates.element_unchecked(point, chunk)",active:1,upto:2},
+  {title:"④ 段 2–3：继续累加",body:"段 2 码 7 → 1.75，段 3 码 63 → 0.88。每段的成本完全一样：一次字节读 + 一次行定位 + 一次 f32 读 + 一次加法。没有因为某段维度宽而多算——复杂性全在 LUT 预算阶段吸收了。",sym:"for offset in 0..cur_tile_size",active:3,upto:4},
+  {title:"⑤ 段 4–5：TILE_SIZE=16 分块覆盖",body:"若段数超过 16，pq_dist_lookup 按 16 段一块处理，每块 16×256×4=16 KB 装进 L1。本例只有 8 段，走余数块一次算完。候选字节码也只读这 8 段对应的列，访存集中。",sym:"TILE_SIZE: usize = 16",active:5,upto:6},
+  {title:"⑥ 段 6–7：最后两段",body:"段 6 码 3 → 0.55，段 7 码 231 → 4.11。8 段全部加完，d = 0.42+3.10+1.75+0.88+2.36+1.02+0.55+4.11 = 13.19。",sym:"*d += row.get_unchecked(centroid as usize)",active:7,upto:8},
+  {title:"⑦ 结果回调：d 与 id 配对",body:"aligned_dist_scratch[i] = 13.19，DiskAccessor::pq_distances 把 (distance, id) 回调给图搜索。这张 LUT 不丢弃——下一个候选继续查它，直到下次查询 prepare_query 覆盖。",sym:"f(distance, *id)",active:-1,upto:8}
+];
+
+var codeEl=document.getElementById("code"),lutEl=document.getElementById("lut"),accEl=document.getElementById("acc");
+for(var i=0;i<CHUNKS;i++){
+  var c=document.createElement("div");c.className="cell code";c.textContent=CODES[i];codeEl.appendChild(c);
+  var l=document.createElement("div");l.className="cell lut";l.textContent=LUTVAL[i].toFixed(2);lutEl.appendChild(l);
+  var a=document.createElement("div");a.className="cell acc";a.textContent="0";accEl.appendChild(a);
+}
+var dots=document.getElementById("dots");
+for(var i=0;i<STEPS.length;i++){
+  var d=document.createElement("div");d.className="dot";
+  (function(k){d.addEventListener("click",function(){stop();cur=k;render();});})(i);
+  dots.appendChild(d);
+}
+var cur=0,timer=null;
+document.getElementById("total").textContent=STEPS.length;
+function render(){
+  var s=STEPS[cur];
+  var cs=codeEl.children,ls=lutEl.children,as=accEl.children;
+  var sum=0;
+  for(var i=0;i<CHUNKS;i++){
+    cs[i].className="cell code"+(s.active===i?" hot":"");
+    ls[i].className="cell lut"+(s.active===i?" hot":"");
+    as[i].className="cell acc"+(i<s.upto?" acc":"")+(s.active===i?" hot":"");
+    as[i].textContent = i<s.upto ? LUTVAL[i].toFixed(2) : "·";
+    if(i<s.upto) sum+=LUTVAL[i];
+  }
+  explain.innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div>'+
+                    '<div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+  var ds=dots.querySelectorAll(".dot");
+  ds.forEach(function(d,i){d.className="dot"+(i<cur?" done":"")+(i===cur?" cur":"");});
+}
+function stop(){if(timer){clearInterval(timer);timer=null;document.getElementById("auto").textContent="自动播放";}}
+document.getElementById("next").onclick=function(){stop();if(cur<STEPS.length-1){cur++;render();}};
+document.getElementById("prev").onclick=function(){stop();if(cur>0){cur--;render();}};
+document.getElementById("reset").onclick=function(){stop();cur=0;render();};
+document.getElementById("auto").onclick=function(){
+  if(timer){stop();return;}
+  document.getElementById("auto").textContent="暂停";
+  timer=setInterval(function(){if(cur<STEPS.length-1){cur++;render();}else{stop();}},1400);
+};
+render();
+window.__viz={kind:"step-machine",steps:STEPS.length,codes:CODES,lookupValues:LUTVAL,current:function(){return cur;}};
+</script>
+</body>
+</html>
