@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>WeakAnd 分数堆累积状态</title>
+<!-- viz: project=vespa feature=weakand-threshold-targets
+     source: searchlib/src/vespa/searchlib/queryeval/wand/weak_and_heap.cpp#adjust
+     kind: collection-state
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --slot:#eef4f2;--slotline:#c9dcd6;--used:#c3e3d6;--best:#176b55;--hot:#d0604f;--empty:#f8faf9;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 11px;margin-bottom:8px}
+  .panel .hd{display:flex;align-items:baseline;gap:8px;margin-bottom:6px;flex-wrap:wrap}
+  .panel .hd b{font-size:11.5px;color:#123f39}
+  .panel .hd span{font-size:10px;color:#8a9a98;font-family:Consolas,monospace}
+  .slots{display:flex;gap:3px;flex-wrap:wrap}
+  .slot{width:50px;height:42px;border:1px solid var(--slotline);border-radius:5px;background:var(--slot);
+        display:flex;flex-direction:column;align-items:center;justify-content:center;font-size:9px;
+        font-family:Consolas,monospace;color:#5d716e;position:relative}
+  .slot .id{font-size:11.5px;font-weight:700;color:#14513f}
+  .slot.used{background:var(--used)}.slot.empty{background:var(--empty);color:#c0ccc9}
+  .slot.hot{box-shadow:inset 0 0 0 2px var(--hot);background:#f8e3dd}
+  .slot.top::after{content:"堆底";position:absolute;top:-1px;right:2px;font-size:7px;color:var(--hot)}
+  .slot.pick{box-shadow:inset 0 0 0 2px var(--best);background:#d8ecdf}
+  .meter{margin-top:5px;font-size:10px;color:#5d716e;font-family:Consolas,monospace}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>WeakAnd：前 n 名分数堆随扫描推进</h2>
+<div class="sub">为看清机制，把堆容量缩到 n=5 示意。真实默认是 100（或按份额折算）。堆底（第 n 名）被回写成阈值，只升不降。</div>
+<div class="panel">
+  <div class="hd"><b>_scores（WeakAndPriorityQueue）</b><span>容量 n=5 · 保存当前最好的 5 个分数 · 堆底 = 阈值</span></div>
+  <div class="slots" id="heap"></div>
+  <div class="meter" id="heapMeter"></div>
+</div>
+<div class="panel">
+  <div class="hd"><b>_localScores（本批待回写）</b><span>攒够 scoresAdjustFrequency=4 条才批量 adjust</span></div>
+  <div class="slots" id="local"></div>
+  <div class="meter" id="localMeter"></div>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>为什么堆底就是阈值</b>：堆满后新分数只有优于堆底才能替换，
+  于是堆底（第 n 名）单调抬高。<code>updateThreshold</code> 每轮读它，
+  文档必须超过这条越来越高的线才能入围——这就是"从 Or 渐变到 And"。
+</div>
+<script>
+var CAP=5;
+var STEPS=[
+  {title:"① 初始：堆空，阈值=1",heap:[],local:[],threshold:1,
+   body:"构造期按 n 建空堆，initial_wand_threshold 用 max(1, score) 起步。堆空时 getMinScore() 返回 0，阈值维持 1——命中一个低权重词就能进。",
+   sym:"WeakAndPriorityQueue::createHeap(n, thread_safe)",hot:[]},
+  {title:"② 前三篇命中：堆未满，直接 push",heap:[9,6,7],local:[9,6,7],threshold:1,
+   body:"doUnpack 把分数放进 _localScores，同时向堆 push。堆没满时 adjust 不做淘汰，getMinScore() 仍是 0，阈值不动。",
+   sym:"if (!is_full()) _bestScores.push(score)",hot:[0,1,2]},
+  {title:"③ 攒够 4 条，批量回写",heap:[9,7,6,8],local:[],threshold:1,
+   body:"第 4 条到来时 _localScores 攒满 4，调 scores.adjust 批量塞进堆后清空。堆仍不满，阈值还是 1——批量回写摊薄了锁开销。",
+   sym:"if (_localScores.size()==scoresAdjustFrequency) scores.adjust(_localScores)",hot:[3]},
+  {title:"④ 堆满：堆底成为新阈值",heap:[9,8,7,6,5],local:[],threshold:5,
+   body:"第 5 篇（分数 5）进堆后堆满，setMinScore(front) 把堆底 5 写成阈值。下一轮 doSeek 的 updateThreshold 读到 5，门槛抬高。",
+   sym:"if (is_full()) setMinScore(_bestScores.front())",hot:[4]},
+  {title:"⑤ 新分数 3 进不来；6 换掉堆底",heap:[9,8,7,6,6],local:[3,6],threshold:6,
+   body:"堆满后分数 3 不如堆底 5，被丢弃；分数 6 更优，push 后 pop 掉旧的堆底，堆底升到 6。阈值单调抬高，低分文档被跳过。",
+   sym:"else if (_bestScores.front() < score) { push; pop_front; }",hot:[4]}
+];
+var cur=0;
+function slots(el,items,cap,hotSet,meterEl,label,thr){
+  var html="";
+  for(var j=0;j<cap;j++){var t=items[j],c="slot";
+    if(!t)c+=" empty";else{c+=" used";if(j===items.length-1&&items.length===cap)c+=" top";if(hotSet.indexOf(t.v)>=0)c+=" hot"}
+    html+='<div class="'+c+'">'+(t?'<span class="id">'+t.v+"</span><span>分</span>":"<span>空</span>")+"</div>"}
+  el.innerHTML=html;
+  meterEl.textContent=label+"："+items.length+" / "+cap+" · 堆底阈值="+thr;
+}
+function render(){var s=STEPS[cur];
+  var heap=s.heap.map(function(v){return{v:v}}),local=s.local.map(function(v){return{v:v}});
+  slots(document.getElementById("heap"),heap,CAP,s.hot,document.getElementById("heapMeter"),"占用",s.threshold);
+  slots(document.getElementById("local"),local,4,[],document.getElementById("localMeter"),"待回写",s.threshold);
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div>"+(s.sym?'<div class="sym">'+s.sym+"</div>":"");
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render()}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render()}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render()});
+render();window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render()},get:function(){return cur}};
+</script>
+</body>
+</html>

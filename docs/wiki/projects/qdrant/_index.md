@@ -136,6 +136,12 @@ Qdrant 的价值在于**把一条向量查询从 API 入口到磁盘的全链路
 
 - **v2 新增**：[`f46-range-histogram-numeric-filter.md`](f46-range-histogram-numeric-filter.md) —— 数值 Range 过滤：Histogram 分档估选、有序键取候选点与范围宽度的成本
 
+- **v2 新增**：[`f47-condition-match-hasid-isempty-nested.md`](f47-condition-match-hasid-isempty-nested.md) —— Condition 各变体判定边界：Match 等值、HasId 点标识集合、IsEmpty/IsNull 与 Nested 递归
+
+- **v2 新增**：[`f48-compound-filter-must-should-must-not.md`](f48-compound-filter-must-should-must-not.md) —— 复合过滤四侧逻辑：估计定序、逐点短路/批量分区与交并差集合合成
+
+- **v2 新增**：[`f49-geo-radius-bounding-box.md`](f49-geo-radius-bounding-box.md) —— 地理过滤：GeoHash 分桶、范围到桶翻译与桶内精判的两段式查询
+
 ## 关键取舍
 
 **Qdrant 最重要的取舍是「分层可替换而非单体索引」。** 图结构、向量介质、量化编码、payload 索引各有独立 trait/枚举，HNSW 只是其中一种组装方式。

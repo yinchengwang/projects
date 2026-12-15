@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>复合过滤四侧分区推进</title>
+<!-- viz: project=qdrant feature=compound-filter-must-should-must-not
+     source: lib/segment/src/index/query_optimization/optimized_filter.rs#check_batched
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --alive:#c3e3d6;--alive2:#a8d5c3;--dead:#e8e5e2;--excl:#f8dfd7;
+    --hot:#d0604f;--ok:#176b55;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{font-size:11.5px;color:var(--muted);margin-bottom:13px}
+  .track{position:relative;height:70px;border:1px solid #c9dcd6;border-radius:8px;
+         background:var(--paper);display:flex;overflow:hidden}
+  .seg{position:relative;height:100%;display:flex;flex-direction:column;justify-content:center;
+       align-items:center;font-size:10.5px;color:#2c4a44;border-right:1px solid #b8ccc6;
+       transition:flex-basis .22s ease,background .18s;overflow:hidden;padding:0 2px}
+  .seg:last-child{border-right:0}
+  .seg .lbl{font-weight:600;white-space:nowrap}
+  .seg .num{font-size:9.5px;color:#5d716e;white-space:nowrap}
+  .seg.alive{background:var(--alive)}
+  .seg.alive2{background:var(--alive2)}
+  .seg.dead{background:var(--dead);color:#8a9a98}
+  .seg.excl{background:var(--excl);color:#8a3a28}
+  .seg.hot{background:#f8e3dd;box-shadow:inset 0 0 0 2px var(--hot)}
+  .legend{display:flex;gap:14px;margin-top:9px;font-size:10px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:12px;height:12px;border-radius:2px;border:1px solid var(--line)}
+  .sw.alive{background:var(--alive)}.sw.dead{background:var(--dead)}.sw.excl{background:var(--excl)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:96px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:11.5px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}.dot.cur{background:var(--ok)}
+  .note{margin-top:13px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>复合过滤：一批点的四侧分区推进</h2>
+<div class="sub">一批 12 个点。每一步只收缩前段存活集合，红色标出这一步被淘汰/挖掉的部分。</div>
+<div class="track" id="track"></div>
+<div class="legend">
+  <span><i class="sw alive"></i>存活候选</span>
+  <span><i class="sw excl"></i>本步挖掉</span>
+  <span><i class="sw dead"></i>已淘汰</span>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" class="primary" id="next">下一步</button>
+  <button type="button" id="auto">自动播放</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+<div class="note"><b>集合代数</b>：批量路径的注释写作 <code>must ∩ must_not ∩ should ∩ min_should</code>。<code>all_of</code>=交，<code>any_of</code>=并，<code>at_least</code>=门槛并；<code>Select::NonMatches</code> 分支对应差集。前段数组始终是"已通过各侧"的集合。</div>
+<script>
+var N = 12;
+var STEPS = [
+  { title:"起点：整批 12 个点", body:"batch 里装了 12 个点偏移，全部是候选。MustFirst 下先跑 must 侧，再跑 should 侧；order 由 by_rejection 按估计决定。", sym:"self.check_batched(&mut ids, Select::Matches, Rest::Discard)", alive:12, excl:0, dead:0, hot:"alive" },
+  { title:"第 1 步：must 全满足（交）", body:"all_of(must, ids, Matches) 把满足所有 must 条件的点移到数组前段。假设 8 个点通过，后 4 个被淘汰——这一步是各 must 条件命中集合的交。", sym:"select_must_side: all_of(&self.must, ids, Select::Matches, rest)", alive:8, excl:0, dead:4, hot:"dead" },
+  { title:"第 2 步：must_not 挖洞（差）", body:"all_of(must_not, &mut ids[..8], NonMatches) 在前 8 个存活点里把排除条件命中者移到后段。假设挖掉 2 个，存活缩到 6 个——这是从结果集合里做差集。", sym:"all_of(&self.must_not, &mut ids[..n], Select::NonMatches, rest)", alive:6, excl:2, dead:4, hot:"excl" },
+  { title:"第 3 步：should 至少一满足（并）", body:"select_should_side 的 any_of 在存活的 6 个点里筛。空 should 表示无约束会跳过；这里 6 个里 5 个至少命中一条 should，1 个被淘汰。", sym:"any_of(&self.should, ids, Select::Matches, rest)", alive:5, excl:2, dead:5, hot:"dead" },
+  { title:"第 4 步：min_should 门槛（门槛并）", body:"at_least 按 min_should_count 筛门槛。假设门槛为 2，4 个点达标、1 个不达标被淘汰。min_count=0 时这一步退化为无约束。", sym:"at_least(&self.min_should, &mut ids[..n], min_should_count, …)", alive:4, excl:2, dead:6, hot:"dead" },
+  { title:"结果：最终命中 4 个点", body:"前 4 个点就是四侧合成后的最终命中集合。整个过程中每一步只收缩前段；后段累计的淘汰点不再参与后续条件判定——这就是复合过滤省成本的全部秘密。", sym:"matched.extend_from_slice(&batch[..matched_in_batch])", alive:4, excl:2, dead:6, hot:"alive" }
+];
+var cur=0, timer=null;
+var track=document.getElementById("track"), explain=document.getElementById("explain"), dots=document.getElementById("dots");
+document.getElementById("total").textContent=STEPS.length;
+function render(){
+  var s=STEPS[cur];
+  var segs=[
+    {cls:"alive",label:"存活",num:s.alive,key:"alive",bytes:s.alive},
+    {cls:"excl",label:"本步挖掉",num:s.excl,key:"excl",bytes:s.excl},
+    {cls:"dead",label:"已淘汰",num:s.dead,key:"dead",bytes:s.dead}
+  ];
+  track.innerHTML=segs.map(function(seg){
+    var pct=(seg.bytes/N*100).toFixed(3);
+    var on=seg.key===s.hot?" hot":"";
+    return '<div class="seg '+seg.cls+on+'" style="flex:0 0 '+pct+'%">'+
+      (seg.bytes>=1?'<span class="lbl">'+seg.label+'</span><span class="num">'+seg.num+' 点</span>':'')+'</div>';
+  }).join("");
+  explain.innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+  dots.innerHTML=STEPS.map(function(_,i){return '<div class="dot '+(i<cur?"done":i===cur?"cur":"")+'" data-go="'+i+'"></div>';}).join("");
+}
+function stopAuto(){if(timer){clearInterval(timer);timer=null;}document.getElementById("auto").textContent="自动播放";}
+document.getElementById("prev").addEventListener("click",function(){stopAuto();if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){stopAuto();if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){stopAuto();cur=0;render();});
+document.getElementById("auto").addEventListener("click",function(){if(timer){stopAuto();return;}if(cur>=STEPS.length-1){cur=0;render();}this.textContent="暂停";timer=setInterval(function(){if(cur>=STEPS.length-1){stopAuto();return;}cur++;render();},1600);});
+dots.addEventListener("click",function(e){var go=e.target.dataset.go;if(go===undefined)return;stopAuto();cur=parseInt(go,10);render();});
+render();
+window.__viz={steps:STEPS,go:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();}};
+</script>
+</body>
+</html>

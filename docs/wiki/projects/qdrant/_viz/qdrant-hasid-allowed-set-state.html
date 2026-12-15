@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>HasId 允许点标识集合状态</title>
+<!-- viz: project=qdrant feature=condition-match-hasid-isempty-nested
+     source: lib/segment/src/index/struct_payload_index/read_view/filtering.rs#condition_cardinality
+     kind: collection-state
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --slot:#eef4f2;--slotline:#c9dcd6;--used:#c3e3d6;--excluded:#f8dfd7;
+    --hot:#176b55;--exhot:#d0604f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);
+         padding:9px 11px;margin-bottom:8px}
+  .panel .hd{display:flex;align-items:baseline;gap:8px;margin-bottom:6px;flex-wrap:wrap}
+  .panel .hd b{font-size:11.5px;color:#123f39}
+  .panel .hd span{font-size:10px;color:#8a9a98;font-family:Consolas,monospace}
+  .slots{display:flex;gap:4px;flex-wrap:wrap}
+  .slot{width:56px;height:46px;border:1px solid var(--slotline);border-radius:5px;
+        background:var(--slot);display:flex;flex-direction:column;
+        align-items:center;justify-content:center;font-size:9px;
+        font-family:Consolas,monospace;color:#5d716e;position:relative}
+  .slot .id{font-size:12px;font-weight:700;color:#14513f}
+  .slot.in{background:var(--used)}
+  .slot.out{background:var(--excluded);color:#8a3a28}
+  .slot.out .id{color:#8a3a28}
+  .slot.hot{box-shadow:inset 0 0 0 2px var(--hot)}
+  .slot.hotout{box-shadow:inset 0 0 0 2px var(--exhot)}
+  .slot .tag{position:absolute;top:-1px;right:2px;font-size:7.5px;letter-spacing:.4px}
+  .meter{margin-top:6px;font-size:10px;color:#5d716e;font-family:Consolas,monospace}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>HasId 允许点标识集合</h2>
+<div class="sub">集合枚举出的外部 id 先解析成内部偏移成为候选，其余点直接排除。集合越小，省下的回扫越多。</div>
+<div class="panel">
+  <div class="hd"><b>has_id（外部标识集合）</b><span>has_id: MaybeArc&lt;AHashSet&lt;PointIdType&gt;&gt;</span></div>
+  <div class="slots" id="ids"></div>
+  <div class="meter" id="idsMeter"></div>
+</div>
+<div class="panel">
+  <div class="hd"><b>resolved_point_offsets（内部偏移候选）</b><span>sort_unstable 后按偏移顺序读取</span></div>
+  <div class="slots" id="offs"></div>
+  <div class="meter" id="offsMeter"></div>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>为什么适合小集合</b>：has_id 集合多大就解析多少个点，主条件 PrimaryCondition::Ids 直接给出候选偏移；集合接近全集时，枚举成本逼近全扫，优势消失。超过 1000 个 id 时集合改由 Arc 持有以降克隆成本。</div>
+<script>
+var ALL_IDS = [1,2,3,4,5,6,7,8];
+var STEPS = [
+  { title:"① 全部可见点", ids:[], offs:[], hotIds:[], hotOffs:[],
+    body:"未加 HasId 前，所有可见点都是候选。HasId 要做的就是把候选从全集收窄到集合里的那几个点。",
+    sym:"id_tracker.point_mappings().iter_internal_visible()" },
+  { title:"② 装入允许集合 {2,5,7}", ids:[2,5,7], offs:[], hotIds:[2,5,7], hotOffs:[],
+    body:"外部 id 集合装入 has_id。集合里的点标绿、其余点标红：枚举出来的点先进候选，其余点在这一步就被排除。",
+    sym:"has_id.has_id.contains(&external_id)" },
+  { title:"③ 解析成内部偏移", ids:[2,5,7], offs:[1,4,6], hotIds:[], hotOffs:[1,4,6],
+    body:"resolve_external_ids 把每个外部 id 解析成点偏移。解析不到的 id（已删除或不存在）不进入候选。",
+    sym:"id_tracker.resolve_external_ids(point_ids.iter().copied(),…)" },
+  { title:"④ 排序后交给 query_field", ids:[2,5,7], offs:[1,4,6], hotIds:[], hotOffs:[1,4,6],
+    body:"偏移按 sort_unstable 排序：既保证同分点顺序确定，又让存储读取顺序连续。估计 min=exp=max=候选数，主条件直接吐偏移迭代器。",
+    sym:"PrimaryCondition::Ids(ResolvedHasId { … })" }
+];
+var cur = 0;
+function setSlots(el, ids, selected, hot){
+  var html = "";
+  ALL_IDS.forEach(function(id){
+    var inSet = ids.indexOf(id) >= 0;
+    var cls = "slot" + (ids.length ? (inSet ? " in" : " out") : "");
+    if (hot.indexOf(id) >= 0) cls += (inSet ? " hot" : " hotout");
+    html += '<div class="'+cls+'"><span class="id">'+id+'</span>'+
+            (inSet?'<span>允许</span>':'<span>排除</span>')+'</div>';
+  });
+  el.innerHTML = html;
+}
+function render(){
+  var s = STEPS[cur];
+  setSlots(document.getElementById("ids"), s.ids, s.ids, s.hotIds);
+  var offEl = document.getElementById("offs");
+  if (s.offs.length === 0) {
+    offEl.innerHTML = '<div class="slot"><span>待解析</span></div>';
+  } else {
+    offEl.innerHTML = s.offs.map(function(o){
+      return '<div class="slot in'+(s.hotOffs.indexOf(o)>=0?' hot':'')+'"><span class="id">'+o+'</span><span>offset</span></div>';
+    }).join("");
+  }
+  document.getElementById("idsMeter").textContent = "集合："+(s.ids.length?s.ids.join(", "):"空")+" · 命中 "+(s.ids.length?"/ "+s.ids.length:"—");
+  document.getElementById("offsMeter").textContent = "候选偏移："+(s.offs.length?s.offs.join(", "):"待解析");
+  document.getElementById("explain").innerHTML =
+    '<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div>'+
+    '<div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent = cur+1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur===0;
+  document.getElementById("next").disabled = cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz = {steps:STEPS, set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();}, get:function(){return cur;}};
+</script>
+</body>
+</html>

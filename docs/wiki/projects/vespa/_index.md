@@ -120,6 +120,10 @@ Vespa 是大规模实时搜索与向量检索平台：把文档建模、查询�
 
 - **v2 新增**：[`f39-global-filter.md`](f39-global-filter.md) —— 全局过滤器白名单：四种实现、位图生成与图搜索中挡结果不挡导航的可见性约束
 
+- **v2 新增**：[`f40-weakand-threshold-targets.md`](f40-weakand-threshold-targets.md) —— WeakAnd 的动态阈值与探索目标：分数堆回写、按份额折算与扫描量兑换
+
+- **v2 新增**：[`f41-dotproduct-item.md`](f41-dotproduct-item.md) —— DotProductItem：词到整数的权重映射、queryeval 左堆推进与 raw score 累加、匹配项与排序项语义分叉
+
 ## 关键取舍
 
 **Vespa 最重要的取舍是「规划与执行分层」。** `Blueprint` 把代价决策放在昂贵迭代器创建之前；`RankProgram` 把依赖图编译成惰性程序；`TensorFunction` 把 AST 编译成指令——**三层都遵循「先规划、后执行」**。

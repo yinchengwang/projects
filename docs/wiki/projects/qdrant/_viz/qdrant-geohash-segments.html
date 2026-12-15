@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>GeoHash 编码的段前缀布局</title>
+<!-- viz: project=qdrant feature=geo-radius-bounding-box
+     source: lib/segment/src/index/field_index/geo_hash.rs#GeoHash
+     kind: array-segments
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --lv0:#c3e3d6;--lv1:#a8d5c3;--lv2:#8cc7b0;--gap:#f0f4f2;
+    --idx:#fdf3e7;--idxline:#d9b98a;--hot:#d0604f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{font-size:11.5px;color:var(--muted);margin-bottom:11px}
+  .row{margin-bottom:9px}
+  .row .lbl{font-size:10.5px;color:#5d716e;margin-bottom:3px;font-family:Consolas,monospace}
+  .strip{display:flex;gap:1px;height:34px;border:1px solid var(--line);
+         align-items:stretch;overflow:hidden;border-radius:4px}
+  .seg{display:flex;align-items:center;justify-content:center;font:9px Consolas,monospace;
+       border-right:1px solid rgba(255,255,255,.5);white-space:nowrap;overflow:hidden}
+  .seg.l0{background:var(--lv0)}.seg.l1{background:var(--lv1)}.seg.l2{background:var(--lv2)}
+  .seg.idx{background:var(--idx);color:#8a5a1f}
+  .seg.hot{box-shadow:inset 0 0 0 2px var(--hot)}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+           padding:10px 12px;min-height:78px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>GeoHash 编码的前缀分段</h2>
+<div class="sub">一个经纬度被编码成字符串，字符串的前缀逐层对应更大的矩形区域。前缀相近的点在字典序上聚拢，索引按前缀分桶存放。</div>
+<div id="rows"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>打包格式</b>：<code>GeoHash(u64)</code> 把 base32 字符按 5 位一个压进 64 位，低 4 位存长度（最长 12 位）。字符反序存放保持字典序，故同一前缀的桶在 <code>BTreeMap</code> 上相邻，便于逐行扫描覆盖。</div>
+<script>
+var HASH="dr5ruj447kbm";
+var STEPS=[
+  {title:"① 经纬度编成 base32 字符串",body:"geohash::encode 把 (lon,lat) 编成最多 12 位的 base32 串。每一位对应一次经纬度的二分细化，前缀越长区域越精确。",upto:0,hot:-1},
+  {title:"② 第 1 位：一个大区",body:"第 1 位 d 覆盖一个很大的矩形区域。写入时 points_per_hash/values_per_hash/points_map 都会为前缀 d 记一笔——一个点的哈希在每个前缀层都各占一格。",upto:1,hot:0},
+  {title:"③ 前缀逐层细化",body:"dr、dr5、dr5r…… 每层把区域切得更细。相邻区域的前缀往往只差最后一位，因此字典序上相近——这正是按前缀聚拢存储的意义。",upto:6,hot:3},
+  {title:"④ 长度字段压进低 4 位",body:"12 个字符 × 5 位 = 60 位，加上低 4 位长度正好 64 位。索引里直接用打包后的 u64 做 BTreeMap 键，查询时 truncate 到某档精度就等于截短字符串。",upto:12,hot:12}
+];
+var cur=0;
+function render(){
+  var s=STEPS[cur], rows=document.getElementById("rows"), html="";
+  var levels=[{key:"完整编码",seq:HASH.slice(0,s.upto>0?s.upto:1)},
+              {key:"前缀 d",seq:HASH.slice(0,Math.min(1,s.upto))},
+              {key:"前缀 dr5",seq:HASH.slice(0,Math.min(3,s.upto))},
+              {key:"前缀 dr5ruj",seq:HASH.slice(0,Math.min(6,s.upto))}];
+  levels.forEach(function(lv,li){
+    var chars=lv.seq.split("");
+    var cls=li===0?"idx":(li===1?"l0":li===2?"l1":"l2");
+    html+='<div class="row"><div class="lbl">'+lv.key+'</div><div class="strip">'+
+      (chars.length?chars.map(function(c,i){
+        var hot=(li===0&&i===s.hot);
+        return '<div class="seg '+cls+(hot?' hot':'')+'">'+c+'</div>';
+      }).join(""):'<div class="seg idx" style="flex:1">（尚未编到这一层）</div>')+
+      '</div></div>';
+  });
+  rows.innerHTML=html;
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div>';
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

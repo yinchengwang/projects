@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>加 must_not 前后命中集合差异</title>
+<!-- viz: project=qdrant feature=compound-filter-must-should-must-not
+     source: lib/segment/src/index/query_estimator.rs#invert_estimation
+     kind: state-diff
+     steps: 3 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --cell:#eef4f2;--cell-line:#c9dcd6;--hit:#c3e3d6;--removed:#f8dfd7;
+    --del:#e8e5e2;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{font-size:11.5px;color:var(--muted);margin-bottom:11px}
+  .pair{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  @media(max-width:720px){.pair{grid-template-columns:1fr}}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 10px}
+  .panel .hd{font-weight:700;color:#123f39;font-size:11.5px;margin-bottom:6px}
+  .grid{display:grid;grid-template-columns:repeat(6,1fr);gap:3px}
+  .cell{height:34px;border:1px solid var(--cell-line);border-radius:4px;background:var(--cell);
+        display:flex;align-items:center;justify-content:center;font:10px Consolas,monospace;color:#7d8b89}
+  .cell.hit{background:var(--hit);color:#14513f;font-weight:700}
+  .cell.removed{background:var(--removed);color:#8a3a28;font-weight:700}
+  .cell.del{background:var(--del);color:#9aaba7;text-decoration:line-through}
+  .legend{display:flex;gap:12px;margin-top:8px;font-size:10px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:12px;height:12px;border-radius:2px;border:1px solid var(--line)}
+  .sw.hit{background:var(--hit)}.sw.removed{background:var(--removed)}.sw.del{background:var(--del)}
+  .meter{margin-top:6px;font:10.5px Consolas,monospace;color:#5d716e}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+           padding:10px 12px;min-height:76px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>只加 must 与再加 must_not 的命中集合差异</h2>
+<div class="sub">左侧只有 must，右侧叠加 must_not。排除条件直接从结果集合里挖洞，结果只会变小。</div>
+<div class="pair">
+  <div class="panel"><div class="hd">must:[city=Berlin] 的命中</div><div class="grid" id="left"></div><div class="meter" id="leftM"></div></div>
+  <div class="panel"><div class="hd">+ must_not:[status=banned] 后</div><div class="grid" id="right"></div><div class="meter" id="rightM"></div></div>
+</div>
+<div class="legend">
+  <span><i class="sw hit"></i>命中</span>
+  <span><i class="sw removed"></i>被 must_not 挖掉</span>
+  <span><i class="sw del"></i>本就不命中</span>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>代价模型</b>：must_not 的淘汰率决定它排在哪一侧。<code>invert_estimation</code> 把每条排除条件的估计区间取反，<code>by_rejection</code> 用反过来的 passing 算 rank——banned 占比越高，这一步越该先跑。</div>
+<script>
+var BANNED=[3,9], BERLIN=[1,2,3,5,7,9,11], TOTAL=12;
+var STEPS=[
+  {title:"① must 命中 Berlin 的点",body:"只写 must:[city=Berlin] 时，命中集合就是城市为 Berlin 的 7 个点。must 的每条条件都取交集，这里只有一条。",showNot:false},
+  {title:"② must_not 挖掉 banned",body:"叠加 must_not:[status=banned] 后，Berlin 点集里 banned 的两个点（3、9）被挖掉——结果从 7 缩到 5。批量路径在前段存活集合上做一次差集。",showNot:true},
+  {title:"③ 排到最前能省回扫",body:"如果 banned 只占 1%，先做这个差集几乎不省钱；如果 banned 占 90%，把它排到最前就能先砍掉九成点，后续 must 只需在剩下的小集合上判。rank=conditions/(1-passing) 表达的正是这件事。",showNot:true}
+];
+var cur=0;
+function grid(el,bannedShown){
+  var html="";
+  for(var i=1;i<=TOTAL;i++){
+    var inBerlin=BERLIN.indexOf(i)>=0, isBanned=BANNED.indexOf(i)>=0;
+    var cls="cell";
+    if(!inBerlin) cls+=" del";
+    else if(bannedShown&&isBanned) cls+=" removed";
+    else cls+=" hit";
+    html+='<div class="'+cls+'">'+i+'</div>';
+  }
+  el.innerHTML=html;
+}
+function render(){
+  var s=STEPS[cur];
+  grid(document.getElementById("left"),false);
+  grid(document.getElementById("right"),s.showNot);
+  document.getElementById("leftM").textContent="命中 "+BERLIN.length+" / "+TOTAL+" 点";
+  document.getElementById("rightM").textContent=s.showNot?("命中 "+(BERLIN.length-BANNED.length)+" / "+TOTAL+" 点 · 挖掉 "+BANNED.length):("命中 "+BERLIN.length+" / "+TOTAL+" 点");
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div>';
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

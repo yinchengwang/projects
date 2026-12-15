@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>四侧条件集合关系图谱</title>
+<!-- viz: project=qdrant feature=compound-filter-must-should-must-not
+     source: lib/segment/src/index/query_estimator.rs#estimate_filter
+     kind: graph-relate
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --node:#cfe8de;--node-alt:#b8dcce;--edge:#8aa8a2;--hot:#d0604f;
+    --must:#c3e3d6;--should:#fdf3e7;--not:#f8dfd7;--result:#b8dcce;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{font-size:11.5px;color:var(--muted);margin-bottom:12px}
+  .canvas{border:1px solid var(--line);border-radius:10px;background:var(--paper);overflow:auto;min-height:340px}
+  svg{display:block}
+  .node-rect{cursor:pointer;transition:filter .12s}
+  .node-rect:hover{filter:brightness(1.06)}
+  .node-label{font-size:11.5px;font-weight:600;pointer-events:none;fill:#1b3f39}
+  .node-sub{font-size:9.5px;pointer-events:none;fill:#5d716e}
+  .edge-line{stroke:var(--edge);stroke-width:1.4;fill:none;transition:stroke .15s,stroke-width .15s}
+  .edge-line.hot{stroke:var(--hot);stroke-width:2.4}
+  .edge-label{font-size:9.5px;fill:#7b8f8b;pointer-events:none}
+  .edge-label.hot{font-weight:700;fill:var(--hot)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:80px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>四侧条件的集合合成关系</h2>
+<div class="sub">点击节点或用按钮切步。四条侧集合经交、并、差三种运算叠加，最终收敛到一个结果集合。</div>
+<div class="canvas"><svg id="g" viewBox="0 0 720 380" width="720" height="380"></svg></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>估计代数</b>：<code>combine_must_estimations</code> 的 exp 用概率乘积、min 用夹逼；<code>combine_should_estimations</code> 的 exp 用 <code>1-Π(1-p)</code>；<code>invert_estimation</code> 把 must_not 的区间整个取反。四条侧估计最后再按 must 规则折叠成整条 Filter 的估计。</div>
+<script>
+var NS="http://www.w3.org/2000/svg", svg=document.getElementById("g"), cur=0;
+var NODES=[
+  {id:"all",x:20,y:160,w:120,h:52,text:"全集",sub:"available",fill:"#eef4f2"},
+  {id:"must",x:190,y:40,w:150,h:56,text:"must 侧",sub:"交集 ∩",fill:"#c3e3d6"},
+  {id:"not",x:190,y:160,w:150,h:56,text:"must_not 侧",sub:"差集 ¬",fill:"#f8dfd7"},
+  {id:"should",x:190,y:280,w:150,h:56,text:"should 侧",sub:"并集 ∪",fill:"#fdf3e7"},
+  {id:"merged",x:410,y:120,w:140,h:120,text:"合成集合",sub:"must∩¬not∩should",fill:"#b8dcce"},
+  {id:"est",x:580,y:160,w:120,h:56,text:"估计区间",sub:"min/exp/max",fill:"#e5e9f7"}
+];
+var EDGES=[
+  {from:"all",to:"must",label:"筛 must"},
+  {from:"all",to:"not",label:"减 not"},
+  {from:"all",to:"should",label:"并 should"},
+  {from:"must",to:"merged",label:"交"},
+  {from:"not",to:"merged",label:"差"},
+  {from:"should",to:"merged",label:"并"},
+  {from:"merged",to:"est",label:"折叠"}
+];
+var STEPS=[
+  {title:"① must 侧：交集",edges:[0,3],body:"must 的每条条件都必须命中，命中集合是各条的交集。批量路径里 all_of(must, …) 把满足全部 must 的点移到数组前段，估计侧 combine_must_estimations 用概率乘积算 exp。"},
+  {title:"② must_not 侧：差集",edges:[1,4],body:"must_not 是一组一个都不能命中的排除条件。批量路径在前段存活集合上 all_of(must_not, …, NonMatches) 挖掉命中者；估计侧 invert_estimation 把区间取反后再按 must 合并。"},
+  {title:"③ should 侧：并集",edges:[2,5],body:"should 至少一条命中，命中集合是各条的并集。any_of 把命中者移到前段，空 should 视为无约束直接跳过；combine_should_estimations 用 1-Π(1-p) 算并集期望。"},
+  {title:"④ 四侧合成到估计",edges:[6],body:"四侧集合交并差后得到最终结果集合；四侧估计再经一次 combine_must_estimations 折叠成整条 Filter 的 min/exp/max，交给优化器与主条件选择。"}
+];
+function el(tag,attrs,text){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e;}
+function nodeById(id){for(var i=0;i<NODES.length;i++)if(NODES[i].id===id)return NODES[i];return null;}
+function anchor(n,side){if(side==="r")return{x:n.x+n.w,y:n.y+n.h/2};return{x:n.x,y:n.y+n.h/2};}
+function render(){
+  while(svg.firstChild)svg.removeChild(svg.firstChild);
+  var hot=STEPS[cur].edges;
+  EDGES.forEach(function(e,i){
+    var a=nodeById(e.from),b=nodeById(e.to),p1=anchor(a,"r"),p2=anchor(b,"l");
+    var mx=(p1.x+p2.x)/2;
+    var d="M"+p1.x+","+p1.y+" C"+mx+","+p1.y+" "+mx+","+p2.y+" "+p2.x+","+p2.y;
+    var on=hot.indexOf(i)>=0;
+    svg.appendChild(el("path",{d:d,"class":"edge-line"+(on?" hot":"")}));
+    var t=el("text",{x:mx,y:(p1.y+p2.y)/2-5,"class":"edge-label"+(on?" hot":""),"text-anchor":"middle"},e.label);
+    svg.appendChild(t);
+  });
+  NODES.forEach(function(n){
+    var g=el("g",{});
+    g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:8,fill:n.fill,stroke:"#b8ccc6","class":"node-rect"}));
+    g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+n.h/2-3,"class":"node-label","text-anchor":"middle"},n.text));
+    g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+n.h/2+14,"class":"node-sub","text-anchor":"middle"},n.sub));
+    svg.appendChild(g);
+  });
+  var s=STEPS[cur];
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div>';
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={nodes:NODES,edges:EDGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>
