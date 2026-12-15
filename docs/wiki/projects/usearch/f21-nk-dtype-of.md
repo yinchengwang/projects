@@ -67,7 +67,7 @@ USearch 自己有一套标量词表 `dtype_t`，NumKong 有另一套 `nk_dtype_t
 
 ### C 侧的标量对数组
 
-`src/dense_kits.hpp` 的 `scalar_dtype_pairs_k` 是一个编译期数组，每项有两个字段：C 标量 `scalar` 与 NumKong dtype `dtype`。`nk_dtype_of(usearch_scalar_t)` 与 `usearch_scalar_of(nk_dtype_t)` 都在这个数组上做线性循环——规模只有十几项，线性查找比哈希还快，也省一张表。`dtype_list::index_of` 走的是另一条线性查找路径，用来判断一个 dtype 在不在构建清单里。三处查找都是"小表线性扫"，共同构成 C ABI 边界上的类型识别链。
+`src/dense_kits.hpp` 的 `scalar_dtype_pairs_k` 是一个编译期数组，每项有两个字段：C 标量 `scalar` 与 NumKong dtype `dtype`。`nk_dtype_of(usearch_scalar_t)` 与 `usearch_scalar_of(nk_dtype_t)` 都在这个数组上做线性循环——规模只有十几项，线性查找比哈希还快，也省一张表。`dtype_list` 里的 `index_of` 走的是另一条线性查找路径，用来判断一个 dtype 在不在构建清单里。三处查找都是"小表线性扫"，共同构成 C ABI 边界上的类型识别链。
 
 ### 取数转换的三个参与者
 
@@ -95,7 +95,7 @@ USearch 自己有一套标量词表 `dtype_t`，NumKong 有另一套 `nk_dtype_t
 
 ### 第五步：角距场景的 RMS 收窄
 
-角距只关心方向、不关心模长。当请求的是 angular 且某个 `rmscast_kit` 能把 f32/f64 收窄到目标标量时，`import_row` 走 RMS 路径：先把源行升宽成 f32，再调 `rmscast_kit_type_::rmscast` 按单位 RMS 写进目标标量。注释点明这是为了避免窄浮点浪费指数范围——既然角距看不见模长，就先把向量归一到单位 RMS 再存。`rmscast_ladder` 对没有合适内核的标量回落到 `no_rmscast_kit_t`，这时 `import_row` 跳过 RMS 段，走普通的 `cast` 路径。这一步解释了为什么"精度损失发生在取数而不是运算"：转换在 `import_row` 里做完，距离核拿到的已经是目标标量，之后逐维点积全在同一宽度上进行。
+角距只关心方向、不关心模长。当请求的是 angular 且某个 rmscast kit 能把 f32/f64 收窄到目标标量时，`import_row` 走 RMS 路径：先把源行升宽成 f32，再调 `rmscast_kit_type_::rmscast` 按单位 RMS 写进目标标量。注释点明这是为了避免窄浮点浪费指数范围——既然角距看不见模长，就先把向量归一到单位 RMS 再存。`rmscast_ladder` 对没有合适内核的标量回落到 `no_rmscast_kit_t`，这时 `import_row` 跳过 RMS 段，走普通的 `cast` 路径。这一步解释了为什么"精度损失发生在取数而不是运算"：转换在 `import_row` 里做完，距离核拿到的已经是目标标量，之后逐维点积全在同一宽度上进行。
 
 ### 第六步：导出时反向翻译
 
@@ -140,7 +140,7 @@ USearch 自己有一套标量词表 `dtype_t`，NumKong 有另一套 `nk_dtype_t
 
 **误解一：以为 `nk_dtype_of` 返回非 unknown 就代表这个标量能用。** 不代表。它只说明 NumKong 有这个 dtype；本构建是否编译了内核，要查 `dense_dtypes_t` 清单。两道关独立。
 
-**误解二：以为 `i4x2_k` 会映射到某个 `nk_i4x2_k`。** 不会。它映射到 `nk_i4_k`——NumKong 按存储值的半字节宽度命名，USearch 按每字节装几个维度命名。这张表就是为了吸收这种命名差异。
+**误解二：以为 `i4x2_k` 会映射到某个名字带 i4x2 的 NumKong 类型。** 不会。它映射到 `nk_i4_k`——NumKong 按存储值的半字节宽度命名，USearch 按每字节装几个维度命名。这张表就是为了吸收这种命名差异。
 
 **误解三：以为映射失败会静默按 f32 算。** 不会。default 分支返回 `nk_dtype_unknown_k`，`with_variant` 随后报 unknown-kind，构造期就挡住。不存在"悄悄降级到 f32"的路径。
 
@@ -150,7 +150,7 @@ USearch 自己有一套标量词表 `dtype_t`，NumKong 有另一套 `nk_dtype_t
 
 **误解六：以为精度损失发生在距离累加里。** 不。转换在 `import_rows` 入口处一次做完，距离核拿到的已是同一宽度的标量，累加不再做类型判断。损失来自"存成窄标量"这个决定，不来自累加器。
 
-**误解七：以为 `rmscast` 对所有度量都生效。** 只在 angular 且存在对应 `rmscast_kit` 时生效；没有合适内核时回落 `no_rmscast_kit_t`，走普通 cast。内积与欧氏不走这条。
+**误解七：以为 `rmscast` 对所有度量都生效。** 只在 angular 且存在对应 rmscast kit 时生效；没有合适内核时回落 `no_rmscast_kit_t`，走普通 cast。内积与欧氏不走这条。
 
 ## 源码落点
 

@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>搜索请求从 HTTP 路由经编排层到搜索引擎的调用时序</title>
+<!-- viz: project=meilisearch feature=search-param-parsing
+     source: crates/meilisearch/src/search/mod.rs#perform_search
+     kind: sequence-diagram
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --life:#c9dcd6;--act:#eef4f2;--act-line:#b8ccc6;--accent:#176b55;--hot:#176b55;
+        --back:#d0604f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .life{stroke:var(--life);stroke-width:1.2;stroke-dasharray:4 4;fill:none}
+  .actor rect{fill:var(--act);stroke:var(--act-line);stroke-width:1.3;rx:5}
+  .actor text{font-size:10.5px;fill:#173d37;font-weight:600}
+  .actor.dim{opacity:.34}
+  .actor.hot rect{stroke:var(--hot);stroke-width:2.4}
+  .msg{stroke:#8aa8a2;stroke-width:1.3;fill:none;marker-end:url(#arrow)}
+  .msg.back{stroke:var(--back);stroke-dasharray:5 3;marker-end:url(#arrow-back)}
+  .msg.hot{stroke:var(--hot);stroke-width:2.4}
+  .msg-lab{font-size:9.5px;fill:#456863}
+  .msg-lab.back{fill:var(--back)}
+  .msg-lab.hot{fill:var(--hot);font-weight:700}
+  .num{font-size:9px;fill:#fff}
+  .num-bg{fill:#7b8f8b}.num-bg.hot{fill:var(--hot)}
+  .controls{display:flex;gap:8px;margin-top:10px;align-items:center;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .stepno{margin-left:auto;color:var(--muted);font-size:11.5px}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:72px;font-size:11.5px;line-height:1.7}
+  .explain .title{font-weight:700;color:#123f39;margin-bottom:4px}
+  .explain code{font-family:Consolas,monospace;color:#8a3a28}
+</style>
+</head>
+<body>
+<h2>一次搜索请求的调用时序</h2>
+<div class="sub">逐步走查看请求经过几层、在哪一层校验、在哪一层分派执行。</div>
+<svg id="seq" viewBox="0 0 900 450">
+  <defs>
+    <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L8,4 L0,8 z" fill="#8aa8a2"/></marker>
+    <marker id="arrow-back" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L8,4 L0,8 z" fill="#d0604f"/></marker>
+  </defs>
+  <g class="actor" data-actor="0"><rect x="20" y="12" width="120" height="34" rx="5"/>
+    <text x="80" y="34" text-anchor="middle">HTTP 路由</text></g>
+  <g class="actor" data-actor="1"><rect x="180" y="12" width="130" height="34" rx="5"/>
+    <text x="245" y="34" text-anchor="middle">DocumentSearch</text></g>
+  <g class="actor" data-actor="2"><rect x="350" y="12" width="130" height="34" rx="5"/>
+    <text x="415" y="34" text-anchor="middle">perform_search</text></g>
+  <g class="actor" data-actor="3"><rect x="520" y="12" width="130" height="34" rx="5"/>
+    <text x="585" y="34" text-anchor="middle">prepare_search</text></g>
+  <g class="actor" data-actor="4"><rect x="690" y="12" width="180" height="34" rx="5"/>
+    <text x="780" y="34" text-anchor="middle">milli::Search / new</text></g>
+  <path class="life" d="M80,46 L80,430"/><path class="life" d="M245,46 L245,430"/>
+  <path class="life" d="M415,46 L415,430"/><path class="life" d="M585,46 L585,430"/>
+  <path class="life" d="M780,46 L780,430"/>
+  <g data-msg="0"><path class="msg" d="M80,80 L241,80"/><text class="msg-lab" x="100" y="74">① 反序列化 + permit</text></g>
+  <g data-msg="1"><path class="msg" d="M245,120 L411,120"/><text class="msg-lab" x="255" y="114">② SearchQueryWithIndex → SearchParams</text></g>
+  <g data-msg="2"><path class="msg" d="M415,160 L581,160"/><text class="msg-lab" x="420" y="154">③ filter.take() → parse_local_index_filter</text></g>
+  <g data-msg="3"><path class="msg" d="M585,200 L776,200"/><text class="msg-lab" x="590" y="194">④ 刷入 query / sort / 分页 / 评分策略</text></g>
+  <g data-msg="4"><path class="msg" d="M780,240 L421,240" class="msg back"/><text class="msg-lab back" x="470" y="234">⑤ search_from_kind → execute()</text></g>
+  <g data-msg="5"><path class="msg" d="M415,280 L245,280" class="msg back"/><text class="msg-lab back" x="280" y="274">⑥ SearchResult + 评分明细</text></g>
+  <g data-msg="6"><path class="msg" d="M245,320 L84,320" class="msg back"/><text class="msg-lab back" x="95" y="314">⑦ 格式化命中 → HttpResponse</text></g>
+</svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <span class="stepno">步骤 <b id="step">1</b>/6</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var STEPS=[
+ {a:[0,1],m:[0],t:"入口反序列化",b:"GET 用 AwebQueryParameter<SearchQueryGet>，POST 用 AwebJson<SearchQuery>。非法参数在这里就被拒；随后 try_get_search_permit 限流。"},
+ {a:[1,2],m:[1],t:"包装为 SearchParams",b:"DocumentSearch::execute_single 把请求包成 SearchQueryWithIndex，perform_search 拆出 SearchParams 并开读事务、读 fields_ids_map。"},
+ {a:[2,3],m:[2],t:"过滤串先行解析",b:"query.filter.take() 交给 parse_local_index_filter 得到 IndexFilter；inline_rule.take() 变成规则预览。take() 避免同一字段被消费两次。"},
+ {a:[3,4],m:[3],t:"参数刷入 Search",b:"prepare_search 逐项 set：q、searchable_attributes、matching_strategy、AscDesc 排序、offset/limit 钳制、ScoringStrategy::Detailed 或 Skip。"},
+ {a:[4,2],m:[4],t:"引擎执行",b:"search_from_kind 按 KeywordOnly / SemanticOnly / Hybrid 分派；execute_search 内部再分查询图与 PlaceholderQuery 两条规则链。"},
+ {a:[2,1,0],m:[5,6],t:"结果回流",b:"milli::SearchResult 带文档号、评分、候选集；编排层格式化高亮与裁剪后由路由返回 HttpResponse，permit 释放、统计发布。"}
+];
+var cur=0;
+function render(){
+  document.querySelectorAll("[data-actor]").forEach(function(g){g.classList.remove("hot","dim")});
+  document.querySelectorAll("[data-msg]").forEach(function(g){
+    g.querySelector("path").classList.remove("hot");
+    g.querySelector("text").classList.remove("hot");
+  });
+  var s=STEPS[cur];
+  s.a.forEach(function(i){document.querySelector('[data-actor="'+i+'"]').classList.add("hot")});
+  s.m.forEach(function(i){
+    var g=document.querySelector('[data-msg="'+i+'"]');
+    g.querySelector("path").classList.add("hot");
+    g.querySelector("text").classList.add("hot");
+  });
+  document.getElementById("step").textContent=String(cur+1);
+  document.getElementById("explain").innerHTML='<div class="title">'+
+    s.t+'</div><div>'+s.b+'</div>';
+}
+document.getElementById("next").addEventListener("click",function(){cur=(cur+1)%STEPS.length;render()});
+document.getElementById("prev").addEventListener("click",function(){cur=(cur-1+STEPS.length)%STEPS.length;render()});
+render();
+window.__viz={steps:STEPS,current:cur};
+</script>
+</body>
+</html>

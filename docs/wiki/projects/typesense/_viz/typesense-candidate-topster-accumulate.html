@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Topster 累积过程</title>
+<!-- viz: project=typesense feature=run-search-pipeline
+     source: src/index.cpp#aggregate_topster
+     kind: collection-state
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#6d8380;--line:#dce8e5;--bg:#fff;--paper:#f5faf8;
+        --slot:#e9f2ef;--slotline:#a9c8bf;--used:#c3e3d6;--best:#0f7a5f;--hot:#c05c49;--empty:#f8faf9}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.55 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 11px;margin-bottom:8px}
+  .panel .hd{display:flex;align-items:baseline;gap:8px;margin-bottom:6px}
+  .panel .hd b{font-size:11.5px;color:#123f39}
+  .panel .hd span{font-size:10px;color:#819390;font-family:Consolas,monospace}
+  .slots{display:flex;gap:4px;flex-wrap:wrap}
+  .slot{width:88px;min-height:42px;border:1px solid var(--slotline);border-radius:5px;background:var(--slot);
+        display:flex;flex-direction:column;align-items:center;justify-content:center;font-size:9px;
+        font-family:Consolas,monospace;color:#5d716e;position:relative;padding:2px}
+  .slot .id{font-size:11px;font-weight:700;color:#14513f}
+  .slot.used{background:var(--used)}
+  .slot.empty{background:var(--empty);color:#c0ccc9}
+  .slot.hot{box-shadow:inset 0 0 0 2px var(--hot);background:#f8e3dd}
+  .slot.pick{box-shadow:inset 0 0 0 2px var(--best);background:#d8ecdf}
+  .slot.top::after{content:"top";position:absolute;top:-1px;right:2px;font-size:7.5px;color:var(--hot)}
+  .meter{margin-top:5px;font-size:10px;color:#5d716e;font-family:Consolas,monospace}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:76px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.65}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:#5b716e;font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;gap:8px;margin-top:9px;flex-wrap:wrap;align-items:center}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;
+                   background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--hot);border-color:var(--hot);color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:var(--hot);font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#819390;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>各阶段候选汇入 Topster 的累积</h2>
+<div class="sub">小顶堆只保留前 K 个；堆顶是当前最差项，末尾 sort() 才变成从好到差的展示顺序。</div>
+<div class="panel">
+  <div class="hd"><b>全局 Topster</b><span>MAX_SIZE=3，scores[0]=文本匹配分</span></div>
+  <div class="slots" id="global"></div>
+  <div class="meter" id="gm"></div>
+</div>
+<div class="panel">
+  <div class="hd"><b>线程局部 Topster ×2</b><span>每线程独立收集，末尾由 aggregate_topster 归并</span></div>
+  <div class="slots" id="thread"></div>
+  <div class="meter" id="tm"></div>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">黑名单 <b>excluded_result_ids</b>（排除词命中 ∪ 置顶 ID）让同一文档不会被重复计分；分组模式下 kv_map 保证同 key 只占一个槽。</div>
+<script>
+var STEPS=[
+ {title:"① 初始：两个空收集器",global:[],threads:[],hot:[],
+  body:"每个线程拿一个 new Topster(MAX_SIZE, distinct)，全局 Topster 也是空的。容量固定为 3。",sym:"new Topster(topster->MAX_SIZE, topster->distinct)"},
+ {title:"② 线程0 命中 seq 12（cost=0，分 96）",global:[],threads:[{id:12,s:96,t:0}],hot:[0],
+  body:"block_intersector_t 的回调里对每个 seq_id 调 score_results，生成的 KV 只进本线程 Topster，避免加锁。",sym:"score_results(... topsters[index] ...) → add(&kv)"},
+ {title:"③ 线程1 命中 seq 20（cost=2，分 90）与 seq 12 重复",global:[],threads:[{id:12,s:96,t:0},{id:20,s:90,t:1},{id:12,s:96,t:1}],hot:[2],
+  body:"线程1 也命中了 12：kv_map 命中同 key，分数不更优则丢弃；20 的分数低于 12，但堆未满照样收下。",sym:"kv_map.find(kv->key) → is_duplicate_key"},
+ {title:"④ aggregate_topster 归并",global:[{id:12,s:96},{id:20,s:90},{id:31,s:88}],threads:[{id:12,s:96,t:0},{id:20,s:90,t:1}],hot:[2],
+  body:"归并遍历每个线程 Topster 的 kv_map 逐个 add。全局堆顶是 88（当前最差），低分候选在这里被剪掉。",sym:"Index::aggregate_topster(global, local)"},
+ {title:"⑤ 新候选 15（分 92）替换堆顶",global:[{id:12,s:96},{id:15,s:92},{id:20,s:90}],threads:[],hot:[1],
+  body:"堆已满且 92 优于堆顶 88，替换后下沉；被排除的 seq 15 若在 excluded_result_ids 里则根本不会走到这一步。",sym:"is_smaller(kv, kvs[0]) → SIFT_DOWN"},
+ {title:"⑥ sort() 后输出",global:[{id:12,s:96},{id:15,s:92},{id:20,s:90}],threads:[],hot:[],pick:true,
+  body:"稳定排序把小顶堆变成从好到差的有序数组，populate_result_kvs 再按 group_by 展开成最终页。",sym:"topster.sort() → populate_result_kvs()"}
+];
+var cur=0;
+function slots(el,items,cap,hot,pick){var h="";
+ for(var i=0;i<cap;i++){var it=items[i],cls="slot";
+  if(!it)cls+=" empty";else{cls+=" used";if(i===0&&!pick)cls+=" top";if(hot.indexOf(i)>=0)cls+=" hot";if(pick&&i===0)cls+=" pick"}
+  h+='<div class="'+cls+'">'+(it?'<span class="id">#'+it.id+'</span><span>'+it.s+(it.t!=null?' · t'+it.t:'')+'</span>':'<span>空</span>')+'</div>'}
+ el.innerHTML=h}
+function render(){var s=STEPS[cur];slots(document.getElementById("global"),s.global,3,s.hot,s.pick);
+ slots(document.getElementById("thread"),s.threads,3,s.hot,false);
+ document.getElementById("gm").textContent="全局占用 "+s.global.length+" / 3"+(s.global.length?" · 堆顶="+s.global[0].s:"");
+ document.getElementById("tm").textContent="线程占用 "+s.threads.length+" / 3（两线程各一份，此处合并展示）";
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+"</div>";
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render()}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render()}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render()});
+render();window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render()},get:function(){return cur}};
+</script>
+</body>
+</html>

@@ -107,6 +107,12 @@ Typesense 的自我定位写在仓根的 `DESIGN.md` 里，七条动机几乎每
 
 - **v2 新增**：[`f10-tokenizer-locale-separators.md`](f10-tokenizer-locale-separators.md) —— 多 locale 分词器：字符流三态、ICU 断词、两张符号表与位置下标产出
 
+- **v2 新增**：[`f11-run-search-pipeline.md`](f11-run-search-pipeline.md) —— 一次 search 的固定阶段顺序：参数归一、filter 前置、候选枚举、并行打分与 facet 收尾
+
+- **v2 新增**：[`f12-token-candidate-enumeration.md`](f12-token-candidate-enumeration.md) —— Token 候选枚举与 next_suggestion：cost 分组枚举、ldiv 组合分解与最小 cost 优先
+
+- **v2 新增**：[`f13-score-results-proximity.md`](f13-score-results-proximity.md) —— score_results 的位置与邻近度：窗口扫描、分数位打包与 scores[3] 三路合成
+
 ## 关键取舍
 
 **源码事实：** 全仓没有 BM25 与 tf-idf（grep 零命中），相关性完全由 `Match::get_match_score` 的位打包整数表达，输出不可度量、只能比较。**源码事实：** 所有主结构在内存，`Index` 没有任何序列化入口，重启靠从 RocksDB 重放原始文档重建索引。**源码事实：** `Store` 默认 `disable_wal = true`，主库的持久化顺序由 braft 日志保证；RocksDB 自带的 `get_updates_since` 复制路径在头文件里存在但主流程不用。**源码事实：** 写入是三级异步的：`ReplicationState::write` 只提交日志、`on_apply` 只入队、`BatchedIndexer` 才真正建索引，客户端拿到 200 时文档还不可检索。**源码事实：** 索引的物理布局全部手工管理（`calloc`/`malloc`/`realloc` + `abort()`），包括 ART 节点、倒排块、压缩数组缓冲；没有 RAII 容器包装，也没有内存池。

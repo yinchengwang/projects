@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>run_search 阶段流水线</title>
+<!-- viz: project=typesense feature=run-search-pipeline
+     source: src/index.cpp#run_search
+     kind: flow-chart
+     steps: 8 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#6d8380;--line:#dce8e5;--bg:#fff;--paper:#f5faf8;
+        --box:#e9f2ef;--boxline:#a9c8bf;--dec:#fdf0e2;--decline:#d5b07f;
+        --hot:#0f7a5f;--soft:#d8ebe3}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.55 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:var(--boxline);stroke-width:1.3;rx:6}
+  .n-box text{font-size:11px;fill:#173d37}
+  .n-dec rect{fill:var(--dec);stroke:var(--decline);stroke-width:1.3}
+  .n-dec text{font-size:10.5px;fill:#6b4f28}
+  .n-cur rect{stroke:var(--hot);stroke-width:2.4;filter:drop-shadow(0 0 3px rgba(15,122,95,.35))}
+  .n-cur text{font-weight:700}
+  .n-dim{opacity:.28}
+  .edge{fill:none;stroke:#9fbfb6;stroke-width:1.2}
+  .edge.hot{stroke:var(--hot);stroke-width:2.2}
+  .edge-lab{font-size:9px;fill:#7b8f8b}
+  .controls{display:flex;gap:8px;margin-top:10px;flex-wrap:wrap;align-items:center}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--hot);border-color:var(--hot);color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:var(--hot);font-size:13px}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+           padding:10px 12px;min-height:78px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.65}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:#5b716e;font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:9px;font-size:10.5px;color:#819390;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>一次 search 的固定阶段顺序</h2>
+<div class="sub">若某阶段已得到足够结果或超时，流水线在此提前返回——已收集的结果照常输出。</div>
+<svg id="flow" viewBox="0 0 720 470"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">8</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">方框＝处理阶段；菱型＝判断分叉。<b>RETURN_CIRCUIT_BREAKER</b> 在各长循环里统一判超时。</div>
+<script>
+var NODES=[
+ {id:"param",kind:"box",x:36,y:18,w:180,h:44,text:"manager 参数归一",sub:"do_search / token_order"},
+ {id:"token",kind:"box",x:270,y:18,w:180,h:44,text:"collection 切词与校验",sub:"parse_search_query"},
+ {id:"run",kind:"box",x:504,y:18,w:180,h:44,text:"run_search 展开参数",sub:"search_args → search"},
+ {id:"filter",kind:"box",x:504,y:104,w:180,h:44,text:"do_filtering",sub:"产出 filter_ids"},
+ {id:"empty",kind:"dec",x:504,y:190,w:180,h:56,text:"过滤结果为空？"},
+ {id:"cand",kind:"box",x:270,y:276,w:180,h:44,text:"fuzzy 候选枚举",sub:"token_candidates_vec"},
+ {id:"intersect",kind:"box",x:36,y:276,w:180,h:44,text:"求交与打分",sub:"Topster 汇总"},
+ {id:"facet",kind:"box",x:36,y:362,w:180,h:44,text:"drop / infix / facet",sub:"all_result_ids 统计"},
+ {id:"out",kind:"box",x:270,y:362,w:180,h:44,text:"sort + 展开结果",sub:"populate_result_kvs"}
+];
+var EDGES=[
+ {from:"param",to:"token"},{from:"token",to:"run"},{from:"run",to:"filter"},
+ {from:"filter",to:"empty"},{from:"empty",to:"cand",label:"否",kind:"yes"},
+ {from:"cand",to:"intersect"},{from:"intersect",to:"facet"},{from:"facet",to:"out"},
+ {from:"empty",to:"out",label:"是",kind:"no",curve:150}
+];
+var STEPS=[
+ {node:"param",title:"① manager 解析 HTTP 参数",body:"rank_tokens_by 翻译成 token_order；max_candidates 按 exhaustive_search 选默认档。这一层不碰索引。",sym:"CollectionManager::do_search()"},
+ {node:"token",title:"② collection 校验并切词",body:"检查 query_by、权重、group_limit；parse_search_query 拆出包含/排除/短语词，process_filter_overrides 必须在同义词之前。",sym:"Collection::search() / parse_search_query()"},
+ {node:"run",title:"③ run_search 只是参数展开",body:"把 search_args 的几十个字段逐个传给 Index::search，函数体没有分支与计算——这是三层之间最薄的一层。",sym:"Index::run_search(search_args*)"},
+ {node:"filter",title:"④ 先求 filter",body:"do_filtering 把过滤表达式求值成 filter_ids。被过滤掉的文档不会进候选、求交、facet 或 Topster。",sym:"do_filtering(filter_ids, ...)"},
+ {node:"empty",title:"⑤ 过滤为空就返回",body:"filters 非空而 filter_ids_length 为 0 时直接 return，连候选都不枚举——整条流水线最早剪枝点。",sym:"if(!filters.empty() && filter_ids_length==0) return;"},
+ {node:"cand",title:"⑥ 候选枚举与裁剪",body:"fuzzy_search_fields 为每个 token 找 ART 候选；search_all_candidates 用 find_across_fields 裁掉无命中的长尾词，再限制组合轮数。",sym:"fuzzy_search_fields() → search_all_candidates()"},
+ {node:"intersect",title:"⑦ 并行求交与打分",body:"block_intersector_t 按块切窗给 4 个 worker；命中回调调 score_results 生成 KV 进入各线程 Topster，末尾 aggregate_topster 归并。",sym:"block_intersector_t(...).intersect(...)"},
+ {node:"out",title:"⑧ facet 与结果装配",body:"drop tokens / infix 兜底后，按 all_result_ids 分片并行算 facet；collection 层 sort() 两个 Topster 再 populate_result_kvs 输出一页。",sym:"compute_facet_infos() / populate_result_kvs()"}
+];
+var svg=document.getElementById("flow"),NS="http://www.w3.org/2000/svg",cur=0;
+function el(t,a,txt){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(txt!=null)e.textContent=txt;return e}
+function byId(id){for(var i=0;i<NODES.length;i++)if(NODES[i].id===id)return NODES[i];return null}
+function anchor(n,s){if(s==="l")return{x:n.x,y:n.y+n.h/2};if(s==="r")return{x:n.x+n.w,y:n.y+n.h/2};if(s==="t")return{x:n.x+n.w/2,y:n.y};return{x:n.x+n.w/2,y:n.y+n.h}}
+function geom(a,b,curve){var dx=(b.x+b.w/2)-(a.x+a.w/2),dy=(b.y+b.h/2)-(a.y+a.h/2),f,t;
+ if(Math.abs(dx)>=Math.abs(dy)){f=anchor(a,dx>=0?"r":"l");t=anchor(b,dx>=0?"l":"r")}else{f=anchor(a,dy>=0?"b":"t");t=anchor(b,dy>=0?"t":"b")}
+ if(!curve)return{d:"M"+f.x+","+f.y+" L"+t.x+","+t.y,mid:{x:(f.x+t.x)/2,y:(f.y+t.y)/2}};
+ var sg=dx>=0?1:-1,cx=(f.x+t.x)/2+curve*sg,cy=(f.y+t.y)/2;
+ return{d:"M"+f.x+","+f.y+" Q"+cx+","+cy+" "+t.x+","+t.y,mid:{x:(f.x+2*cx+t.x)/4,y:(f.y+2*cy+t.y)/4}}}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);
+ var cn=STEPS[cur].node,hot={};EDGES.forEach(function(e,i){if(e.from===cn)hot[i]=true});
+ EDGES.forEach(function(e,i){var a=byId(e.from),b=byId(e.to);if(!a||!b)return;
+  var g=geom(a,b,e.curve||0);svg.appendChild(el("path",{d:g.d,"class":"edge"+(hot[i]?" hot":"")}));
+  if(e.label)svg.appendChild(el("text",{x:g.mid.x,y:g.mid.y-4,"class":"edge-lab","text-anchor":"middle"},e.label))});
+ NODES.forEach(function(n){var g=el("g",{"class":"n-"+n.kind+(n.id===cn?" n-cur":(hotEdgeTo(cn,n.id)?"":" n-dim"))});
+  if(n.kind==="dec"){g.appendChild(el("rect",{x:n.x+16,y:n.y,width:n.w-32,height:n.h,rx:8}));g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+n.h/2+4,"text-anchor":"middle"},n.text))}
+  else{g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:6}));
+   g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+(n.sub?n.h/2-3:n.h/2+4),"text-anchor":"middle"},n.text));
+   if(n.sub)g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+n.h/2+13,"text-anchor":"middle","font-size":9,fill:"#5d716e","font-family":"Consolas,monospace"},n.sub))}
+  svg.appendChild(g)});
+ var s=STEPS[cur];document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+"</div>";
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1}
+function hotEdgeTo(curId,nodeId){for(var i=0;i<EDGES.length;i++)if(EDGES[i].from===curId&&EDGES[i].to===nodeId)return true;return false}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render()}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render()}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render()});
+render();window.__viz={nodes:NODES,edges:EDGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render()},get:function(){return cur}};
+</script>
+</body>
+</html>

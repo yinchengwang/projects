@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>get_match_score 滑动窗口</title>
+<!-- viz: project=typesense feature=score-results-proximity
+     source: include/match_score.h#get_match_score
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#6d8380;--line:#dce8e5;--bg:#fff;--paper:#f5faf8;
+        --slot:#e9f2ef;--slotline:#a9c8bf;--hot:#c05c49;--best:#0f7a5f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.5 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .track{display:flex;gap:3px;margin-bottom:9px;flex-wrap:wrap}
+  .pos{width:32px;height:26px;border:1px solid var(--slotline);border-radius:4px;background:var(--slot);
+       display:flex;align-items:center;justify-content:center;font-family:Consolas,monospace;font-size:9.5px;color:#5d716e;position:relative}
+  .pos.w0{background:#d8ecdf;border-color:var(--best)}
+  .pos.w1{background:#f8e3dd;border-color:var(--hot)}
+  .pos .tag{position:absolute;top:-7px;font-size:8px;font-weight:700}
+  .charts{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:8px}
+  .card{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:8px 11px;min-width:170px}
+  .card .hd{font-size:11px;color:#123f39;font-weight:700;margin-bottom:4px}
+  .card .big{font-family:Consolas,monospace;font-size:13px;color:#14513f}
+  .card .big.bad{color:var(--hot)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.6}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:#5b716e;font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;gap:8px;margin-top:9px;flex-wrap:wrap;align-items:center}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--hot);border-color:var(--hot);color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:var(--hot);font-size:13px}
+</style>
+</head>
+<body>
+<h2>Match 构造函数的窗口扫描</h2>
+<div class="sub">文档位置轴 0–9；t0 wireless 出现在 1、5，t1 bluetooth 出现在 2、8。每步推进 offset 最小的 token。</div>
+<div class="track" id="track"></div>
+<div class="charts">
+ <div class="card"><div class="hd">本轮窗口</div><div class="big" id="win"></div></div>
+ <div class="card"><div class="hd">本轮命中词数 / 位移</div><div class="big" id="cur"></div></div>
+ <div class="card"><div class="hd">迄今最佳（词数 / 位移）</div><div class="big" id="best"></div></div>
+</div>
+<div class="controls">
+ <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+ <button type="button" id="reset">重来</button><span class="stepno">第 <b id="curS">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var T0=[1,5],T1=[2,8];
+var STEPS=[
+ {w:[[1,0],[2,1]],nm:2,dis:1,best:"2 / 1",title:"① 初始窗口",body:"取每个 token 的第一个偏移组成窗口 [1(t0), 2(t1)]，降序排后最小 offset 是 1；两词都在 10 以内，命中 2 词、位移 1。",sym:"window[i] = TokenOffset{token_id, positions[0], 0}"},
+ {w:[[1,0],[2,1]],nm:2,dis:1,best:"2 / 1",title:"② 更新最佳",body:"this_num_match=2 大于初始 best_num_match=1，记下最佳窗口：2 词、位移 1。这是全精确相邻的最优解。",sym:"this_num_match > best_num_match → best_window"},
+ {w:[[5,0],[2,1]],nm:1,dis:0,best:"2 / 1",title:"③ 推进 t0 到 5",body:"弹出最小 offset 的 t0(1)，推进到 5。窗口 [5,2] 降序排后最小是 2，5-2=3 在窗口内，但只剩两个词时位移 3——不如最佳，不更新。",sym:"window.pop_back(); window.emplace_back(next_offset)"},
+ {w:[[5,0],[8,1]],nm:2,dis:3,best:"2 / 1",title:"④ 推进 t1 到 8",body:"弹出 t1(2)，推进到 8。窗口 [5,8]：8-5=3 在窗口内，命中 2 词、位移 3，仍不如最佳的 1。",sym:"this_displacement += window[i].offset - next_offset"},
+ {w:[[1,0],[8,1]],nm:1,dis:0,best:"2 / 1",title:"⑤ 跨窗口的组合",body:"t0 已到末尾回到 1，t1 在 8。8-1=7 虽在 WINDOW_SIZE=10 内，但窗口里只有 2 个词，位移 7 仍不如 1——长距离命中永远输给紧邻命中。",sym:"(window[i].offset - min_offset) <= WINDOW_SIZE"},
+ {w:[[1,0],[2,1]],nm:2,dis:1,best:"2 / 1",title:"⑥ 打包成分数",body:"最佳窗口 words_present=2、distance=1，get_match_score 打包成 unique_words<<32 | 2<<24 | (255-cost)<<16 | (100-1)<<8 | exact。",sym:"(100 - distance) << 8"}
+];
+var cur=0;
+function render(){var s=STEPS[cur],h="";for(var i=0;i<10;i++){var c="pos",tag="";
+ s.w.forEach(function(pair){if(pair[0]===i){c+=" w"+pair[1];tag=pair[1]===0?"t0":"t1"}});
+ h+='<div class="'+c+'">'+(tag?'<span class="tag">'+tag+'</span>':'')+i+"</div>"}
+ document.getElementById("track").innerHTML=h;
+ document.getElementById("win").textContent=s.w.map(function(p){return p[1]===0?"t0@"+p[0]:"t1@"+p[0]}).join("  ");
+ document.getElementById("cur").textContent=s.nm+" / "+s.dis;
+ document.getElementById("best").textContent=s.best;
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+"</div>";
+ document.getElementById("curS").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render()}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render()}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render()});
+render();window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render()},get:function(){return cur}};
+</script>
+</body>
+</html>

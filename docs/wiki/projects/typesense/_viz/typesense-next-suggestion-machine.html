@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>next_suggestion 状态机</title>
+<!-- viz: project=typesense feature=token-candidate-enumeration
+     source: src/index.cpp#next_suggestion
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#6d8380;--line:#dce8e5;--bg:#fff;--paper:#f5faf8;
+        --slot:#e9f2ef;--slotline:#a9c8bf;--used:#c3e3d6;--best:#0f7a5f;--hot:#c05c49}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.5 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .vec{display:flex;gap:18px;flex-wrap:wrap;margin-bottom:10px}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 11px;min-width:230px}
+  .panel .hd{font-size:11.5px;color:#123f39;font-weight:700;margin-bottom:6px}
+  .cells{display:flex;gap:4px}
+  .cell{width:78px;min-height:40px;border:1px solid var(--slotline);border-radius:5px;background:var(--slot);
+        display:flex;flex-direction:column;align-items:center;justify-content:center;font-family:Consolas,monospace;font-size:9px;color:#5d716e}
+  .cell b{font-size:11.5px;color:#14513f}
+  .cell.hot{box-shadow:inset 0 0 0 2px var(--hot);background:#f8e3dd}
+  .cell.pick{box-shadow:inset 0 0 0 2px var(--best);background:#d8ecdf}
+  .costline{font-family:Consolas,monospace;font-size:11.5px;color:#123f39;background:#fff;border:1px solid var(--line);border-radius:6px;padding:7px 10px;margin-bottom:8px}
+  .costline b{color:var(--hot)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:76px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.6}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:#5b716e;font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;gap:8px;margin-top:9px;flex-wrap:wrap;align-items:center}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--hot);border-color:var(--hot);color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:var(--hot);font-size:13px}
+</style>
+</head>
+<body>
+<h2>next_suggestion 把整数 n 分解成组合</h2>
+<div class="sub">候选数组按 cost 有序；n 递增就等价于“先试便宜的”，不需要额外的优先队列。</div>
+<div class="vec">
+ <div class="panel"><div class="hd">token 候选数组（每维的下标 → 文本/cost）</div><div class="cells" id="cands"></div></div>
+ <div class="panel"><div class="hd">本轮选中状态向量</div><div class="cells" id="sel"></div><div class="costline" id="cost"></div></div>
+</div>
+<div class="controls">
+ <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+ <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var DIMS=[["michael","mitchel"],["jordan","judan"]];
+var COSTS=[[0,1],[0,1]];
+var STEPS=[
+ {n:0,pick:[0,0],hot:[0,0],title:"① n=0：全精确组合",body:"ldiv 把 0 分解成两维下标 [0,0]，各取候选数组第 0 项；total_cost = 2*0+2*0 = 0，最先试。",sym:"q = ldiv(q.quot, candidates.size())"},
+ {n:1,pick:[0,1],hot:[1,0],title:"② n=1：最后一维升级",body:"混合基数下最后一维变化最快；[0,1] 表示 t0 仍精确、t1 换成一错候选 judan，total_cost = 0+2*1 = 2。",sym:"actual_cost = 2 * token_candidates[i].cost"},
+ {n:2,pick:[1,0],hot:[0,1],title:"③ n=2：换 t0 的一错候选",body:"t1 回到下标 0，t0 升到下标 1：[mitchel, jordan]。total_cost 仍是 2，但哪个词先错由维度顺序决定。",sym:"token_bits |= 1UL << token.position"},
+ {n:3,pick:[1,1],hot:[1,1],title:"④ n=3：两个词都错",body:"[mitchel, judan]，total_cost = 4。这是本例 2×2=4 个组合里最贵的一个，最后才试。",sym:"total_cost += actual_cost"},
+ {n:3,pick:[1,1],hot:[1,1],title:"⑤ qhash 去重",body:"每个候选文本经 hash_wy 再 hash_combine 成 qhash；不同 n 若选中同一组叶子会被 query_hashes 跳过，避免重复求交。",sym:"qhash = StringUtils::hash_combine(qhash, this_hash)"},
+ {n:1,pick:[0,1],hot:[1,0],title:"⑥ 前缀额外记一分",body:"若候选文本比原词长度加 cost 还长，is_prefix_searched 置位，actual_cost 再加 1——前缀命中比同样错字数的精确候选略贵。",sym:"actual_cost = (2 * cost) + uint32_t(is_prefix_searched)"}
+];
+var cur=0;
+function render(){var s=STEPS[cur];
+ var ch="";DIMS.forEach(function(d,i){d.forEach(function(t,j){var cls="cell"+(s.hot[i]===j?" hot":"");ch+='<div class="'+cls+'"><b>'+t+'</b><span>cost '+COSTS[i][j]+'</span></div>'})});
+ document.getElementById("cands").innerHTML=ch;
+ var sh="",total=0;s.pick.forEach(function(p,i){var t=DIMS[i][p],c=COSTS[i][p];total+=2*c;sh+='<div class="cell pick"><b>'+t+'</b><span>idx '+p+' · 2c='+(2*c)+'</span></div>'});
+ document.getElementById("sel").innerHTML=sh;
+ document.getElementById("cost").innerHTML="n = <b>"+s.n+"</b> · total_cost = <b>"+total+"</b>";
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+"</div>";
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render()}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render()}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render()});
+render();window.__viz={dims:DIMS,costs:COSTS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render()},get:function(){return cur}};
+</script>
+</body>
+</html>

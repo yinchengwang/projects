@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>三路分数组合矩阵</title>
+<!-- viz: project=typesense feature=score-results-proximity
+     source: src/index.cpp#score_results
+     kind: matrix-grid
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#6d8380;--line:#dce8e5;--bg:#fff;--paper:#f5faf8;
+        --best:#0f7a5f;--hot:#c05c49;--cell:#e9f2ef;--cellline:#a9c8bf}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.5 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  table{border-collapse:collapse;width:100%;font-size:11px}
+  th,td{border:1px solid var(--line);padding:7px 9px;text-align:center}
+  th{background:var(--paper);color:#123f39;font-size:10.5px}
+  td.lab{text-align:left;font-weight:700;color:#14513f;background:var(--paper)}
+  td.cell{font-family:Consolas,monospace}
+  td.hot{background:#f8e3dd;color:#8b3d2e;font-weight:700}
+  td.pick{background:#d8ecdf;color:#14513f;font-weight:700}
+  .legend{margin-top:8px;font-size:10.5px;color:#819390}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.6}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:#5b716e;font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;gap:8px;margin-top:9px;flex-wrap:wrap;align-items:center}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--hot);border-color:var(--hot);color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:var(--hot);font-size:13px}
+</style>
+</head>
+<body>
+<h2>scores[3] 三路分数如何合成</h2>
+<div class="sub">Topster 用 std::tie(scores[0], scores[1], scores[2], key) 做全序比较；升序靠取负实现。</div>
+<table id="grid"></table>
+<div class="legend">红＝本步强调的分量；绿＝最终胜出的行。文本分在含 _text_match 的槽位，默认排序字段占另一槽。</div>
+<div class="controls">
+ <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+ <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var ROWS=[
+ {doc:"A",txt:99,pop:5,seq:12},
+ {doc:"B",txt:72,pop:100,seq:15},
+ {doc:"C",txt:88,pop:50,seq:20}
+];
+var STEPS=[
+ {hi:"txt",win:"A",title:"① 文本分为第一优先级",body:"scores[0]=match_score：A(99) > C(88) > B(72)。popularity 再高也无法越过文本分的差距——这是层级比较，不是加权求和。",sym:"scores[match_score_index] = match_score"},
+ {hi:"pop",win:"A",title:"② 文本分相同时才看静态分",body:"若 A 与 C 的文本分都是 99，scores[1]=popularity 决定先后：C(50) > A(5)。default_sorting_field 只在第一关键字相等时起作用。",sym:"sort_fields_std = [_text_match:desc, dsf:desc]"},
+ {hi:"seq",win:"A",title:"③ 无默认排序字段时用 seq_id",body:"Collection::search 在没有 default_sorting_field 时把 _seq_id:desc 放进第二槽。seq_id 按入库顺序递增，于是新文档在文本分相同时排前。",sym:"sort_fields_std.emplace_back(_seq_id, desc)"},
+ {hi:"geo",win:"A",title:"④ geo 距离也要取负或正向",body:"geo 槽位填 GeoPoint::distance，exclude_radius 内归零、geo_precision 向上取整；sort_order 决定取不取负，Topster 仍只做越大越好。",sym:"scores[i] = geopoint_distances[i]"},
+ {hi:"txt",win:"A",title:"⑤ 四元组全序进 Topster",body:"KV 带 scores[3] 与 key，is_greater/is_smaller 用 std::tie 逐项比较。三个槽位都相同时 key(seq_id) 作为最后一级，保证任意两条可比较。",sym:"std::tie(scores[0], scores[1], scores[2], key)"}
+];
+var cur=0;
+function render(){var s=STEPS[cur],h="<tr><th>文档</th><th>scores[0] 文本分</th><th>scores[1] popularity</th><th>scores[2] seq_id</th><th>比较结果</th></tr>";
+ ROWS.forEach(function(r){var win=r.doc===s.win;h+="<tr>";
+  h+='<td class="lab">'+r.doc+"</td>";
+  ["txt","pop","seq"].forEach(function(k){h+='<td class="cell '+(s.hi===k?"hot":"")+'">'+r[k]+"</td>"});
+  h+='<td class="'+(win?"pick":"")+'">'+(win?"胜出":"—")+"</td></tr>"});
+ document.getElementById("grid").innerHTML=h;
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+"</div>";
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render()}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render()}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render()});
+render();window.__viz={rows:ROWS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render()},get:function(){return cur}};
+</script>
+</body>
+</html>

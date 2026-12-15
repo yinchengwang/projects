@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>find_across_fields 跨字段裁剪</title>
+<!-- viz: project=typesense feature=token-candidate-enumeration
+     source: src/index.cpp#find_across_fields
+     kind: flow-chart
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#6d8380;--line:#dce8e5;--bg:#fff;--paper:#f5faf8;
+        --box:#e9f2ef;--boxline:#a9c8bf;--dec:#fdf0e2;--decline:#d5b07f;--hot:#0f7a5f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.55 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:var(--boxline);stroke-width:1.2;rx:6}
+  .n-box text{font-size:10.5px;fill:#173d37}
+  .n-dec rect{fill:var(--dec);stroke:var(--decline);stroke-width:1.2}
+  .n-dec text{font-size:10px;fill:#6b4f28}
+  .n-cur rect{stroke:var(--hot);stroke-width:2.4;fill:#d8ecdf}
+  .n-cur text{font-weight:700}
+  .n-dim{opacity:.3}
+  .edge{fill:none;stroke:#9fbfb6;stroke-width:1.2}
+  .edge.hot{stroke:var(--hot);stroke-width:2.2}
+  .edge-lab{font-size:9px;fill:#7b8f8b}
+  .controls{display:flex;gap:8px;margin-top:10px;flex-wrap:wrap;align-items:center}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--hot);border-color:var(--hot);color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:var(--hot);font-size:13px}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:78px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.65}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:#5b716e;font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>find_across_fields 的前缀候选裁剪</h2>
+<div class="sub">候选先按字段聚合再合并，保证一次匹配不会因为多个字段而被算作多个候选。</div>
+<svg id="flow" viewBox="0 0 720 440"></svg>
+<div class="controls">
+ <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+ <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var NODES=[
+ {id:"start",kind:"box",x:33,y:18,w:180,h:42,text:"候选数 > max_candidates",sub:"最后一枚 token 的前缀候选"},
+ {id:"across",kind:"box",x:270,y:18,w:180,h:42,text:"find_across_fields",sub:"其他词约束下的可行 ID"},
+ {id:"each",kind:"box",x:507,y:18,w:180,h:42,text:"逐候选词 art_search",sub:"取每字段的叶子"},
+ {id:"hit",kind:"dec",x:507,y:118,w:180,h:54,text:"contains_atleast_one？"},
+ {id:"keep",kind:"box",x:270,y:118,w:180,h:42,text:"保留进 trimmed_candidates"},
+ {id:"limit",kind:"dec",x:270,y:220,w:180,h:54,text:"保留数到上限？"},
+ {id:"trim",kind:"box",x:270,y:320,w:180,h:42,text:"写回候选数组",sub:"size = max_candidates"},
+ {id:"combo",kind:"box",x:33,y:320,w:180,h:42,text:"进入组合枚举",sub:"N = 各维候选数乘积"}
+];
+var EDGES=[
+ {from:"start",to:"across"},{from:"across",to:"each"},{from:"each",to:"hit"},
+ {from:"hit",to:"keep",label:"是",kind:"yes"},{from:"keep",to:"limit"},
+ {from:"limit",to:"trim",label:"是",kind:"yes",curve:30},{from:"limit",to:"each",label:"否",kind:"no",curve:120},
+ {from:"trim",to:"combo"}
+];
+var STEPS=[
+ {node:"start",title:"① 触发裁剪",body:"仅当末位 token 的候选数组长度超过 max_candidates（默认 4）才进入；前缀搜索最容易触发。",sym:"candidates.size() > max_candidates"},
+ {node:"across",title:"② 先求可行 ID",body:"find_across_fields 为每个 token 在各字段取倒排表，用 or_iterator 归并出 token_its，再 intersect 得到满足其他词约束的 temp_ids。",sym:"find_across_fields(query_tokens, ...)"},
+ {node:"each",title:"③ 逐候选跨字段验证",body:"对每个候选词，在每个字段上做 art_search；字段的 typo/prefix 开关也要遵守——候选来自别的字段时不能绕过本字段配置。",sym:"art_search(tree, token_c_str, token_len)"},
+ {node:"hit",title:"④ 与可行 ID 有交集吗",body:"posting_t::contains_atleast_one 判断候选词的 posting 是否与 temp_ids 有交集，没有就说明这个候选对当前查询无贡献。",sym:"contains_atleast_one(leaf->values, &temp_ids[0], size)"},
+ {node:"keep",title:"⑤ 命中即保留",body:"有交集的候选文本进 trimmed_candidates（unordered_set 去重），同一词在多个字段命中也只算一个候选。",sym:"trimmed_candidates.insert(token_str)"},
+ {node:"trim",title:"⑥ 写回候选数组",body:"保留数到上限就 goto outer_loop 提前跳出，把裁剪后的候选 assign 回 token_candidates_vec，再进入组合枚举——候选先按字段聚合再合并，同一次匹配不会被重复计数。",sym:"candidates.assign(trimmed.begin(), trimmed.end())"}
+];
+var svg=document.getElementById("flow"),NS="http://www.w3.org/2000/svg",cur=0;
+function el(t,a,txt){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(txt!=null)e.textContent=txt;return e}
+function byId(id){for(var i=0;i<NODES.length;i++)if(NODES[i].id===id)return NODES[i];return null}
+function anchor(n,s){if(s==="l")return{x:n.x,y:n.y+n.h/2};if(s==="r")return{x:n.x+n.w,y:n.y+n.h/2};if(s==="t")return{x:n.x+n.w/2,y:n.y};return{x:n.x+n.w/2,y:n.y+n.h}}
+function geom(a,b,curve){var dx=(b.x+b.w/2)-(a.x+a.w/2),dy=(b.y+b.h/2)-(a.y+a.h/2),f,t;
+ if(Math.abs(dx)>=Math.abs(dy)){f=anchor(a,dx>=0?"r":"l");t=anchor(b,dx>=0?"l":"r")}else{f=anchor(a,dy>=0?"b":"t");t=anchor(b,dy>=0?"t":"b")}
+ if(!curve)return{d:"M"+f.x+","+f.y+" L"+t.x+","+t.y,mid:{x:(f.x+t.x)/2,y:(f.y+t.y)/2}};
+ var sg=dx>=0?1:-1,cx=(f.x+t.x)/2+curve*sg,cy=(f.y+t.y)/2;return{d:"M"+f.x+","+f.y+" Q"+cx+","+cy+" "+t.x+","+t.y,mid:{x:(f.x+2*cx+t.x)/4,y:(f.y+2*cy+t.y)/4}}}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);var cn=STEPS[cur].node,hot={};
+ EDGES.forEach(function(e,i){if(e.from===cn)hot[i]=true});
+ EDGES.forEach(function(e,i){var a=byId(e.from),b=byId(e.to);if(!a||!b)return;var g=geom(a,b,e.curve||0);
+  svg.appendChild(el("path",{d:g.d,"class":"edge"+(hot[i]?" hot":"")}));
+  if(e.label)svg.appendChild(el("text",{x:g.mid.x,y:g.mid.y-4,"class":"edge-lab","text-anchor":"middle"},e.label))});
+ NODES.forEach(function(n){var g=el("g",{"class":"n-"+n.kind+(n.id===cn?" n-cur":(isNext(cn,n.id)?"":" n-dim"))});
+  if(n.kind==="dec"){g.appendChild(el("rect",{x:n.x+16,y:n.y,width:n.w-32,height:n.h,rx:8}));g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+n.h/2+4,"text-anchor":"middle"},n.text))}
+  else{g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:6}));g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+n.h/2-2,"text-anchor":"middle"},n.text));
+   if(n.sub)g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+n.h/2+12,"text-anchor":"middle","font-size":9,fill:"#5d716e","font-family":"Consolas,monospace"},n.sub))}
+  svg.appendChild(g)});
+ var s=STEPS[cur];document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+"</div>";
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1}
+function isNext(curId,nodeId){return EDGES.some(function(e){return e.from===curId&&e.to===nodeId})}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render()}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render()}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render()});
+render();window.__viz={nodes:NODES,edges:EDGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render()},get:function(){return cur}};
+</script>
+</body>
+</html>

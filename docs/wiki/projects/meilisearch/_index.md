@@ -60,6 +60,12 @@ refs:
 
 - **v2 新增**：[`f09-roaring-bitmap.md`](f09-roaring-bitmap.md) —— 文档位图 Roaring 编码：桶/容器层次、按 7 元素阈值条件压缩、位图交并差
 
+- **v2 新增**：[`f11-search-param-parsing.md`](f11-search-param-parsing.md) —— 搜索参数解析：SearchQuery 宽表、占位查询与查询图分派
+
+- **v2 新增**：[`f12-query-graph-terms.md`](f12-query-graph-terms.md) —— 查询图与词项连接：节点、边、ngram 捷径与简化
+
+- **v2 新增**：[`f13-prefix-exact-match.md`](f13-prefix-exact-match.md) —— 前缀与精确匹配：前缀派生与 exactness 三档桶排
+
 ## 关键取舍
 
 **源码事实：** 倒排被拆成库族而非索引树 —— `crates/milli/src/index.rs` 的 `Index` 持有 27 个数据库并写死 `NUMBER_OF_DBS = 27 + Cellulite::nb_dbs()`，`CboRoaringBitmapCodec` 的 `THRESHOLD = 7` 让字节长度同时决定编码方式。排序不是算总分 —— `crates/milli/src/search/new/bucket_sort.rs` 的 `max_len_to_evaluate` 在默认路径上只等于 `length`，够一页就停。写路径全异步 —— `crates/index-scheduler/src/lib.rs` 的 `TASK_SCHEDULER_SIZE_THRESHOLD_PERCENT_INT = 40` 与三态 `TickOutcome` 界定了队列行为。增量更新是集合运算 —— `crates/milli/src/update/new/merger.rs` 的 `merge_cbo_bitmaps` 用 `(&current - (&del - &add)) | (add - del)` 一步算出新位图。
