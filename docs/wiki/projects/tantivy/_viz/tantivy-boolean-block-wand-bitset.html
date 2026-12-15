@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>交集计数：1024 文档窗口填 bitset、逐桶求交与块内 k 叉定位</title>
+<!-- viz: project=tantivy feature=boolean-block-wand
+     source: src/query/intersection.rs#count_including_deleted_dense
+     kind: tree-ops
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--cur:#176b55;--hit:#d0604f;--a:#cfe8de;--b:#f0d9a8}
+  *{box-sizing:border-box}
+  body{margin:0;padding:15px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .lanes{display:flex;flex-direction:column;gap:6px}
+  .lane{display:flex;align-items:center;gap:6px}
+  .lane .lab{font:10.5px Consolas,monospace;color:#5d716e;width:96px;text-align:right;flex-shrink:0}
+  .buckets{display:flex;gap:3px;flex:1}
+  .bk{flex:1;height:30px;border:1px solid #c9dcd6;border-radius:4px;display:flex;align-items:center;justify-content:center;font:9.5px Consolas,monospace;background:#f4f6f5;color:#8a9a98}
+  .bk.a{background:var(--a);color:#14513f}.bk.b{background:var(--b);color:#7a5a2a}
+  .bk.hot{outline:2px solid var(--hit);outline-offset:-2px;font-weight:700;color:#8a3a28;background:#f8e3dd}
+  .bk.result{background:#d6efe4;color:#14513f;font-weight:700}
+  .kary{margin-top:12px;padding:10px 12px;border:1px solid var(--line);border-radius:8px;background:var(--paper)}
+  .krow{display:flex;gap:3px;margin-top:6px}
+  .kcell{flex:1;height:24px;border:1px solid #c9dcd6;border-radius:3px;display:flex;align-items:center;justify-content:center;font:9px Consolas,monospace;background:#fff;color:#415753}
+  .kcell.pivot{border-color:var(--cur);background:#eff8f4;color:#14513f;font-weight:700}
+  .kcell.scan{border-color:var(--hit);background:#f8e3dd;color:#8a3a28;font-weight:700}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--cur);border-color:var(--cur);color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:var(--cur);font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:68px}
+  .explain .t{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .b{font-size:11.5px;line-height:1.7}
+  .explain .s{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>Count 的密集交集：1024 文档窗口按 16 桶求交</h2>
+<div class="sub">BLOCK_NUM_TINYBITSETS=16 个 64 位桶 = 1024 文档；左图每格一个 TinySet，右图是块内 8 叉搜索。</div>
+<div class="lanes" id="lanes"></div>
+<div class="kary"><div class="lab" style="width:auto;text-align:left">块内定位 kary_search&lt;8&gt;：128→16→2→线性扫</div><div class="krow" id="krow"></div></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var N=16;
+var A=[1,1,0,1,0,1,1,0,1,0,0,1,1,1,0,1];
+var B=[1,0,1,1,0,1,0,1,1,0,1,1,0,1,1,0];
+var R=A.map(function(v,i){return v&&B[i]?1:0;});
+var KVALS=[0,0,0,0,0,0,0,5,5,5,5,5,5,5,9,9];
+var STEPS=[
+ {t:"fill_bitset_block 填 leader 位图",b:"leader 在 [base, base+1024) 窗口上填 16 个 64 位 TinySet 桶，返回下一窗口起点。填位图不解逐文档 DocId，一次覆盖 1024 个位置。",s:"left.fill_bitset_block(base, &mut mask)",lane:"a",hot:[0,2,3,5,6],kk:[]},
+ {t:"right 填第二份位图",b:"right 也填同一窗口的位图；next_base 取两者返回值的最大值，保证下一窗口不倒退。",s:"next_base = max(left..., right...)",lane:"b",hot:[0,3,5,7,8,11,13],kk:[]},
+ {t:"逐桶求交，判全空",b:"and_blocks_and_return_is_empty 对每个桶做 intersect，并累积是否全空。任一步全空就 continue，整个窗口一次性丢掉。",s:"mask_tinyset.intersect(*update_tinyset)",lane:"r",hot:[0,3,5,8,11,13],kk:[]},
+ {t:"popcount 累加交集数",b:"求交完成后对每个桶 tinyset.len()（popcount）累加，得到这一窗口的交集文档数。稀疏时改走逐 advance，不填位图。",s:"count += tinyset.len()",lane:"r",hot:[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15],kk:[]},
+ {t:"块内定位：8 叉无分支搜索",b:"search_block = kary_search::<8>：每轮用无分支比较探 7 个枢轴（绿色），8 倍缩小范围，最后线性扫 ≤8 个元素（红色）找第一个 ≥ target 的下标。避开了传统二分的分支预测失败。",s:"count += (arr[base + i*step - 1] < target) as usize",lane:"",hot:[],kk:[7,15]}
+];
+var lanes=document.getElementById("lanes");
+function laneRow(lab,arr,cls,hot){
+ var row=document.createElement("div");row.className="lane";
+ row.innerHTML='<div class="lab">'+lab+'</div>';
+ var bs=document.createElement("div");bs.className="buckets";
+ arr.forEach(function(v,i){
+  var b=document.createElement("div");
+  b.className="bk"+(cls?' '+cls:'')+(hot.indexOf(i)>=0?' hot':'');
+  b.textContent=v;
+  bs.appendChild(b);
+ });
+ row.appendChild(bs);return row;
+}
+var krow=document.getElementById("krow");
+for(var i=0;i<N;i++){var c=document.createElement("div");c.className="kcell";c.textContent=KVALS[i];krow.appendChild(c);}
+function draw(){
+ var s=STEPS[cur];
+ lanes.innerHTML="";
+ lanes.appendChild(laneRow("leader mask",A,"a",s.lane==="a"?s.hot:[]));
+ lanes.appendChild(laneRow("right mask",B,"b",s.lane==="b"?s.hot:[]));
+ lanes.appendChild(laneRow("A ∩ B",R,"result",s.lane==="r"?s.hot:[]));
+ Array.prototype.forEach.call(krow.children,function(c,i){
+  c.className="kcell"+(s.kk.indexOf(i)>=0?(i===7?' pivot':' scan'):'');
+ });
+ document.getElementById("explain").innerHTML='<div class="t">'+s.t+'</div><div class="b">'+s.b+'</div><div class="s">'+s.s+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;draw()}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;draw()}};
+document.getElementById("reset").onclick=function(){cur=0;draw()};
+draw();
+window.__viz={a:A,b:B,result:R,kvals:KVALS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));draw()},get:function(){return cur}};
+</script>
+</body>
+</html>

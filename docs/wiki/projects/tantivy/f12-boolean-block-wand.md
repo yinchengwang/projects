@@ -31,7 +31,7 @@ refs:
 
 tantivy 换了一种思路。既然倒排表是 128 文档一块、且每块在写入时就预计算了「块内最高 BM25 分数」，那么交集就可以**按块推进**：先挑最稀的词当 leader，用它的块定义 128 文档的窗口；把所有词的块内最高分加起来，如果连这个乐观上界都低于当前 Top-K 的第 K 名分数，整个窗口直接跳过，一个文档都不解码。只有上界够高的窗口才进入第二阶段——解码 leader 的块、批量算分、再对幸存文档去其他词里做精确的 seek 验证交集。这就是 Block-WAND（Weak AND）的跳读。
 
-这一页把这条链路从 `BooleanQuery` 的子句分发一直拆到块内定位： mustard 的三个 `Occur` 怎么进各自的权重桶、`minimum_should_match` 的三种重写、`SpecializedScorer` 的三态分派、普通交集怎么用 `seek_danger` 协议对齐、WAND 交集的两阶段剪枝、以及 count 路径上 1024 文档窗口的 bitset 与运算。
+这一页把这条链路从 `BooleanQuery` 的子句分发一直拆到块内定位：`Must`/`Should`/`MustNot` 三个 `Occur` 怎么进各自的权重桶、`minimum_should_match` 的三种重写、`SpecializedScorer` 的三态分派、普通交集怎么用 `seek_danger` 协议对齐、WAND 交集的两阶段剪枝、以及 count 路径上 1024 文档窗口的 bitset 与运算。
 
 ## 一句话职责
 
@@ -88,6 +88,10 @@ tantivy 换了一种思路。既然倒排表是 128 文档一块、且每块在�
 | `Other` | 有非 term scorer、或不可读词频、或含 special scorer | 普通 scorer / `Exclude` / `RequiredOptionalScorer` |
 
 三条路都能 `into_box_scorer` 统一装箱。分派的前提很严格：必须**全部**是 `TermScorer` 且 `freq_reading_option() == ReadFreq`。只要有一个子句是短语、范围、或非词频模式，就无法做块级 WAND 剪枝——因为块内最高分的概念只对能算 BM25 的 term scorer 有意义。
+
+`into_box_scorer` 服务于 `scorer`、`for_each`、`for_each_no_score` 这些普通遍历：它把 `TermIntersection` 变成 `intersect_scorers(...)`、把 `TermUnion` 变成 `BufferedUnionScorer`。而 `for_each_pruning` 不调 `into_box_scorer`，它直接在 `match SpecializedScorer` 里看变体：`TermUnion` 且 `SUPPORTS_BLOCK_WAND` 为真才走 `block_wand`，`TermIntersection` 无条件走 `block_wand_intersection`。也就是说，同一份构造好的 scorer 组合有两条出口——普通遍历与剪枝遍历，Count 收集器走前者、TopDocs 走后者，两者共享全部构造期工作，只是执行时一个逐文档、一个按块跳。
+
+交给 `Other` 变体的两类胶水也值得单独看。`Exclude` 包住 include 与 exclude scorer：先按正向条件出文档与分数，再剔除命中禁词的文档；单个 `TermScorer` 会 downcast 走特化构造，其余走 `Vec<Box<dyn Scorer>>` 版本。`RequiredOptionalScorer` 则是 MUST 与 SHOULD 的组合：MUST 决定命中，SHOULD 只贡献分数，内部用一个 `ScoreCombiner` 把两部分相加。算分关闭时这两种胶水都会被跳过——`complex_scorer` 直接返回 MUST scorer，因为既不需要额外分数，也不该让 SHOULD 影响命中。它们不是额外的查询语义，而是把三桶语义落到一段 scorer 组合上的实现方式。
 
 ### `block_wand_intersection` 的关键局部变量
 
@@ -196,6 +200,14 @@ include scorer 定下来后，若 exclude scorer 非空，就包 `Exclude`。单
 | 8 | 回调更新阈值 | 2 个分数都 > 2.0，callback 把第 10 名抬到 2.4；后续窗口用更严阈值 |
 
 关键在于第 4 步：整个 128 文档窗口被一个浮点比较跳过，没有解码任何一个 DocId、没有读任何词频、没有访问 fieldnorm。三百万文档若有大量这样的低分窗口，节省的解压缩与访存非常可观。第 6 步的 `num_candidates += (...) as usize` 把「是否保留」变成整数加法，让 CPU 不必为 128 个候选各猜一次分支。
+
+### 把阈值反馈串起来看
+
+TopDocs 收集器在堆未满时传入 `Score::MIN`，此时任何块都够得上阈值，WAND 不做剪枝——这是冷启动阶段。堆一满，传入的阈值变成第 K 名的分数，剪枝才真正生效。callback 每接收一个超过阈值的文档就返回一个新的第 K 名分数，阈值单调上升，后续窗口的上界比较越来越容易成立，跳过的窗口越来越多。源码注释还点出 `score_threshold` 可能在迭代中途「过时」——因为 threshold 已被 callback 抬高——但这是保守方向：多用几个候选做精确检查，绝不会漏掉本该返回的文档。换句话说，WAND 的效率来自「尽早抬高阈值」与「用上界快速跳过」的正反馈，而正确性来自上界只高不低与阈值只升不降这两个方向保证。
+
+### 一条查询在对象层留下的痕迹
+
+从调用方看只发了一次 `search(&boolean_query, &top_docs)`，内部对象是逐层展开的：`BooleanQuery` 的 `weight` 把每个子句变成 `(Occur, Box<dyn Weight>)`；`BooleanWeight` 分桶、重写 minimum-should、把 Must 对齐成 scorer；`SpecializedScorer::TermIntersection` 被识别出来；`for_each_pruning` 把它交给 `block_wand_intersection`；后者按块推进、批量算分、精确验证，把 `(doc, score)` 喂给收集器。每一层只做一层的事：查询层管语义，weight 层管组合，scorer 层管推进，收集器管阈值。这种分层是后面「换一个收集器就换一条执行路径」的前提。
 
 另一个值得注意的点是窗口边界：若 `rust` 的块只覆盖到 DocId 95，而 `tokio` 覆盖到 127，`window_end` 取 95——因为超过 95 之后 `rust` 的块 max 不再适用（它属于下一个块），拿它当上界不安全。宁可把窗口切小一点，也不用一个失效的上界去跳。
 

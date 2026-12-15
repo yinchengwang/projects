@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>WAND 交集器在两个 posting 块间推进的六个步骤</title>
+<!-- viz: project=tantivy feature=boolean-block-wand
+     source: src/query/boolean_query/block_wand_intersection.rs#block_wand_intersection
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--cur:#176b55;--hit:#d0604f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:15px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .flow{display:flex;align-items:stretch;gap:4px;flex-wrap:wrap}
+  .node{border:1.5px solid var(--line);border-radius:8px;padding:7px 8px;background:var(--paper);min-width:88px}
+  .node.hot{border-color:var(--cur);box-shadow:0 0 0 2px #d6efe4;background:#eff8f4}
+  .node .k{font:9.5px Consolas,monospace;color:var(--muted)}.node .v{font-size:11px;font-weight:700;color:#123f39;margin-top:3px}
+  .arr{display:flex;align-items:center;color:#8aa19b;font-size:13px}.arr.hot{color:var(--cur);font-weight:700}
+  .win{display:flex;gap:8px;margin-top:12px;flex-wrap:wrap}
+  .blk{border:1px solid var(--line);border-radius:8px;padding:8px 10px;background:#fff;min-width:132px}
+  .blk .h{font:10.5px Consolas,monospace;color:var(--muted);margin-bottom:5px}
+  .blk .v{font:11.5px Consolas,monospace;color:#2c4a44}
+  .blk.skip{border-color:var(--hit);background:#f8e3dd}.blk.skip .v{color:#8a3a28;font-weight:700}
+  .blk.go{border-color:var(--cur);background:#eff8f4}.blk.go .v{color:#14513f;font-weight:700}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--cur);border-color:var(--cur);color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:var(--cur);font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:68px}
+  .explain .t{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .b{font-size:11.5px;line-height:1.7}
+  .explain .s{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>block_wand_intersection：按 128 文档窗口推进</h2>
+<div class="sub">leader = 最稀的 tokio（3 万），secondary = rust（60 万）；当前 Top-10 阈值 2.0。</div>
+<div class="flow" id="flow"></div>
+<div class="win" id="win"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var FLOW=[{k:"1 排序",v:"leader=tokio"},{k:"2 全局早退",v:"上界 vs 阈值"},{k:"3 seek_block",v:"定位窗口"},{k:"4 块上界",v:"决定跳不跳"},{k:"5 批量算分",v:"无分支过滤"},{k:"6 交集验证",v:"seek + 回调"}];
+var BLKS=[
+ {h:"窗口 [0,127] · tokio块",v:"block_max=0.9",cls:"skip"},
+ {h:"窗口 [0,127] · rust块",v:"block_max=0.8",cls:"skip"},
+ {h:"上界之和",v:"0.9+0.8=1.7 ≤ 2.0 → 跳过",cls:"skip"},
+ {h:"窗口 [128,255]",v:"3.1 > 2.0 → 进入",cls:"go"},
+ {h:"leader 批量算分",v:"score_threshold=2.0-0.8=1.2 → 4 候选",cls:"go"},
+ {h:"精确交集",v:"4 候选中 2 个命中 → 阈值升 2.4",cls:"go"}
+];
+var STEPS=[
+ {t:"按 size_hint 排序，选最稀词当 leader",b:"两个 scorer 按 size_hint 升序排，tokio（3 万）成为 leader，rust（60 万）成为 secondary。leader 定义窗口，窗口内候选最少、批量解码最便宜。",s:"scorers.sort_by_key(TermScorer::size_hint)",hot:[0],win:[0,1]},
+ {t:"全局早退检查",b:"预计算 leader_max_score 与 secondaries_global_max_sum，若两者之和 ≤ 传入阈值则直接返回——连一个块都不看。本例 3.5 > 2.0，继续。",s:"if leader_max + secondary_max_sum <= threshold { return }",hot:[1],win:[0,1]},
+ {t:"seek_block 定位窗口，不解压",b:"leader.seek_block(doc) 只推进跳表、不解压块；每个 secondary 也 seek_block，若已无剩余文档就返回。window_end 取所有 scorer last_doc_in_block 的最小值，保证块 max 在整个窗口有效。",s:"leader.seek_block(doc); window_end = min(last_doc_in_block)",hot:[2],win:[0,1]},
+ {t:"块上界比较：整窗跳过",b:"leader_block_max + secondary_block_max_sum = 1.7 ≤ 2.0，说明窗口内任何文档的理想分数都追不上第 10 名。doc = window_end + 1，128 个文档一个都没解码。",s:"if leader_bms + secondary_bms_sum <= threshold { doc = window_end+1; continue }",hot:[3],win:[0,1,2]},
+ {t:"下一窗口：批量算分 + 无分支过滤",b:"窗口 [128,255] 上界 3.1 > 2.0，解压 leader 块。第一遍批量算 BM25 分数，用 num_candidates += (leader_score > score_threshold) as usize 无分支保留候选，128 个里只剩 4 个。",s:"num_candidates += (leader_score > score_threshold) as usize",hot:[4],win:[3,4]},
+ {t:"第二遍：精确交集并回调新阈值",b:"预计算 suffix[i] = 后面 secondary 的块 max 之和；每个幸存候选逐个 seek 进 rust，不命中或加上后缀仍追不上就淘汰。2 个命中调 callback，把阈值抬到 2.4，后续窗口剪枝更严。",s:"total_score + suffix[idx] <= threshold → 淘汰; else threshold = callback(...)",hot:[5],win:[4,5]}
+];
+var cur=0;
+function draw(){
+ document.getElementById("flow").innerHTML=FLOW.map(function(n,i){
+  var a='<div class="node'+(STEPS[cur].hot.indexOf(i)>=0?' hot':'')+'"><div class="k">'+n.k+'</div><div class="v">'+n.v+'</div></div>';
+  return a+(i<FLOW.length-1?'<div class="arr'+(STEPS[cur].hot.indexOf(i)>=0&&STEPS[cur].hot.indexOf(i+1)>=0?' hot':'')+'">→</div>':'');
+ }).join("");
+ document.getElementById("win").innerHTML=BLKS.map(function(b,i){
+  var cls=STEPS[cur].win.indexOf(i)>=0?' '+b.cls:'';
+  return '<div class="blk'+cls+'"><div class="h">'+b.h+'</div><div class="v">'+b.v+'</div></div>';
+ }).join("");
+ var s=STEPS[cur];
+ document.getElementById("explain").innerHTML='<div class="t">'+s.t+'</div><div class="b">'+s.b+'</div><div class="s">'+s.s+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;draw()}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;draw()}};
+document.getElementById("reset").onclick=function(){cur=0;draw()};
+draw();
+window.__viz={flow:FLOW,blocks:BLKS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));draw()},get:function(){return cur}};
+</script>
+</body>
+</html>

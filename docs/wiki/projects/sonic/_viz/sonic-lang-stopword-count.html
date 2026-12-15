@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>guess_lang 里各语言停用词命中数的累加：取计数最高者作为候选语言</title>
+<!-- viz: project=sonic feature=lang-detect-dual-path
+     source: core/src/lexer/stopwords.rs#guess_lang
+     source: core/src/lexer/stopwords.rs#script_langs
+     kind: collection-state
+     steps: 6 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+ --slot:#eef4f2;--slotline:#c9dcd6;--used:#c3e3d6;--best:#176b55;
+ --hot:#d0604f;--empty:#f8faf9;}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}
+.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+.panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 11px;margin-bottom:8px}
+.panel .hd{display:flex;align-items:baseline;gap:8px;margin-bottom:6px;flex-wrap:wrap}
+.panel .hd b{font-size:11.5px;color:#123f39}
+.panel .hd span{font-size:10px;color:#8a9a98;font-family:Consolas,monospace}
+.slots{display:flex;gap:3px;flex-wrap:wrap}
+.slot{width:72px;height:46px;border:1px solid var(--slotline);border-radius:5px;background:var(--slot);display:flex;flex-direction:column;align-items:center;justify-content:center;font-size:9px;font-family:Consolas,monospace;color:#5d716e;position:relative}
+.slot .id{font-size:11px;font-weight:700;color:#14513f}
+.slot.used{background:var(--used)}
+.slot.empty{background:var(--empty);color:#c0ccc9}
+.slot.hot{box-shadow:inset 0 0 0 2px var(--hot);background:#f8e3dd}
+.slot.pick{box-shadow:inset 0 0 0 2px var(--best);background:#d8ecdf}
+.slot.top::after{content:"top";position:absolute;top:-1px;right:2px;font-size:7.5px;color:var(--hot);letter-spacing:.5px}
+.meter{margin-top:5px;font-size:10px;color:#5d716e;font-family:Consolas,monospace}
+.controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+.controls button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+.stepno b{color:#14705a;font-size:13px}
+.explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:72px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+.explain .body{font-size:11.5px;line-height:1.7}
+.explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+.note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>guess_lang 的停用词计数实况</h2>
+<div class="sub">红色是当前正在数的语言，绿色是计数领先者。候选集合由 script_langs(script) 决定，必须整个走完，不能提前 break。</div>
+<div class="panel">
+ <div class="hd"><b>script_langs(Latin) 候选语言槽位</b><span>计数 = 文本里命中该语言停用词表的词数</span></div>
+ <div class="slots" id="cand"></div>
+ <div class="meter" id="candMeter"></div>
+</div>
+<div class="controls">
+ <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+ <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>计数规则：</b>判定是严格 <code>lang_count &gt; likely_count</code>，平票时先出现的语言胜出；词先 <code>nfkd()</code> 再查静态表；<code>lang_count</code> 为 0 的语言不参与领先者比较。</div>
+<script>
+var STEPS=[
+ {title:"① 起点：候选语言来自文字系统",counts:[],hot:null,pick:null,
+  body:"detect_lang_fast 先调 detect_script 得到 Script::Latin，script_langs(Latin) 返回三十多种候选语言。guess_lang 必须逐一数完，不能提前退出。",
+  sym:"let script_langs = Self::script_langs(script);"},
+ {title:"② 收集文本词列表",counts:[],hot:null,pick:null,
+  body:"text.split_whitespace().collect::<Vec<&str>>() 把文本切成词引用列表。注释记录：在约 100 字符文本上 collect 比逐次消费快 65%，且元素是引用、无堆分配。",
+  sym:"let text_split = text.split_whitespace().collect::<Vec<&str>>();"},
+ {title:"③ 数 Afr：命中 0",counts:[0],hot:0,pick:null,
+  body:"外层循环到第一个候选语言 Afr，取其 STOPWORDS_AFR 静态表。对每个词做 nfkd() 后查表，命中就 lang_count += 1。此时该语言命中 0，不参与领先者比较。",
+  sym:"let lang_stopwords = Self::lang_stopwords(*script_lang);"},
+ {title:"④ 数 Eng：命中 2，成为领先者",counts:[0,2],hot:1,pick:1,
+  body:"英语表里 the、la 之类命中 2 次，lang_count=2 大于 likely_count=0，于是 likely_lang 被更新为 Eng。判定是严格大于，平票不更新。",
+  sym:"if lang_count > likely_count { likely_count = lang_count; likely_lang = Some(*script_lang); }"},
+ {title:"⑤ 数 Fra：命中 3，反超领先",counts:[0,2,3],hot:2,pick:2,
+  body:"法语表里 le、la、de 命中 3 次，反超英语。领先者从 Eng 换成 Fra。每次更新都把 lang_count 记入 likely_count，作为下一个语言的比较基准。",
+  sym:"lang_count = 3 > likely_count = 2 → likely_lang = Some(Lang::Fra)"},
+ {title:"⑥ 收尾：返回命中最多的语言",counts:[0,2,3,1],hot:3,pick:2,
+  body:"剩余候选语言若命中数不超过 3，领先者不变。循环结束返回 likely_lang（这里是 Fra）。若所有语言都命中 0，返回 None，快路径回退 whatlang::detect_lang。",
+  sym:"likely_lang → Some(Lang::Fra) / None"}
+];
+var NAMES=["Afr","Eng","Fra","Deu"];
+var cur=0;
+function renderSlots(el,counts,hot,pick){
+ var html="";
+ for(var i=0;i<NAMES.length;i++){
+  var cls="slot";
+  if(i<counts.length){cls+=" used";if(i===hot)cls+=" hot";if(i===pick)cls+=" pick";}
+  else cls+=" empty";
+  var shown=i<counts.length?counts[i]:"—";
+  html+='<div class="'+cls+'"><span class="id">'+NAMES[i]+'</span><span>命中 '+shown+"</span></div>";
+ }
+ el.innerHTML=html;
+ var picked=pick===null?"暂无":NAMES[pick]+" ("+counts[pick]+")";
+ document.getElementById("candMeter").textContent="已数 "+counts.length+" / "+NAMES.length+" 个候选 · 当前领先 = "+picked;
+}
+function render(){var s=STEPS[cur];
+ renderSlots(document.getElementById("cand"),s.counts,s.hot,s.pick);
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div>"+'<div class="body">'+s.body+"</div>"+(s.sym?'<div class="sym">'+s.sym+"</div>":"");
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>WAND 依据块上界与当前阈值跳过整个窗口的分支</title>
+<!-- viz: project=tantivy feature=boolean-block-wand
+     source: src/query/boolean_query/block_wand_intersection.rs#block_wand_intersection
+     kind: flow-chart
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--cur:#176b55;--hit:#d0604f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:15px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .chart{display:flex;flex-wrap:wrap;align-items:center;gap:5px}
+  .node{border:1.5px solid var(--line);border-radius:8px;padding:7px 9px;background:var(--paper);font-size:11px;min-width:96px}
+  .node .k{font:9.5px Consolas,monospace;color:var(--muted);display:block}
+  .node.decide{border-radius:4px;transform:none;border-color:#b79a5a;background:#fdf6e8}
+  .node.hot{border-color:var(--cur);box-shadow:0 0 0 2px #d6efe4;background:#eff8f4}
+  .node.hit{border-color:var(--hit);box-shadow:0 0 0 2px #f6ded7;background:#f8e3dd;color:#8a3a28}
+  .arr{color:#8aa19b;font-size:12px}.arr.hot{color:var(--cur);font-weight:700}.arr.hit{color:var(--hit);font-weight:700}
+  .label{font:9.5px Consolas,monospace;color:var(--muted);border:1px dashed var(--line);border-radius:4px;padding:2px 5px}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:13px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--cur);border-color:var(--cur);color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:var(--cur);font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:76px}
+  .explain .t{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .b{font-size:11.5px;line-height:1.7}
+  .explain .s{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>WAND 交集的分支：从早退到整窗跳过</h2>
+<div class="sub">绿色=当前步经过的分支，红色=「跳过窗口」这条出口；阈值由 Top-K 收集器提供并随 callback 更新。</div>
+<div class="chart" id="chart"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+// 每个节点：k=短标识，v=说明，decide=是否菱形
+var NODES=[
+ {k:"入口",v:"scorers ≥ 2"},
+ {k:"排序",v:"size_hint 升序"},
+ {k:"判定1",v:"全局上界 ≤ 阈值?",decide:1},
+ {k:"早退",v:"直接 return"},
+ {k:"seek_block",v:"定位各 scorer 块"},
+ {k:"判定2",v:"块上界之和 ≤ 阈值?",decide:1},
+ {k:"跳过窗口",v:"doc = window_end+1"},
+ {k:"批量算分",v:"leader 块 + 无分支过滤"},
+ {k:"判定3",v:"suffix 仍够不着?",decide:1},
+ {k:"淘汰候选",v:"continue 'next_candidate"},
+ {k:"精确交集",v:"seek secondaries"},
+ {k:"callback",v:"更新 threshold"}
+];
+var STEPS=[
+ {t:"入口：排序后先做全局早退",b:"scorers 按 size_hint 升序排，最稀的当 leader。算 leader_max + secondaries_global_max_sum，若 ≤ 阈值连一个块都不看，直接返回。",s:"if leader_max + sum <= threshold { return }",path:[0,1,2,3]},
+ {t:"全局上界够高，进入块循环",b:"leader.seek_block(doc) 只推进跳表；每个 secondary 也 seek_block，没有剩余文档就返回。window_end 取所有 last_doc_in_block 的最小值。",s:"leader.seek_block(doc); window_end = min(...)",path:[0,1,2,4]},
+ {t:"判定2：块上界不够就整窗跳过",b:"leader_block_max + secondary_block_max_sum ≤ 阈值时，窗口内任何文档都追不上第 K 名。doc = window_end + 1，128 个文档一个都不解码。这是 WAND 跳读的核心出口。",s:"if leader_bms + sec_sum <= threshold { doc=window_end+1; continue }",path:[0,1,2,4,5,6]},
+ {t:"块上界够高：批量算分再精确验证",b:"解压 leader 块、批量算 BM25，用 score_threshold = threshold - secondary_block_max_sum 无分支过滤。幸存候选逐个 seek secondaries；加上 suffix 上界仍追不上就淘汰。",s:"for candidate: seek(...); if total+suffix <= threshold: skip",path:[0,1,2,4,5,7,8,9]},
+ {t:"命中后 callback 抬高阈值",b:"全部 secondary 匹配且 total_score > threshold 时调 callback，把返回的新阈值写回。若新阈值已让全局上界失效，直接 return。阈值只会上升，因此越到后面跳读越激进。",s:"threshold = callback(doc, total_score)",path:[0,1,2,4,5,7,8,10,11]}
+];
+var chart=document.getElementById("chart");
+NODES.forEach(function(n,i){
+ if(i>0){var a=document.createElement("span");a.className="arr";a.id="a"+i;a.textContent="→";chart.appendChild(a);}
+ var d=document.createElement("div");
+ d.className="node"+(n.decide?" decide":"");d.id="n"+i;
+ d.innerHTML='<span class="k">'+n.k+'</span>'+n.v;
+ chart.appendChild(d);
+});
+function draw(){
+ var p=STEPS[cur].path;
+ NODES.forEach(function(_,i){
+  var el=document.getElementById("n"+i);
+  el.className="node"+(NODES[i].decide?" decide":"")+(p.indexOf(i)>=0?(i===6?" hit":" hot"):"");
+  var a=document.getElementById("a"+i);
+  if(a)a.className="arr"+(p.indexOf(i-1)>=0&&p.indexOf(i)>=0?(i===6?" hit":" hot"):"");
+ });
+ var s=STEPS[cur];
+ document.getElementById("explain").innerHTML='<div class="t">'+s.t+'</div><div class="b">'+s.b+'</div><div class="s">'+s.s+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;draw()}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;draw()}};
+document.getElementById("reset").onclick=function(){cur=0;draw()};
+draw();
+window.__viz={nodes:NODES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));draw()},get:function(){return cur}};
+</script>
+</body>
+</html>
