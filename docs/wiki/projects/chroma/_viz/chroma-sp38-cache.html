@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>SPANN 的缓存层级搬运</title>
+<!-- viz: project=chroma feature=spann-posting-list
+     source: rust/index/src/spann/types.rs#SpannIndexWriter
+     source: rust/index/src/spann/types.rs#add_to_postings_list
+     source: rust/index/src/spann/types.rs#append
+     source: rust/index/src/hnsw_provider.rs#HnswIndexRef
+     kind: cache-hierarchy
+     steps: 3 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --l1:#c3e3d6;--l2:#a8d5c3;--l3:#dfeae6;--mem:#f0f6f3;--disk:#f7faf9;
+    --hot:#d0604f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .levels{display:flex;flex-direction:column;gap:4px}
+  .lv{border:1px solid var(--line);border-radius:7px;padding:7px 10px;
+      display:flex;align-items:center;gap:12px;transition:all .15s}
+  .lv.L1{background:var(--l1)}
+  .lv.L2{background:var(--l2)}
+  .lv.L3{background:var(--l3)}
+  .lv.mem{background:var(--mem)}
+  .lv.disk{background:var(--disk)}
+  .lv .nm{font-size:11px;font-weight:700;color:#123f39;min-width:120px}
+  .lv .sz{font-size:9.5px;color:#5d716e;min-width:74px;font-family:Consolas,monospace}
+  .lv .lat{font-size:9.5px;color:#7b8f8b;min-width:70px;font-family:Consolas,monospace}
+  .lv .bar{flex:1;height:16px;background:#fff;border-radius:4px;overflow:hidden;
+           border:1px solid var(--line);position:relative}
+  .lv .fill{height:100%;background:linear-gradient(90deg,#b8dcce,#8fc9b6)}
+  .lv .fill.hot{background:linear-gradient(90deg,#f6cdbe,#e8a894)}
+  .lv .why{font-size:9.5px;color:#5d716e;min-width:210px}
+  .lv.dim{opacity:.4}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:80px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:#5d716e}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>SPANN 从内存锁态到对象存储的逐级下沉</h2>
+<div class="sub">按「下一步」看一次写入和一次查询分别在哪一层停留：版本表、中心图、posting 缓存、落盘。</div>
+<div class="levels" id="levels"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>条形长度 = 相对访问代价（对数）</b>，不是容量。SPANN 把「点」留在 posting 里、「中心」放进图里，
+  因此每一跳随机访问的是少量中心；真正的向量拉取是 <code>fetch_posting_list</code> 的整段顺序读。
+</div>
+<script>
+var LEVELS = [
+  { key:"L1", nm:"versions_map（RwLock 内存表）", sz:"点数 × u32", lat:"≈ 内存锁", ms:2,
+    why:"写入先登记版本；读侧判 is_outdated" },
+  { key:"L2", nm:"hnsw_index（中心图）", sz:"中心数 × dim", lat:"≈ 内存随机跳", ms:20,
+    why:"rng_query 在这里搜最近 head" },
+  { key:"L3", nm:"posting_list_writer（块缓存）", sz:"簇长 × (dim+2)×4", lat:"≈ 缓存命中", ms:8,
+    why:"append 读整段、追加、写回整段" },
+  { key:"mem", nm:"commit 后的 flusher", sz:"批内全部改动", lat:"≈ 序列化", ms:40,
+    why:"commit 消费 writer，冻结内存态" },
+  { key:"disk", nm:"Blockfile → 对象存储", sz:"持久文件", lat:"≈ 远端 GET", ms:80000,
+    why:"flush 落盘，读者按不可变 id 打开" }
+];
+var STEPS = [
+  { title:"① 写入：版本 → 图 → posting",
+    body:"add 先 add_versions_map 拿到版本；rng_query 在中心图里找 head；append 在分区锁内读整段 posting、追加新 (id,version,向量) 再写回。三层各司其职，版本先于向量落盘。",
+    hot:["L1","L2","L3"], dim:["disk"],
+    sym:"add_versions_map -> rng_query -> append" },
+  { title:"② 封段：commit 冻结、flush 落盘",
+    body:"commit(self) 消费 writer，把 posting、versions 与 hnsw 分别提交成 flusher；flush 返回 SpannIndexIds。提交后 writer 不再可用，后续写入必须新建并从 id 打开，避免落盘分叉。",
+    hot:["mem","disk"], dim:["L1"],
+    sym:"commit() -> SpannIndexFlusher -> flush() -> SpannIndexIds" },
+  { title:"③ 查询：图找入口，posting 整段读",
+    body:"determine_search_nprobe 定下打开几个中心；rng_query 走中心图；fetch_posting_list 按 head_id 取回整段 posting，并行查版本后过滤旧条目。不会触碰对象存储里的无关簇。",
+    hot:["L2","L3","L1"], dim:["mem"],
+    sym:"rng_query -> fetch_posting_list -> is_version_outdated" }
+];
+var cur = 0;
+function render(){
+  var s = STEPS[cur];
+  document.getElementById("levels").innerHTML = LEVELS.map(function(l){
+    var cls="lv "+l.key;
+    if(s.dim && s.dim.indexOf(l.key)>=0) cls+=" dim";
+    var w=Math.min(100,Math.log(l.ms+1)/Math.log(80001)*100);
+    var fillCls="fill"+(s.hot.indexOf(l.key)>=0?" hot":"");
+    return '<div class="'+cls+'">'+
+      '<span class="nm">'+l.nm+"</span>"+
+      '<span class="sz">'+l.sz+"</span>"+
+      '<span class="lat">'+l.lat+"</span>"+
+      '<span class="bar"><span class="'+fillCls+'" style="width:'+w+'%"></span></span>'+
+      '<span class="why">'+l.why+"</span></div>";
+  }).join("");
+  document.getElementById("explain").innerHTML=
+    '<div class="title">'+s.title+"</div>"+
+    '<div class="body">'+s.body+"</div>"+
+    (s.sym?'<div class="sym">'+s.sym+"</div>":"");
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render()}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render()}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render()});
+render();
+window.__viz={project:"chroma",feature:"spann-posting-list",kind:"cache-hierarchy",
+  levels:LEVELS,steps:STEPS,
+  set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render()},get:function(){return cur}};
+</script>
+</body>
+</html>

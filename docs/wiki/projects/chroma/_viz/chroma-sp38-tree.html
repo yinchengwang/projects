@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>SPANN 中心图到 PostingList 的遍历</title>
+<!-- viz: project=chroma feature=spann-posting-list
+     source: rust/index/src/spann/types.rs#rng_query
+     source: rust/index/src/spann/types.rs#determine_search_nprobe
+     source: rust/index/src/spann/types.rs#fetch_posting_list
+     kind: tree-ops
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --node:#eef4f2;--node-line:#a8c4be;--key:#d8ecdf;--key-line:#4f9d78;
+    --cur:#176b55;--hit:#c8705c;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  svg{display:block;width:100%;height:auto}
+  .edge{stroke:#a8c4be;stroke-width:1.4;fill:none}
+  .edge.hot{stroke:var(--cur);stroke-width:2.6}
+  .box rect{fill:var(--node);stroke:var(--node-line);stroke-width:1.4}
+  .box.cur rect{stroke:var(--cur);stroke-width:2.6;fill:#e2f0ea}
+  .box.hit rect{stroke:var(--hit);stroke-width:2.6;fill:#f8e3dd}
+  .box text{font-size:11px;fill:#173d37}
+  .cell rect{fill:var(--key);stroke:var(--key-line);stroke-width:1}
+  .cell text{font-size:9.5px;fill:#14513f;font-family:Consolas,monospace}
+  .cell.hot rect{fill:#f6cdbe;stroke:var(--hit);stroke-width:1.8}
+  .cell.hot text{fill:#8a3a28;font-weight:700}
+  .tag{font-size:9px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:#5d716e}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:78px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;
+                display:inline-block}
+</style>
+</head>
+<body>
+<h2>查询沿中心图推进，再展开 PostingList</h2>
+<div class="sub">中心图只存 head；绿色边是 rng_query 打开的 nprobe 个中心，红色格子是被版本过滤的倒排条目。</div>
+<svg id="tree" viewBox="0 0 760 360"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var NS="http://www.w3.org/2000/svg";
+// 图节点：HNSW 中心图里的 head；posting 节点显示若干条目（id:版本）
+var BASE_NODES=[
+  {id:"entry",x:300,y:20,w:170,keys:[],tag:"入口层 head"},
+  {id:"h7",x:70,y:130,w:180,keys:[],tag:"head 7 · 中心"},
+  {id:"h19",x:290,y:130,w:180,keys:[],tag:"head 19 · 中心"},
+  {id:"h31",x:520,y:130,w:180,keys:[],tag:"head 31 · 中心（未命中）"},
+  {id:"p7",x:70,y:250,w:220,keys:["42:1","88:1","17:0"],tag:"posting[7]"},
+  {id:"p19",x:360,y:250,w:220,keys:["42:1","95:2","61:1"],tag:"posting[19]"}
+];
+var BASE_EDGES=[
+  {from:"entry",to:"h7"},{from:"entry",to:"h19"},{from:"entry",to:"h31"},
+  {from:"h7",to:"p7"},{from:"h19",to:"p19"}
+];
+var STEPS=[
+  {cur:"entry",hotEdges:0,tagEdge:"entry-h7",
+   title:"① 定 nprobe：k=10，split_threshold=50",
+   body:"determine_search_nprobe 先算下界 ceil(10*20/50)=4，再与自适应上界（≤50万条取 24）取 max，得到 24。图只搜这 24 个最近中心，而不是全图。",
+   sym:"max(24, ceil(k*20/split_threshold))"},
+  {cur:"h7",hotEdges:2,tagEdge:"entry-h7,entry-h19",
+   title:"② rng_query 在中心图上命中 head 7 与 19",
+   body:"epsilon 与 RNG 过滤后，只有 7 和 19 进入待展开集合；head 31 太远被剪掉。图里存的是中心向量，不是数据点。",
+   sym:"rng_query(normalized_query, nprobe, search_*)"},
+  {cur:"p7",hotEdges:1,tagEdge:"h7-p7",
+   title:"③ fetch_posting_list(7)：读整段、按版本过滤",
+   body:"posting[7] 里 17:0 是已删除条目，直接跳过；42:1 与 88:1 版本有效，切出各自的 dim 区间构造 SpannPosting。",
+   sym:"fetch_posting_list -> is_version_outdated"},
+  {cur:"p19",hotEdges:3,tagEdge:"h7-p7,h19-p19",
+   title:"④ 去重：42 在两段 posting 里只留一份",
+   body:"posting[19] 里 42:1 与前面重复，被 unique_ids 挡住；95:2、61:1 进入结果。上层拿到的是干净候选，版本信息在这一层被消费掉。",
+   sym:"unique_ids.contains(doc_offset_id) -> continue"}
+];
+var svg=document.getElementById("tree");
+var cur=0;
+function el(tag,attrs,text){
+  var e=document.createElementNS(NS,tag);
+  for(var k in attrs)e.setAttribute(k,attrs[k]);
+  if(text!=null)e.textContent=text;
+  return e;
+}
+function nodeById(id){for(var i=0;i<BASE_NODES.length;i++)if(BASE_NODES[i].id===id)return BASE_NODES[i];return null}
+function render(){
+  while(svg.firstChild)svg.removeChild(svg.firstChild);
+  var s=STEPS[cur];
+  BASE_EDGES.forEach(function(e){
+    var a=nodeById(e.from),b=nodeById(e.to);
+    var x1=a.x+a.w/2,y1=a.y+30,x2=b.x+b.w/2,y2=b.y;
+    var hot=(s.tagEdge.indexOf(e.from+"-"+e.to)>=0);
+    svg.appendChild(el("path",{
+      d:"M"+x1+","+y1+" C"+x1+","+((y1+y2)/2)+" "+x2+","+((y1+y2)/2)+" "+x2+","+y2,
+      "class":"edge"+(hot?" hot":"")}));
+  });
+  BASE_NODES.forEach(function(n){
+    var cls="box"+(n.id===s.cur?" cur":"");
+    var isPosting=n.id.indexOf("p")===0;
+    var g=el("g",{"class":cls});
+    g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:isPosting?86:36,rx:4}));
+    g.appendChild(el("text",{x:n.x+7,y:n.y+13,"class":"tag"},n.tag));
+    if(isPosting){
+      n.keys.forEach(function(k,i){
+        var cx=n.x+8+i*70;
+        var parts=k.split(":");
+        var isHit=(parts[1]==="0")||(k==="42:1"&&n.id==="p19"&&cur===3);
+        var cg=el("g",{"class":"cell"+(isHit?" hot":"")});
+        cg.appendChild(el("rect",{x:cx,y:n.y+24,width:64,height:24}));
+        cg.appendChild(el("text",{x:cx+32,y:n.y+40,"text-anchor":"middle"},k));
+        g.appendChild(cg);
+      });
+    }
+    svg.appendChild(g);
+  });
+  document.getElementById("explain").innerHTML=
+    '<div class="title">'+s.title+"</div>"+
+    '<div class="body">'+s.body+"</div>"+
+    (s.sym?'<div class="sym">'+s.sym+"</div>":"");
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render()}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render()}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render()});
+render();
+window.__viz={project:"chroma",feature:"spann-posting-list",kind:"tree-ops",
+  nodes:BASE_NODES,edges:BASE_EDGES,steps:STEPS,
+  set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render()},get:function(){return cur}};
+</script>
+</body>
+</html>
