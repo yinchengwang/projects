@@ -124,6 +124,12 @@ Qdrant 的价值在于**把一条向量查询从 API 入口到磁盘的全链路
 
 - **v2 新增**：[`f40-quantization-config-decl.md`](f40-quantization-config-decl.md) —— 量化配置面：四型 QuantizationConfig 声明、驻留开关与改配置触发后台重建段
 
+- **v2 新增**：[`f41-quantized-query-scorer.md`](f41-quantized-query-scorer.md) —— 量化打分器：查询预编码成查表结构，图游走逐点扫码累加近似距，末端口径由重打分决定
+
+- **v2 新增**：[`f42-remote-graph-quantized-source.md`](f42-remote-graph-quantized-source.md) —— 远程索引建图：核心只把量化码流经 ReadVectors 送给索引服务，失败按 OnFailure 退回本地构建
+
+- **v2 新增**：[`f43-scalar-quantile-interval.md`](f43-scalar-quantile-interval.md) —— 标量量化分位截断：扫样本取分位定编码上下限，quantile 越大区间越宽、异常值拉伸越重
+
 ## 关键取舍
 
 **Qdrant 最重要的取舍是「分层可替换而非单体索引」。** 图结构、向量介质、量化编码、payload 索引各有独立 trait/枚举，HNSW 只是其中一种组装方式。

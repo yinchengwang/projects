@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>图搜索逐点调用量化打分器：一次游走中每次邻居评分的真实轨迹</title>
+<!-- viz: project=qdrant feature=quantized-query-scorer
+     source: lib/segment/src/vector_storage/quantized/quantized_query_scorer.rs#score_stored_batch
+     kind: trace-path
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --vis:#c3e3d6;--cand:#fdf3e7;--candline:#d9b98a;--best:#176b55;
+    --skip:#eef1f0;--hot:#d0604f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  table{border-collapse:collapse;width:100%;font-size:11px}
+  th,td{border:1px solid var(--line);padding:4px 7px;text-align:left}
+  th{background:var(--paper);font-weight:600;font-size:10.5px;color:#3c5250}
+  td.num{font-family:Consolas,monospace;text-align:right}
+  tr.step-now{background:#fdf8f2}
+  tr.step-now td{font-weight:700}
+  tr.step-done td{color:#9aa8a5}
+  .tag{display:inline-block;padding:1px 6px;border-radius:3px;font-size:9.5px;
+       font-family:Consolas,monospace}
+  .tag.score{background:var(--vis);color:#14513f}
+  .tag.push{background:var(--cand);color:#7a5a2a}
+  .tag.skip{background:var(--skip);color:#8a9a98}
+  .tag.best{background:var(--best);color:#fff}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>图搜索逐点调用量化打分器：一次游走中每次邻居评分的真实轨迹</h2>
+<div class="sub">查询编码只做一次；下面每一行是一次真实的邻居评分，看每次调用扫了多少码、结果随用随弃。</div>
+
+<table>
+  <thead>
+    <tr><th>游走步</th><th>邻居点</th><th class="num">码长(字节)</th><th class="num">近似距</th>
+        <th>动作</th><th>说明</th></tr>
+  </thead>
+  <tbody id="rows"></tbody>
+</table>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>为什么快</b>：每一行都只调用一次 <code>score_stored_batch</code> 对整批邻居打分，
+  底层按码长累加 IO 再查表；点走完即弃，原始浮点向量在游走阶段一次都不读。
+  近似距只是图游走的尺子，末端才有 <code>rescore</code> 用原始向量纠偏。
+</div>
+
+<script>
+// 一次真实游走：查询 q 的编码已就绪，逐批邻居被量化打分器评分
+var ROWS = [
+  { hop: 1, v: 3,  code: 32, d: 0.31, act: "score", tag: "score",
+    why: "入口点 0 的邻居 3：score_stored_batch 扫 32 字节码，累加得近似距 0.31，进候选池" },
+  { hop: 1, v: 5,  code: 32, d: 0.94, act: "score", tag: "push",
+    why: "同为邻居的 5 距离更远，只进候选池不进结果集；打完分即弃" },
+  { hop: 2, v: 7,  code: 32, d: 0.28, act: "score", tag: "new",
+    why: "点 3 的邻居 7：再次调用同一 scorer，查询不重编码，得 0.28，成为新的最近点" },
+  { hop: 3, v: 9,  code: 32, d: 0.55, act: "skip", tag: "skip",
+    why: "已访问过的邻居被 visited_list 拦下，连打分都不做——省得比量化还狠" },
+  { hop: 4, v: 11, code: 32, d: 0.19, act: "score", tag: "best",
+    why: "点 7 的邻居 11 距离 0.19，游走到此；每点只付一次码长代价" }
+];
+var CUT = [1, 3, 4, 5, 5];
+var STEPS = [
+  { title: "① 构造期：查询编码一次就绪",
+    body: "new() 里先 TMetric::preprocess，再 quantization_preprocess，最后 encode_query 生成查表结构。这个 EncodedQuery 存在 scorer 里，整轮游走不再重算。",
+    sym: "let query = quantized_data.encode_query(&original_query_prequantized);", cut: 1 },
+  { title: "② 每批邻居一次批量打分",
+    body: "FilterScorer 先按删除位图与过滤筛点，再 score_stored_batch 一次给整批邻居出分。底层按 ids.len() × quantized_vector_size() 记 IO，然后 score_points 扫码。",
+    sym: "self.quantized_data.score_points(&self.query, ids, scores)?;", cut: 3 },
+  { title: "③ 近似距进候选池，推动游走",
+    body: "每个近似距进 SearchContext，和 lower_bound 比较决定是否扩展。用的是量化分，原向量不参与——这正是省算的地方。",
+    sym: "search_context.process_candidate(score_point);", cut: 4 },
+  { title: "④ 已访问点连打分都省掉",
+    body: "visited_list 命中的邻居直接在收集阶段跳过，scorer 根本不被调用。量化加速之外还有访问标记这层省算。",
+    sym: "if !visited_list.check(link) { points_ids.push(link); }", cut: 5 },
+  { title: "⑤ 收尾：只对 top-k 精确重打分",
+    body: "图游走全程用码，拿到结果后 postprocess_search_result 按 rescore 决定是否用原始向量重打并 truncate(top)。近似分是过程，精确分是结果。",
+    sym: "rescore … FilteredScorer::new(vector, vector_storage, None::<&Q>, …)", cut: 5 }
+];
+var cur = 0;
+function render() {
+  var s = STEPS[cur], cut = s.cut;
+  document.getElementById("rows").innerHTML = ROWS.slice(0, cut).map(function (r, i) {
+    var cls = i === cut - 1 ? "step-now" : "step-done";
+    return '<tr class="' + cls + '">' +
+      "<td>" + r.hop + "</td><td>" + r.v + "</td>" +
+      '<td class="num">' + r.code + "</td>" +
+      '<td class="num">' + r.d.toFixed(2) + "</td>" +
+      '<td><span class="tag ' + r.tag + '">' + r.act + "</span></td>" +
+      "<td>" + r.why + "</td></tr>";
+  }).join("");
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    (s.sym ? '<div class="sym">' + s.sym + "</div>" : "");
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+render();
+window.__viz = {
+  rows: ROWS, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>

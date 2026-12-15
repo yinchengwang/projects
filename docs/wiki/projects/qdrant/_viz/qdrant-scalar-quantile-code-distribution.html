@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>全量极值定区间与分位定区间的码分布：截断后码聚拢到中间档，有效档位增多</title>
+<!-- viz: project=qdrant feature=scalar-quantile-interval
+     source: lib/quantization/src/encoded_vectors_u8.rs#encode_value
+     kind: state-diff
+     steps: 3 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --cell:#eef4f2;--cell-line:#c9dcd6;--chg:#f8dfd7;--chg-line:#d0604f;
+    --add:#d8ecdf;--add-line:#4f9d78;--del:#e8e5e2;--del-line:#9aaba7;
+    --accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .pair{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  @media (max-width:720px){.pair{grid-template-columns:1fr}}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 10px}
+  .panel h3{margin:0 0 7px;font-size:11.5px;color:#3c5250;font-weight:700}
+  .panel .when{font-size:9.5px;color:#9aa8a5;font-family:Consolas,monospace;margin-bottom:6px}
+  .hist{display:flex;align-items:flex-end;gap:2px;height:100px;border:1px solid var(--cell-line);
+        border-radius:5px;background:#fff;padding:4px}
+  .bar{flex:1;background:var(--cell);border-radius:2px 2px 0 0;position:relative;min-height:2px}
+  .bar.hot{background:var(--add);box-shadow:inset 0 -2px 0 var(--add-line)}
+  .bar .lab{position:absolute;bottom:-14px;left:50%;transform:translateX(-50%);
+            font-size:7px;color:#8a9a98;font-family:Consolas,monospace}
+  .axis{margin-top:18px;font-size:9px;color:#8a9a98;text-align:center}
+  .legend{display:flex;gap:11px;margin-top:9px;font-size:9.5px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--cell-line)}
+  .sw.hot{background:var(--add);border-color:var(--add-line)}
+  .sw.dim{background:var(--cell)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .stat{margin-top:6px;font-size:10.5px;color:#5d716e;font-family:Consolas,monospace}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>全量极值定区间与分位定区间的码分布：截断后码聚拢到中间档，有效档位增多</h2>
+<div class="sub">同样数据分布下的码分布直方图：左用全量 min/max，右用分位截断后的区间。</div>
+
+<div class="pair">
+  <div class="panel">
+    <h3>全量极值（quantile=None / 1.0）</h3>
+    <div class="when">离群点撑大区间 → 主体挤在中间几档</div>
+    <div class="hist" id="left"></div>
+    <div class="axis">码 0 ── 中心 ── 码 127</div>
+  </div>
+  <div class="panel">
+    <h3>分位截断（quantile=0.99）</h3>
+    <div class="when">两头各砍 0.5% → 主体摊满更多档</div>
+    <div class="hist" id="right"></div>
+    <div class="axis">码 0 ── 中心 ── 码 127</div>
+  </div>
+</div>
+
+<div class="legend">
+  <span><i class="sw dim"></i>主体值占用的档位</span>
+  <span><i class="sw hot"></i>被有效使用的档位</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>两侧逐档对齐</b>：横轴都是 0..127 的码。左图主体挤在少数档，右图主体铺开——截断换来的正是"有效档位增多"。
+</div>
+
+<script>
+// 16 档示意（真实码是 0..127，这里压缩显示）
+var LEFT  = [1,1,1,2,3,14,26,30,26,14,3,2,1,1,1,1]; // 主体挤中间
+var RIGHT = [1,1,2,3,6,9,12,16,16,12,9,6,3,2,1,1]; // 主体摊开
+var STEPS = [
+  { title: "① 全量极值：离群点撑宽区间",
+    body: "一个极端大值把 max 拉高，alpha=(max-min)/127 变大。主体值除以 alpha 后都落在中间几档，127 个档位大半空着——量化精度被离群点浪费掉。",
+    stat: "alpha 大 · 主体只占约 5 档 · 档位粗", sym: "alpha = (max - min) / 127" },
+  { title: "② 分位截断：主体重新摊开",
+    body: "砍掉两头各 0.5% 后，max 回到主体的上沿，alpha 变小。同一个主体值除以更小的 alpha，码分散到更多档——相同的 127 档覆盖更窄、更有代表性的值域。",
+    stat: "alpha 小 · 主体占约 10 档 · 档位细", sym: "alpha_offset_from_min_max(min, max)" },
+  { title: "③ 超界值被夹到端点",
+    body: "被砍掉的离群值没有消失：encode_value 的 clamp(0,127) 把它们压到 0 或 127 两档。码分布两端那几根矮柱就是截断进来的离群点——保留但压平。",
+    stat: "离群值 → 码 0 或 127 · 两端矮柱", sym: "i.clamp(0.0, 127.0).round() as u8" }
+];
+function renderHist(el, vals, highlight) {
+  var max = Math.max.apply(null, vals);
+  var labels = ["0","","","","32","","","","64","","","","96","","","127"];
+  el.innerHTML = vals.map(function (v, i) {
+    var h = Math.max(2, v / max * 88);
+    return '<div class="bar' + (highlight && v >= 6 && i >= 4 && i <= 11 ? " hot" : "") + '" style="height:' + h + 'px" title="档 ' + i + '：' + v + '">' +
+      '<span class="lab">' + labels[i] + '</span></div>';
+  }).join("");
+}
+var cur = 0;
+function render() {
+  var s = STEPS[cur];
+  renderHist(document.getElementById("left"), LEFT, false);
+  renderHist(document.getElementById("right"), RIGHT, true);
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div><div class=\"body\">" + s.body + "</div>" +
+    (s.stat ? '<div class="stat">' + s.stat + "</div>" : "") +
+    (s.sym ? '<div class="stat">' + s.sym + "</div>" : "");
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+render();
+window.__viz = {
+  left: LEFT, right: RIGHT, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>

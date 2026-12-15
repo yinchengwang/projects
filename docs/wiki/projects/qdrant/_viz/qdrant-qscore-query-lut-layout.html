@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>查询编码的查找表布局：按子段分块、逐中心存距，打分时按段查表累加</title>
+<!-- viz: project=qdrant feature=quantized-query-scorer
+     source: lib/quantization/src/encoded_vectors_pq.rs#encode_query
+     kind: array-segments
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --seg0:#c3e3d6;--seg1:#a8d5c3;--seg2:#8cc7b0;--gap:#f0f4f2;
+    --idx:#fdf3e7;--idx-line:#d9b98a;--hot:#d0604f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .row{margin-bottom:9px}
+  .row .lbl{font-size:10.5px;color:#5d716e;margin-bottom:3px;font-family:Consolas,monospace}
+  .strip{display:flex;gap:1px;border:1px solid var(--line);border-radius:5px;
+         overflow:hidden;background:#fff;min-height:34px}
+  .cell{display:flex;align-items:center;justify-content:center;
+        font:9.5px/1 Consolas,monospace;color:#2c4a44;position:relative;
+        overflow:hidden;white-space:nowrap;padding:5px 3px}
+  .cell.s0{background:var(--seg0)}
+  .cell.s1{background:var(--seg1)}
+  .cell.s2{background:var(--seg2)}
+  .cell.idx{background:var(--idx);color:#7a5a2a;font-weight:700}
+  .cell.empty{background:var(--gap);color:#b8c8c4}
+  .cell.hot{box-shadow:inset 0 0 0 2px var(--hot);font-weight:700;color:#8a3a28;z-index:2}
+  .bar{display:flex;gap:8px;align-items:center;margin-top:8px;font-size:10px;color:#7b8f8b;flex-wrap:wrap}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:68px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+</style>
+</head>
+<body>
+<h2>查询编码的查找表布局：按子段分块、逐中心存距，打分时按段查表累加</h2>
+<div class="sub">查询 q 切成 3 个子段，每段对 4 个中心各预算一个距离，压进一张连续查找表。</div>
+
+<div class="row">
+  <div class="lbl">vector_division[] —— 查询被切成 3 个子段（每段 4 维）</div>
+  <div class="strip" id="division"></div>
+</div>
+<div class="row">
+  <div class="lbl">lut[] —— 每段 4 个中心距，共 12 个 f32（按段分块）</div>
+  <div class="strip" id="lut"></div>
+</div>
+<div class="row">
+  <div class="lbl">point code[] —— 某点的码：每子段一个中心编号（0..3）</div>
+  <div class="strip" id="code"></div>
+</div>
+
+<div class="bar" id="bar"></div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>关键点</b>：lut 只有一份，按「子段 × 中心」排布。点码每字节是一个中心编号，
+  <code>score_point_simple</code> 用 <code>lut.add(*centroids as usize)</code> 取值，
+  再把 lut 指针前进一个 <code>centroids_count</code>。查表替代了子空间内的浮点距离计算。
+</div>
+
+<script>
+// PQ 真实编码形状：vector_division 3 段 × 每段 4 个中心
+var DIV = [
+  { text: "0..4", cls: "s0" }, { text: "4..8", cls: "s1" }, { text: "8..12", cls: "s2" }
+];
+var LUT = [
+  { text: "0.31", cls: "s0" }, { text: "0.52", cls: "s0" }, { text: "0.77", cls: "s0" }, { text: "1.02", cls: "s0" },
+  { text: "0.18", cls: "s1" }, { text: "0.41", cls: "s1" }, { text: "0.68", cls: "s1" }, { text: "0.95", cls: "s1" },
+  { text: "0.27", cls: "s2" }, { text: "0.49", cls: "s2" }, { text: "0.73", cls: "s2" }, { text: "0.99", cls: "s2" }
+];
+var CODE = [
+  { text: "1", cls: "idx" }, { text: "0", cls: "idx" }, { text: "2", cls: "idx" }
+];
+// 每步高亮：division 段号、lut 索引、code 下标
+var STEPS = [
+  { title: "① 查询按 vector_division 切段", body: "encode_query 遍历 metadata.vector_division，每个 Range 切出一段子查询。这里 12 维被切成 3 段，每段 4 维，段之间不交叉。",
+    sym: "for range in &self.metadata.vector_division { let subquery = &query[range.clone()]; … }",
+    div: [0], lut: [], code: [] },
+  { title: "② 每段对每个中心预算距离", body: "对每个子段，遍历该段的全部中心，用 distance_type.distance 算子查询与中心的距离，压进 lut。12 个距离一次算完，之后反复复用。",
+    sym: "lut.push(distance);  // lut_capacity = division.len() * centroids.len()",
+    div: [0, 1, 2], lut: [0,1,2,3,4,5,6,7,8,9,10,11], code: [] },
+  { title: "③ 点码每字节是一个中心编号", body: "某个点的量化码是 [1,0,2]：第 0 段用中心 1、第 1 段用中心 0、第 2 段用中心 2。码里没有浮点，只有编号。",
+    sym: "let value = *lut.add(*centroids as usize);",
+    div: [0, 1, 2], lut: [], code: [0, 1, 2] },
+  { title: "④ 查表累加得到近似距", body: "逐段查 lut[段×4 + 编号]：0.52 + 0.18 + 0.73 = 1.43。每打一个点只做 3 次查表加 3 次加法， lut 指针每步前进 centroids_count=4。",
+    sym: "lut = lut.add(centroids_count);  // 4",
+    div: [0, 1, 2], lut: [1, 4, 10], code: [0, 1, 2] }
+];
+function renderStrip(el, items, hotSet) {
+  el.innerHTML = items.map(function (it, i) {
+    var cls = "cell " + (it.cls || "s0");
+    if (hotSet && hotSet.indexOf(i) >= 0) cls += " hot";
+    return '<div class="' + cls + '" title="idx ' + i + '">' + it.text + "</div>";
+  }).join("");
+}
+var cur = 0;
+function render() {
+  var s = STEPS[cur];
+  renderStrip(document.getElementById("division"), DIV, s.div);
+  renderStrip(document.getElementById("lut"), LUT, s.lut);
+  renderStrip(document.getElementById("code"), CODE, s.code);
+  document.getElementById("bar").innerHTML =
+    '<span>vector_division: ' + DIV.length + ' 段</span><span>·</span>' +
+    '<span>centroids: 4 个</span><span>·</span>' +
+    '<span>lut 容量: ' + LUT.length + ' f32</span><span>·</span>' +
+    '<span>点码: ' + CODE.length + ' 字节</span>';
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    (s.sym ? '<div class="sym">' + s.sym + "</div>" : "");
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+render();
+window.__viz = {
+  division: DIV, lut: LUT, code: CODE, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>

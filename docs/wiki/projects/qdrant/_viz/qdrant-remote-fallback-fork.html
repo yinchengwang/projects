@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>拼装失败时回退本地建的分叉判定：永久拒绝、图被拒立即回退，瞬时错误按退避重试</title>
+<!-- viz: project=qdrant feature=remote-graph-quantized-source
+     source: lib/segment/src/index/hnsw_index/hnsw/build/remote_builder.rs#build_remotely
+     kind: flow-chart
+     steps: 7 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;
+    --yes:#3ba17f;--no:#c8705c;--accent:#176b55;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:var(--box-line);stroke-width:1.4;rx:6}
+  .n-box text{font-size:10.5px;fill:#173d37}
+  .n-dec rect{fill:var(--dec);stroke:var(--dec-line);stroke-width:1.4}
+  .n-dec text{font-size:10px;fill:#6b4f28}
+  .n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.4;rx:14}
+  .n-term text{font-size:10.5px;fill:#14513f;font-weight:600}
+  .n-cur rect{filter:drop-shadow(0 0 0 2px var(--hot));stroke:var(--hot);stroke-width:2.2}
+  .n-cur text{font-weight:700}
+  .edge{fill:none;stroke:#a8c4be;stroke-width:1.3}
+  .edge.hot{stroke:var(--hot);stroke-width:2.2}
+  .edge-lab{font-size:9px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .edge-lab.yes{fill:var(--yes)}
+  .edge-lab.no{fill:var(--no)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:76px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;
+                display:inline-block}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>拼装失败时回退本地建的分叉判定：永久拒绝、图被拒立即回退，瞬时错误按退避重试</h2>
+<div class="sub">远程失败不是一个致命错误，而是退回本地构建的触发条件——用户最终仍然拿到图。</div>
+<svg id="flow" viewBox="0 0 760 470"></svg>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">7</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>圆角</b>=进入/返回、<b>方框</b>=动作、<b>菱形</b>=判定。
+  「图被拒」直接 break 是因为重传同样数据只会再建出无效图。
+</div>
+
+<script>
+var NODES = [
+  { id: "start", kind: "term", x: 285, y: 8,   w: 190, h: 36, text: "提交远程任务" },
+  { id: "sub",   kind: "dec",  x: 270, y: 58,  w: 220, h: 52, text: "提交结果？" },
+  { id: "trans", kind: "box",  x: 560, y: 64,  w: 180, h: 44, text: "Transient：下一轮", sub: "backoff 后退避" },
+  { id: "perm",  kind: "box",  x: 20,  y: 64,  w: 200, h: 44, text: "Permanent：break", sub: "立即本地建" },
+  { id: "wait",  kind: "box",  x: 285, y: 130, w: 190, h: 46, text: "handle.wait", sub: "队列+心跳租约" },
+  { id: "out",   kind: "dec",  x: 270, y: 196, w: 220, h: 52, text: "任务结果？" },
+  { id: "graph", kind: "term", x: 285, y: 264, w: 190, h: 40, text: "收图装段，完成" },
+  { id: "rej",   kind: "box",  x: 20,  y: 268, w: 200, h: 44, text: "Rejected：break", sub: "图无效立即回退" },
+  { id: "fail",  kind: "box",  x: 560, y: 268, w: 180, h: 44, text: "Failed / 租约过期", sub: "取消并可能重试" },
+  { id: "retry", kind: "dec",  x: 285, y: 330, w: 190, h: 52, text: "还有重试次数？" },
+  { id: "local", kind: "box",  x: 285, y: 400, w: 190, h: 46, text: "本地 cpu 构建器", sub: "主图+payload 块" },
+  { id: "done",  kind: "term", x: 285, y: 458, w: 190, h: 36, text: "段仍拿到完整图" }
+];
+var EDGES = [
+  { from: "start", to: "sub",   label: "",          kind: "normal" },
+  { from: "sub",   to: "trans", label: "瞬时错误",  kind: "yes" },
+  { from: "sub",   to: "perm",  label: "永久拒绝",  kind: "no", curve: 30 },
+  { from: "sub",   to: "wait",  label: "成功",      kind: "yes" },
+  { from: "trans", to: "wait",  label: "重试",      kind: "normal", curve: 40 },
+  { from: "wait",  to: "out",   label: "",          kind: "normal" },
+  { from: "out",   to: "graph", label: "Graph",     kind: "yes" },
+  { from: "out",   to: "rej",   label: "Rejected",  kind: "no", curve: 30 },
+  { from: "out",   to: "fail",  label: "Failed/超时", kind: "no" },
+  { from: "rej",   to: "local", label: "",          kind: "normal", curve: 60 },
+  { from: "perm",  to: "local", label: "",          kind: "normal", curve: 60 },
+  { from: "fail",  to: "retry", label: "",          kind: "normal", curve: 40 },
+  { from: "retry", to: "trans", label: "是",        kind: "yes", curve: 60 },
+  { from: "retry", to: "local", label: "否",        kind: "no" },
+  { from: "local", to: "done",  label: "",          kind: "normal" }
+];
+var STEPS = [
+  { node: "start", title: "提交任务", body: "submit_attempt 注册任务，attempts = Local 时 1 次、Retry 时 1+max_retries 次。", sym: "for attempt in 0..attempts { … }" },
+  { node: "sub", title: "提交结果分叉", body: "Transient 可重试；Permanent 表示入口点根本不建这类任务，重试无意义；成功才进入等待。", sym: "Err(SubmitError::Transient) => continue / Permanent => break" },
+  { node: "wait", title: "等待任务完成", body: "handle.wait 用 queue_timeout 与 heartbeat_timeout 双租约轮询，进度由索引器心跳上报。", sym: "handle.wait(queue_timeout, heartbeat_timeout, WAIT_POLL, …)" },
+  { node: "out", title: "任务结果分叉", body: "Graph 成功收图；Rejected 是图校验不过；Failed/QueueTimeout/LeaseExpired 是执行或租约问题。", sym: "TaskOutcome::Graph | Failed | Rejected; WaitInterrupt::*" },
+  { node: "graph", title: "成功：收图装段", body: "WireGraph 还原成 GraphLayersBuilder，放进 cpu 的图槽，外包路径结束。", sym: "graph.into_graph_layers_builder(…)" },
+  { node: "rej", title: "图被拒：立即本地建", body: "索引器读同样数据只会再造一张无效图，所以 break 不重试；Permanent 拒绝同理。", sym: "TaskOutcome::Rejected(_) => break" },
+  { node: "local", title: "回退：本地接手", body: "build_remotely 返回 Ok(None)，RemoteState::FellBack，cpu 构建器连主图与 payload 块一起本地建，段仍拿到完整图。", sym: "Ok(None) → cpu.build_graph()" }
+];
+var svg = document.getElementById("flow");
+var NS = "http://www.w3.org/2000/svg";
+var cur = 0;
+function el(tag, attrs, text) {
+  var e = document.createElementNS(NS, tag);
+  for (var k in attrs) e.setAttribute(k, attrs[k]);
+  if (text != null) e.textContent = text;
+  return e;
+}
+function nodeById(id) { for (var i = 0; i < NODES.length; i++) if (NODES[i].id === id) return NODES[i]; return null; }
+function anchor(n, side) {
+  if (side === "l") return { x: n.x, y: n.y + n.h / 2 };
+  if (side === "r") return { x: n.x + n.w, y: n.y + n.h / 2 };
+  if (side === "t") return { x: n.x + n.w / 2, y: n.y };
+  return { x: n.x + n.w / 2, y: n.y + n.h };
+}
+function edgeGeom(a, b, curve) {
+  var dx = (b.x + b.w / 2) - (a.x + a.w / 2);
+  var dy = (b.y + b.h / 2) - (a.y + a.h / 2);
+  var from, to;
+  if (Math.abs(dx) >= Math.abs(dy)) {
+    from = anchor(a, dx >= 0 ? "r" : "l"); to = anchor(b, dx >= 0 ? "l" : "r");
+  } else {
+    from = anchor(a, dy >= 0 ? "b" : "t"); to = anchor(b, dy >= 0 ? "t" : "b");
+  }
+  if (!curve) return { d: "M"+from.x+","+from.y+" L"+to.x+","+to.y, mid: { x:(from.x+to.x)/2, y:(from.y+to.y)/2 } };
+  var sign = dx >= 0 ? 1 : -1;
+  var cx = (from.x + to.x) / 2 + curve * sign, cy = (from.y + to.y) / 2;
+  return { d: "M"+from.x+","+from.y+" Q"+cx+","+cy+" "+to.x+","+to.y,
+           mid: { x:(from.x+2*cx+to.x)/4, y:(from.y+2*cy+to.y)/4 } };
+}
+function render() {
+  while (svg.firstChild) svg.removeChild(svg.firstChild);
+  var curNode = STEPS[cur].node, hotEdge = {};
+  EDGES.forEach(function (e, i) { if (e.from === curNode) hotEdge[i] = true; });
+  EDGES.forEach(function (e, i) {
+    var a = nodeById(e.from), b = nodeById(e.to);
+    if (!a || !b) return;
+    var g = edgeGeom(a, b, e.curve || 0);
+    svg.appendChild(el("path", { d: g.d, "class": "edge" + (hotEdge[i] ? " hot" : "") }));
+    if (e.label) svg.appendChild(el("text", { x: g.mid.x, y: g.mid.y - 4,
+      "class": "edge-lab" + (e.kind === "yes" ? " yes" : e.kind === "no" ? " no" : ""),
+      "text-anchor": "middle" }, e.label));
+  });
+  NODES.forEach(function (n) {
+    var g = el("g", { "class": "n-" + n.kind + (n.id === curNode ? " n-cur" : "") });
+    if (n.kind === "dec") {
+      var cx = n.x + n.w / 2, cy = n.y + n.h / 2;
+      g.appendChild(el("rect", { x: n.x + 18, y: n.y, width: n.w - 36, height: n.h, rx: 8 }));
+      g.appendChild(el("text", { x: cx, y: cy + 4, "text-anchor": "middle" }, n.text));
+    } else {
+      g.appendChild(el("rect", { x: n.x, y: n.y, width: n.w, height: n.h, rx: n.kind === "term" ? 14 : 6 }));
+      var ty = n.y + (n.sub ? n.h / 2 - 4 : n.h / 2 + 4);
+      g.appendChild(el("text", { x: n.x + n.w / 2, y: ty, "text-anchor": "middle" }, n.text));
+      if (n.sub) g.appendChild(el("text", { x: n.x + n.w / 2, y: ty + 15, "text-anchor": "middle",
+        "font-size": 9, fill: "#5d716e", "font-family": "Consolas,monospace" }, n.sub));
+    }
+    svg.appendChild(g);
+  });
+  var s = STEPS[cur];
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div><div class=\"body\">" + s.body + "</div>" +
+    (s.sym ? '<div class="sym">' + s.sym + "</div>" : "");
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+render();
+window.__viz = {
+  nodes: NODES, edges: EDGES, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>

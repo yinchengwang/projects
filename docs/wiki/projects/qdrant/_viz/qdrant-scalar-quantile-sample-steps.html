@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>扫描样本统计分位定编码上下限：采样、选第 k 小、取上下界的推进</title>
+<!-- viz: project=qdrant feature=scalar-quantile-interval
+     source: lib/quantization/src/quantile.rs#find_quantile_interval
+     kind: step-machine
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --head:#cfe8de;--slot:#b8dcce;--data:#8fc9b6;--free:#eef4f2;
+    --hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .track{position:relative;height:70px;border:1px solid #c9dcd6;border-radius:8px;
+         background:var(--paper);display:flex;overflow:hidden}
+  .seg{position:relative;height:100%;display:flex;flex-direction:column;justify-content:center;
+       align-items:center;font-size:10px;color:#2c4a44;border-right:1px solid #b8ccc6;
+       transition:flex-basis .22s ease,background .18s;overflow:hidden;padding:0 3px}
+  .seg:last-child{border-right:0}
+  .seg .lbl{font-weight:600;white-space:nowrap}
+  .seg .num{font-size:9px;color:#5d716e;white-space:nowrap}
+  .seg.head{background:var(--head)}.seg.slot{background:var(--slot)}
+  .seg.data{background:var(--data)}
+  .seg.free{background:repeating-linear-gradient(45deg,#f4f8f7,#f4f8f7 6px,#e9f1ef 6px,#e9f1ef 12px)}
+  .seg.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line)}
+  .seg.cut{background:#e8b3a6;color:#7a3325}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:12px 14px;min-height:96px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;
+                display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}
+  .dot.cur{background:var(--ok)}
+  .note{margin-top:13px;font-size:11px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>扫描样本统计分位定编码上下限：采样、选第 k 小、取上下界的推进</h2>
+<div class="sub">quantile=0.99：两头各砍 (1-0.99)/2 = 0.5%。看一条异常单点如何被挤出边界、反而让中间档更宽。</div>
+
+<div class="track" id="track"></div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="dots" id="dots"></div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>关键</b>：<code>find_quantile_interval</code> 用两次 <code>select_nth_unstable_by</code> 定界，不做全排序；
+  样本上限 <code>SAMPLE_SIZE=5000</code>，与数据量解耦。超出区间的值在 <code>encode_value</code> 里被夹到 0 或 127。
+</div>
+
+<script>
+// 一维值域示意：低端少量、主体密集、高端一个离群点
+var STEPS = [
+  { title: "① 抽样：最多 5000 条向量",
+    body: "take_random_vectors 用 rand::seq::index::sample 无放回抽 min(count, SAMPLE_SIZE) 个下标，升序扫描输入迭代器，命中才收。超大库只付样本的 I/O。",
+    sym: "rand::seq::index::sample(&mut rand::rng(), count, slice_size)",
+    flex: [12, 12, 12, 12, 12, 12, 12, 12], cls: ["head","slot","slot","slot","slot","slot","slot","data"], hot: [] },
+  { title: "② 摊平所有维度到一个数组",
+    body: "采样向量的每个维度 extend 进 data_slice。一次分位对所有维度共用一个值域——标量 int8 是“一把尺”，不是逐坐标。",
+    sym: "data_slice.extend_from_slice(vector.as_ref())",
+    flex: [12,12,12,12,12,12,12,12], cls: ["data","data","data","data","data","data","data","data"], hot: [] },
+  { title: "③ 算 cut_index：每头砍 0.5%",
+    body: "cut_index = min((len-1)/2, (selected_count × (1-quantile)/2) as usize)，再 max(., 1)。quantile=0.99 时每头砍 0.5%；小样本至少砍 1 个。",
+    sym: "let cut_index = (selected_vectors_count as f32 * (1.0 - quantile) / 2.0) as usize;",
+    flex: [8,10,12,12,12,12,10,8], cls: ["cut","cut","data","data","data","data","cut","cut"], hot: [0,1,6,7] },
+  { title: "④ 两次 select_nth 定中间上下界",
+    body: "先在 len-cut_index 处切掉低端，再在剩余切片 cut_index 处切掉高端，中间段交 find_min_max_from_iter 取 (min, max)。只定边界，不排序。",
+    sym: "data_slice.select_nth_unstable_by(data_slice_len - cut_index, comparator)",
+    flex: [8,10,14,14,14,10,8,4], cls: ["cut","cut","data","data","data","data","cut","cut"], hot: [2,3,4,5] },
+  { title: "⑤ 换算 alpha/offset 并夹取码",
+    body: "alpha_offset_from_min_max(min,max) 得 alpha=(max-min)/127、offset=min。encode_value 把超界值 clamp 到 0..127：离群点被截到端点，正常值摊满档位。",
+    sym: "i.clamp(0.0, 127.0).round() as u8",
+    flex: [6,8,18,18,18,8,6,4], cls: ["cut","cut","data","data","data","data","cut","cut"], hot: [2,3,4,5] }
+];
+var cur = 0;
+function render() {
+  var s = STEPS[cur];
+  document.getElementById("track").innerHTML = s.cls.map(function (c, i) {
+    return '<div class="seg ' + c + (s.hot.indexOf(i) >= 0 ? " hot" : "") + '" style="flex:' + s.flex[i] + '">' +
+      '<span class="lbl">' + (c === "cut" ? "截断" : c === "data" ? "主体" : c === "head" ? "抽样" : "段") + '</span>' +
+      '<span class="num">' + s.flex[i] + '%</span></div>';
+  }).join("");
+  document.getElementById("dots").innerHTML = STEPS.map(function (_, i) {
+    return '<div class="dot ' + (i === cur ? "cur" : i < cur ? "done" : "") + '" data-i="' + i + '"></div>';
+  }).join("");
+  Array.prototype.forEach.call(document.querySelectorAll(".dot"), function (d) {
+    d.addEventListener("click", function () { cur = +d.getAttribute("data-i"); render(); });
+  });
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div><div class=\"body\">" + s.body + "</div>" +
+    '<div class="sym">' + s.sym + "</div>";
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+render();
+window.__viz = {
+  steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>
