@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>stopwords/&lt;lang&gt;.rs 静态表、词干 feature 与切词器的加载分层</title>
+<!-- viz: project=sonic feature=multilingual-stopwords-stemming
+     source: core/src/lexer/stopwords.rs#LexerStopWord
+     source: core/src/lexer/token.rs#Tokenizer
+     source: core/src/lexer/stemming.rs#snowball_algorithm
+     kind: arch-layers
+     steps: 5 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+ --l1:#dcebe4;--l2:#c3e3d6;--l3:#a8d8c4;--l4:#8fc9b6;--hot:#d0604f;--hotbg:#f8dfd7;
+ --accent:#176b55;--opt:#fdf3e7;--optline:#d9b98a;}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}
+.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+.layer{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 11px;margin-bottom:8px;position:relative}
+.layer .tag{position:absolute;top:8px;right:10px;font-size:9.5px;color:#9aa8a5;font-family:Consolas,monospace}
+.layer h3{margin:0 0 6px;font-size:11.5px;color:#123f39}
+.cells{display:flex;gap:5px;flex-wrap:wrap}
+.cell{min-width:96px;padding:6px 8px;border:1px solid var(--line);border-radius:5px;font-size:10px;font-family:Consolas,monospace;color:#2c4a44;background:#fff}
+.cell b{font-size:11px;color:#14513f;display:block}
+.cell.optional{background:var(--opt);border-color:var(--optline);color:#6b4f28}
+.cell.optional b{color:#8a5a20}
+.cell.hot{box-shadow:inset 0 0 0 2px var(--hot);background:var(--hotbg)}
+.layer.active{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}
+.controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+.controls button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+.stepno b{color:#14705a;font-size:13px}
+.explain{margin-top:10px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:78px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+.explain .body{font-size:11.5px;line-height:1.7}
+.explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+.note{margin-top:9px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>多语言能力的四层加载</h2>
+<div class="sub">黄色格 = 编译期可选 feature，红色边 = 本步点亮的环节。每一步只讲一层「东西从哪来、什么时候才存在」。</div>
+<div class="layer" id="L1"><div class="tag">L1 · 源码层（编译期）</div><h3>71 个 stopwords/&lt;lang&gt;.rs 静态表</h3><div class="cells" id="C1"></div></div>
+<div class="layer" id="L2"><div class="tag">L2 · 静态槽位（首次访问）</div><h3>LazyLock&lt;HashSet&gt; 懒加载</h3><div class="cells" id="C2"></div></div>
+<div class="layer" id="L3"><div class="tag">L3 · 运行分派（按 lang）</div><h3>切词器 / 停用词 / 词干三条线</h3><div class="cells" id="C3"></div></div>
+<div class="layer" id="L4"><div class="tag">L4 · 命令层</div><h3>QueryGenericLang → TokenLexerMode</h3><div class="cells" id="C4"></div></div>
+<div class="controls">
+ <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+ <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>体积为什么可调：</b>停用词表与中文/日文分词器、snowball 词干都是编译期决定。<code>tokenizer-japanese</code> 要显式开，关掉时那层代码整段被 <code>cfg</code> 剔除，二进制体积随之下降。</div>
+<script>
+var DATA={
+ C1:[{t:"cmn.rs",s:"约1105行"},{t:"eng.rs",s:"约1303行"},{t:"jpn.rs",s:"约141行"},{t:"rus.rs",s:"约566行"}],
+ C2:[{t:"STOPWORDS_CMN",s:"LazyLock"},{t:"STOPWORDS_ENG",s:"nfkd→HashSet"},{t:"STOPWORDS_JPN",s:"首次用到才建"},{t:"…共71槽",s:"互不阻塞"}],
+ C3:[{t:"Tokenizer",s:"jieba/Lindera/词边界"},{t:"is_stopword",s:"查语言表"},{t:"snowball_algorithm",s:"可选feature",opt:true}],
+ C4:[{t:"from_value",s:"cmn/eng/none"},{t:"TokenLexerMode",s:"Cleanup / Only"},{t:"should_cleanup",s:"布尔开关"}]
+};
+var STEPS=[
+ {layer:"L1",cell:null,title:"L1：停用词表是编译期静态文件",body:"71 个 .rs 文件各自导出 STOPWORDS_<LANG> 字符串数组。加一种语言要新增文件、mod 声明、static、match 分支四处改动后重新编译——运行期无法下载语言包。",sym:"core/src/stopwords/cmn.rs → pub const STOPWORDS_CMN: &[&str]"},
+ {layer:"L2",cell:null,title:"L2：首次访问才懒加载成 HashSet",body:"每张表是独立 LazyLock。中文查询只触发 STOPWORDS_CMN，不碰英语俄语表。make 对每项 nfkd() 后收进 HashSet，查表侧也 nfkd()，两边归一化一致才能匹配带重音词。",sym:"static STOPWORDS_CMN: LazyLock<HashSet<String>> = LazyLock::new(|| make(cmn::STOPWORDS_CMN))"},
+ {layer:"L3",cell:"snowball_algorithm",title:"L3：语言在三条线上分别分派",body:"切词按语系（仅中文 jieba、日文 Lindera 特殊，其余走 Unicode 词边界）；停用词按 71 种语言选表；词干按语言选 snowball 算法，中文返回 None。三条线的粒度不同。",sym:"Tokenizer::tokenize / lang_stopwords / snowball_algorithm"},
+ {layer:"L3",cell:"snowball_algorithm",title:"L3 的可选层：词干与日文分词是 feature",body:"stemming 与 tokenizer-chinese 在默认 feature，tokenizer-japanese 要显式开。关掉 feature 时对应代码被 cfg 剔除，二进制体积随之下降——这就是「体积可调」的真实含义。",sym:"[features] default = [\"stemming\", \"tokenizer-chinese\"]"},
+ {layer:"L4",cell:"TokenLexerMode",title:"L4：命令的语言码决定走哪套预处理",body:"QueryGenericLang::from_value 解析 cmn/eng/none；TokenLexerMode 把 Enabled 与未指定都映射成 NormalizeAndCleanup，只有 none 才是 NormalizeOnly。语言码同时改变切词、停用词、词干。",sym:"TokenLexerMode::from_query_lang(&lang).should_cleanup()"}
+];
+var cur=0;
+function renderCells(id,hot){
+ var el=document.getElementById(id),html="";
+ (DATA[id]||[]).forEach(function(c){
+  var cls="cell"+(c.opt?" optional":"")+(c.t===hot?" hot":"");
+  html+='<div class="'+cls+'"><b>'+c.t+"</b>"+c.s+"</div>";});
+ el.innerHTML=html;
+}
+function render(){var s=STEPS[cur];
+ ["C1","C2","C3","C4"].forEach(function(id){renderCells(id,s.cell);});
+ ["L1","L2","L3","L4"].forEach(function(id){document.getElementById(id).className="layer"+(id===s.layer?" active":"");});
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div>"+'<div class="body">'+s.body+"</div>"+(s.sym?'<div class="sym">'+s.sym+"</div>":"");
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

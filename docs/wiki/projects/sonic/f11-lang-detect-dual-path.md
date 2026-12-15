@@ -83,7 +83,7 @@ refs:
 
 ### 第二步：UTF-8 安全截断
 
-过了 20 字节门后，检查 `text.len() > TEXT_LANG_TRUNCATE_OVER_CHARS`（200）。若超了，调用 `text.floor_char_boundary(TEXT_LANG_TRUNCATE_OVER_CHARS)` 取得一个不超过 200 且落在字符边界的下标 `end_index`，再取 `&text[..end_index]` 作为 `safe_text`；不超则 `safe_text = text`。这一步是必须的：如果直接 `&text[..200]`，遇到第 200 字节正好落在某个多字节字符中间就会 panic。`floor_char_boundary` 把「向下取整到合法边界」这件事交给标准库语义处理，保证了含中文、emoji 的文本不会因截断而崩。注意截断只影响检测输入，原文仍完整保存在 `PreprocessorOutput.text_original` 里供后续 span 切原文使用。
+过了 20 字节门后，检查 `text.len() > TEXT_LANG_TRUNCATE_OVER_CHARS`（200）。若超了，调用 `text.floor_char_boundary(TEXT_LANG_TRUNCATE_OVER_CHARS)` 取得一个不超过 200 且落在字符边界的下标 `end_index`，再取 `&text[..end_index]` 作为 `safe_text`；不超则 `safe_text = text`。这一步是必须的：如果直接 `&text[..200]`，遇到第 200 字节正好落在某个多字节字符中间就会 panic。`floor_char_boundary` 把「向下取整到合法边界」这件事交给标准库语义处理，保证了含中文、emoji 的文本不会因截断而崩。注意截断只影响检测输入，原文仍完整保存在 `PreprocessorOutput` 的 `text_original` 字段里供后续 span 切原文使用。
 
 ### 第三步：按 60 字节分派快慢路径
 
@@ -91,7 +91,7 @@ refs:
 
 ### 第四步：慢路径的 n-gram 主判定
 
-`detect_lang_slow` 先记 `Instant::now()` 作 `ngram_start`，然后调 `whatlang::detect(safe_text)`。它返回 `Option<Info>`——命中时 `Some(info)`，`info.lang()` 取语言、`info.script()` 取文字系统、`info.confidence()` 取置信度，日志把这三个值连同 n-gram 耗时一起打出来。这里的耗时是可观测的：日志格式串里带了 `{}s + {}ms`，直接印证了注释里「10x slower」的说法不是空谈——每次慢路径都要把 trigram 统计跑一遍。未命中时打一条 `no locale could be detected` 的 info 日志并返回 `None`，此时**不再尝试停用词回退**（回退只发生在命中但不可靠的分支）。
+`detect_lang_slow` 先记 `Instant::now()` 作 `ngram_start`，然后调 `whatlang::detect(safe_text)`。它返回 `Option`——命中时 `Some(info)`，`info.lang()` 取语言、`info.script()` 取文字系统、`info.confidence()` 取置信度，日志把这三个值连同 n-gram 耗时一起打出来。这里的耗时是可观测的：日志格式串里带了 `{}s + {}ms`，直接印证了注释里「10x slower」的说法不是空谈——每次慢路径都要把 trigram 统计跑一遍。未命中时打一条 `no locale could be detected` 的 info 日志并返回 `None`，此时**不再尝试停用词回退**（回退只发生在命中但不可靠的分支）。
 
 ### 第五步：置信度不可靠时的停用词改判
 
@@ -157,7 +157,7 @@ refs:
 - **以为快路径不做重活。** 它先 `detect_script` 再在候选语言里逐一数停用词；拉丁文字候选三十多种，循环量并不小，只是每项都是哈希查找。
 - **以为慢路径是「n-gram 一锤定音」。** `info.is_reliable()` 为假时会被 `guess_lang` 改判，而且这个回退注释自称「对短文本不太可靠」。
 - **以为两条路互斥。** 任一路主方法失败都会调另一路：慢路径回退停用词，快路径回退 `whatlang::detect_lang`。
-- **以为截断会破坏原文。** 截断只作用于 `safe_text`（检测输入），原文在 `PreprocessorOutput.text_original` 中完整保留供 span 切片。
+- **以为截断会破坏原文。** 截断只作用于 `safe_text`（检测输入），原文在 `PreprocessorOutput` 的 `text_original` 字段中完整保留供 span 切片。
 - **以为停在 200 字节处直接切片。** 实际用 `floor_char_boundary` 向下取整到合法字符边界，避免切在多字节字符中间。
 - **以为 `guess_lang` 平票时会选更「合理」的语言。** 判定是严格 `>`，平票由 `script_langs` 的静态数组顺序决定，先出现者胜出。
 - **以为 `StopwordsConfig` 影响语言检测。** 它只影响 `is_stopword` 的 allow/deny 优先判定；`guess_lang` 只查静态语言表，不读用户配置。
