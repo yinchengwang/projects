@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>探索循环：目标数不足时继续放宽</title>
+<!-- viz: project=vespa feature=target-hits
+     source: searchlib/src/vespa/searchlib/tensor/hnsw_index.cpp#search_layer_helper
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --cand:#b8dcce;--best:#8fc9b6;--hot:#f3b8ac;--hot-line:#d0604f;--ok:#176b55;--gap:#eef4f2}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .row{display:flex;align-items:center;gap:9px;margin-bottom:7px}
+  .row .lab{width:82px;font-size:10.5px;color:#5d716e;text-align:right;flex:none}
+  .cells{display:flex;gap:5px;flex-wrap:wrap;min-height:34px;align-items:center}
+  .cell{min-width:36px;height:32px;padding:3px 6px;border-radius:5px;border:1px solid var(--line);
+        background:var(--gap);display:flex;flex-direction:column;align-items:center;justify-content:center;
+        font-size:10px;font-family:Consolas,monospace;color:#26453f}
+  .cell .d{font-weight:700;font-size:11px}
+  .cell.cand{background:var(--cand)}
+  .cell.best{background:var(--best)}
+  .cell.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line)}
+  .cell.miss{background:#f4e7e3;color:#a06a5c;text-decoration:line-through}
+  .arrow{align-self:center;color:#9db5ad;font-size:12px}
+  .stat{display:flex;gap:16px;margin:10px 0 4px 91px;font-size:11px;color:#5d716e}
+  .stat b{color:var(--ok);font-family:Consolas,monospace}
+  .controls{display:flex;align-items:center;gap:8px;margin-top:10px;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:var(--ok);border-color:var(--ok);color:#fff}
+  button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11px;color:var(--muted)}
+  .stepno b{color:var(--ok);font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:86px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.72}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+    background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>目标数不够时，探索循环怎么继续放宽</h2>
+<div class="sub">目标 k=3；slack=0.2。看 limit_dist 如何随候选收拢而收紧，又如何让循环多走几步去够边界候选。</div>
+<div class="row"><span class="lab">候选堆</span><div class="cells" id="cand"></div></div>
+<div class="arrow">↓ 取 top 扩展邻接</div>
+<div class="row"><span class="lab">当前 Top-3</span><div class="cells" id="best"></div></div>
+<div class="stat"><span>limit_dist = <b id="limit">∞</b></span><span>门槛 = <b id="gate">∞</b></span><span>已访问 <b id="visited">1</b></span></div>
+<div class="controls">
+  <button id="prev">上一步</button><button id="next" class="primary">下一步</button>
+  <button id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>关键点</b>：停止判据是距离不是个数——<code>cand.distance &gt; (1.0 + exploration_slack) * limit_dist</code> 才 break。凑够 k 只收紧 <code>limit_dist</code>；slack 越大越晚停，代价是线性增长的访问量。</div>
+<script>
+var STEPS=[
+ {title:"第 1 步：初始化，limit_dist 为无穷",body:"入口点压进 best_neighbors 与候选堆，limit_dist = 最大值，门槛 = (1+0.2)*∞ 也是无穷。任何候选都能进堆，循环开始。",cand:[0.90],best:[0.90],limit:"∞",gate:"∞",visited:1,sym:"limit_dist = max double"},
+ {title:"第 2 步：扩展入口，收进 3 个近邻",body:"扩展入口的邻接，得到距离 0.12、0.30、0.55 三点，都小于无穷门槛，压入候选并进入 Top-3。堆满 3 个后弹出最差的 0.90，limit_dist 收紧为 0.55。",cand:[0.12,0.30,0.55],best:[0.12,0.30,0.55],limit:"0.55",gate:"0.66",visited:4,sym:"pop → limit_dist = top().distance"},
+ {title:"第 3 步：候选 0.30 扩展，找到更近点",body:"取 0.30 扩展，邻居 0.08 比 0.55 更近，进 best 并挤出 0.55，limit_dist 收紧到 0.30，门槛降到 0.36。此前在堆里的 0.55 现在超过门槛，扩展时会被挡下。",cand:[0.08,0.12,0.55],best:[0.08,0.12,0.30],limit:"0.30",gate:"0.36",visited:6,sym:"0.08 < limit_dist → emplace"},
+ {title:"第 4 步：边界候选 0.34 仍在门槛内",body:"邻居 0.34 虽不如第 3 名 0.30，但小于 (1+0.2)*0.30=0.36，仍被放进候选堆继续扩展——这就是 slack 的价值：它给搜索留出一条『再看看边界』的余量。若 slack=0，0.34 会被直接挡掉。",cand:[0.34,0.12,0.08],best:[0.08,0.12,0.30],limit:"0.30",gate:"0.36",visited:7,sym:"0.34 < 1.2*0.30 → 入堆"},
+ {title:"第 5 步：limit_dist 收紧到 0.30，门关卡住",body:"Top-3 稳定为 0.08/0.12/0.30，limit_dist=0.30，门槛=0.36。候选堆里的 0.34 仍可扩一次；扩展出的邻居 0.41 超过 0.36 被挡在候选之外。逐步地，扩展空间被压缩。",cand:[0.34,0.41],best:[0.08,0.12,0.30],limit:"0.30",gate:"0.36",visited:9,sym:"0.41 > 1.2*0.30 → 丢弃"},
+ {title:"第 6 步：堆顶超过门槛，break",body:"候选堆顶剩 0.40，超过 0.36，cand.distance > (1.0+slack)*limit_dist 成立，while 循环 break。返回 Top-3。注意循环是因距离门槛停的，不是因为『凑够 3 个』——凑够只把 limit_dist 变成 0.30。",cand:[0.40],best:[0.08,0.12,0.30],limit:"0.30",gate:"0.36",visited:9,sym:"if (cand.distance > gate) break;"}
+];
+function cells(arr,cls,hot){
+  return arr.map(function(v,i){var c="cell "+(cls||"");if(hot&&i===0)c+=" hot";return '<div class="'+c+'"><span class="d">'+v.toFixed(2)+'</span></div>';}).join("");
+}
+var cur=0;
+function render(){
+  var s=STEPS[cur];
+  document.getElementById("cand").innerHTML=cells(s.cand,"cand",true);
+  document.getElementById("best").innerHTML=cells(s.best,"best",false);
+  document.getElementById("limit").textContent=s.limit;
+  document.getElementById("gate").textContent=s.gate;
+  document.getElementById("visited").textContent=s.visited;
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+function step(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();}
+document.getElementById("prev").addEventListener("click",function(){step(cur-1);});
+document.getElementById("next").addEventListener("click",function(){step(cur+1);});
+document.getElementById("reset").addEventListener("click",function(){step(0);});
+render();
+window.__viz={steps:STEPS,set:step,get:function(){return cur;}};
+</script>
+</body>
+</html>

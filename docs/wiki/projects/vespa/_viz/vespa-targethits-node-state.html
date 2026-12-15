@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>targetHits 各节点目标命中数状态</title>
+<!-- viz: project=vespa feature=target-hits
+     source: container-search/src/main/java/com/yahoo/prelude/query/NearestNeighborItem.java#resolveTargetHits
+     kind: collection-state
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --share:#b8dcce;--floor:#cfe8de;--hot:#f3b8ac;--hot-line:#d0604f;
+    --ok:#176b55;--gap:#eef4f2}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .nodes{display:flex;flex-direction:column;gap:8px}
+  .node{border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:9px 12px;
+        display:grid;grid-template-columns:118px 1fr 96px;gap:10px;align-items:center}
+  .node.hot{border-color:var(--hot-line);box-shadow:0 0 0 2px var(--hot)}
+  .nm{font-weight:700;font-size:12px;color:#26453f}
+  .nm small{display:block;font-weight:400;font-size:10px;color:var(--muted)}
+  .bar{position:relative;height:26px;border-radius:5px;background:var(--gap);overflow:hidden}
+  .seg{position:absolute;top:0;bottom:0;display:flex;align-items:center;justify-content:center;
+       font-size:10px;font-family:Consolas,monospace;transition:width .3s ease,left .3s ease}
+  .seg.share{background:var(--share);left:0;color:#204a3d}
+  .seg.floor{background:var(--floor);left:0;color:#1c4a3a;border-left:2px solid #8fc9b6}
+  .seg.miss{background:repeating-linear-gradient(45deg,#f7faf9,#f7faf9 5px,#eef2f1 5px,#eef2f1 10px);
+            color:#9aa6ad}
+  .val{text-align:right;font-family:Consolas,monospace;font-size:12px;font-weight:700;color:var(--ok)}
+  .val.hot{color:var(--hot-line)}
+  .controls{display:flex;align-items:center;gap:8px;margin-top:12px;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;
+         background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:var(--ok);border-color:var(--ok);color:#fff}
+  button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11px;color:var(--muted)}
+  .stepno b{color:var(--ok);font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:86px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.72}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>全局目标摊到各节点后的状态</h2>
+<div class="sub">同一个 totalTargetHits，在不同内容份额的分片上摊出不同目标；minTargetHits 把过小的值托起来。步进看四步。</div>
+<div class="nodes" id="nodes"></div>
+<div class="controls">
+  <button id="prev">上一步</button><button id="next" class="primary">下一步</button>
+  <button id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>关键点</b>：<code>resolveTargetHits</code> 返回 <code>Math.max(minTargetHits, context.contentShareOf(totalTargetHits))</code>，<code>contentShareOf</code> 是乘份额后向上取整。保底只在全局分配路径生效；显式 <code>targetHits</code> 时不参与。</div>
+<script>
+var NODES=[{name:"分片 A",share:0.5},{name:"分片 B",share:0.3},{name:"分片 C",share:0.15},{name:"分片 D",share:0.05}];
+var STEPS=[
+  {title:"第 1 步：只设 targetHits=10，无分配",
+   body:"显式单节点目标存在时，resolveTargetHits 直接返回 10，所有节点各按 10 搜。没有份额计算，也没有保底参与——四个分片目标完全相同。",
+   sym:"if (targetHits != null) return targetHits;",vals:[10,10,10,10],mode:"raw",hot:-1},
+  {title:"第 2 步：改设 totalTargetHits=100，按份额摊",
+   body:"没有 targetHits 时用全局总数。contentShareOf 把 100 按份额向上取整：A 得 50、B 得 30、C 得 15、D 仅得 5。分片 D 太小，只搜 5 个目标，归并时这部分召回几乎可忽略。",
+   sym:"Math.ceil(100 * contentShare)",vals:[50,30,15,5],mode:"share",hot:3},
+  {title:"第 3 步：加设 minTargetHits=100 保底",
+   body:"默认保底是 100。Math.max 把 A 的 50 抬到 100、B 的 30 抬到 100、C 的 15 抬到 100、D 的 5 抬到 100。四个分片都被托到至少 100，小分片不再探索过浅——这正是保底存在的理由。",
+   sym:"Math.max(minTargetHits, share)",vals:[100,100,100,100],mode:"floor",hot:3},
+  {title:"第 4 步：保底设小（min=20）时摊不匀仍暴露",
+   body:"保底只有在低于份额摊值才起作用。A 的 50 高于 20 保持原值，D 的 5 被抬到 20。保底越低，小分片越接近「只探几步」；保底越高越稳，但每节点都多搜，CPU 成本同步上涨。",
+   sym:"min=20 → [50,30,20,20]",vals:[50,30,20,20],mode:"floor20",hot:3}
+];
+var MAX=100;
+function render(){
+  var s=STEPS[cur==null?0:cur];
+  document.getElementById("nodes").innerHTML=NODES.map(function(n,i){
+    var v=s.vals[i];var w=Math.round(v/MAX*100);var cls="seg ";
+    if(s.mode==="raw")cls+="share";
+    else if(s.mode==="share")cls+="share";
+    else if(s.mode==="floor")cls+="floor";
+    else cls+=(v===20?"floor":"share");
+    var label=(s.mode==="share"&&i===3)?"5 ←过小":(v+" 个目标");
+    return '<div class="node'+(s.hot===i?" hot":"")+'"><div class="nm">'+n.name+
+      '<small>份额 '+(n.share*100)+'%</small></div><div class="bar"><div class="'+cls+'" style="width:'+Math.max(w,6)+'%">'+label+'</div></div>'+
+      '<div class="val'+(s.hot===i?" hot":"")+'">'+v+'</div></div>';
+  }).join("");
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+var cur=0;
+function step(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();}
+document.getElementById("prev").addEventListener("click",function(){step(cur-1);});
+document.getElementById("next").addEventListener("click",function(){step(cur+1);});
+document.getElementById("reset").addEventListener("click",function(){step(0);});
+render();
+window.__viz={nodes:NODES,steps:STEPS,set:step,get:function(){return cur;}};
+</script>
+</body>
+</html>
