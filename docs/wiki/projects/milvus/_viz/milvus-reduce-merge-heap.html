@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>多路归并堆弹出全局TopK</title>
+<!-- viz: project=milvus feature=search-reduce-merge
+     source: internal/querynodev2/segments/result.go#SelectSearchResultData
+     source: internal/querynodev2/segments/search_reduce.go#ReduceSearchResultData
+     kind: tree-ops
+     steps: 6 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --node:#eef4f2;--node-line:#a8c4be;--key:#d8ecdf;--key-line:#4f9d78;
+    --cur:#176b55;--hit:#c8705c;--done:#9aa8a5;--dup:#f6cdbe;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  svg{display:block;width:100%;height:auto}
+  .edge{stroke:#a8c4be;stroke-width:1.4;fill:none}
+  .edge.hot{stroke:var(--cur);stroke-width:2.4}
+  .box rect{fill:var(--node);stroke:var(--node-line);stroke-width:1.4}
+  .box.cur rect{stroke:var(--cur);stroke-width:2.6;fill:#e2f0ea}
+  .box text{font-size:11px;fill:#173d37}
+  .cell rect{fill:var(--key);stroke:var(--key-line);stroke-width:1}
+  .cell text{font-size:10px;fill:#14513f;font-family:Consolas,monospace}
+  .cell.pick rect{fill:#f6cdbe;stroke:var(--hit);stroke-width:1.8}
+  .cell.pick text{fill:#8a3a28;font-weight:700}
+  .cell.dup rect{fill:var(--dup);stroke:var(--hit);stroke-width:1.4;stroke-dasharray:3 2}
+  .cell.out rect{fill:#d8ecdf;stroke:var(--cur);stroke-width:1.6}
+  .tag{font-size:9px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>多路归并堆：每步比较各路队头、弹一取一</h2>
+<div class="sub">三段各持局部 Top-3，框内是该路当前队头。红色=本轮被选中的队头，灰虚线=因重复被丢弃。点「下一步」走完 topk=3 的弹出过程。</div>
+<svg id="tree" viewBox="0 0 720 360"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">
+  每路候选按距离有序（越小越近），但 <code>SelectSearchResultData</code> 比较 <code>Scores</code> 更大者胜出——内积等度量下分数越大越近，示例按从小到大排列仅示意。
+  <b>红色</b>是本轮队头，<b>灰虚线</b>是去重丢弃的重复主键。归并只弹出 topk 次，复杂度 O(topk×路数)。
+</div>
+<script>
+var LANES=[
+  {id:"A",name:"段 A",queue:[["0.05","id7"],["0.20","id3"],["0.40","id9"]]},
+  {id:"B",name:"段 B",queue:[["0.10","id3"],["0.30","id5"],["0.50","id1"]]},
+  {id:"C",name:"段 C",queue:[["0.02","id7"],["0.25","id8"],["0.45","id2"]]}
+];
+var STEPS=[
+  {pick:null,dup:null,out:[],title:"① 初始：三路各持局部 Top-3",body:"resultOffsets 为每路建起点、offsets 全 0。归并逐 query 做，每轮比较各路当前队头。",sym:"InitSearchReducer → SearchCommonReduce"},
+  {pick:"C-0",out:["id7"],title:"② 第 1 轮：选 C 队头 0.02 / id7",body:"相比 A 的 0.05、B 的 0.10，C 的 0.02 最优。id7 不在 dedupSet，追加到结果，C 游标推进一格。",sym:"SelectSearchResultData() → dedupSet"},
+  {pick:"A-0",dup:"A-0",out:["id7"],title:"③ 第 2 轮：A 队头 0.05 / id7 被去重",body:"id7 已在 dedupSet（第 1 轮加入），只 skipDupCnt++、推进 A 游标，不追加、j 不变。重复主键不占名额。",sym:"dedupSet hit → skipDupCnt++"},
+  {pick:"A-1",out:["id7","id3"],title:"④ 第 3 轮：A 队头 0.20 / id3",body:"A 推进后队头变 0.20，id3 是新键，追加到结果，j=2。注意 B 的队头 id3 也还待着。",sym:"AppendFieldData + AppendPKs"},
+  {pick:"B-0",dup:"B-0",out:["id7","id3"],title:"⑤ 第 4 轮：B 队头 0.10 / id3 被去重",body:"id3 已在 dedupSet（第 3 轮加入），同样跳过、推进 B 游标。B 的 0.30 成为新队头。",sym:"dedupSet hit → skipDupCnt++"},
+  {pick:"C-1",out:["id7","id3","id8"],title:"⑥ 第 5 轮：C 队头 0.25 / id8，凑满 topk",body:"id8 是新键，追加后 j=3=topk，内层循环结束。最终全局结果 [id7, id3, id8]，重复的 id7、id3 被剔除，次近的 id8 补位。",sym:"ret.Topks[0] = 3"}
+];
+var svg=document.getElementById("tree"),NS="http://www.w3.org/2000/svg",cur=0;
+var LW=190,LX=30,CELL_H=38,Q_Y=70,KEY_W=54;
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e;}
+function consumed(laneId, stepIdx){
+  var n=0;
+  for(var k=1;k<=stepIdx;k++){
+    var s=STEPS[k];
+    if(s.pick && s.pick.indexOf(laneId+"-")===0) n++;
+  }
+  return n;
+}
+function render(){
+  while(svg.firstChild)svg.removeChild(svg.firstChild);
+  var s=STEPS[cur], cons={};
+  LANES.forEach(function(l){cons[l.id]=consumed(l.id,cur);});
+  LANES.forEach(function(l,li){
+    var x=LX+li*(LW+30);
+    var g=el("g",{"class":"box"+(s.pick&&s.pick.indexOf(l.id+"-")===0?" cur":"")});
+    g.appendChild(el("rect",{x:x,y:30,width:LW,height:24,rx:4}));
+    g.appendChild(el("text",{x:x+8,y:46,"class":"tag"},l.name));
+    svg.appendChild(g);
+    l.queue.forEach(function(q,qi){
+      var y=Q_Y+qi*CELL_H, cls="cell";
+      if(qi===cons[l.id] && s.pick===l.id+"-"+qi) cls+=" pick";
+      else if(qi===cons[l.id]-1 && s.dup===l.id+"-"+qi) cls+=" dup";
+      else if(qi<cons[l.id]) cls+=" out";
+      var cg=el("g",{"class":cls});
+      cg.appendChild(el("rect",{x:x,y:y,width:LW,height:CELL_H-6,rx:3}));
+      cg.appendChild(el("text",{x:x+10,y:y+20},q[0]+"  "+q[1]));
+      svg.appendChild(cg);
+    });
+  });
+  var ry=Q_Y+3*CELL_H+16;
+  svg.appendChild(el("text",{x:30,y:ry,"class":"tag"},"全局结果（j="+s.out.length+"/3）"));
+  s.out.forEach(function(id,i){
+    var cg=el("g",{"class":"cell out"});
+    cg.appendChild(el("rect",{x:30+i*90,y:ry+10,width:78,height:30,rx:3}));
+    cg.appendChild(el("text",{x:38+i*90,y:ry+29},(i+1)+" "+id));
+    svg.appendChild(cg);
+  });
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={lanes:LANES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

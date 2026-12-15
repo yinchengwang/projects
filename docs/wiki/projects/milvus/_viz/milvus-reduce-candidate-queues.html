@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>每路候选队列当前状态</title>
+<!-- viz: project=milvus feature=search-reduce-merge
+     source: internal/querynodev2/segments/search_reduce.go#ReduceSearchResultData
+     kind: collection-state
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --slot:#eef4f2;--slotline:#c9dcd6;--used:#c3e3d6;--best:#176b55;
+    --hot:#d0604f;--empty:#f8faf9;--dup:#f6cdbe;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);
+         padding:9px 11px;margin-bottom:8px}
+  .panel .hd{display:flex;align-items:baseline;gap:8px;margin-bottom:6px}
+  .panel .hd b{font-size:11.5px;color:#123f39}
+  .panel .hd span{font-size:10px;color:#8a9a98;font-family:Consolas,monospace}
+  .slots{display:flex;gap:3px;flex-wrap:wrap}
+  .slot{width:62px;height:46px;border:1px solid var(--slotline);border-radius:5px;
+        background:var(--slot);display:flex;flex-direction:column;
+        align-items:center;justify-content:center;font-size:9px;
+        font-family:Consolas,monospace;color:#5d716e;position:relative}
+  .slot .id{font-size:10.5px;font-weight:700;color:#14513f}
+  .slot.top{box-shadow:inset 0 0 0 2px var(--best);background:var(--used)}
+  .slot.dup{box-shadow:inset 0 0 0 2px var(--hot);background:var(--dup)}
+  .slot.empty{background:var(--empty);color:#c0ccc9}
+  .meter{margin-top:5px;font-size:10px;color:#5d716e;font-family:Consolas,monospace}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);
+                border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>每路候选队列当前状态：归并只需比较队头</h2>
+<div class="sub">绿框=当前队头（本轮比较对象），红框=因重复被跳过的项，灰=已消费。点「下一步」看 offsets 游标怎样推进。</div>
+
+<div class="panel">
+  <div class="hd"><b>段 A</b><span>offsets[A] 指向队头</span></div>
+  <div class="slots" id="A"></div><div class="meter" id="AMeter"></div>
+</div>
+<div class="panel">
+  <div class="hd"><b>段 B</b><span>offsets[B] 指向队头</span></div>
+  <div class="slots" id="B"></div><div class="meter" id="BMeter"></div>
+</div>
+<div class="panel">
+  <div class="hd"><b>段 C</b><span>offsets[C] 指向队头</span></div>
+  <div class="slots" id="C"></div><div class="meter" id="CMeter"></div>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">
+  每路内部按距离有序，队头就是本段当前第 i 名。<code>resultOffsets[i][qi] + offsets[i]</code> 定位队头；
+  归并每轮只比较三个队头，弹出后只推进那一路的 offset——这就是多路游标归并。
+</div>
+<script>
+var QUEUES={
+  A:[["0.05","id7"],["0.20","id3"],["0.40","id9"]],
+  B:[["0.10","id3"],["0.30","id5"],["0.50","id1"]],
+  C:[["0.02","id7"],["0.25","id8"],["0.45","id2"]]
+};
+var STEPS=[
+  {off:{A:0,B:0,C:0}, dup:null,title:"① 三路游标全在队头",body:"offsets 全 0，各路队头是 A=0.05、B=0.10、C=0.02。归并比较这三个即可决定本轮最优。",sym:"offsets := make([]int64, numResults)"},
+  {off:{A:0,B:0,C:1}, dup:null,title:"② 弹出 C 的 id7 后，C 游标推进",body:"C 的 id7 被选中追加；offsets[C] 从 0 到 1，C 的队头变成 0.25。A、B 游标不动。",sym:"offsets[sel]++"},
+  {off:{A:1,B:0,C:1}, dup:"A-0",title:"③ A 的 id7 与已输出的 id7 重复，跳过",body:"A 游标推进到 1（队头变 0.20）。被跳过的 A-0 标红——它没进结果，但游标照常前进，不会挡住后面的 0.20。",sym:"skipDupCnt++ ; offsets[A]++"},
+  {off:{A:2,B:0,C:2}, dup:"B-0",title:"④ A 的 id3 已入结果，B 的 id3 又被跳过",body:"A 推进到 2、C 推进到 2。每轮只动被选中的那一路游标，其余两路保持队头——这正是'取一推一'。",sym:"SelectSearchResultData() 每轮一推"}
+];
+var cur=0;
+function renderQueue(lane){
+  var q=QUEUES[lane], off=STEPS[cur].off[lane], dup=STEPS[cur].dup;
+  var el=document.getElementById(lane), meter=document.getElementById(lane+"Meter"), html="";
+  q.forEach(function(item,i){
+    var cls="slot"+(i===off?" top":i<off?(dup===lane+"-"+i?" dup":" empty"):"");
+    html+='<div class="'+cls+'"><span class="id">'+item[1]+'</span><span>'+item[0]+'</span></div>';
+  });
+  el.innerHTML=html;
+  meter.textContent="offsets["+lane+"] = "+off+" · 队头 = "+(off<q.length?q[off][0]+"/"+q[off][1]:"耗尽");
+}
+function render(){
+  var s=STEPS[cur];
+  ["A","B","C"].forEach(renderQueue);
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={queues:QUEUES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

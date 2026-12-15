@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>段数增多时归并耗时曲线</title>
+<!-- viz: project=milvus feature=search-reduce-merge
+     source: internal/querynodev2/segments/result.go#SelectSearchResultData
+     kind: curve-plot
+     steps: 3 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --c1:#176b55;--c2:#c8705c;--c3:#7b8f8b;--grid:#eef3f1;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .grid{stroke:var(--grid);stroke-width:1}
+  .axis{stroke:#b8ccc6;stroke-width:1.2}
+  .axis-lab{font-size:9.5px;fill:#8a9a98;font-family:Consolas,monospace}
+  .line1{stroke:var(--c1);stroke-width:2.2;fill:none}
+  .line2{stroke:var(--c2);stroke-width:2.2;fill:none;stroke-dasharray:5 3}
+  .marker{fill:var(--c1)}
+  .marker-lab{font-size:9.5px;fill:var(--c1);font-weight:700}
+  .legend{display:flex;gap:16px;font-size:10.5px;color:#5d716e;margin-top:6px;flex-wrap:wrap}
+  .legend i{display:inline-block;width:18px;height:2px;vertical-align:middle;margin-right:4px}
+  .legend .l1 i{background:var(--c1)} .legend .l2 i{background:var(--c2)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>段数增多时归并耗时：线性但斜率小</h2>
+<div class="sub">横轴是段数（归并路数），纵轴是归并阶段耗时（相对值）。两条线对比"全量排序"与"多路归并"的成本结构。</div>
+<svg id="plot" viewBox="0 0 700 300"></svg>
+<div class="legend">
+  <span class="l1"><i></i>多路归并：O(topk × 路数)</span>
+  <span class="l2"><i></i>全量排序：O(总候选 × log)</span>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">
+  归并每轮只比较各路队头、弹出 topk 次，段数带来的代价是乘性的线性增长，斜率由 topk 决定。
+  全量排序的成本随总候选（≈段数×每段 topk）增长更快。两条线都是示意趋势，不是实测基准。
+</div>
+<script>
+var STEPS=[
+  {show:1,title:"① 少量段：两条线差距不大",body:"段数小时总候选也少，全量排序与多路归并的绝对开销都低。归并还要线性扫各路队头，优势尚不明显。",sym:"段数 = 2"},
+  {show:2,title:"② 段数中等：归并斜率明显更缓",body:"段数增长时，全量排序的输入规模随之线性放大；归并只多扫几路队头，乘以固定的 topk 次数，增长温和。",sym:"段数 = 8"},
+  {show:3,title:"③ 段数很多：成本结构分化",body:"百段场景下全量排序成本陡升，多路归并仍只按 O(topk×路数) 增长。这正是'跨段取全局 TopK'选择归并而非全排的收益来源。",sym:"段数 = 64"}
+];
+var svg=document.getElementById("plot"),NS="http://www.w3.org/2000/svg",cur=0;
+var X0=60,Y0=250,W=600,H=210;
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e;}
+function xScale(i){return X0+i*W/3;}
+function yScale(v){return Y0-v*H/100;}
+function polyLine(vals,cls){
+  var pts=vals.map(function(v,i){return xScale(i)+","+yScale(v);}).join(" ");
+  return el("polyline",{points:pts,"class":cls});
+}
+function render(){
+  while(svg.firstChild)svg.removeChild(svg.firstChild);
+  for(var k=0;k<=4;k++){
+    var y=Y0-k*H/4;
+    svg.appendChild(el("line",{x1:X0,y1:y,x2:X0+W,y2:y,"class":"grid"}));
+    svg.appendChild(el("text",{x:X0-8,y:y+3,"text-anchor":"end","class":"axis-lab"},(k*25)+""));
+  }
+  svg.appendChild(el("line",{x1:X0,y1:Y0,x2:X0+W,y2:Y0,"class":"axis"}));
+  svg.appendChild(el("line",{x1:X0,y1:Y0,x2:X0,y2:Y0-H,"class":"axis"}));
+  ["2","8","64"].forEach(function(lbl,i){
+    svg.appendChild(el("text",{x:xScale(i),y:Y0+16,"text-anchor":"middle","class":"axis-lab"},lbl+" 段"));
+  });
+  svg.appendChild(el("text",{x:X0,y:22,"class":"axis-lab"},"归并耗时（相对值，示意）"));
+  var merge=[12,20,44], full=[14,46,96];
+  svg.appendChild(polyLine(merge,"line1"));
+  svg.appendChild(polyLine(full,"line2"));
+  var show=STEPS[cur].show;
+  for(var i=0;i<show;i++){
+    svg.appendChild(el("circle",{cx:xScale(i),cy:yScale(merge[i]),r:4,"class":"marker"}));
+    svg.appendChild(el("circle",{cx:xScale(i),cy:yScale(full[i]),r:4,fill:"#c8705c"}));
+  }
+  var i=show-1;
+  svg.appendChild(el("text",{x:xScale(i)+6,y:yScale(merge[i])-4,"class":"marker-lab"},"归并 "+merge[i]));
+  svg.appendChild(el("text",{x:xScale(i)+6,y:yScale(full[i])-4,"class":"marker-lab",fill:"#c8705c"},"全排 "+full[i]));
+  var s=STEPS[cur];
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>
