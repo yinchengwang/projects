@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>minUncommitted 阈值取舍曲线</title>
+<!-- viz: project=vald feature=min-uncommitted-skip
+     source: pkg/manager/index/service/indexer.go#createIndex
+     kind: curve-plot
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--accent:#176b55;--hot:#d0604f;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .grid{stroke:#eef3f1;stroke-width:1}.axis{stroke:#b8ccc6;stroke-width:1.2}
+  .curve{fill:none;stroke-width:2.6;stroke-linecap:round}
+  .c1{stroke:#2e9e7b}.c2{stroke:#d0604f}.c3{stroke:#5b8bd0}
+  .dot{fill:#fff;stroke-width:2}.d1{stroke:#2e9e7b}.d2{stroke:#d0604f}
+  .lab{font-size:10px;fill:#5d716e;font-family:Consolas,monospace}
+  .tick{font-size:9px;fill:#8a9a98;font-family:Consolas,monospace}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+</style>
+</head>
+<body>
+<h2>minUncommitted 越高，建图越少，但新鲜度窗口越长</h2>
+<div class="sub">绿线：建索引次数（下降）；红线：等待窗口（上升）。拖动步骤看不同阈值下的取舍点。</div>
+<svg id="plot" viewBox="0 0 720 330"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var X0=70,X1=680,Y0=40,Y1=280;
+var STEPS=[
+ {x:0,title:"低阈值：几乎每条都建图",body:"阈值接近零时，冷门分片那几十条向量也会触发建图，CPU 峰值频繁、建图次数高；但每条向量的等待窗口最短。",sym:"uncommitted < minUncommitted 几乎不成立 → 每次 tick 都建"},
+ {x:100,title:"默认 100：热门分片建、冷门分片跳过",body:"默认值一百让高写入分片几乎总在阈值之上照常建图，冷门分片则跳过攒批。建图次数明显下降，新鲜度只损失一个普通周期。",sym:"WithMinUncommitted(100)"},
+ {x:400,title:"高阈值：省 CPU 但窗口变长",body:"阈值抬到几百，更多分片被跳过，建图次数进一步下降；但向量从写入到可搜索的等待窗口越长，新鲜度变差。",sym:"enableLowIndexSkip && uncommitted < min → 跳过"},
+ {x:800,title:"强制档兜住上界",body:"无论阈值多高，强制建索引 tick（enableLowIndexSkip=false）会忽略低水位，只为真正为零的 agent 跳过。稀疏分片最多等一个 indexDurationLimit 就被建进图。",sym:"createIndex(ctx,false) → 第二段跳过条件恒假"}
+];
+var svg=document.getElementById('plot'),NS='http://www.w3.org/2000/svg';
+function el(n,a){var e=document.createElementNS(NS,n);for(var k in a)e.setAttribute(k,a[k]);return e;}
+function px(v){return X0+(X1-X0)*v/1000;}
+function pyUp(v){return Y1-(Y1-Y0)*v/100;}   // 建图次数：随阈值下降
+function pyDown(v){return Y0+(Y1-Y0)*v/100;} // 等待窗口：随阈值上升
+function curve(fn,cls){var d='';for(var v=0;v<=1000;v+=20){d+=(v?' L ':'M ')+px(v).toFixed(1)+' '+fn(v).toFixed(1);}return el('path',{d:d,class:'curve '+cls});}
+function draw(sel){
+ while(svg.firstChild)svg.removeChild(svg.firstChild);
+ for(var g=0;g<=5;g++){var x=X0+(X1-X0)*g/5;svg.appendChild(el('line',{x1:x,y1:Y0,x2:x,y2:Y1,class:'grid'}));
+  var t=el('text',{x:x,y:Y1+16,class:'tick','text-anchor':'middle'});t.textContent=String(g*200);svg.appendChild(t);}
+ for(var h=0;h<=4;h++){var y=Y0+(Y1-Y0)*h/4;svg.appendChild(el('line',{x1:X0,y1:y,x2:X1,y2:y,class:'grid'}));}
+ svg.appendChild(el('line',{x1:X0,y1:Y1,x2:X1,y2:Y1,class:'axis'}));
+ svg.appendChild(el('line',{x1:X0,y1:Y0,x2:X0,y2:Y1,class:'axis'}));
+ svg.appendChild(curve(function(v){return pyUp(100-v*0.09);},'c1'));
+ svg.appendChild(curve(function(v){return pyDown(10+v*0.085);},'c2'));
+ var l1=el('text',{x:X0+8,y:Y0+18,class:'lab'});l1.textContent='建图次数 ↓';l1.setAttribute('fill','#2e9e7b');svg.appendChild(l1);
+ var l2=el('text',{x:X0+8,y:Y0+34,class:'lab'});l2.textContent='等待窗口 ↑';l2.setAttribute('fill','#d0604f');svg.appendChild(l2);
+ var x=px(sel.x);svg.appendChild(el('line',{x1:x,y1:Y0,x2:x,y2:Y1,stroke:'#d0604f','stroke-width':1.4,'stroke-dasharray':'4 3'}));
+ svg.appendChild(el('circle',{cx:x,cy:pyUp(100-sel.x*0.09),r:5,class:'dot d1'}));
+ svg.appendChild(el('circle',{cx:x,cy:pyDown(10+sel.x*0.085),r:5,class:'dot d2'}));
+ var xt=el('text',{x:x,y:Y1+16,class:'tick','text-anchor':'middle'});xt.textContent='min='+sel.x;xt.setAttribute('fill','#d0604f');svg.appendChild(xt);
+}
+var i=0;
+function render(){var s=STEPS[i];draw(s);document.getElementById('cur').textContent=String(i+1);
+ document.getElementById('explain').innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById('prev').disabled=(i===0);document.getElementById('next').disabled=(i===STEPS.length-1);}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i--;render();}});
+document.getElementById('next').addEventListener('click',function(){if(i<STEPS.length-1){i++;render();}});
+document.getElementById('reset').addEventListener('click',function(){i=0;render();});
+document.getElementById('total').textContent=String(STEPS.length);
+render();window.__viz={steps:STEPS,go:function(n){i=n;render();}};
+</script>
+</body>
+</html>

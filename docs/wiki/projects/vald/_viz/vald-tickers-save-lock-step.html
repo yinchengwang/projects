@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>saveOnTick 加锁失败后的推进</title>
+<!-- viz: project=vald feature=indexer-tickers
+     source: pkg/manager/index/service/indexer.go#saveOnTick
+     kind: step-machine
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --head:#cfe8de;--slot:#b8dcce;--data:#8fc9b6;--free:#eef4f2;
+    --hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{font-size:11.5px;color:var(--muted);margin-bottom:13px}
+  .track{position:relative;height:74px;border:1px solid #c9dcd6;border-radius:8px;
+         background:var(--paper);display:flex;overflow:hidden}
+  .seg{position:relative;height:100%;display:flex;flex-direction:column;justify-content:center;
+       align-items:center;font-size:10.5px;color:#2c4a44;border-right:1px solid #b8ccc6;
+       transition:background .18s;overflow:hidden;padding:0 3px;flex:1}
+  .seg:last-child{border-right:0}
+  .seg .lbl{font-weight:600;white-space:nowrap}
+  .seg .num{font-size:9.5px;color:#5d716e;white-space:nowrap}
+  .seg.head{background:var(--head)}.seg.slot{background:var(--slot)}
+  .seg.data{background:var(--data)}
+  .seg.free{background:repeating-linear-gradient(45deg,#f4f8f7,#f4f8f7 6px,#e9f1ef 6px,#e9f1ef 12px)}
+  .seg.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:12px 14px;min-height:96px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;
+                display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{height:3px;flex:1;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}.dot.cur{background:var(--ok)}
+</style>
+</head>
+<body>
+<h2>saveOnTick：从 tick 到落盘的状态推进</h2>
+<div class="sub">橙色标出当前步推进到的状态。普通档抢锁失败直接退出；强制档失败则把 ticker 重置成短周期快速重试。</div>
+<div class="track" id="track"></div>
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" id="next" class="primary">下一步 →</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="dots" id="dots"></div>
+<div class="explain" id="explain"></div>
+<script>
+var STATES=[
+ {lbl:"ticker 到点",num:"st / stl",cls:"head"},
+ {lbl:"选周期与消息",num:"force ? limit : duration",cls:"slot"},
+ {lbl:"mu.TryLock",num:"抢锁闸门",cls:"data"},
+ {lbl:"失败分支",num:"force? 短重置 : 返回",cls:"free"},
+ {lbl:"saveIndex + 收尾",num:"Unlock + Reset(period)",cls:"data"}
+];
+var STEPS=[
+ {state:0,title:"① ticker 到点，主循环起 goroutine",
+  body:"select 命中 st.C 或 stl.C 后，主循环用 saves.Go 启动 saveOnTick 并立刻回到循环；存索引耗时不会卡住建索引节奏。",
+  sym:"saves.Go(func(){ saveOnTick(ctx,&mu,st|stl,force,ech) })"},
+ {state:1,title:"② 按 force 选周期和错误消息",
+  body:"普通档 period=saveIndexDuration、msg=save indexing；强制档 period=saveIndexDurationLimit、msg=force save indexing。period 决定成功或持锁时的 ticker 重置值。",
+  sym:"period,msg := saveIndexDuration,\"save indexing\"; if force {period,msg=saveIndexDurationLimit,\"force save indexing\"}"},
+ {state:2,title:"③ TryLock：互斥闸门",
+  body:"safety.RecoverFunc 包住整段逻辑防 panic。mu.TryLock 成功才进入真正的 SaveIndex；普通与强制存索引共用同一把 mu，所以两者不会并发落盘。",
+  sym:"if !mu.TryLock(){ ... }; defer mu.Unlock()"},
+ {state:3,title:"④ 抢锁失败：普通放弃，强制短重试",
+  body:"普通档直接 return nil，错过这一轮无所谓；强制档执行 t.Reset(min(saveIndexDuration,saveIndexDurationLimit))，用短周期快速再试，不阻塞在 mu 上，ticks 不会堆 goroutine。",
+  sym:"if force { t.Reset(min(idx.saveIndexDuration, idx.saveIndexDurationLimit)) }; return nil"},
+ {state:4,title:"⑤ 持锁落盘，收尾释放并重置",
+  body:"defer mu.Unlock() 与 defer t.Reset(period) 先注册：saveIndex 按 force 处理队列或全量地址，错误包好后送 ech；无论成功失败，锁释放、ticker 回到正常周期。",
+  sym:"defer mu.Unlock(); defer t.Reset(period); idx.saveIndex(methodCtx,force)"}
+];
+var track=document.getElementById('track'),dots=document.getElementById('dots');
+STATES.forEach(function(s,k){var d=document.createElement('div');d.className='seg '+s.cls;
+ d.innerHTML='<span class="lbl">'+s.lbl+'</span><span class="num">'+s.num+'</span>';track.appendChild(d);
+ var dot=document.createElement('div');dot.className='dot';dot.addEventListener('click',function(){go(k);});dots.appendChild(dot);});
+var segs=track.children,dotsEl=dots.children,i=0;
+function go(n){i=n;render();}
+function render(){var s=STEPS[i];for(var k=0;k<segs.length;k++){
+ segs[k].classList.toggle('hot',k===s.state);dotsEl[k].className='dot'+(k<s.state?' done':'')+(k===s.state?' cur':'');}
+ document.getElementById('cur').textContent=String(i+1);
+ document.getElementById('explain').innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById('prev').disabled=(i===0);document.getElementById('next').disabled=(i===STEPS.length-1);}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i--;render();}});
+document.getElementById('next').addEventListener('click',function(){if(i<STEPS.length-1){i++;render();}});
+document.getElementById('reset').addEventListener('click',function(){go(0);});
+document.getElementById('total').textContent=String(STEPS.length);
+render();
+window.__viz={steps:STEPS,go:go};
+</script>
+</body>
+</html>

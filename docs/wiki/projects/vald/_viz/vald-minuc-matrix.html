@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>各 agent 的 uncommitted 与跳过判定格</title>
+<!-- viz: project=vald feature=min-uncommitted-skip
+     source: pkg/manager/index/service/indexer.go#createIndex
+     kind: matrix-grid
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--hot:#d0604f;--accent:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  table{border-collapse:separate;border-spacing:4px;width:100%;font-size:11.5px}
+  th{font-size:10.5px;color:#5d716e;text-align:center;padding:4px}
+  td{border:1px solid var(--line);border-radius:6px;padding:7px 5px;text-align:center;background:#f7faf9;transition:background .18s}
+  td .u{font-family:Consolas,monospace;font-size:12px;font-weight:600}
+  td .d{font-size:9.5px;color:var(--muted);margin-top:2px}
+  td.build{background:#cbe9dc}td.skip{background:#f0e4c8}td.zero{background:#e4e8ee}
+  td.hot{outline:2px solid var(--hot);outline-offset:0}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>同一轮建索引里，逐个 agent 各自判定</h2>
+<div class="sub">minUncommitted=100。绿格=建索引，黄格=低水位跳过，灰格=零向量跳过。红框标出当前步骤关注的 agent。</div>
+<table id="grid"></table>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var AGENTS=[
+ {id:"agent-0",u:500,cls:"build"},
+ {id:"agent-1",u:40,cls:"skip"},
+ {id:"agent-2",u:0,cls:"zero"},
+ {id:"agent-3",u:110,cls:"build"},
+ {id:"agent-4",u:20,cls:"skip"}
+];
+var STEPS=[
+ {hot:0,title:"① 先刷新快照",body:"createIndex 一进来就 loadInfos，把每个 agent 当前的 Uncommitted 存进 indexInfos；旧快照只反映上轮建完的残留，不能直接用。",sym:"loadInfos(ctx) → indexInfos.Store(addr,info)"},
+ {hot:1,title:"② 低于阈值 → 跳过",body:"agent-1 当前 40，不为零但低于 100，普通档 enableLowIndexSkip=true 命中第二段条件，跳过；这一轮不建、不入待存队列。",sym:"ok && (u==0 || (enableLowIndexSkip && u<minUncommitted)) → return nil"},
+ {hot:2,title:"③ 零向量 → 两档都跳过",body:"agent-2 当前为零，命中第一段条件。即使换成强制档把 enableLowIndexSkip 关掉，这个 agent 依旧跳过——强制档不豁免零向量。",sym:"info.GetUncommitted()==0 → return nil（两档共用）"},
+ {hot:4,title:"④ 强制档让低水位 agent 也建",body:"agent-4 当前 20。普通档跳过；强制档传 false 让第二段恒假，20 不为零，于是照常调用 CreateIndex。稀疏分片最多等一个上限周期。",sym:"createIndex(ctx,false) → 第二段恒假，20 触发建索引"}
+];
+var grid=document.getElementById('grid');
+var head=document.createElement('tr');['agent 地址','当前 Uncommitted','判定'].forEach(function(t){var th=document.createElement('th');th.textContent=t;head.appendChild(th);});grid.appendChild(head);
+AGENTS.forEach(function(a,k){
+ var tr=document.createElement('tr');
+ var c0=document.createElement('td');c0.textContent=a.id;
+ var c1=document.createElement('td');c1.innerHTML='<span class="u">'+a.u+'</span>';
+ var c2=document.createElement('td');c2.className=a.cls;
+ c2.innerHTML='<span class="u">'+(a.cls==='build'?'建索引':a.cls==='skip'?'低水位跳过':'零向量跳过')+'</span><div class="d">'+(a.cls==='build'?'u≥阈值且≠0':a.cls==='skip'?'普通档 u<100':'u==0')+'</div>';
+ tr.appendChild(c0);tr.appendChild(c1);tr.appendChild(c2);grid.appendChild(tr);
+});
+var rows=grid.querySelectorAll('tr');
+function render(){var s=STEPS[i];for(var k=1;k<rows.length;k++){rows[k].children[2].classList.toggle('hot',(k-1)===s.hot);}
+ document.getElementById('cur').textContent=String(i+1);
+ document.getElementById('explain').innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById('prev').disabled=(i===0);document.getElementById('next').disabled=(i===STEPS.length-1);}
+var i=0;
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i--;render();}});
+document.getElementById('next').addEventListener('click',function(){if(i<STEPS.length-1){i++;render();}});
+document.getElementById('reset').addEventListener('click',function(){i=0;render();});
+document.getElementById('total').textContent=String(STEPS.length);
+render();window.__viz={steps:STEPS,go:function(n){i=n;render();}};
+</script>
+</body>
+</html>

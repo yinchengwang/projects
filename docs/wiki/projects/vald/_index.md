@@ -77,6 +77,12 @@ refs:
 
 - **v2 新增**：[`f19-client-address-pool-dns.md`](f19-client-address-pool-dns.md) —— 客户端地址池：discoverer 主路径 + DNS 回退，atomic 池整体发布，disconnectOldAddrs 差量增删连接
 
+- **v2 新增**：[`f20-indexer-tickers.md`](f20-indexer-tickers.md) —— Indexer 四 ticker 节奏：普通/强制建索引与存索引双档错峰，TryLock 失败短重试
+
+- **v2 新增**：[`f21-min-uncommitted-skip.md`](f21-min-uncommitted-skip.md) —— minUncommitted 低水位跳过：建索引前先 loadInfos 刷新快照，逐 agent 比阈值，跳过的 agent 不建也不入队
+
+- **v2 新增**：[`f22-should-save-list.md`](f22-should-save-list.md) —— shouldSaveList 待存队列：失败也入队、LoadAndDelete 出队、失败重排队，强制档全量覆盖
+
 ## 关键取舍
 
 **Vald 最重要的取舍是「agent 后端可插拔、网关不感知索引算法」。** NGT 与 Faiss 实现同一服务接口，**换后端只换二进制与配置**。

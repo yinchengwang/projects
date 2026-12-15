@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>shouldSaveList 此刻排队的地址集合</title>
+<!-- viz: project=vald feature=should-save-list
+     source: pkg/manager/index/service/indexer.go#createIndex
+     kind: collection-state
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--hot:#d0604f;--accent:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .pool{border:2px dashed #b8ccc6;border-radius:12px;background:var(--paper);padding:14px;min-height:118px}
+  .pool h3{font-size:11.5px;margin:0 0 10px;color:#123f39}
+  .items{display:flex;gap:8px;flex-wrap:wrap}
+  .it{border:1px solid var(--line);border-radius:8px;padding:8px 12px;background:#fff;font-family:Consolas,monospace;font-size:11.5px;transition:opacity .2s}
+  .it small{display:block;font-family:"Segoe UI","Microsoft YaHei",sans-serif;font-size:9.5px;color:var(--muted);margin-top:2px}
+  .it.hot{outline:2px solid var(--hot);background:#fdf0ea}
+  .it.enter{background:#cbe9dc}
+  .it.leave{opacity:.3;text-decoration:line-through}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>shouldSaveList：此刻谁在排队</h2>
+<div class="sub">绿底=刚入队，红框=本步关注，灰划线=被取出队列。集合按地址去重，表达"有待存的事"而非"攒了几代"。</div>
+<div class="pool"><h3>sync.Map[string, bool] — 待存地址集合</h3><div class="items" id="items"></div></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+// state: 每项 [地址, 描述, 状态(hot/enter/leave/normal)]
+var STEPS=[
+ {members:[["agent-0","CreateIndex 成功","enter"],["agent-1","Internal 错误但已建出新代","enter"]],
+  title:"① 建索引结束：成功与失败都入队",body:"agent-0 建索引成功 LoadOrStore 入队；agent-1 报 Internal 错误（建完后导出失败），源码照样 Store 入队。只有 FailedPrecondition 不入队。",sym:"LoadOrStore(addr,true) / Store(addr,true)"},
+ {members:[["agent-0","待存","normal"],["agent-1","Internal 错误入队","hot"]],
+  title:"② 失败入队的原因",body:"agent-1 虽报错，但可能已在新代索引里插入了向量。SaveIndex 对'没新东西'是 no-op，多存一次几乎免费，漏存一次却可能丢代次——所以宁可入队。",sym:"agent may have built a new index generation before failing → queue anyway"},
+ {members:[["agent-0","SaveIndex 成功·出队","leave"],["agent-1","待存","normal"]],
+  title:"③ 普通存索引：取出即删",body:"saveIndex 对每个地址 LoadAndDelete：agent-0 取出后 SaveIndex 成功，待办完成、从集合移除；没排队又非强制的地址直接跳过。",sym:"_,queued := shouldSaveList.LoadAndDelete(addr); if !queued && !force {return nil}"},
+ {members:[["agent-1","SaveIndex 失败·放回","hot"]],
+  title:"④ 失败重排队：地址留到存成功",body:"agent-1 的 SaveIndex 报 Internal 错误，queued=true 使错误分支 Store(addr,true) 把它放回。地址会留在集合里，直到某轮存成功为止。",sym:"if queued { shouldSaveList.Store(addr,true) } // 下一轮再试"}
+];
+var host=document.getElementById('items');
+function render(){var s=STEPS[i];host.innerHTML='';
+ s.members.forEach(function(m){var d=document.createElement('div');d.className='it '+(m[2]==='hot'?'hot':m[2]==='enter'?'enter':m[2]==='leave'?'leave':'');
+  d.innerHTML=m[0]+'<small>'+m[1]+'</small>';host.appendChild(d);});
+ document.getElementById('cur').textContent=String(i+1);
+ document.getElementById('explain').innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById('prev').disabled=(i===0);document.getElementById('next').disabled=(i===STEPS.length-1);}
+var i=0;
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i--;render();}});
+document.getElementById('next').addEventListener('click',function(){if(i<STEPS.length-1){i++;render();}});
+document.getElementById('reset').addEventListener('click',function(){i=0;render();});
+document.getElementById('total').textContent=String(STEPS.length);
+render();window.__viz={steps:STEPS,go:function(n){i=n;render();}};
+</script>
+</body>
+</html>

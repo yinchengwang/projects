@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>四个 ticker 的触发与重叠</title>
+<!-- viz: project=vald feature=indexer-tickers
+     source: pkg/manager/index/service/indexer.go#Start
+     kind: timeline-gantt
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --t1:#c3e3d6;--t2:#a8d5c3;--t3:#8cc7b0;--t4:#6fb69a;--wait:#eef4f2;
+    --lock:#f6cdbe;--hot:#d0604f;--grid:#eef3f1;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .grid{stroke:var(--grid);stroke-width:1}
+  .lane-lab{font-size:10px;fill:#5d716e;font-family:Consolas,monospace}
+  .task{stroke:#8fbfa8;stroke-width:1}
+  .task.t1{fill:var(--t1)}.task.t2{fill:var(--t2)}
+  .task.t3{fill:var(--t3)}.task.t4{fill:var(--t4)}
+  .task.wait{fill:var(--wait);stroke-dasharray:3 2}
+  .task.lock{fill:var(--lock);stroke:#d0604f}
+  .task.hot{stroke:var(--hot);stroke-width:2.4}
+  .task-lab{font-size:8.5px;fill:#2c4a44;font-family:Consolas,monospace}
+  .axis-lab{font-size:9px;fill:#8a9a98;font-family:Consolas,monospace}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+</style>
+</head>
+<body>
+<h2>四个 ticker 的四条节奏</h2>
+<div class="sub">同一 select 里四个独立计时器：普通建索引 1 分钟、强制建索引 30 分钟、普通存索引默认关闭、强制存索引 3 小时。橙框标出当前讲解的节奏。</div>
+<svg id="gantt" viewBox="0 0 720 320"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var LANES=[
+ {name:"it 普通建索引",tasks:[
+   {s:0,e:8,l:"建",c:"t1"},{s:10,e:18,l:"建",c:"t1"},{s:20,e:28,l:"建",c:"t1"},
+   {s:30,e:38,l:"建",c:"t1"},{s:40,e:48,l:"建",c:"t1"},{s:50,e:58,l:"建",c:"t1"}]},
+ {name:"itl 强制建索引",tasks:[
+   {s:0,e:14,l:"强制建(不看水位)",c:"t2"},{s:30,e:44,l:"强制建",c:"t2"},{s:60,e:74,l:"强制建",c:"t2"}]},
+ {name:"st 普通存索引",tasks:[
+   {s:22,e:26,l:"锁忙·跳过",c:"wait"},{s:52,e:56,l:"存",c:"t3"}]},
+ {name:"stl 强制存索引",tasks:[
+   {s:24,e:42,l:"抢锁→存全部",c:"t4"}]}
+];
+var STEPS=[
+ {hot:[0],title:"第一步：两个建索引 ticker 先跑起来",
+  body:"it 每 1 分钟触发普通建索引、带低水位跳过；itl 每 30 分钟触发强制建索引。两者在同一个 select 里，各自 Reset 自己的周期，互不等待。",
+  sym:"it.Reset(indexDuration); itl.Reset(indexDurationLimit)"},
+ {hot:[0,1],title:"第二步：普通按水位跳过，强制不看阈值",
+  body:"普通档 enableLowIndexSkip=true，低于 minUncommitted 就跳过；强制档传 false，低水位的 agent 也建。两档错开命中，低谷期省 CPU、又保证稀疏分片最多等一个上限周期。",
+  sym:"createIndex(ctx,true) / createIndex(ctx,false)"},
+ {hot:[2,3],title:"第三步：存索引 tick 起 goroutine",
+  body:"st 与 stl 到点时主循环用 saves.Go 启动 saveOnTick，不占住 select。普通档只存 shouldSaveList 里的地址，强制档覆盖所有 agent。",
+  sym:"saves.Go(func(){ saveOnTick(ctx,&mu,st,false,ech) })"},
+ {hot:[2,3],title:"第四步：抢锁失败快速重试而不是排队",
+  body:"普通存索引撞上强制存索引(橙色 wait)时抢锁失败直接返回 nil；强制档抢锁失败把 ticker 重置成 min(saveDur,saveLimit) 短周期重试，不阻塞在 mu 上，所以不会堆 goroutine。",
+  sym:"if !mu.TryLock(){ if force { t.Reset(min(...)) }; return nil }"}
+];
+var W=720,X0=132,X1=700,Y0=54,ROW=62,BAR=26;
+var svg=document.getElementById('gantt'),NS='http://www.w3.org/2000/svg';
+function el(n,a){var e=document.createElementNS(NS,n);for(var k in a)e.setAttribute(k,a[k]);return e;}
+function draw(active){
+ while(svg.firstChild)svg.removeChild(svg.firstChild);
+ // hour grid
+ for(var h=0;h<=4;h++){
+   var x=X0+(X1-X0)*h/4;
+   svg.appendChild(el('line',{x1:x,y1:Y0-10,x2:x,y2:Y0+LANES.length*ROW-6,class:'grid'}));
+   var t=el('text',{x:x,y:Y0-16,class:'axis-lab','text-anchor':'middle'});t.textContent=(h*15)+'m';svg.appendChild(t);
+ }
+ LANES.forEach(function(lane,li){
+   var y=Y0+li*ROW;
+   var lab=el('text',{x:8,y:y+BAR/2+4,class:'lane-lab'});lab.textContent=lane.name;svg.appendChild(lab);
+   lane.tasks.forEach(function(t){
+     var x=X0+(X1-X0)*t.s/80,w=(X1-X0)*(t.e-t.s)/80;
+     var r=el('rect',{x:x,y:y,width:Math.max(w,4),height:BAR,rx:4,class:'task '+t.c+(active.indexOf(li)>=0?' hot':'')});
+     svg.appendChild(r);
+     if(w>34){var tx=el('text',{x:x+w/2,y:y+BAR/2+3,class:'task-lab','text-anchor':'middle'});tx.textContent=t.l;svg.appendChild(tx);}
+   });
+ });
+}
+var i=0;
+function render(){draw(STEPS[i].hot);var s=STEPS[i];
+ document.getElementById('cur').textContent=String(i+1);
+ document.getElementById('explain').innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById('prev').disabled=(i===0);document.getElementById('next').disabled=(i===STEPS.length-1);}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i--;render();}});
+document.getElementById('next').addEventListener('click',function(){if(i<STEPS.length-1){i++;render();}});
+document.getElementById('reset').addEventListener('click',function(){i=0;render();});
+document.getElementById('total').textContent=String(STEPS.length);
+render();
+window.__viz={steps:STEPS,go:function(n){i=n;render();}};
+</script>
+</body>
+</html>

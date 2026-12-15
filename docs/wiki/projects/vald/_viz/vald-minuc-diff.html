@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>跳过前后 indexInfos 快照的差异</title>
+<!-- viz: project=vald feature=min-uncommitted-skip
+     source: pkg/manager/index/service/indexer.go#loadInfos
+     kind: state-diff
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--hot:#d0604f;--accent:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .cols{display:flex;gap:14px}
+  .col{flex:1;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:10px 12px}
+  .col h3{font-size:11.5px;margin:0 0 8px;color:#123f39}
+  .row{display:flex;justify-content:space-between;border-bottom:1px dashed #dbe7e3;padding:5px 2px;font-size:11px}
+  .row:last-child{border-bottom:0}
+  .row .k{font-family:Consolas,monospace;color:#3c5250}
+  .row .v{font-family:Consolas,monospace;font-weight:600}
+  .row.changed{background:#fdf0ea;border-radius:4px}
+  .row.changed .v{color:var(--hot)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>跳过不改快照：每轮开始都要 loadInfos 读最新</h2>
+<div class="sub">红底行表示与上一轮相比发生变化的值。跳过的 agent 在队列里不留痕，快照只在 loadInfos 时被整体替换。</div>
+<div class="cols">
+  <div class="col"><h3>上一轮遗留快照</h3><div id="before"></div></div>
+  <div class="col"><h3>本轮刷新后快照</h3><div id="after"></div></div>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var STEPS=[
+ {before:[["agent-0",0],["agent-1",0],["agent-2",0],["agent-3",0],["全局计数",0]],
+  after:[["agent-0",0],["agent-1",0],["agent-2",0],["agent-3",0],["全局计数",0]],changed:[],
+  title:"① 启动初态：快照全为零",body:"Start 之前 loadInfos 读一次；若 discoverer 还没给出地址，计数清零、indexInfos.Clear()。此时所有地址都没有快照条目。",sym:"indexInfos.Clear(); uuidsCount.Store(0)"},
+ {before:[["agent-0",0],["agent-1",0],["agent-2",0],["agent-3",0],["全局计数",0]],
+  after:[["agent-0",500],["agent-1",40],["agent-2",0],["agent-3",0],["全局计数",540]],changed:[0,1,4],
+  title:"② 写入攒批后刷新：快照整体替换",body:"loadInfos 并发调每个 agent 的 IndexInfo，把新回包存进局部 infoMap，再两遍合并进 indexInfos：旧表里没有的删掉、有的覆盖、多出来的补进。判定用的就是这份新快照。",sym:"loadInfos → infoMap → indexInfos.Range 删除旧项 / Store 新项"},
+ {before:[["agent-0",500],["agent-1",40],["agent-2",0],["agent-3",0],["全局计数",540]],
+  after:[["agent-0",0],["agent-1",40],["agent-2",0],["agent-3",0],["全局计数",40]],changed:[0,4],
+  title:"③ 建完的 agent 归零，跳过的保持原值",body:"agent-0 被建索引后未提交数清零；agent-1 因低水位被跳过，它的 40 原封不动留在队列里，快照也不因跳过而改变。收尾 loadInfos 把最新值写回。",sym:"CreateIndex → agent-0 归零；agent-1 跳过 → 无副作用"},
+ {before:[["agent-0",0],["agent-1",40],["agent-2",0],["agent-3",0],["全局计数",40]],
+  after:[["agent-0",0],["agent-1",110],["agent-2",0],["agent-3",0],["全局计数",110]],changed:[1,4],
+  title:"④ 下一轮再读最新：agent-1 越过阈值",body:"agent-1 又攒了 70 条变成 110。下一轮 loadInfos 读到新值后，它不再低于阈值 100，于是照常建索引——快照必须每轮刷新，判定才跟得上现状。",sym:"40 → 110 ≥ minUncommitted → 建索引"}
+];
+function render(){
+ var s=STEPS[i];
+ ['before','after'].forEach(function(id,idx){
+  var host=document.getElementById(id);host.innerHTML='';
+  s[idx===0?'before':'after'].forEach(function(row,k){
+   var d=document.createElement('div');d.className='row'+(s.changed.indexOf(k)>=0?' changed':'');
+   d.innerHTML='<span class="k">'+row[0]+'</span><span class="v">'+row[1]+'</span>';host.appendChild(d);
+  });
+ });
+ document.getElementById('cur').textContent=String(i+1);
+ document.getElementById('explain').innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById('prev').disabled=(i===0);document.getElementById('next').disabled=(i===STEPS.length-1);
+}
+var i=0;
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i--;render();}});
+document.getElementById('next').addEventListener('click',function(){if(i<STEPS.length-1){i++;render();}});
+document.getElementById('reset').addEventListener('click',function(){i=0;render();});
+document.getElementById('total').textContent=String(STEPS.length);
+render();window.__viz={steps:STEPS,go:function(n){i=n;render();}};
+</script>
+</body>
+</html>
