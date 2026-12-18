@@ -113,6 +113,8 @@ refs:
 
 - **v2 新增**：[`f21-bitslice-bitpacking.md`](f21-bitslice-bitpacking.md) —— 位切片与 1 到 8 位打包：编译期位宽加可插拔排列，一套视图按位偏移读写任意位宽
 
+- **v2 新增**：[`f22-hadamard-rotation-preprocess.md`](f22-hadamard-rotation-preprocess.md) —— 哈达玛变换与随机旋转预处理：量化前把能量摊平到各维，四种保距变换按维度与目标分派
+
 ## 关键取舍
 
 **源码事实：** `diskann/src/graph/config/defaults.rs` 写 `ALPHA = 1.2`、`GRAPH_SLACK_FACTOR = 1.3`、`MAX_OCCLUSION_SIZE = 750`；`graph/pipnn/mod.rs` 声明 build 不选起点、不量化、不序列化、不搜索；`diskann-disk/src/search/provider/disk_sector_graph.rs` 的扇区寻址为 `i / num_nodes_per_sector`；`diskann-inmem/src/epoch.rs` 警告长寿命读者会无限延迟回收；`diskann-garnet/docs/ffi-design.rs` 声明「not compiled」但必须随 lib.rs 同步。
