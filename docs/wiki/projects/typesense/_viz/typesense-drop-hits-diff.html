@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>drop_hits 生效前后的最终列表</title>
+<!-- viz: project=typesense feature=highlight-and-pinned-drop
+     source: src/collection.cpp#curate_results
+     source: include/collection.h#CURATED_RECORD_IDENTIFIER
+     kind: state-diff
+     steps: 3 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f4f8f6;--hot:#176b55;--new:#c3e3d6;--bad:#f6dcd4}
+  *{box-sizing:border-box}
+  body{margin:0;padding:20px;background:var(--bg);color:var(--ink);font:14px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:15px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:8px}
+  .panes{display:flex;gap:10px;flex-wrap:wrap}
+  .pane{flex:1;min-width:240px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 11px}
+  .pane h3{margin:0 0 6px;font-size:11.5px;color:#14513f}
+  .row{display:flex;align-items:center;gap:6px;border:1px solid #b8ccc6;border-radius:6px;background:#fff;padding:5px 8px;font-size:11px;margin-bottom:5px}
+  .row.curated{border-color:var(--hot);background:var(--new)}
+  .row.dropped{border-color:#c8705c;background:var(--bad);text-decoration:line-through;color:#9a4030}
+  .row.dim{opacity:.35}
+  .pos{font-family:Consolas,monospace;font-weight:700;color:#14513f;min-width:18px}
+  .tag{font-family:Consolas,monospace;font-size:9.5px;color:#5d716e;margin-left:auto}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:5px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace}
+</style>
+</head>
+<body>
+<h2>drop_hits 把 d3 排除：结果列表里消失，total_found 也减一</h2>
+<div class="sub">左：无 drop 的结果；右：override 规则命中后 drop_hits=[d3]，且 pinned_hits="d4:1"。</div>
+<div class="panes">
+  <div class="pane"><h3>drop 之前</h3><div id="before"></div></div>
+  <div class="pane"><h3>drop 之后</h3><div id="after"></div></div>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var STEPS=[
+ {show:4,dropped:false,title:"① 原始命中顺序：d1,d2,d3,d4,d5",
+  body:"查询 \"耳机\" 正常打分得到 5 条命中。此时没有 hidden、没有 override、没有 pinned，结果按 text_match 降序排列。",
+  sym:"raw_result_kvs = [d1, d2, d3, d4, d5]"},
+ {show:4,dropped:true,title:"② override 命中：drop_hits 把 d3 加入 excluded_set",
+  body:"curate_results 匹配 override 后先处理 drop_hits：doc_id_to_seq_id(\"d3\") 得到 seq_id，push 进 excluded_ids 并 insert 进 excluded_set。索引层在打分前就把这个 seq_id 排除，d3 不进入 topster；若同一规则还有 add_hits 含 d3，也会因 excluded_set 命中被跳过。",
+  sym:"for(const auto& hit: override.drop_hits) { excluded_ids.push_back(seq_id); excluded_set.insert(seq_id); }"},
+ {show:4,dropped:true,title:"③ 合并后：d4 置顶占第 1 槽，d3 消失",
+  body:"最终列表第 1 位是 curated 的 d4（match_score_index=CURATED_RECORD_IDENTIFIER，输出 curated:true），常规结果 d1,d2,d5 依次填满其余槽位；d3 不在任何位置。total_found = all_result_ids_len（含 curated_topster->size），已排除的 d3 不计入。",
+  sym:"if(field_order_kv->match_score_index == CURATED_RECORD_IDENTIFIER) wrapper_doc[\"curated\"] = true;"}
+];
+var BASE=["d1","d2","d3","d4","d5"];
+function render(){
+  var s=STEPS[cur];
+  function draw(id,after){
+    var el=document.getElementById(id);el.innerHTML="";
+    var list;
+    if(!after){list=BASE.map(function(d){return {d:d,cls:""};});}
+    else{
+      list=[];
+      // d3 dropped, d4 pinned to position 1, raw fills d1,d2,d5
+      list.push({d:"d4",cls:"curated",tag:"curated:true"});
+      ["d1","d2","d5"].forEach(function(d){list.push({d:d,cls:"raw",tag:"text_match"});});
+      if(cur===1){list.push({d:"d3",cls:"dropped",tag:"excluded_ids"});}
+    }
+    list.forEach(function(item,i){
+      var r=document.createElement("div");
+      r.className="row "+(item.cls||"")+(cur===0?"":"");
+      r.innerHTML='<span class="pos">'+(i+1)+'</span><span>'+item.d+'</span><span class="tag">'+(item.tag||"text_match")+'</span>';
+      el.appendChild(r);
+    });
+  }
+  draw("before",false);draw("after",true);
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+var cur=0;
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render();}};
+document.getElementById("reset").onclick=function(){cur=0;render();};
+render();
+window.__viz={kind:"state-diff",steps:STEPS.length,get step(){return cur;},setStep:function(n){cur=Math.max(0,Math.min(STEPS.length-1,n));render();},base:BASE};
+</script>
+</body>
+</html>

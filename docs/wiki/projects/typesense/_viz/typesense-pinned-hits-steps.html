@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>parse_pinned_hits 解析位置映射</title>
+<!-- viz: project=typesense feature=highlight-and-pinned-drop
+     source: src/collection.cpp#parse_pinned_hits
+     kind: step-machine
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f4f8f6;--hot:#176b55;--ok:#c3e3d6;--bad:#f6dcd4}
+  *{box-sizing:border-box}
+  body{margin:0;padding:20px;background:var(--bg);color:var(--ink);font:14px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:15px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:8px}
+  .row{display:flex;gap:10px;flex-wrap:wrap}
+  .panel{flex:1;min-width:220px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 11px}
+  .panel h3{margin:0 0 6px;font-size:11.5px;color:#14513f}
+  .seg{border:1px solid #b8ccc6;border-radius:5px;background:#fff;padding:4px 8px;font-family:Consolas,monospace;font-size:11px;margin-bottom:4px}
+  .seg.hot{border-color:var(--hot);background:#e2f0ea;font-weight:700}
+  .seg.bad{border-color:#c8705c;background:var(--bad)}
+  .kv{display:flex;align-items:center;gap:6px;margin-bottom:4px;font-family:Consolas,monospace;font-size:11px}
+  .key{border:1px solid #8fbfa8;border-radius:5px;background:var(--ok);padding:3px 8px;color:#0d4a3b;font-weight:700}
+  .val{border:1px solid #b8ccc6;border-radius:5px;background:#fff;padding:3px 8px;color:#31514a}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:5px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace}
+</style>
+</head>
+<body>
+<h2>"p1:1,p2:1,p3:3" → map&lt;位置, vector&lt;id&gt;&gt;：同一位置可以钉多篇</h2>
+<div class="sub">左：按逗号切开的原始片段；右：逐步建出的 pinned_hits 映射。</div>
+<div class="row">
+  <div class="panel"><h3>输入片段</h3><div id="segs"></div></div>
+  <div class="panel"><h3>pinned_hits（map&lt;size_t, vector&lt;string&gt;&gt;）</h3><div id="map"></div></div>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var SEGS=["p1:1","p2:1","p3:3","p4:0"];
+var STEPS=[
+ {done:0,map:[],bad:-1,title:"① 按逗号切分，逐段从末尾找最后一个冒号",
+  body:"parse_pinned_hits 用 StringUtils::split 按 ',' 切开。每段从 size()-1 向前找最后一个 ':'，下标为 index；index==0 说明 id 为空，返回 400 \"Pinned hits are not in expected format.\"。从末尾找保证 id 自身含冒号时仍能正确切分。",
+  sym:"while(index >= 0 && pinned_hits_part[index] != ':') index--; if(index == 0) return 400"},
+ {done:1,map:[["1",["p1"]]],bad:-1,title:"② 第一段 p1:1 → pinned_hits[1]=[p1]",
+  body:"pinned_id=\"p1\"、pinned_pos=\"1\"。is_positive_integer(\"1\") 通过，position=1 不为 0，于是 pinned_hits[1].emplace_back(\"p1\")。位置键是 size_t，值是可追加的 vector。",
+  sym:"pinned_hits[position].emplace_back(pinned_id);"},
+ {done:2,map:[["1",["p1","p2"]]],bad:-1,title:"③ 第二段 p2:1 → 同一位置追加，不覆盖",
+  body:"p2 也是位置 1，emplace_back 把 p2 追加到 pinned_hits[1] 的 vector 里，变成 [p1,p2]。这正是「一个位置能钉多篇」的实现：它们按加入顺序连续占据该位置起的结果槽位。",
+  sym:"pinned_hits[1] = [p1, p2]"},
+ {done:4,map:[["1",["p1","p2"]],["3",["p3"]]],bad:3,title:"④ p4:0 被拒绝：位置必须从 1 开始",
+  body:"p3:3 正常登记到 pinned_hits[3]。p4:0 解析出 position=0，触发 if(position == 0) return 400 \"Pinned hits must start from position 1.\"——整个请求失败，前面的解析结果不会生效。",
+  sym:"if(position == 0) return Option<bool>(false, \"Pinned hits must start from position 1.\");"}
+];
+function render(){
+  var s=STEPS[cur];
+  var se=document.getElementById("segs");se.innerHTML="";
+  SEGS.forEach(function(g,i){
+    var d=document.createElement("div");
+    d.className="seg"+(i<s.done?" hot":"")+(i===s.bad?" bad":"");
+    d.textContent=g;se.appendChild(d);
+  });
+  var me=document.getElementById("map");me.innerHTML="";
+  if(!s.map.length){me.innerHTML='<div class="kv" style="opacity:.5">（空映射）</div>';}
+  s.map.forEach(function(pair){
+    var d=document.createElement("div");d.className="kv";
+    d.innerHTML='<span class="key">position '+pair[0]+'</span> → <span class="val">['+pair[1].join(", ")+']</span>';
+    me.appendChild(d);
+  });
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+var cur=0;
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render();}};
+document.getElementById("reset").onclick=function(){cur=0;render();};
+render();
+window.__viz={kind:"step-machine",steps:STEPS.length,get step(){return cur;},setStep:function(n){cur=Math.max(0,Math.min(STEPS.length-1,n));render();},stepsData:STEPS};
+</script>
+</body>
+</html>

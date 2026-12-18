@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>highlight_result 的两条分支</title>
+<!-- viz: project=typesense feature=highlight-and-pinned-drop
+     source: src/collection.cpp#highlight_result
+     source: src/collection.cpp#highlight_text
+     kind: flow-chart
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f4f8f6;--hot:#176b55;--bad:#c8705c}
+  *{box-sizing:border-box}
+  body{margin:0;padding:20px;background:var(--bg);color:var(--ink);font:14px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:15px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:8px}
+  .flow{display:flex;flex-direction:column;gap:6px}
+  .node{border:1px solid #b8ccc6;border-radius:7px;background:var(--paper);padding:7px 10px;font-size:11.5px}
+  .node.dec{border-color:#d9b98a;background:#fdf3e7}
+  .node.hot{border-color:var(--hot);box-shadow:0 0 0 2px rgba(23,107,85,.18);background:#e2f0ea}
+  .node.dim{opacity:.35}
+  .node b{color:#14513f}
+  .node .s{font-family:Consolas,monospace;font-size:10px;color:#5d716e;margin-top:3px}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:5px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace}
+</style>
+</head>
+<body>
+<h2>highlight_result：infix 查询走子串 find，普通查询走 posting 位置</h2>
+<div class="sub">两条分支最终都汇入 highlight_text，用同一套 token_offsets 包标签。</div>
+<div class="flow" id="flow"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span class="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var NODES=[
+ {t:"q_tokens == [\"*\"] 或（qtoken_leaves 空 且非 infix）→ return",s:"该字段没有命中词，不高亮",dec:true},
+ {t:"is_infix_search ?",s:"infix=true 时查子串；false 时走倒排位置",dec:true},
+ {t:"infix：text 转小写，size<100 且 find(raw_query_tokens.front())",s:"命中记一条 Match，后面对 token 做 raw_token.find(prefix)",dec:false},
+ {t:"普通：qtoken_leaves 的 posting list → get_array_token_positions",s:"得到每个数组元素里命中 token 的偏移",dec:false},
+ {t:"前缀 token 只高亮前缀部分",s:"is_prefix && root_len < raw_token.size() → 截断 tok_end",dec:false},
+ {t:"snippet 裁剪：highlight_affix_num_tokens / snippet_threshold / highlight_fully",s:"token_offsets 收集起止偏移，跳过 snippet 起点之前的",dec:false},
+ {t:"highlight_text：包 start/end 标签，去尾随标点，收集 matched_tokens",s:"highlight_fully 时再对整字段跑一次得到 values",dec:false}
+];
+var STEPS=[
+ {hot:[0,1,2],title:"① 入口短路与 infix 分支",
+  body:"query==\"*\" 直接返回；qtoken_leaves 为空且不是 infix 说明该字段没有任何查询词命中，也返回。is_infix_search 为真时遍历字段值（数组逐项）：text 转小写，若 text.size() < 100 且 text.find(raw_query_tokens.front()) 命中，则记一条 Match。",
+  sym:"if(qtoken_leaves.empty() && !is_infix_search) return; if(is_infix_search) { ... text.find(...) ... }"},
+ {hot:[3,4],title:"② 普通分支：posting 位置 + 前缀截断",
+  body:"把 qtoken_leaves 里的 posting list 交给 posting_t::get_array_token_positions 拿到每个数组元素的 token 位置，逐 token 算 tok_start/tok_end 写入 token_offsets。若命中 token 是前缀（is_prefix 且 root_len 小于 raw_token 长度），把 tok_end 往前截到只高亮前缀部分（typo 容差 <=2 时不截）。",
+  sym:"posting_t::get_array_token_positions(field_order_kv->key, posting_lists, array_token_positions)"},
+ {hot:[5],title:"③ 两条分支共用 snippet 裁剪",
+  body:"扫描时维护 snippet_start_offset / snippet_end_offset：命中前留 highlight_affix_num_tokens 个上下文 token；若 raw_token_index 超过 snippet_threshold 且不在高亮范围且非 highlight_fully 就提前 break。若命中 token 数不超过 snippet_threshold，整段字段作为 snippet（起止 0 与 text.size()-1）。",
+  sym:"if(raw_token_index >= snippet_threshold && ... && !highlight_fully) break;"},
+ {hot:[6],title:"④ highlight_text 统一包标签并输出",
+  body:"highlight_text 按 token_offsets 输出：到起点写 start_tag，回退结束偏移处的尾随标点（!isalnum && is_ascii_char && index_symbols!=1），截出 text_token 记进 matched_tokens，写 end_tag；其余字符原样输出。数组字段输出 indices/snippets，单值字段输出 snippet；highlight_fully 额外输出整字段 value。",
+  sym:"highlight_text(start_tag, end_tag, text, token_offsets, snippet_end_offset, matched_tokens, ...)"}
+];
+function render(){
+  var s=STEPS[cur];
+  var fe=document.getElementById("flow");fe.innerHTML="";
+  NODES.forEach(function(n,i){
+    var d=document.createElement("div");
+    d.className="node"+(n.dec?" dec":"")+(s.hot.indexOf(i)>=0?" hot":"")+(s.hot.length&&s.hot.indexOf(i)<0?" dim":"");
+    d.innerHTML="<b>"+i+"</b> · "+n.t+'<div class="s">'+n.s+'</div>';
+    fe.appendChild(d);
+  });
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+var cur=0;
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render();}};
+document.getElementById("reset").onclick=function(){cur=0;render();};
+render();
+window.__viz={kind:"flow-chart",steps:STEPS.length,get step(){return cur;},setStep:function(n){cur=Math.max(0,Math.min(STEPS.length-1,n));render();},nodes:NODES};
+</script>
+</body>
+</html>

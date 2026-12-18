@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>curated_topster 与常规 Topster 的交错合并</title>
+<!-- viz: project=typesense feature=highlight-and-pinned-drop
+     source: src/collection.cpp#curate_results
+     source: src/index.cpp#collate_included_ids
+     kind: collection-state
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f4f8f6;--hot:#176b55;--ok:#c3e3d6}
+  *{box-sizing:border-box}
+  body{margin:0;padding:20px;background:var(--bg);color:var(--ink);font:14px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:15px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:8px}
+  .row{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:7px}
+  .panel{flex:1;min-width:210px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 11px}
+  .panel h3{margin:0 0 6px;font-size:11.5px;color:#14513f}
+  .slots{display:flex;gap:5px;flex-wrap:wrap}
+  .slot{border:1px solid #b8ccc6;border-radius:5px;background:#fff;padding:4px 8px;font-family:Consolas,monospace;font-size:11px;min-width:64px;text-align:center}
+  .slot.curated{border-color:var(--hot);background:var(--ok);font-weight:700}
+  .slot.used{opacity:.35}
+  .slot.raw{border-color:#b8ccc6;background:#fff}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:5px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace}
+</style>
+</head>
+<body>
+<h2>置顶集按位置占槽，常规结果按原顺序填其余槽位</h2>
+<div class="sub">常规 Topster 顺序 d1,d2,d3,d4,d5；pinned_hits="d4:1"，hidden="d2"（d2 在打分前被排除）。</div>
+<div class="row">
+  <div class="panel"><h3>raw_result_kvs（常规）</h3><div class="slots" id="raw"></div></div>
+  <div class="panel"><h3>override_result_kvs（curated）</h3><div class="slots" id="ov"></div></div>
+</div>
+<div class="panel"><h3>result_group_kvs（最终合并列表）</h3><div class="slots" id="final"></div></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var RAW=["d1","d3","d4","d5"];
+var OV=["d4@1"];
+var STEPS=[
+ {ri:0,oi:0,out:[],title:"① 两张 Topster 各自排序",
+  body:"topster.sort() 后 populate_result_kvs 得到 raw_result_kvs（常规结果按分数序）；curated_topster.sort() 得到 override_result_kvs（按 distinct_key 即位置排序）。hidden 的 d2 已被 excluded_ids 排除，不在 raw 里。",
+  sym:"topster.sort(); curated_topster.sort(); populate_result_kvs(...)"},
+ {ri:0,oi:0,out:["? 位置 1 检查"],title:"② 位置 1 == override 位置 1：先放置顶",
+  body:"result_position = result_group_kvs.size() + 1 = 1，等于当前 override 的 distinct_key 1。把 d4 的 KV 放进结果列表，并把它的 match_score_index 设为 CURATED_RECORD_IDENTIFIER（100）——输出时会写 curated:true 而非 text_match。",
+  sym:"if(result_position == override_position) { match_score_index = CURATED_RECORD_IDENTIFIER; ... }"},
+ {ri:1,oi:1,out:["d4(curated)","d1"],title:"③ 位置 2 无 override：推进下一条常规结果",
+  body:"override 已用完，或下一 override 位置不等于当前位置时，push raw_result_kvs[raw_results_index] 并推进常规下标。d1 填入第 2 位；常规结果按原顺序继续填后面的槽位。",
+  sym:"result_group_kvs.push_back(raw_result_kvs[raw_results_index]); raw_results_index++;"},
+ {ri:4,oi:1,out:["d4(curated)","d1","d3","d5"],title:"④ 常规结果填满，置顶与常规交错完成",
+  body:"最终列表 = 位置 1 的 curated d4 + 常规 d1,d3,d5。若还有剩余 override 条目，循环结束后依次追加到列表末尾。注意常规里的 d4 不再重复出现（curated 条目占位后常规列表里若有同 seq_id 会被过滤/不重复计入）。",
+  sym:"while(raw_results_index < raw_result_kvs.size()) { ... } while(override_kv_index < override_result_kvs.size()) { ... }"}
+];
+function render(){
+  var s=STEPS[cur];
+  function draw(id,arr,cls){
+    var el=document.getElementById(id);el.innerHTML="";
+    arr.forEach(function(x,i){
+      var d=document.createElement("div");
+      var c="slot "+(cls||"");
+      if(cls==="raw"&&i<s.ri)c+=" used";
+      if(cls==="cur"&&i<s.oi)c+=" used";
+      if(cls==="final"){if(x.indexOf("curated")>=0)c+=" curated";else c+=" raw";}
+      d.className=c;d.textContent=x;el.appendChild(d);
+    });
+  }
+  draw("raw",RAW,"raw");draw("ov",OV,"cur");draw("final",s.out,"final");
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+var cur=0;
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render();}};
+document.getElementById("reset").onclick=function(){cur=0;render();};
+render();
+window.__viz={kind:"collection-state",steps:STEPS.length,get step(){return cur;},setStep:function(n){cur=Math.max(0,Math.min(STEPS.length-1,n));render();},raw:RAW,override:OV};
+</script>
+</body>
+</html>

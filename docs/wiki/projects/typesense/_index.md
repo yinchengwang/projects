@@ -139,6 +139,8 @@ Typesense 的自我定位写在仓根的 `DESIGN.md` 里，七条动机几乎每
 
 - **v2 新增**：[`f20-synonyms-and-query-coverage.md`](f20-synonyms-and-query-coverage.md) —— 同义词与查询覆盖：词组哈希建索引、递归替换变体分别检索、覆盖规则吸收词并改写过滤条件
 
+- **v2 新增**：[`f21-highlight-and-pinned-drop.md`](f21-highlight-and-pinned-drop.md) —— 高亮与 pinned/drop：置顶集按位置交错占槽、hidden/drop 排除优先、高亮按 infix 与普通分支分叉
+
 ## 源码落点
 
 | 路径 | 符号 | 作用 |
