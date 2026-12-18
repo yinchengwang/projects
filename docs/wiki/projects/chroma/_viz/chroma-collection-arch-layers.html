@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Collection 所在的架构层次</title>
+<!-- viz: project=chroma feature=collection-sync-api
+     source: chromadb/api/models/Collection.py#Collection
+     source: chromadb/api/models/CollectionCommon.py#CollectionCommon
+     kind: arch-layers
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f4f8f6;--hot:#176b55;--layer:#eef4f2}
+  *{box-sizing:border-box}
+  body{margin:0;padding:20px;background:var(--bg);color:var(--ink);font:14px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:15px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:8px}
+  .layers{display:flex;flex-direction:column;gap:6px}
+  .layer{border:1px solid #b8ccc6;border-radius:8px;background:var(--layer);padding:8px 11px;position:relative}
+  .layer.hot{border-color:var(--hot);box-shadow:0 0 0 2px rgba(23,107,85,.18);background:#e2f0ea}
+  .layer.dim{opacity:.35}
+  .layer b{font-size:11.5px;color:#14513f}
+  .layer .sub2{font-size:10.5px;color:#5d716e;font-family:Consolas,monospace;margin-top:2px}
+  .dep{text-align:center;color:#8a9a98;font-size:12px;line-height:1}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:5px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace}
+</style>
+</head>
+<body>
+<h2>Collection 是薄门面：校验/嵌入在 CollectionCommon，执行在 _client 后端</h2>
+<div class="sub">从上到下依赖方向单向朝下；每层只看得到下一层的接口。</div>
+<div class="layers" id="layers"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var LAYERS=[
+ {t:"用户代码 / Agent 调用",s:"collection.add(ids=..., documents=...)",k:0},
+ {t:"Collection（同步门面）",s:"chromadb/api/models/Collection.py：add / get / query / update / upsert / delete / peek / count",k:1},
+ {t:"CollectionCommon（校验 + 嵌入 + 请求组装）",s:"_validate_and_prepare_*_request / _embed_record_set / _embed / _transform_*_response",k:2},
+ {t:"Client 后端（_client：ServerAPI）",s:"HttpClient._add / RustBindingsAPI._add / AsyncServerAPI._add（await）",k:3},
+ {t:"服务端 / 索引存储",s:"Collection 不碰：序列化、连接池、存储与索引都在后端",k:4}
+];
+var STEPS=[
+ {hot:[0,1],title:"① 用户只面对 Collection 的方法签名",
+  body:"Collection 的每个方法只有两个动作：调父类对应的 _validate_and_prepare_*_request 拿到请求，再调 self._client._xxx(...) 发出去并转换响应。它不拼 HTTP、不读写存储、不探测后端能力。",
+  sym:"add_request = self._validate_and_prepare_add_request(...); self._client._add(...)"},
+ {hot:[2],title:"② 校验、嵌入、请求组装全在 CollectionCommon",
+  body:"CollectionCommon[ClientT] 持有 _model / _client / _embedding_function / _data_loader。normalize_insert_record_set、validate_insert_record_set、validate_include、_embed_record_set、_embed 都在这一层；@validation_context(\"add\") 把入口名补进异常消息。",
+  sym:"class Collection(CollectionCommon[\"ServerAPI\"]): ..."},
+ {hot:[3],title:"③ 后端只收已合法的请求结构",
+  body:"_client 是 ServerAPI 实现：同步可能是 HttpClient 或 RustBindingsAPI，异步是 AsyncServerAPI。CollectionCommon 的 _validate_and_prepare_* 是同步纯函数，AsyncCollection 直接复用，差别只在 _client._xxx 要 await。",
+  sym:"self._client._query(collection_id=self.id, query_embeddings=..., tenant=..., database=...)"},
+ {hot:[4],title:"④ 服务端是黑盒：Collection 不假设它的实现",
+  body:"Collection 不知道后端是 HTTP 服务、本地嵌入式 Rust 绑定还是测试替身；它只依赖 ServerAPI 的接口。id/tenant/database 三个坐标来自 _model，每次调用都显式传给 _client，避免跨租户串集合。",
+  sym:"collection_id=self.id, tenant=self.tenant, database=self.database"}
+];
+function render(){
+  var s=STEPS[cur];
+  var le=document.getElementById("layers");le.innerHTML="";
+  LAYERS.forEach(function(l,i){
+    if(i>0){var d=document.createElement("div");d.className="dep";d.textContent="▼";le.appendChild(d);}
+    var el=document.createElement("div");
+    el.className="layer"+(s.hot.indexOf(i)>=0?" hot":"")+(s.hot.length&&s.hot.indexOf(i)<0?" dim":"");
+    el.innerHTML="<b>"+l.t+"</b><div class=\"sub2\">"+l.s+"</div>";
+    le.appendChild(el);
+  });
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+var cur=0;
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render();}};
+document.getElementById("reset").onclick=function(){cur=0;render();};
+render();
+window.__viz={kind:"arch-layers",steps:STEPS.length,get step(){return cur;},setStep:function(n){cur=Math.max(0,Math.min(STEPS.length-1,n));render();},layers:LAYERS};
+</script>
+</body>
+</html>

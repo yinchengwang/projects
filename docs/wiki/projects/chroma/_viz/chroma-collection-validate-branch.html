@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Collection 五个方法的校验落点</title>
+<!-- viz: project=chroma feature=collection-sync-api
+     source: chromadb/api/models/CollectionCommon.py#_validate_and_prepare_query_request
+     source: chromadb/api/models/CollectionCommon.py#_validate_and_prepare_delete_request
+     kind: flow-chart
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f4f8f6;--hot:#176b55;--bad:#c8705c}
+  *{box-sizing:border-box}
+  body{margin:0;padding:20px;background:var(--bg);color:var(--ink);font:14px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:15px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:8px}
+  .flow{display:flex;flex-direction:column;gap:6px}
+  .node{border:1px solid #b8ccc6;border-radius:7px;background:var(--paper);padding:7px 10px;font-size:11.5px}
+  .node.dec{border-color:#d9b98a;background:#fdf3e7}
+  .node.hot{border-color:var(--hot);box-shadow:0 0 0 2px rgba(23,107,85,.18);background:#e2f0ea}
+  .node.dim{opacity:.35}
+  .node b{color:#14513f}
+  .node .s{font-family:Consolas,monospace;font-size:10px;color:#5d716e;margin-top:3px}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:5px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace}
+</style>
+</head>
+<body>
+<h2>同一批校验函数，按方法走不同分支：add/upsert/update/query/get/delete</h2>
+<div class="sub">每个方法进 CollectionCommon 后先规范化记录集，再按方法专属规则校验；不通过就本地抛错，不发请求。</div>
+<div class="flow" id="flow"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span class="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var NODES=[
+ {t:"add / upsert / update：normalize_insert_record_set",s:"validate_insert_record_set（长度与类型一致）",dec:false},
+ {t:"add 额外要求 contains_any={\"ids\"}",s:"ids 为空 → ValueError in add.",dec:true},
+ {t:"embeddings 为空？",s:"validate_record_set_for_embedding → _embed_record_set → _embed",dec:true},
+ {t:"query：normalize_base_record_set",s:"validate_base_record_set / filter_set / include / n_results",dec:false},
+ {t:"query 缺 embeddings 就嵌入（is_query=True）",s:"embed_query 优先",dec:false},
+ {t:"get：include 不允许 distances",s:"include 含 data 且无 loader → ValueError；自动补 uris",dec:true},
+ {t:"delete：至少给 ids / where / where_document 之一",s:"limit 只能配合 where/where_document；bool 不算 int",dec:true},
+ {t:"全部通过 → 组装请求 → _client._xxx(...)",s:"校验失败不产生任何网络/后端调用",dec:false}
+];
+var STEPS=[
+ {hot:[0,1,2],title:"① 写路径：add / upsert / update",
+  body:"三者都先 normalize_insert_record_set 再 validate_insert_record_set。add 多一道 contains_any={\"ids\"}；缺 embeddings 时 validate_record_set_for_embedding 后 _embed_record_set。update 在只改 metadata 时允许 embeddings=None 发给后端。",
+  sym:"validate_record_set_contains_any(record_set=add_records, contains_any={\"ids\"})"},
+ {hot:[3,4],title:"② 查询路径：query 的多输入互斥与 n_results",
+  body:"query 用 normalize_base_record_set 归一 query_embeddings/texts/images/uris；validate_base_record_set 要求多种输入互斥，validate_filter_set、validate_include、validate_n_results 依次检查；缺 embeddings 时 is_query=True 调 embed_query。",
+  sym:"validate_include(include=include); validate_n_results(n_results=n_results)"},
+ {hot:[5],title:"③ get：distances 被禁止，data 自动补 uris",
+  body:"get 的 validate_include 把 distances 列为 disallowed；include 含 data 时必须有 _data_loader，且准备阶段自动把 uris 追加进 request_include，便于拿到结果后按 URI 加载数据。",
+  sym:"validate_include(include=include, dissalowed=[\"distances\"])"},
+ {hot:[6,7],title:"④ delete 的三条本地规则与最终放行",
+  body:"三者全空直接抛 ValueError；limit 必须是非负 int 且不能是 bool；给了 limit 却没给 where/where_document 也抛错。全部通过才构造 DeleteRequest 调 _client._delete；任何一步失败都不发请求。",
+  sym:"if ids is None and where is None and where_document is None: raise ValueError(...)"}
+];
+function render(){
+  var s=STEPS[cur];
+  var fe=document.getElementById("flow");fe.innerHTML="";
+  NODES.forEach(function(n,i){
+    var d=document.createElement("div");
+    d.className="node"+(n.dec?" dec":"")+(s.hot.indexOf(i)>=0?" hot":"")+(s.hot.length&&s.hot.indexOf(i)<0?" dim":"");
+    d.innerHTML="<b>"+i+"</b> · "+n.t+'<div class="s">'+n.s+'</div>';
+    fe.appendChild(d);
+  });
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+var cur=0;
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render();}};
+document.getElementById("reset").onclick=function(){cur=0;render();};
+render();
+window.__viz={kind:"flow-chart",steps:STEPS.length,get step(){return cur;},setStep:function(n){cur=Math.max(0,Math.min(STEPS.length-1,n));render();},nodes:NODES};
+</script>
+</body>
+</html>

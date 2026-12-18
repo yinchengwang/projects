@@ -182,6 +182,8 @@ refs:
 
 对 agent 工程的五条启示：其一，**存储层级决定索引默认参数**；其二，**日志失败要三态分类**；其三，**破坏性维护要 token 授权与宽限期**；其四，**插件注册表要可查询可隔离**；其五，**运行期状态要有统一视图**，否则 agent 无法自主诊断。
 
+- **v2 新增**：[`f71-collection-sync-api.md`](f71-collection-sync-api.md) —— Collection 同步门面：add/get/query/update/upsert/delete 只转发，校验与嵌入收在 CollectionCommon，非法参数在发请求前拦下
+
 ## 源码落点
 
 | 路径 | 符号 | 作用 |

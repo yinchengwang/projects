@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Collection.add 的跨组件时序</title>
+<!-- viz: project=chroma feature=collection-sync-api
+     source: chromadb/api/models/Collection.py#add
+     source: chromadb/api/models/CollectionCommon.py#_validate_and_prepare_add_request
+     kind: sequence-diagram
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f4f8f6;--hot:#176b55;--box:#eef4f2}
+  *{box-sizing:border-box}
+  body{margin:0;padding:20px;background:var(--bg);color:var(--ink);font:14px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:15px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:8px}
+  .seq{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px}
+  .heads{display:flex;gap:6px}
+  .head{flex:1;border:1px solid #b8ccc6;border-radius:6px;background:#fff;padding:5px 7px;font-size:10.5px;text-align:center;font-family:Consolas,monospace;color:#14513f}
+  .head.hot{border-color:var(--hot);background:#e2f0ea;font-weight:700}
+  .msgs{display:flex;flex-direction:column;gap:5px;margin-top:7px}
+  .msg{border:1px solid #b8ccc6;border-radius:6px;background:#fff;padding:5px 8px;font-size:10.5px;display:flex;gap:8px;align-items:center}
+  .msg.hot{border-color:var(--hot);background:#e2f0ea}
+  .msg.dim{opacity:.3}
+  .msg .from{font-family:Consolas,monospace;color:#14513f;font-weight:700;min-width:82px}
+  .msg .body{flex:1}
+  .msg .ret{font-family:Consolas,monospace;font-size:9.5px;color:#5d716e}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:5px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace}
+</style>
+</head>
+<body>
+<h2>collection.add(ids, documents)：校验 → 嵌入 → 发后端 → 转换返回</h2>
+<div class="sub">参与者：用户代码、Collection、CollectionCommon、_client 后端、嵌入函数。</div>
+<div class="seq">
+  <div class="heads" id="heads"></div>
+  <div class="msgs" id="msgs"></div>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var HEADS=["用户代码","Collection","CollectionCommon","嵌入函数","_client 后端"];
+var MSGS=[
+ {from:"用户代码",to:"Collection",body:"add(ids=[\"a\",\"b\"], documents=[\"hello\",\"world\"])",ret:"",actor:1},
+ {from:"Collection",to:"CollectionCommon",body:"_validate_and_prepare_add_request(...)",ret:"AddRequest",actor:2},
+ {from:"CollectionCommon",to:"CollectionCommon",body:"normalize_insert_record_set → validate_insert_record_set → contains_any(ids)",ret:"",actor:2},
+ {from:"CollectionCommon",to:"嵌入函数",body:"_embed_record_set → _embed(is_query=False)",ret:"两条向量",actor:3},
+ {from:"Collection",to:"_client 后端",body:"_client._add(collection_id, ids, embeddings, metadatas, documents, uris, tenant, database)",ret:"None",actor:4}
+];
+var STEPS=[
+ {upto:1,title:"① 用户调 Collection.add",
+  body:"方法签名收下 ids、embeddings、metadatas、documents、images、uris；方法体第一行把全部参数转交 _validate_and_prepare_add_request，自身不做任何校验。",
+  sym:"add_request = self._validate_and_prepare_add_request(ids=ids, embeddings=embeddings, ...)"},
+ {upto:2,title:"② 规范化 + 三项校验都在 CollectionCommon",
+  body:"normalize_insert_record_set 把 OneOrMany 展开成等长列表；validate_insert_record_set 检查字段类型与长度；validate_record_set_contains_any(contains_any={\"ids\"}) 要求 ids 非空。异常消息由 @validation_context(\"add\") 补上 in add.",
+  sym:"@validation_context(\"add\") def _validate_and_prepare_add_request(...)"},
+ {upto:3,title:"③ 没有 embeddings 就调嵌入函数",
+  body:"add_records[\"embeddings\"] is None 时先 validate_record_set_for_embedding 确认有可嵌入字段，再 _embed_record_set → _embed(is_query=False)。_embed 按用户传入 → configuration → schema 覆盖 → schema 默认 → 默认函数 的顺序分派。",
+  sym:"add_embeddings = self._embed_record_set(record_set=add_records)"},
+ {upto:4,title:"④ 组装 AddRequest 并只带必要字段",
+  body:"_apply_sparse_embeddings_to_metadatas 处理稀疏嵌入后返回 AddRequest。注意返回结构里没有 images——它在准备阶段作为可嵌入输入被消化，后端收到的是 ids/embeddings/metadatas/documents/uris。",
+  sym:"return AddRequest(ids=..., embeddings=add_embeddings, metadatas=..., documents=..., uris=...)"},
+ {upto:5,title:"⑤ 发请求、返回 None",
+  body:"Collection 调 self._client._add(...) 并把 id/tenant/database 三个坐标一并传入；add 返回 None，不返回写入条数或 ID 列表。add 不预查 ID 是否已存在，冲突由后端判定。",
+  sym:"self._client._add(collection_id=self.id, ..., tenant=self.tenant, database=self.database)"}
+];
+function render(){
+  var s=STEPS[cur];
+  var he=document.getElementById("heads");he.innerHTML="";
+  HEADS.forEach(function(h,i){var d=document.createElement("div");d.className="head"+(i===s.upto?" hot":"");d.textContent=h;he.appendChild(d);});
+  var me=document.getElementById("msgs");me.innerHTML="";
+  MSGS.forEach(function(m,i){
+    var d=document.createElement("div");
+    d.className="msg"+(i===s.upto-1?" hot":"")+(i>=s.upto?" dim":"");
+    d.innerHTML='<span class="from">'+m.from+' → '+m.to+'</span><span class="body">'+m.body+'</span><span class="ret">'+(m.ret?"↩ "+m.ret:"")+'</span>';
+    me.appendChild(d);
+  });
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+var cur=0;
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render();}};
+document.getElementById("reset").onclick=function(){cur=0;render();};
+render();
+window.__viz={kind:"sequence-diagram",steps:STEPS.length,get step(){return cur;},setStep:function(n){cur=Math.max(0,Math.min(STEPS.length-1,n));render();},messages:MSGS};
+</script>
+</body>
+</html>
