@@ -84,6 +84,10 @@ Rust 全文检索库：把文档集建成「一组不可变段 + FST 词典 + �
 
 - **v2 新增**：[`f16-searcher-snapshot.md`](f16-searcher-snapshot.md) —— Searcher 快照：ArcSwap 换代、一次 Weight 跨段共享与 GC 引用跟踪
 
+- **v2 新增**：[`f17-executor-cross-segment-parallel.md`](f17-executor-cross-segment-parallel.md) —— Executor 跨段并行：按段扇出、下标回填与默认单线程边界
+
+- **v2 新增**：[`f18-topdocs-topk-collector.md`](f18-topdocs-topk-collector.md) —— TopDocs Top-K：2K 缓冲容器与真堆两条路径、门槛早退与全局归并
+
 ## 关键取舍
 
 **源码事实：** ARCHITECTURE.md 的「by no means a port of Lucene」「Search should be O(1) in memory」「handle these updates in large batches」「The relevance score implemented in the tantivy is not configurable」；`src/indexer/log_merge_policy.rs` 的 `DEFAULT_DEL_DOCS_RATIO_BEFORE_MERGE = 1.0f32` 与「for backward compatibility」自述；`src/postings/compression/mod.rs` 的 `COMPRESSION_BLOCK_SIZE = BitPacker4x::BLOCK_LEN`；`src/fieldnorm/code.rs` 的 `FIELD_NORMS_TABLE` 末项 `2_013_265_944` 与「(This function is not injective)」；`src/indexer/index_writer.rs` 的 `PIPELINE_MAX_SIZE_IN_DOCS = 10_000` 与 `MEMORY_BUDGET_NUM_BYTES_MIN` 的 15 倍余量推导；`src/termdict/mod.rs` 的 `// TODO in the future this should become an enum of supported dictionaries`；`src/tokenizer/tokenizer_manager.rs` 的「The stemmer does not lowercase」。
@@ -97,6 +101,8 @@ Rust 全文检索库：把文档集建成「一组不可变段 + FST 词典 + �
 **架构推论：** 「配置靠名字、格式带版本」是第三条主线：`meta.json` 无版本号，而词典、docstore 各自的文件都有版本；于是「哪些可以在线演进」与「哪些必须整库重写」被隐式分层。
 
 **而有一处主核明显更强：运行期状态与元数据的可查询性。** 主核 `engine/db/` 的 catalog 是可用 SQL 查的：表、索引、依赖、统计、页数、可见性规则都在系统目录里，`EXPLAIN ANALYZE` 能给出每个计划节点的实际行数与耗时，`pg_stat_*` 能回答「谁在等什么」。tantivy 的对应信息要么是进程内的（`SegmentMetaInventory` 的引用关系、`BlockCache` 的命中计数），要么只在 `debug!` 日志里（合并决策、段大小变化），没有统一视图；`meta.json` 也不记录「这个索引依赖哪些 tokenizer」，导致「换台机器打开索引」时可能因缺注册而不可用。
+
+- **v2 新增**：[`f19-facet-faceted-collection.md`](f19-facet-faceted-collection.md) —— Facet 分面收集：0 字节编码层级路径、折叠映射把孙节点归到直接子节点，同趟查询输出类别计数
 
 ## 源码落点
 

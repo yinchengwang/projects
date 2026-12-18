@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>搜索任务携带的段号与共享查询计划</title>
+<!-- viz: project=tantivy feature=executor-cross-segment-parallel
+     source: src/core/searcher.rs#search_with_executor
+     source: src/core/executor.rs#map
+     kind: struct-layout
+     steps: 1 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --field:#cfe8de;--field-alt:#b8dcce;--pad:#f0d9a8;--hole:#f2f4f3;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 4px;letter-spacing:.01em}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:14px}
+  .ruler{position:relative;height:20px;border-bottom:1px solid var(--line);margin-bottom:2px}
+  .tick{position:absolute;top:0;bottom:0;border-left:1px solid #cdd9d6;font-size:9.5px;
+        color:#8a9a98;padding-left:3px;line-height:18px;transform:translateX(-1px)}
+  .row{position:relative;height:56px;border:1px solid #c9dcd6;border-radius:6px;
+       background:var(--paper);overflow:hidden;display:flex;margin-bottom:12px}
+  .cell{position:relative;height:100%;border-right:1px solid #b8ccc6;
+        display:flex;flex-direction:column;justify-content:center;padding:0 7px;
+        overflow:hidden;cursor:default;transition:background .12s}
+  .cell:last-child{border-right:0}
+  .cell .name{font-weight:600;font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .cell .type{font-size:9.5px;color:#5d716e;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .cell .sz{font-size:9px;color:#7a8d89;font-family:Consolas,monospace}
+  .cell.field{background:var(--field)}
+  .cell.field-alt{background:var(--field-alt)}
+  .cell.shared{background:#dbe8f4}
+  .cell.hole{background:repeating-linear-gradient(45deg,#f4f6f5,#f4f6f5 5px,#eaeceb 5px,#eaeceb 10px)}
+  .cell:hover{outline:2px solid #3ba17f;outline-offset:-2px;z-index:2}
+  .detail{margin-top:6px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:11px 13px;min-height:62px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}
+  .detail .meta{color:var(--muted);font-size:11px;margin-top:3px}
+  .legend{display:flex;gap:14px;margin-top:12px;font-size:11px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:5px}
+  .swatch{width:13px;height:13px;border-radius:3px;border:1px solid #c9dcd6}
+  .swatch.field{background:var(--field)}
+  .swatch.shared{background:#dbe8f4}
+  .note{margin-top:12px;font-size:11px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>一份共享计划 + 每任务一份段凭据</h2>
+<div class="sub">悬停字段看宽度与来源。Width 按 64 位平台口径；trait 对象是胖指针，其余为一个指针宽度。</div>
+<div class="ruler"><span class="tick" style="left:2%">分段视图</span><span class="tick" style="left:52%">回传通道</span></div>
+<div class="row" id="row1"></div>
+<div class="row" id="row2"></div>
+<div class="detail" id="d"></div>
+<div class="legend">
+  <span><i class="swatch field"></i>任务私有</span>
+  <span><i class="swatch shared"></i>跨任务共享（借用）</span>
+</div>
+<div class="note">Weight 只造一次，所有任务共享同一份 &amp;dyn Weight；scorer 在 collect_segment 内由该 Weight 在每段现造，工作线程不访问写端。</div>
+<script>
+var ROWS=[
+ {id:"row1",cells:[
+   {n:"段序号",t:"usize",s:"8 B",k:"field",d:"enumerate() 的计数，进入收集器前转成 u32。按下标回填结果时靠它保证顺序。"},
+   {n:"段读端",t:"&SegmentReader",s:"8 B",k:"field",d:"来自 Searcher 快照的借用引用，任务只读段文件；不拥有、不释放。"},
+   {n:"收集器",t:"&C",s:"8 B",k:"shared",d:"&f 被所有任务共享借用，不被 move 进任一 closure；这是 rayon scope 的要求。"},
+   {n:"段结果",t:"Fruit (R)",s:"变长",k:"field",d:"每任务产出的中间结果，如 TopDocs 的段内前 K 名。"}
+ ]},
+ {id:"row2",cells:[
+   {n:"查询计划",t:"&dyn Weight",s:"16 B",k:"shared",d:"胖指针 = 数据指针 + 虚表指针，跨段共享同一份引用，含已算好的 idf 等统计。"},
+   {n:"发送端",t:"&Sender",s:"8 B",k:"shared",d:"&fruit_sender 共享借用；任务回传 (idx, fruit) 到 crossbeam 无界通道。"},
+   {n:"结果槽",t:"Option<R>",s:"变长",k:"hole",d:"result_placeholders 按任务数预分配，初值 None，收到回传后按下标填坑。"},
+   {n:"回传消息",t:"(usize, R)",s:"8 B + R",k:"field",d:"下标 + 结果；收齐后拍平成 Vec<R>，交给 collector.merge_fruits。"}
+ ]}
+];
+ROWS.forEach(function(row){
+ var host=document.getElementById(row.id);
+ row.cells.forEach(function(c,i){
+   var d=document.createElement("div");
+   d.className="cell "+c.k;
+   d.innerHTML='<div class="name">'+c.n+'</div><div class="type">'+c.t+'</div><div class="sz">'+c.s+'</div>';
+   d.onmouseenter=function(){document.getElementById("d").innerHTML='<span class="k">'+c.n+' · '+c.t+'</span><br>'+c.d+'<div class="meta">宽度：'+c.s+'</div>'};
+   host.appendChild(d);
+ });
+});
+document.getElementById("d").innerHTML='<span class="k">如何读这张图</span><br>上排是每任务私有的段凭据，下排蓝色是跨任务共享的借用。悬停任一字段查看来源与宽度。';
+</script>
+</body>
+</html>

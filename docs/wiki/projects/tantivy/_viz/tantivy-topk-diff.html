@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>收集前后容器内容与分数门槛的变化</title>
+<!-- viz: project=tantivy feature=topdocs-topk-collector
+     source: src/collector/top_score_collector.rs#truncate_top_n
+     source: src/collector/sort_key_top_collector.rs#merge_top_k
+     kind: state-diff
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --old:#f3f5f4;--new:#e6f2eb;--hot:#d0604f;--add:#3ba17f;--del:#c8705c;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .cols{display:flex;gap:10px;flex-wrap:wrap}
+  .col{flex:1;min-width:250px;border:1px solid var(--line);border-radius:8px;padding:10px 12px;background:var(--paper)}
+  .col.old{background:var(--old)}
+  .col.new{background:var(--new)}
+  .col h3{font-size:12px;margin:0 0 8px;color:#123f39}
+  .row{display:flex;gap:5px;flex-wrap:wrap;margin-bottom:7px}
+  .chip{border:1px solid var(--slotline,#c9dcd6);border-radius:5px;padding:4px 9px;
+        font:11px Consolas,monospace;background:#fff;color:#2c4a44}
+  .chip.add{background:#d8ecdf;border-color:var(--add)}
+  .chip.del{background:var(--old);color:#9c8f8a;text-decoration:line-through}
+  .chip.hot{border-color:var(--hot);box-shadow:0 0 0 2px #f6d7cf}
+  .kv{font:11px Consolas,monospace;color:#5d716e;margin-top:6px}
+  .kv b{color:#14513f}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:76px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+</style>
+</head>
+<body>
+<h2>收集前后：容器内容与门槛怎么变</h2>
+<div class="sub">每步只比较一处状态。绿色=新进入，删除线=被截断丢弃，红框=门槛。</div>
+<div class="cols">
+  <div class="col old"><h3>处理前</h3><div class="row" id="before"></div><div class="kv" id="kb"></div></div>
+  <div class="col new"><h3>处理后</h3><div class="row" id="after"></div><div class="kv" id="ka"></div></div>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain"><div class="title" id="t"></div><div class="body" id="b"></div><div class="sym" id="s"></div></div>
+<script>
+var STEPS=[
+ {before:[5,2,8,1,7,4],after:[8,7,5],th0:"None",th1:"Some(5)",
+  t:"第 1 步 · 攒满 6 条后截断",b:"缓冲区满 2K=6，find 第 K=3 名为 5，砍掉后三条 [1,7,4]，门槛从 None 变成 Some(5)。",s:"truncate_top_n() → select_nth_unstable_by(top_n, ..)"},
+ {before:[8,7,5],after:[8,7,5,9],th0:"Some(5)",th1:"Some(5)",
+  t:"第 2 步 · 命中 9 超过门槛",b:"9 > 5 被接受并追加。门槛不变——两次截断之间它是过期值，这正是通用路径与真堆的差别。",s:"push(score=9, doc): comparator > threshold → append_doc"},
+ {before:[8,7,5,9],after:[8,7,5,9,1],th0:"Some(5)",th1:"Some(5)",
+  t:"第 3 步 · 命中 1 被早退拒绝",b:"1 ≤ 5，直接 return，容器不变。注意图上它只出现在'拒绝'侧，不进入 after 容器。",s:"if compare(key, threshold) != Greater { return; }"},
+ {before:[8,7,5,9],after:[9,8,7],th0:"Some(5)",th1:"Some(8)",
+  t:"第 4 步 · 最终排序，门槛刷新",b:"into_sorted_vec 再截断到 K=3 并排序得 [9,8,7]，新门槛=8。跨段 merge_top_k 复用同一容器。",s:"into_sorted_vec() → sort_unstable_by(compare_for_top_k)"}
+];
+function chips(host,vals,added,removed,hotval){
+ host.innerHTML="";
+ vals.forEach(function(v){
+   var c=document.createElement("span");var cl="chip";
+   if(added.indexOf(v)>=0)cl+=" add";
+   if(removed.indexOf(v)>=0)cl+=" del";
+   if(hotval===v)cl+=" hot";
+   c.className=cl;c.textContent=v;host.appendChild(c);
+ });
+}
+function render(){
+ var st=STEPS[cur];
+ var added=cur===1?[9]:cur===3?[9,8,7]:[];
+ var removed=cur===0?[1,7,4]:[];
+ chips(document.getElementById("before"),st.before,[],cur===0?[1,7,4]:[],[5][0]);
+ chips(document.getElementById("after"),st.after,added,[],cur===0?5:null);
+ document.getElementById("kb").innerHTML="threshold = <b>"+st.th0+"</b> · 条目 "+st.before.length;
+ document.getElementById("ka").innerHTML="threshold = <b>"+st.th1+"</b> · 条目 "+st.after.length;
+ document.getElementById("t").textContent=st.t;document.getElementById("b").textContent=st.b;
+ document.getElementById("s").textContent=st.s;document.getElementById("cur").textContent=cur+1;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+var cur=0;document.getElementById("total").textContent=STEPS.length;
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render()}};
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render()}};
+document.getElementById("reset").onclick=function(){cur=0;render()};
+render();
+</script>
+</body>
+</html>

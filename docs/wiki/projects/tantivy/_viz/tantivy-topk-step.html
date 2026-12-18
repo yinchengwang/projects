@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>一条命中进入 Top-K 容器的判定步骤</title>
+<!-- viz: project=tantivy feature=topdocs-topk-collector
+     source: src/collector/top_score_collector.rs#push
+     source: src/collector/sort_key/sort_by_score.rs#collect_segment_top_k
+     kind: step-machine
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;
+    --yes:#3ba17f;--no:#c8705c;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:var(--box-line);stroke-width:1.4;rx:6}
+  .n-box text{font-size:10.8px;fill:#173d37}
+  .n-dec rect{fill:var(--dec);stroke:var(--dec-line);stroke-width:1.4;rx:5}
+  .n-dec text{font-size:10.5px;fill:#6b4f28}
+  .n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.4;rx:14}
+  .n-term text{font-size:10.8px;fill:#14513f;font-weight:600}
+  .n-cur rect{stroke:var(--hot);stroke-width:2.6}
+  .n-cur text{font-weight:700}
+  .n-dim{opacity:.3}
+  .edge{fill:none;stroke:#a8c4be;stroke-width:1.3}
+  .edge.hot{stroke:var(--hot);stroke-width:2.4}
+  .edge-lab{font-size:9px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .edge-lab.yes{fill:var(--yes)}.edge-lab.no{fill:var(--no)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:76px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>一条命中从进来到落位的判定路径</h2>
+<div class="sub">先比门槛，再决定是否写入；攒满容量才截断。每步只推进一处判定。</div>
+<svg viewBox="0 0 700 340" role="img" aria-label="命中进入收集器的判定流程">
+  <defs><marker id="ah" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto"><path d="M0,0 L6,3 L0,6" fill="#a8c4be"/></marker></defs>
+  <g id="nodes"></g><g id="edges"></g>
+</svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain"><div class="title" id="t"></div><div class="body" id="b"></div><div class="sym" id="s"></div></div>
+<script>
+var NODES=[
+ {id:"hit",x:265,y:8,w:170,h:32,k:"n-box",t:"命中到达 collect()"},
+ {id:"gate",x:240,y:70,w:220,h:38,k:"n-dec",t:"score > threshold ?"},
+ {id:"drop",x:15,y:140,w:150,h:36,k:"n-term",t:"丢弃（早退）"},
+ {id:"full",x:255,y:140,w:190,h:38,k:"n-dec",t:"缓冲区已满 ?"},
+ {id:"trunc",x:480,y:206,w:200,h:36,k:"n-box",t:"truncate_top_n 找门槛"},
+ {id:"append",x:255,y:262,w:190,h:36,k:"n-box",t:"push_assuming_capacity"},
+ {id:"done",x:480,y:290,w:200,h:34,k:"n-term",t:"留在容器，等最终排序"}
+];
+var EDGES=[
+ {f:"hit",t:"gate",lab:""},
+ {f:"gate",t:"drop",lab:"否 / 等于",no:true},
+ {f:"gate",t:"full",lab:"是",yes:true},
+ {f:"full",t:"trunc",lab:"是"},
+ {f:"full",t:"append",lab:"否"},
+ {f:"trunc",t:"append",lab:"腾出空间"},
+ {f:"append",t:"done",lab:""}
+];
+var STEPS=[
+ {t:"第 1 步 · 命中到达",b:"查询的 scorer 把一条命中(doc, score)推给段级收集器；打分路径用 for_each_pruning，其它路径用 for_each。",s:"segment_collector.collect(doc, score)",hot:["hit"],edge:0},
+ {t:"第 2 步 · 先比门槛",b:"若已有 threshold 且 score 不严格大于它，立即 return。低于门槛的文档连缓冲区都不进——这是常数内存的关键。",s:"if comparator.compare(&key, threshold) != Greater { return; }",hot:["gate"],edge:1},
+ {t:"第 3 步 · 通过门槛，看缓冲区是否满",b:"通过检查后判断缓冲区是否达到容量(2K)。没满就直接追加；满了要先截断腾空间。",s:"buffer.len() == buffer.capacity()",hot:["full"],edge:2},
+ {t:"第 4 步 · 满了就找第 K 名并截断",b:"select_nth_unstable_by 找出第 top_n 名，克隆其 sort_key 作为新门槛，truncate 砍掉后一半。均摊 O(N+K)。",s:"truncate_top_n() → threshold = Some(median)",hot:["trunc"],edge:3},
+ {t:"第 5 步 · 写入并等待最终排序",b:"push_assuming_capacity 用 ptr::write 安全写入已 reserve 的空间。最终 into_sorted_vec 才真正排序产出前 K。",s:"into_sorted_vec() → sort_unstable_by(compare_for_top_k)",hot:["append","done"],edge:6}
+];
+function el(tag,attrs,txt){var e=document.createElementNS("http://www.w3.org/2000/svg",tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(txt!=null)e.textContent=txt;return e}
+var nodes=document.getElementById("nodes"),edges=document.getElementById("edges");
+function center(n){return {cx:n.x+n.w/2,cy:n.y+n.h/2}}
+NODES.forEach(function(n){var g=el("g",{"class":n.k,id:"n-"+n.id});
+ g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:n.k==="n-term"?14:6}));
+ g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+n.h/2+4,"text-anchor":"middle"},n.t));nodes.appendChild(g)});
+EDGES.forEach(function(e,i){var a=center(NODES.filter(function(n){return n.id===e.f})[0]),b=center(NODES.filter(function(n){return n.id===e.t})[0]);
+ var path=el("path",{d:"M"+a.cx+","+(a.cy+16)+" L"+b.cx+","+(b.cy-18),"class":"edge",id:"e"+i,"marker-end":"url(#ah)"});edges.appendChild(path);
+ if(e.lab)edges.appendChild(el("text",{x:(a.cx+b.cx)/2+4,y:(a.cy+b.cy)/2,"class":"edge-lab "+(e.yes?"yes":e.no?"no":"")},e.lab))});
+var cur=0;
+function render(){
+ NODES.forEach(function(n){document.getElementById("n-"+n.id).setAttribute("class",n.k+(STEPS[cur].hot.indexOf(n.id)>=0?" n-cur":" n-dim"))});
+ EDGES.forEach(function(e,i){document.getElementById("e"+i).setAttribute("class","edge"+(STEPS[cur].edge===i?" hot":""))});
+ document.getElementById("t").textContent=STEPS[cur].t;document.getElementById("b").textContent=STEPS[cur].b;
+ document.getElementById("s").textContent=STEPS[cur].s;document.getElementById("cur").textContent=cur+1;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("total").textContent=STEPS.length;
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render()}};
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render()}};
+document.getElementById("reset").onclick=function(){cur=0;render()};
+render();
+</script>
+</body>
+</html>

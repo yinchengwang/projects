@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>TopDocs 保留 K 个最好文档的有界容器</title>
+<!-- viz: project=tantivy feature=topdocs-topk-collector
+     source: src/collector/top_score_collector.rs#TopNComputer
+     source: src/collector/sort_key/sort_by_score.rs#TopNHeap
+     kind: collection-state
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#eef5f2;
+    --slot:#eef4f2;--slotline:#c9dcd6;--used:#c3e3d6;--best:#176b55;
+    --hot:#d0604f;--reject:#f6d7cf;--empty:#f8faf9;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:22px;background:var(--bg);color:var(--ink);
+       font:14.5px/1.65 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);
+         padding:9px 11px;margin-bottom:8px}
+  .panel .hd{display:flex;align-items:baseline;gap:8px;margin-bottom:6px}
+  .panel .hd b{font-size:11.5px;color:#123f39}
+  .panel .hd span{font-size:10px;color:#8a9a98;font-family:Consolas,monospace}
+  .slots{display:flex;gap:4px;flex-wrap:wrap}
+  .slot{width:54px;height:46px;border:1px solid var(--slotline);border-radius:5px;
+        background:var(--slot);display:flex;flex-direction:column;
+        align-items:center;justify-content:center;font-size:9px;
+        font-family:Consolas,monospace;color:#5d716e;position:relative}
+  .slot .id{font-size:12px;font-weight:700;color:#14513f}
+  .slot .sc{font-size:9px;color:#6d8288}
+  .slot.used{background:var(--used)}
+  .slot.empty{background:var(--empty);color:#c0ccc9}
+  .slot.hot{box-shadow:inset 0 0 0 2px var(--hot);background:#f8e3dd}
+  .slot.top::after{content:"top";position:absolute;top:-1px;right:2px;
+                   font-size:7px;color:var(--hot);letter-spacing:.5px}
+  .slot.pick{box-shadow:inset 0 0 0 2px var(--best);background:#d8ecdf}
+  .slot.rejected{background:var(--reject);color:#9c4a38;text-decoration:line-through}
+  .meter{margin-top:5px;font-size:10px;color:#5d716e;font-family:Consolas,monospace}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:76px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+</style>
+</head>
+<body>
+<h2>固定大小的容器：只留当前最好的 K 条</h2>
+<div class="sub">上排是有界容器（K=3），下排是新命中。低于门槛的命中被直接拒掉，不进容器。</div>
+<div class="panel">
+  <div class="hd"><b>有界容器（当前前 K）</b><span id="cap">容量 = 2K，使用率 0/6</span></div>
+  <div class="slots" id="slots"></div>
+  <div class="meter" id="meter">threshold = None</div>
+</div>
+<div class="panel">
+  <div class="hd"><b>新命中</b><span id="inc"></span></div>
+  <div class="slots" id="incoming"></div>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain"><div class="title" id="t"></div><div class="body" id="b"></div><div class="sym" id="s"></div></div>
+<script>
+var STEPS=[
+ {buf:[],inc:[5],th:"None",t:"第 1 步 · 首条命中入容器",b:"缓冲区容量固定为 2K=6，第一条命中 5 直接写入。门槛还没产生，任何命中都能进。",s:"buffer: Vec::with_capacity(top_n.max(1)*2)"},
+ {buf:[5],inc:[2],th:"None",t:"第 2 步 · 继续攒，不排序",b:"新命中 2 追加到缓冲区。攒满之前不做任何筛选或排序，这是通用路径把成本摊薄的关键。",s:"append_doc(doc, sort_key)"},
+ {buf:[5,2,8],inc:[1],th:"None",t:"第 3 步 · 门槛仍未产生",b:"前三条 5/2/8 都在容器里。只有缓冲区达到容量 6，才会触发第一次 truncate_top_n 找第 K 名。",s:"threshold: Option<Score> = None"},
+ {buf:[8,7,5],inc:[4,1],th:"Some(5)",t:"第 4 步 · 攒满后截断，门槛=5",b:"find 第 3 名为 5，砍掉后三条，门槛设为 5。之后命中 1 与 4 都 ≤5，被早退拒绝——连容器都不进。",s:"buffer.select_nth_unstable_by(top_n, ..)"},
+ {buf:[9,8,7],inc:[],th:"Some(8)",t:"第 5 步 · 命中 9 挤掉垫底",b:"9 > 门槛 5 被接受，容器变 [8,7,5,9]。最终 into_sorted_vec 再截断排序得 [9,8,7]，门槛刷新为 8。",s:"into_sorted_vec() → sort_unstable_by(compare_for_top_k)"}
+];
+function render(){
+ var st=STEPS[cur];
+ var sh=document.getElementById("slots");sh.innerHTML="";
+ for(var i=0;i<6;i++){
+   var v=st.buf[i],d=document.createElement("div"),cl="slot "+(v!=null?"used":"empty");
+   if(i===st.buf.length-1&&st.buf.length>0&&cur===3)cl+=" hot";
+   d.className=cl;
+   d.innerHTML=v!=null?'<span class="sc">#'+i+'</span><span class="id">'+v+'</span>':'<span class="id">·</span>';
+   sh.appendChild(d);
+ }
+ var ih=document.getElementById("incoming");ih.innerHTML="";
+ st.inc.forEach(function(v,i){var d=document.createElement("div");
+   d.className="slot "+(cur===3?"rejected":"pick");
+   d.innerHTML='<span class="id">'+v+'</span>';ih.appendChild(d)});
+ if(!st.inc.length)ih.innerHTML='<span style="font-size:10.5px;color:#a8b8b4">（无新命中）</span>';
+ document.getElementById("inc").textContent=cur===3?"低于门槛，早退拒绝":(st.inc.length?"分数 "+st.inc.join(", "):"—");
+ document.getElementById("cap").textContent="容量 2K=6 · 已用 "+st.buf.length+"/6";
+ document.getElementById("meter").textContent="threshold = "+st.th;
+ document.getElementById("t").textContent=st.t;
+ document.getElementById("b").textContent=st.b;
+ document.getElementById("s").textContent=st.s;
+ document.getElementById("cur").textContent=cur+1;
+ document.getElementById("prev").disabled=cur===0;
+ document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+var cur=0;document.getElementById("total").textContent=STEPS.length;
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render()}};
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render()}};
+document.getElementById("reset").onclick=function(){cur=0;render()};
+render();
+</script>
+</body>
+</html>

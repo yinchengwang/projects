@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>facet 路径的层级编码与前缀匹配</title>
+<!-- viz: project=tantivy feature=facet-faceted-collection
+     source: src/schema/facet.rs#Facet
+     source: src/schema/facet.rs#is_prefix_of
+     kind: tree-ops
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --node:#e7f1ed;--node-line:#8fbfa8;--hot:#d0604f;--cur:#19715c;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .wrap{display:flex;gap:14px;flex-wrap:wrap}
+  .tree,.enc{flex:1;min-width:300px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px}
+  .tree h3,.enc h3{font-size:11.5px;margin:0 0 8px;color:#123f39}
+  .node{display:inline-block;border:1px solid var(--node-line);border-radius:6px;background:var(--node);
+        padding:4px 9px;margin:3px;font:11px Consolas,monospace;color:#1d4a42;cursor:default;transition:.15s}
+  .node.indent1{margin-left:22px}.node.indent2{margin-left:44px}
+  .node.hot{border-color:var(--hot);box-shadow:0 0 0 3px #f6d7cf;background:#fae9e1}
+  .node.cur{border-color:var(--cur);box-shadow:0 0 0 3px #d7efe6;background:#dff2ea}
+  .encrow{font:11px Consolas,monospace;padding:5px 7px;border:1px solid var(--line);border-radius:5px;
+          background:#fff;margin-bottom:5px;color:#3c5250;display:flex;gap:8px;align-items:center}
+  .encrow .nul{color:var(--hot);font-weight:700}
+  .encrow.hot{border-color:var(--hot);background:#fae9e1}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:82px}
+  .explain .t{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .b{font-size:11.5px;line-height:1.7}
+  .explain .s{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+</style>
+</head>
+<body>
+<h2>层级路径 → 0 字节编码 → 前缀区间</h2>
+<div class="sub">红色=当前节点/编码；绿色=声明的根。0 字节(\0)是分隔符，让子树成为字典序上的连续区间。</div>
+<div class="wrap">
+  <div class="tree"><h3>文档标注的 facet 树</h3><div id="tree"></div></div>
+  <div class="enc"><h3>编码字节串（\0 = FACET_SEP_BYTE）</h3><div id="enc"></div></div>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain"><div class="t" id="t"></div><div class="b" id="b"></div><div class="s" id="s"></div></div>
+<script>
+var NODES=[
+ {id:"root",t:"/ (root)",ind:0,enc:"（空字符串）"},
+ {id:"cat",t:"/category",ind:0,enc:"category"},
+ {id:"fic",t:"/category/fiction",ind:1,enc:"category\0fiction"},
+ {id:"fan",t:"/category/fiction/fantasy",ind:2,enc:"category\0fiction\0fantasy"},
+ {id:"hor",t:"/category/fiction/horror",ind:2,enc:"category\0fiction\0horror"},
+ {id:"bio",t:"/category/biography",ind:1,enc:"category\0biography"},
+ {id:"lang",t:"/lang/en",ind:0,enc:"lang\0en"}
+];
+var STEPS=[
+ {t:"第 1 步 · 文本路径解析成编码",b:"from_text 丢掉开头斜杠，把每个层级分隔符 / 换成 0 字节。/category/fiction → category\\0fiction。路径段里的 / 要用反斜杠转义。",s:"Facet::from_text(\"/category/fiction\")",hot:"cat",cur:"cat"},
+ {t:"第 2 步 · 0 字节把层级拍平",b:"三级路径 category\\0fiction\\0fantasy 含两个 0 字节，facet_depth 数 0 的个数加 1 得深度 3。0 不会出现在 UTF-8 正常字符里，是天然分隔符。",s:"FACET_SEP_BYTE = 0u8; FACET_SEP_CHAR = '\\u{0}'",hot:"fan",cur:"cat"},
+ {t:"第 3 步 · 子树成为连续区间",b:"所有以 category\\0fiction 开头的编码在字典里紧挨着排布。range 扫描一次就能遍历 fantasy 与 horror，不用逐项 prefix 比较。",s:"facet_dict.range().into_stream()",hot:"fic",cur:"fic"},
+ {t:"第 4 步 · is_prefix_of 判严格后代",b:"/category 是 /category/fiction 的前缀：后者更长、starts_with 成立、且父长度那个字节恰好是 0。根对自身返回 false，但对所有非空路径返回 true。",s:"other.len() > self.len() && other.as_bytes()[self.len()] == FACET_SEP_BYTE",hot:"cat",cur:"fic"},
+ {t:"第 5 步 · 声明根后只折到直接子节点",b:"add_facet(\"/category\") 后，fantasy/horror 的 ord 都折叠到 fiction，biography 折叠到自身。harvest 再按深度截断到一层。",s:"compute_collapse_mapping(facet_dict, facets)",hot:"bio",cur:"cat"}
+];
+function render(){
+ var st=STEPS[cur],th=document.getElementById("tree");th.innerHTML="";
+ NODES.forEach(function(n){var d=document.createElement("span");d.className="node indent"+n.ind+(st.hot===n.id?" hot":st.cur===n.id?" cur":"");d.textContent=n.t;th.appendChild(d)});
+ var eh=document.getElementById("enc");eh.innerHTML="";
+ NODES.forEach(function(n){var d=document.createElement("div");d.className="encrow"+(st.hot===n.id?" hot":"");
+   var parts=n.enc.split("\0").join('<span class="nul">\\0</span>');
+   d.innerHTML='<span>'+n.t+'</span><span>→</span><span>'+parts+'</span>';eh.appendChild(d)});
+ document.getElementById("t").textContent=st.t;document.getElementById("b").textContent=st.b;
+ document.getElementById("s").textContent=st.s;document.getElementById("cur").textContent=cur+1;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+var cur=0;document.getElementById("total").textContent=STEPS.length;
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render()}};
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render()}};
+document.getElementById("reset").onclick=function(){cur=0;render()};
+render();
+</script>
+</body>
+</html>

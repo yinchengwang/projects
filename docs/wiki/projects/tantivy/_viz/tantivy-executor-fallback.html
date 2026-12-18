@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>执行器选择与任务数限制的并行分支</title>
+<!-- viz: project=tantivy feature=executor-cross-segment-parallel
+     source: src/core/executor.rs#Executor
+     source: src/index/index.rs#set_multithread_executor
+     kind: flow-chart
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;
+    --yes:#3ba17f;--no:#c8705c;--accent:#176b55;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:var(--box-line);stroke-width:1.4;rx:6}
+  .n-box text{font-size:10.8px;fill:#173d37}
+  .n-dec rect{fill:var(--dec);stroke:var(--dec-line);stroke-width:1.4;rx:5}
+  .n-dec text{font-size:10.5px;fill:#6b4f28}
+  .n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.4;rx:14}
+  .n-term text{font-size:10.8px;fill:#14513f;font-weight:600}
+  .n-cur rect{stroke:var(--hot);stroke-width:2.6}
+  .n-cur text{font-weight:700}
+  .n-dim{opacity:.32}
+  .edge{fill:none;stroke:#a8c4be;stroke-width:1.3}
+  .edge.hot{stroke:var(--hot);stroke-width:2.4}
+  .edge-lab{font-size:9px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .edge-lab.yes{fill:var(--yes)}.edge-lab.no{fill:var(--no)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:76px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>默认单线程与显式线程池：并行不是自动发生的</h2>
+<div class="sub">线程池分支仍对每个段各 spawn 一个任务；段数为 1 时"结果上"退化为串行，代码里没有单独的降级判断。</div>
+<svg viewBox="0 0 700 320" role="img" aria-label="执行器选择分支流程">
+  <defs><marker id="ah" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto"><path d="M0,0 L6,3 L0,6" fill="#a8c4be"/></marker></defs>
+  <g id="nodes"></g><g id="edges"></g>
+</svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain"><div class="title" id="t"></div><div class="body" id="b"></div><div class="sym" id="s"></div></div>
+<script>
+var NODES=[
+ {id:"start",x:270,y:8,w:160,h:34,k:"n-box",t:"一次 search() 开始"},
+ {id:"q",x:270,y:72,w:160,h:34,k:"n-box",t:"query.weight 造计划"},
+ {id:"pick",x:255,y:136,w:190,h:38,k:"n-dec",t:"Index 持有哪种 Executor?"},
+ {id:"single",x:40,y:212,w:170,h:38,k:"n-term",t:"SingleThread（默认）"},
+ {id:"pool",x:480,y:212,w:180,h:38,k:"n-term",t:"ThreadPool（显式设置）"},
+ {id:"serial",x:40,y:278,w:170,h:34,k:"n-box",t:"调用线程顺序跑每段"},
+ {id:"spawn",x:480,y:278,w:180,h:34,k:"n-box",t:"每段各 spawn 一个任务"}
+];
+var EDGES=[
+ {f:"start",t:"q",lab:""},
+ {f:"q",t:"pick",lab:""},
+ {f:"pick",t:"single",lab:"默认",no:true},
+ {f:"pick",t:"pool",lab:"set_multithread",yes:true},
+ {f:"single",t:"serial",lab:"for 循环"},
+ {f:"pool",t:"spawn",lab:"scope.spawn"}
+];
+var STEPS=[
+ {t:"第 1 步 · 查询开始，计划先造好",b:"无论哪种执行器，search_with_executor 都先造一次 Weight 并校验 schema。执行器只决定任务怎么调度。",s:"let weight = query.weight(enabled_scoring)?",hot:["start","q"],edge:0},
+ {t:"第 2 步 · 走到执行器选择",b:"Index 默认持有 SingleThread；只有显式调用 set_multithread_executor 才会换成 ThreadPool。执行器是配置，不是自动决策。",s:"self.inner.index.search_executor()",hot:["q","pick"],edge:1},
+ {t:"第 3 步 · 默认分支：调用线程串行",b:"单线程分支用 for 循环逐段调 f(arg)，不用 collect（避免栈追踪膨胀）。这是绝大多数查询的实际路径。",s:"for arg in args { result.push(f(arg)?); }",hot:["single","serial"],edge:2},
+ {t:"第 4 步 · 显式线程池分支",b:"set_multithread_executor 建一个带线程名的 rayon 池。Warming 子系统的 warming_executor 也复用同一枚举。",s:"Executor::multi_thread(num_threads, \"tantivy-search-\")",hot:["pick","pool"],edge:3},
+ {t:"第 5 步 · 按段 spawn，无降级分支",b:"线程池对每个段都 spawn 一个任务；段数小于线程数时线程会空闲，但代码没有'段少就退回串行'的判断。段数=1 时结果上等于串行。",s:"for (idx, arg) in args.into_iter().enumerate() { scope.spawn(..); }",hot:["pool","spawn"],edge:5}
+];
+function el(tag,attrs,txt){var e=document.createElementNS("http://www.w3.org/2000/svg",tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(txt!=null)e.textContent=txt;return e}
+var nodes=document.getElementById("nodes"),edges=document.getElementById("edges");
+function center(n){return {cx:n.x+n.w/2,cy:n.y+n.h/2}}
+NODES.forEach(function(n){
+  var g=el("g",{"class":n.k,id:"n-"+n.id});
+  g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:n.k==="n-term"?14:6}));
+  g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+n.h/2+4,"text-anchor":"middle"},n.t));
+  nodes.appendChild(g);
+});
+EDGES.forEach(function(e,i){
+  var a=center(NODES.filter(function(n){return n.id===e.f})[0]);
+  var b=center(NODES.filter(function(n){return n.id===e.t})[0]);
+  var path=el("path",{d:"M"+a.cx+","+(a.cy+18)+" L"+b.cx+","+(b.cy-19),"class":"edge",id:"e"+i,"marker-end":"url(#ah)"});
+  edges.appendChild(path);
+  if(e.lab)edges.appendChild(el("text",{x:(a.cx+b.cx)/2+4,y:(a.cy+b.cy)/2,"class":"edge-lab "+(e.yes?"yes":e.no?"no":"")},e.lab));
+});
+var cur=0;
+function render(){
+ NODES.forEach(function(n){document.getElementById("n-"+n.id).setAttribute("class",n.k+(STEPS[cur].hot.indexOf(n.id)>=0?" n-cur":" n-dim"))});
+ EDGES.forEach(function(e,i){document.getElementById("e"+i).setAttribute("class","edge"+(STEPS[cur].edge===i?" hot":""))});
+ document.getElementById("t").textContent=STEPS[cur].t;
+ document.getElementById("b").textContent=STEPS[cur].b;
+ document.getElementById("s").textContent=STEPS[cur].s;
+ document.getElementById("cur").textContent=cur+1;
+ document.getElementById("prev").disabled=cur===0;
+ document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("total").textContent=STEPS.length;
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render()}};
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render()}};
+document.getElementById("reset").onclick=function(){cur=0;render()};
+render();
+</script>
+</body>
+</html>
