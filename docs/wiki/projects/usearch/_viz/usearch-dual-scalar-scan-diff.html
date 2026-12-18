@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>转换前后一次扫描的取数与算术差异</title>
+<!-- viz: project=usearch feature=storage-query-scalar-dual
+     source: include/usearch/dense/ram_index.hpp#staged_rows_bytes
+     kind: state-diff
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--hot:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .cols{display:flex;gap:12px}.panel{flex:1;border:1px solid var(--line);border-radius:9px;overflow:hidden;background:#fff}
+  .panel h3{margin:0;padding:8px 11px;font-size:12px;background:var(--paper);border-bottom:1px solid var(--line);color:#123f39}
+  .row{display:flex;justify-content:space-between;padding:7px 11px;border-bottom:1px solid #eef3f1;font-size:11px}
+  .row:last-child{border-bottom:none}.row .k{color:#5d716e}.row .v{font-family:Consolas,monospace;color:#173d37}
+  .row.hl{background:#eaf4ef}.row .v em{color:#8a9a98;font-style:normal;font-size:10px}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}.controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+</style>
+</head>
+<body>
+<h2>转换前 vs 转换后：扫描看到的是同一种行</h2>
+<div class="sub">存储 i8、查询 f32。左栏是入参与中转的内存，右栏是导入后算法实际使用的形态。点“下一步”逐段看。</div>
+<div class="cols">
+  <div class="panel"><h3>转换前（调用方 / 中转区）</h3><div id="before"></div></div>
+  <div class="panel"><h3>转换后（staging / 扫描）</h3><div id="after"></div></div>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var ROWS=[
+ {k:"查询行 dtype",b:"f32",a:"i8 <em>存储标量</em>"},
+ {k:"128 维每行字节",b:"512",a:"128 <em>+ 8 范数</em>"},
+ {k:"中转 f32 行",b:"512 字节 <em>f64→f32 用</em>",a:"不参与扫描"},
+ {k:"取数宽度",b:"f32 逐维乘",a:"i8 逐维乘 <em>可升宽到 f32</em>"},
+ {k:"转换次数",b:"N×D 次 cast <em>入口一次</em>",a:"0 <em>核内不再转</em>"},
+ {k:"范数来源",b:"源标量算的不能用",a:"导入后重算 <em>同解释</em>"}
+];
+var STEPS=[
+ {title:"① 左右两栏对比",body:"左栏是调用方提交的 f32 查询与 staging 预留的中转行，右栏是导入后的 i8 行。转换把左侧变成右侧，之后扫描只看右侧。",n:6},
+ {title:"② 入参与中转",body:"f32 查询每行 512 字节；staged_rows_bytes 另留一条 128×4 字节的 f32 中转行，给 f64 输入降宽用。查询标量不同不要求存储扩容。",n:3},
+ {title:"③ 取数与算术",body:"扫描按 i8 读行，查询加载一次、四候选并行。若 kit 的加载函数升宽（如 FP8→f32），那是编译期固定的，不是按查询标量决定。",n:4},
+ {title:"④ 成本只落在入口",body:"N×D 次 cast 在入口一次完成；若推到每次比较，成本放大到 N×候选数×D。staging 让这 N×D 次转换在连续内存上完成。",n:5}
+];
+var cur=0;
+function render(){
+ var n=STEPS[cur].n;
+ document.getElementById("before").innerHTML=ROWS.slice(0,n).map(function(r,i){return '<div class="row'+(i===n-1?' hl':'')+'"><span class="k">'+r.k+'</span><span class="v">'+r.b+'</span></div>';}).join("");
+ document.getElementById("after").innerHTML=ROWS.slice(0,n).map(function(r,i){return '<div class="row'+(i===n-1?' hl':'')+'"><span class="k">'+r.k+'</span><span class="v">'+r.a+'</span></div>';}).join("");
+ var s=STEPS[cur];document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>
