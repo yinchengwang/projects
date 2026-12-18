@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>受限正则的拼装步骤</title>
+<!-- viz: project=sonic feature=fst-prefix-regex-lookup
+     source: core/src/store/fst/mod.rs#lookup_begins_
+     source: core/src/lexer/ranges.rs#write_to
+     kind: flow-chart
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f4f8f6;--hot:#176b55;--bad:#c8705c}
+  *{box-sizing:border-box}
+  body{margin:0;padding:20px;background:var(--bg);color:var(--ink);font:14px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:15px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:8px}
+  .flow{display:flex;flex-direction:column;gap:6px}
+  .node{border:1px solid #b8ccc6;border-radius:7px;background:var(--paper);padding:7px 10px;font-size:11.5px}
+  .node.dec{border-color:#d9b98a;background:#fdf3e7}
+  .node.hot{border-color:var(--hot);box-shadow:0 0 0 2px rgba(23,107,85,.18);background:#e2f0ea}
+  .node.dim{opacity:.35}
+  .node b{color:#14513f}
+  .node .s{font-family:Consolas,monospace;font-size:10px;color:#5d716e;margin-top:3px;word-break:break-all}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:5px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace}
+</style>
+</head>
+<body>
+<h2>"fox" → fox([\x{0}-\x{24F}]*)：四步拼出受限正则</h2>
+<div class="sub">前缀先转义，再拼字符类与量词；字符类来自按语种选的静态区间表。</div>
+<div class="flow" id="flow"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var NODES=[
+ {t:"regex_escape(word) → 转义前缀元字符",s:"\"fox\" → \"fox\"；\"c++\" → \"c\\+\\+\"",dec:false},
+ {t:"push('(')",s:"regex_str = \"fox(\"",dec:false},
+ {t:"LexerRegexRange::from(word) 按语种选区间",s:"whatlang::detect_script(\"fox\") → Latin → RANGE_LATIN",dec:true},
+ {t:"write_to：写 [\\x{0}-\\x{24F}]",s:"RANGE_LATIN = [('\\u{0000}','\\u{024F}')]",dec:false},
+ {t:"push_str(\"*)\") → 完整正则",s:"fox([\\x{0}-\\x{24F}]*)",dec:false},
+ {t:"fst_regex::Regex::new → graph.search(regex).into_stream()",s:"编译自动机，惰性产出匹配词流",dec:false}
+];
+var STEPS=[
+ {hot:[0],title:"① 前缀先 regex_escape",
+  body:"lookup_begins_ 第一行把 word 用 regex_escape 转义，把 + * . ( ) 等元字符变成字面量。之后前缀部分的每个字节都是确定匹配，不会被当成量词。",
+  sym:"let mut regex_str = regex_escape(word);"},
+ {hot:[1,2,3],title:"② 按语种取区间并写出字符类",
+  body:"LexerRegexRange::from(word) 调 whatlang::detect_script 判断文字，返回对应的 &'static [(char,char)] 切片；write_to 写出 [\\x{START}-\\x{END}]，多段区间直接相邻拼接。检测不出时 unwrap_or_default() 回退 RANGE_LATIN。",
+  sym:"formatter.write_char('['); for range in self.0 { write!(\"\\\\x{{{:X}}}-\\\\x{{{:X}}}\", ...) }"},
+ {hot:[4],title:"③ 加上分组与量词：只允许语种区间内的后缀",
+  body:"先 push('(')，写字符类，再 push_str(\"*)\")，得到 fox([\\x{0}-\\x{24F}]*)。与 fox(.*) 相比，后续每个字节必须落在区间内，否则自动机立即剪掉这条分支。",
+  sym:"regex_str.push('('); ... regex_str.push_str(\"*)\");"},
+ {hot:[5],title:"④ 编译自动机并搜索 FST",
+  body:"fst_regex::Regex::new(&regex_str) 编译成自动机，失败返回 Err(())（外层映射成 None）。成功则 self.graph.search(regex).into_stream() 返回惰性流，只在被消费时推进。",
+  sym:"let regex = fst_regex::Regex::new(&regex_str).map_err(|_| ())?; Ok(self.graph.search(regex).into_stream())"}
+];
+function render(){
+  var s=STEPS[cur];
+  var fe=document.getElementById("flow");fe.innerHTML="";
+  NODES.forEach(function(n,i){
+    var d=document.createElement("div");
+    d.className="node"+(n.dec?" dec":"")+(s.hot.indexOf(i)>=0?" hot":"")+(s.hot.length&&s.hot.indexOf(i)<0?" dim":"");
+    d.innerHTML="<b>"+i+"</b> · "+n.t+'<div class="s">'+n.s+'</div>';
+    fe.appendChild(d);
+  });
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+var cur=0;
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render();}};
+document.getElementById("reset").onclick=function(){cur=0;render();};
+render();
+window.__viz={kind:"flow-chart",steps:STEPS.length,get step(){return cur;},setStep:function(n){cur=Math.max(0,Math.min(STEPS.length-1,n));render();},nodes:NODES};
+</script>
+</body>
+</html>

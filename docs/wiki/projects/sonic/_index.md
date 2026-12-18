@@ -84,6 +84,8 @@ Sonic 是「只存 id 的轻量搜索索引」——用一条自定义 TCP 文�
 
 - **v2 新增**：[`f14-fst-immutable-graph-pending.md`](f14-fst-immutable-graph-pending.md) —— FST 不可变图与 pending 增量：写集合攒批、去抖合并、临时文件 rename 原子替换
 
+- **v2 新增**：[`f15-fst-prefix-regex-lookup.md`](f15-fst-prefix-regex-lookup.md) —— 前缀查询用按语种收窄的字符类正则（非 .*）在 FST 上做自动机剪枝，prefix 开关控制整条路径
+
 ## 源码落点
 
 | 路径 | 符号 | 作用 |

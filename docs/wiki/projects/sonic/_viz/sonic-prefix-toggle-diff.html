@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>prefix_matching_enabled 开关前后的候选词</title>
+<!-- viz: project=sonic feature=fst-prefix-regex-lookup
+     source: core/src/store/fst/mod.rs#lookup_begins
+     source: core/src/store/fst/mod.rs#suggest_words
+     kind: state-diff
+     steps: 3 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f4f8f6;--hot:#176b55;--new:#c3e3d6;--bad:#f6dcd4}
+  *{box-sizing:border-box}
+  body{margin:0;padding:20px;background:var(--bg);color:var(--ink);font:14px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:15px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:8px}
+  .panes{display:flex;gap:10px;flex-wrap:wrap}
+  .pane{flex:1;min-width:240px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 11px}
+  .pane h3{margin:0 0 6px;font-size:11.5px;color:#14513f}
+  .item{border:1px solid #b8ccc6;border-radius:6px;background:#fff;padding:5px 8px;font-size:11px;margin-bottom:5px;display:flex;justify-content:space-between}
+  .item.on{border-color:var(--hot);background:var(--new)}
+  .item.off{opacity:.35}
+  .item .sc{font-family:Consolas,monospace;color:#5d716e;font-size:10px}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:5px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace}
+</style>
+</head>
+<body>
+<h2>输入 "fox"、max_typo_factor=1：关掉前缀只剩纠错能命中的词</h2>
+<div class="sub">左：prefix_matching_enabled=true（默认）；右：false，仅 fuzzy_matching_enabled=true。</div>
+<div class="panes">
+  <div class="pane"><h3>prefix=true, fuzzy=true</h3><div id="on"></div></div>
+  <div class="pane"><h3>prefix=false, fuzzy=true</h3><div id="off"></div></div>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var ITEMS=[
+ {w:"fox",pre:true,fuzzy:true,sc1:"0（长度差）",sc2:"typo 0? 前缀精确→无"},
+ {w:"foxes",pre:true,fuzzy:false,sc1:"2（长度差）",sc2:"typo=1 距离 2 不命中"},
+ {w:"foxtrot",pre:true,fuzzy:false,sc1:"4（长度差）",sc2:"typo=1 距离 4 不命中"},
+ {w:"fog",pre:false,fuzzy:true,sc1:"经 typo=1 补入（距离 1）",sc2:"typo=1（距离 1）"},
+ {w:"cat",pre:false,fuzzy:false,sc1:"—",sc2:"—"}
+];
+var STEPS=[
+ {on:["fox","foxes","foxtrot","fog"],off:["fox","fog"],title:"① prefix=true：先前缀再纠错",
+  body:"suggest_words 先看 action_config.prefix_matching_enabled，为真则 lookup_begins(\"fox\") 得到 fox、foxes、foxtrot，按长度差打分放进 IndexMap；不够 limit 再用 lookup_typos 从 typo_factor=1 起补，把距离 1 的 fog 加入，fox 已在前缀结果里不会重复插入。",
+  sym:"if self.action_config.prefix_matching_enabled { if let Some(stream) = self.lookup_begins(from_word, original_word_len) { ... } }"},
+ {on:["fox","foxes","foxtrot","fog"],off:["fox","fog"],title:"② prefix=false：lookup_begins 直接返回 None",
+  body:"lookup_begins 的第二道检查 if !self.action_config.prefix_matching_enabled { return None; } 直接短路；suggest_words 跳过整个前缀分支，候选只来自 lookup_typos 循环。开关作用在 lookup_begins 入口，不是 FST 层。",
+  sym:"if !self.action_config.prefix_matching_enabled { return None; }"},
+ {on:["fox","foxes","foxtrot","fog"],off:["fox","fog"],title:"③ 结果差异：前缀补全 vs 纠错候选",
+  body:"关掉前缀后 foxes、foxtrot 消失（它们不是 typo=1 的纠错词），只留下 fox 与 fog；若 fuzzy 也关掉则返回 None。注意两组分数口径不同：前缀是 |原始词长-候选词长|，纠错是 typo_factor，调用方只能看到 (word, score)。",
+  sym:"Some(FstStreamIterator(stream).map(move |word| (word, original_word_len.abs_diff(word.len()))))"}
+];
+function render(){
+  var s=STEPS[cur];
+  function draw(id,onKeys){
+    var el=document.getElementById(id);el.innerHTML="";
+    ITEMS.forEach(function(it){
+      var on=onKeys.indexOf(it.w)>=0;
+      var d=document.createElement("div");
+      d.className="item "+(on?"on":"off");
+      d.innerHTML='<span>'+it.w+'</span><span class="sc">'+(on?(id==="on"?it.sc1:it.sc2):"未出现")+'</span>';
+      el.appendChild(d);
+    });
+  }
+  draw("on",s.on);draw("off",s.off);
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+var cur=0;
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render();}};
+document.getElementById("reset").onclick=function(){cur=0;render();};
+render();
+window.__viz={kind:"state-diff",steps:STEPS.length,get step(){return cur;},setStep:function(n){cur=Math.max(0,Math.min(STEPS.length-1,n));render();},items:ITEMS};
+</script>
+</body>
+</html>

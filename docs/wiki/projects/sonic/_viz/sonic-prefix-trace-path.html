@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>自动机在 FST 上只走匹配分支</title>
+<!-- viz: project=sonic feature=fst-prefix-regex-lookup
+     source: core/src/store/fst/mod.rs#lookup_begins_
+     kind: trace-path
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f4f8f6;--hot:#176b55;--bad:#c8705c}
+  *{box-sizing:border-box}
+  body{margin:0;padding:20px;background:var(--bg);color:var(--ink);font:14px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:15px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:8px}
+  .grid{display:flex;flex-direction:column;gap:6px}
+  .row{border:1px solid #b8ccc6;border-radius:7px;background:#fff;padding:6px 9px;font-size:11px;display:flex;gap:8px;align-items:center}
+  .row.hot{border-color:var(--hot);background:#e2f0ea}
+  .row.pruned{border-color:var(--bad);background:#fdf0ea;color:#9a4030}
+  .row.dim{opacity:.35}
+  .row .node{font-family:Consolas,monospace;font-weight:700;color:#14513f;min-width:120px}
+  .row .why{flex:1}
+  .row .res{font-family:Consolas,monospace;font-size:10px;color:#5d716e}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:5px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace}
+</style>
+</head>
+<body>
+<h2>从 FST 根沿 fox([\x{0}-\x{24F}]*) 走：只进入被接受的字节分支</h2>
+<div class="sub">FST 里词表 {fox, foxes, foxtrot, fog, cat, 快狐}；前缀 fox 之后的字节必须落在 0000–024F。</div>
+<div class="grid" id="g"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span class="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var STEPS=[
+ {rows:[
+   {node:"root --'c'-->",why:"首字节不是 'f'，自动机前缀不匹配",res:"pruned",cls:"pruned"},
+   {node:"root --'f'-->",why:"匹配前缀第 1 字节 'f'",res:"advance",cls:"hot"},
+   {node:"root --'快'-->",why:"首字节 E5 不在 'f' 的转移上",res:"pruned",cls:"pruned"}
+ ],title:"① 根节点：只沿前缀首字节 'f' 前进",
+  body:"自动机从 FST 根状态开始，对每个出边字节判断是否被正则接受。前缀 fox 的第一个字节是 'f'，所以只有 'f' 分支被推进；以 'c' 开头的 cat、以 '快' 开头的快狐在根上就被剪掉，整棵子树不进入。",
+  sym:"self.graph.search(regex).into_stream()  // 乘积遍历，只走被接受的边"},
+ {rows:[
+   {node:"f --'o'--> fo",why:"匹配前缀第 2 字节 'o'",res:"advance",cls:"hot"},
+   {node:"f --其它-->",why:"不是 'o'，不满足前缀",res:"pruned",cls:"pruned"}
+ ],title:"② 沿前缀字节确定前进：f → fo → fox",
+  body:"前缀部分 regex_escape 后是字面字节序列，自动机对每一步只有唯一接受的字节：f 后必须是 o，fo 后必须是 x。FST 是确定性的，每个字节只有一个目标状态，所以这一步没有任何分支试探。",
+  sym:"regex_escape(word) → \"fox\"  // 前缀逐字节确定"},
+ {rows:[
+   {node:"fox --'e'--> foxes",why:"'e' 在 0000–024F 内，字符类接受",res:"match fox(es)",cls:"hot"},
+   {node:"fox --'t'--> foxtrot",why:"'t' 在 0000–024F 内，字符类接受",res:"match fox(trot)",cls:"hot"},
+   {node:"fox --'g'--> fog",why:"'g' 在 0000–024F 内，字符类接受",res:"match fog",cls:"hot"},
+   {node:"fox --end--> fox",why:"前缀本身匹配（后缀 0 个字符）",res:"match fox",cls:"hot"}
+ ],title:"③ 前缀之后的字节必须落在字符类区间内",
+  body:"过了前缀后自动机处于「字符类 *」状态：后续每个字节只要在 [\\x{0}-\\x{24F}] 内就被接受，不在就剪枝。'e'、't'、'g' 都在范围内，所以 foxes、foxtrot、fog 被接受；fox 本身也接受（* 允许 0 次）。",
+  sym:"fox([\\x{0}-\\x{24F}]*)"},
+ {rows:[
+   {node:"fox --0xE5-->",why:"CJK 首字节 0xE5 超出 024F，立即剪枝",res:"pruned（快狐不会出现）",cls:"pruned"},
+   {node:"stream 输出",why:"按字典序产出被接受的词",res:"fox, foxes, fog, foxtrot",cls:"hot"}
+ ],title:"④ 剪枝与产出：流按字典序吐匹配词",
+  body:"假设某分支在 fox 后接中文（0xE5 开头的三字节），字符类不接受 0xE5，整棵子树被剪掉。最终 stream 按字典序产出 fox、foxes、fog、foxtrot；调用方消费到 limit 即可停止，流是惰性的。",
+  sym:"FstStreamIterator(stream).map(|word| (word, original_word_len.abs_diff(word.len())))"}
+];
+function render(){
+  var s=STEPS[cur];
+  var g=document.getElementById("g");g.innerHTML="";
+  s.rows.forEach(function(r){
+    var d=document.createElement("div");
+    d.className="row "+(r.cls||"");
+    d.innerHTML='<span class="node">'+r.node+'</span><span class="why">'+r.why+'</span><span class="res">'+r.res+'</span>';
+    g.appendChild(d);
+  });
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+var cur=0;
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render();}};
+document.getElementById("reset").onclick=function(){cur=0;render();};
+render();
+window.__viz={kind:"trace-path",steps:STEPS.length,get step(){return cur;},setStep:function(n){cur=Math.max(0,Math.min(STEPS.length-1,n));render();},stepsData:STEPS};
+</script>
+</body>
+</html>
