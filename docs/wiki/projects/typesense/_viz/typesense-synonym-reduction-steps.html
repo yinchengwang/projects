@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>synonym_reduction_internal 的递归替换</title>
+<!-- viz: project=typesense feature=synonyms-and-query-coverage
+     source: src/synonym_index.cpp#synonym_reduction_internal
+     kind: step-machine
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f4f8f6;--hot:#176b55;--ok:#c3e3d6;--warn:#c8705c}
+  *{box-sizing:border-box}
+  body{margin:0;padding:20px;background:var(--bg);color:var(--ink);font:14px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:15px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:8px}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 11px;margin-bottom:7px}
+  .panel h3{margin:0 0 5px;font-size:11.5px;color:#14513f}
+  .toks{display:flex;gap:4px;flex-wrap:wrap}
+  .tok{border:1px solid #b8ccc6;border-radius:5px;background:#fff;padding:4px 8px;font-family:Consolas,monospace;font-size:11px;color:#31514a}
+  .tok.hit{border-color:var(--hot);background:#e2f0ea;font-weight:700}
+  .tok.new{border-color:#3ba17f;background:var(--ok)}
+  .tok.dim{opacity:.35}
+  .hashes{font-family:Consolas,monospace;font-size:10.5px;color:#5d716e;margin-top:5px}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:5px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace}
+</style>
+</head>
+<body>
+<h2>从 ["iphone","15"] 出发：替换、递归、再替换，直到不再变化</h2>
+<div class="sub">定义：s1 root=iphone, syn=[iphone],[apple,phone]；s2 syn=[apple,phone],[smartphone]。</div>
+<div class="panel"><h3>当前词序列（递归栈顶）</h3><div class="toks" id="toks"></div>
+<div class="hashes" id="hashes"></div></div>
+<div class="panel"><h3>已收集的变体 results</h3><div class="toks" id="res"></div></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var STEPS=[
+ {toks:["iphone","15"],hit:[],new:[],res:[],hashes:"processed_syn_hashes = {}",
+  title:"① 入口：window_len 从 tokens.size() 开始递减",
+  body:"synonym_reduction 先判 synonym_definitions 非空，建空的 processed_syn_hashes，以 start_window_size=2、start_index_pos=0 调 synonym_reduction_internal。优先试最长窗口 [iphone,15]：算哈希查 synonym_index 未命中。",
+  sym:"synonym_reduction_internal(tokens, tokens.size(), 0, processed, results)"},
+ {toks:["iphone","15"],hit:[0],new:[],res:[],hashes:"命中 hash([iphone]) → [s1]；写法 [iphone] 自身跳过",
+  title:"② 窗口缩到 1：命中 s1 的 root 哈希",
+  body:"window_len=1 时窗口 [iphone] 的哈希命中 synonym_index，取到 [s1]。遍历 s1.synonyms：写法 [iphone] 的哈希等于窗口哈希，continue 跳过自身；写法 [apple,phone] 不同，构造新序列。",
+  sym:"if(syn_def_hash == syn_hash) continue;"},
+ {toks:["apple","phone","15"],hit:[0,1],new:[0,1],res:[],hashes:"processed = {hash(iphone), hash(apple,phone), hash(apple), hash(phone)}",
+  title:"③ 替换成 [apple,phone,15] 并递归",
+  body:"new_tokens = 前缀 + 目标写法 + 后缀 = [] + [apple,phone] + [15]。把窗口、目标写法与两者各 token 的哈希都塞进 processed_syn_hashes，置 recursed=true，以相同 window_len 从 start_index 递归。",
+  sym:"synonym_reduction_internal([apple,phone,15], 1, 0, processed, results)"},
+ {toks:["smartphone","15"],hit:[0],new:[0],res:["apple phone 15"],hashes:"递归到 [smartphone,15]；回到 [apple,phone,15] 时 !recursed 输出变体",
+  title:"④ 递归链：apple phone → smartphone，防环靠 processed",
+  body:"[apple,phone,15] 的 len=2 窗口 [apple,phone] 命中 s1、s2：s1 的 iphone 写法哈希已处理跳过；s2 的 [smartphone] 未处理，替换成 [smartphone,15] 再递归。[smartphone,15] 里 [smartphone] 命中 s2，apple phone 写法哈希已处理，不再展开，!recursed 于是把 [smartphone,15] 压进 results。回到上一层同理收集 [apple,phone,15]。",
+  sym:"processed_syn_hashes.emplace(syn_def_hash); processed_syn_hashes.emplace(syn_hash);"},
+ {toks:["iphone","15"],hit:[],new:[],res:["apple phone 15","smartphone 15"],hashes:"results 只含替换过的变体，不含原始查询",
+  title:"⑤ 收束：原始查询不进入 results",
+  body:"synonym_reduction 返回两条变体。原始 [iphone,15] 由 Index::search 单独搜索；q_pos_synonyms 里的每条变体在 do_synonym_search 中各跑一次 fuzzy_search_fields，结果并入 all_result_ids。",
+  sym:"for(const auto& syn_tokens : q_pos_synonyms) fuzzy_search_fields(...)"}
+];
+function render(){
+  var s=STEPS[cur];
+  var te=document.getElementById("toks");te.innerHTML="";
+  s.toks.forEach(function(t,i){
+    var d=document.createElement("span");
+    d.className="tok"+(s.hit.indexOf(i)>=0?" hit":"")+(s.new.indexOf(i)>=0?" new":"");
+    d.textContent=t;te.appendChild(d);
+  });
+  document.getElementById("hashes").textContent=s.hashes;
+  var re=document.getElementById("res");re.innerHTML="";
+  (s.res.length?s.res:["（空）"]).forEach(function(r){var d=document.createElement("span");d.className="tok"+(s.res.length?" new":"");d.textContent=r;re.appendChild(d);});
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+var cur=0;
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render();}};
+document.getElementById("reset").onclick=function(){cur=0;render();};
+render();
+window.__viz={kind:"step-machine",steps:STEPS.length,get step(){return cur;},setStep:function(n){cur=Math.max(0,Math.min(STEPS.length-1,n));render();},stepsData:STEPS};
+</script>
+</body>
+</html>

@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>覆盖规则匹配与改写分支</title>
+<!-- viz: project=typesense feature=synonyms-and-query-coverage
+     source: src/index.cpp#check_for_overrides
+     source: src/index.cpp#process_filter_overrides
+     kind: flow-chart
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f4f8f6;--hot:#176b55;--bad:#c8705c}
+  *{box-sizing:border-box}
+  body{margin:0;padding:20px;background:var(--bg);color:var(--ink);font:14px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:15px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:8px}
+  .flow{display:flex;flex-direction:column;gap:6px}
+  .node{border:1px solid #b8ccc6;border-radius:7px;background:var(--paper);padding:7px 10px;font-size:11.5px}
+  .node.dec{border-color:#d9b98a;background:#fdf3e7}
+  .node.hot{border-color:var(--hot);box-shadow:0 0 0 2px rgba(23,107,85,.18);background:#eef7f2}
+  .node.dim{opacity:.35}
+  .node b{color:#14513f}
+  .node .s{font-family:Consolas,monospace;font-size:10px;color:#5d716e;margin-top:3px}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:5px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace}
+</style>
+</head>
+<body>
+<h2>check_for_overrides：从最长窗口往下滑，精确命中才吸收词</h2>
+<div class="sub">规则：query="best"、filter_by="category:phone"、remove_matched_tokens=true；输入 "best iphone"。</div>
+<div class="flow" id="flow"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var NODES=[
+ {t:"process_filter_overrides 遍历每条 override",s:"静态规则先试原始 query，再试同义词变体",dec:false},
+ {t:"规则词与查询词匹配吗？",s:"best 命中 query_tokens 里的 best",dec:true},
+ {t:"check_for_overrides：window_len 从最长往下滑",s:"search_field 拿近似候选 → get_exact_matches 收窄",dec:false},
+ {t:"exact_strt_size != 0 ？",s:"精确命中才吸收",dec:true},
+ {t:"吸收词：从 tokens 移除并记 absorbed_tokens",s:"tokens = [iphone]；absorbed = {best}",dec:false},
+ {t:"remove_matched_tokens：按规则词集合再删一次",s:"filters 追加 category:phone",dec:false},
+ {t:"未命中：跳过该窗口，slide_window 为真才继续",s:"返回 false，不修改 query/filters",dec:false}
+];
+var STEPS=[
+ {hot:[0,1],title:"① 先拿原始查询试规则",
+  body:"process_filter_overrides 对静态规则调 static_filter_query_eval：把规则 query 分词成规则词，与本次查询词比对。注释写明顺序是原始查询优先、命中即返回，只有没命中才继续试同义词变体。",
+  sym:"static_filter_query_eval(override, query_tokens, filters)"},
+ {hot:[2,3],title:"② 占位符字段走 check_for_overrides 精确收窄",
+  body:"动态查询规则拆出 {field} 占位符后，resolve_override 对每个字段调 check_for_overrides：从 tokens.size() 递减窗口长度、start_index 滑动，构造 window_tokens（最后一个 token 标 is_prefix），先 search_field 拿近似结果，再用 posting_t::get_exact_matches 收窄到精确匹配。",
+  sym:"search_field(...) → posting_t::get_exact_matches(posting_lists, ...)"},
+ {hot:[4,5],title:"③ 精确命中：吸收词 + 改写过滤条件",
+  body:"exact_strt_size != 0 时，把窗口里的词从 tokens 移除并记进 absorbed_tokens 与 field_absorbed_tokens。随后 process_filter_overrides 按 remove_matched_tokens 再删规则词；动态规则的 filter_by 里 {field} 占位符被替换成吸收词拼出的字符串。",
+  sym:"tokens = new_tokens; absorbed_tokens.insert(token);"},
+ {hot:[6],title:"④ 未命中：不修改任何状态",
+  body:"窗口找不到精确命中时返回 false；slide_window 为 false（后续字段）时只试最大窗口一次就 break。只有 resolved_override 为真（且 exact_rule_match 下词数一致）才会改 filter_by_clause 或 query_tokens，否则整条规则不生效。",
+  sym:"if(!resolved_override || (exact_rule_match && query_tokens.size() != absorbed_tokens.size())) return false;"}
+];
+function render(){
+  var s=STEPS[cur];
+  var f=document.getElementById("flow");f.innerHTML="";
+  NODES.forEach(function(n,i){
+    var d=document.createElement("div");
+    d.className="node"+(n.dec?" dec":"")+(s.hot.indexOf(i)>=0?" hot":"")+(s.hot.length&&s.hot.indexOf(i)<0?" dim":"");
+    d.innerHTML="<b>"+i+"</b> · "+n.t+'<div class="s">'+n.s+'</div>';
+    f.appendChild(d);
+  });
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+var cur=0;
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render();}};
+document.getElementById("reset").onclick=function(){cur=0;render();};
+render();
+window.__viz={kind:"flow-chart",steps:STEPS.length,get step(){return cur;},setStep:function(n){cur=Math.max(0,Math.min(STEPS.length-1,n));render();},nodes:NODES};
+</script>
+</body>
+</html>
