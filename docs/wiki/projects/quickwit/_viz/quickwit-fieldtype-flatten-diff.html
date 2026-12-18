@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>嵌套映射展开成扁平字段</title>
+<!-- viz: project=quickwit feature=fieldmappingtype-recursive-expand
+     source: quickwit/quickwit-doc-mapper/src/doc_mapper/mapping_tree.rs#build_mapping_tree_from_entries
+     source: quickwit/quickwit-doc-mapper/src/doc_mapper/mapping_tree.rs#field_name_for_field_path
+     kind: state-diff
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#eef5f2;--hot:#176b55;--add:#c3e3d6;--ok:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:22px;background:var(--bg);color:var(--ink);font:14.5px/1.65 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .panes{display:flex;gap:10px;flex-wrap:wrap}
+  .pane{flex:1;min-width:230px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 11px}
+  .pane h3{margin:0 0 6px;font-size:11.5px;color:#14513f}
+  pre{margin:0;font:11px/1.65 Consolas,monospace;color:#31514a;white-space:pre-wrap}
+  .old{color:#9a4030;text-decoration:line-through}
+  .new{background:var(--add);color:#0d4a3b;border-radius:3px;padding:0 2px}
+  .badge{display:inline-block;font-size:10px;border:1px solid #8fbfa8;border-radius:10px;padding:1px 7px;color:#14513f;margin-left:6px}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:5px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace}
+</style>
+</head>
+<body>
+<h2>展开前是嵌套 JSON 映射，展开后是「路径 → Field 编号」的扁平表</h2>
+<div class="sub">左：用户写的映射树；右：MappingTree + tantivy schema 里的实际形态。</div>
+<div class="panes">
+  <div class="pane"><h3>展开前：FieldMappingType 嵌套结构</h3><pre id="before"></pre></div>
+  <div class="pane"><h3>展开后：MappingNode / MappingLeaf <span class="badge" id="badge">0 个叶子</span></h3><pre id="after"></pre></div>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var STEPS=[
+ {n:0,title:"① 起点：嵌套的字段定义",
+  body:"映射里写了 user: object{ name: text, age: u64 } 与 tags: array<text>。object 是容器，name/age 是它的子字段；array<text> 已被语义层收敛成 Text + MultiValued。此时还没有任何 tantivy 字段编号。",
+  sym:"FieldMappingEntry { name: \"user\", mapping_type: Object(QuickwitObjectOptions { field_mappings: [...] }) }"},
+ {n:1,title:"② 根节点压入 user，object 分支递归",
+  body:"build_mapping_tree_from_entries 把 user 压进 field_path，再调 build_mapping_from_field_type；Object 分支不注册 schema 字段，而是把当前路径继续传下去递归子字段。",
+  sym:"FieldMappingType::Object(entries) → build_mapping_tree_from_entries(&entries.field_mappings, field_path, schema)"},
+ {n:2,title:"③ 叶子逐个注册 tantivy 字段",
+  body:"name 与 age 各自压入路径，field_name_for_field_path 把 [\"user\",\"name\"] 拼成 user.name；add_text_field 返回 Field 编号，包成 MappingLeaf 挂到对应分支。tags 是顶层叶子，扁平名就是 tags，基数标记为 MultiValued。",
+  sym:"field_name_for_field_path([\"user\",\"name\"]) = \"user.name\" → MappingLeaf { field, typ, cardinality }"},
+ {n:3,title:"④ 完成：树形结构与扁平 schema 并存",
+  body:"根节点有两个分支：user 是 Node（下面挂 name、age 两个 Leaf），tags 是 Leaf。schema 里只有三个扁平字段 user.name、user.age、tags；查询与写入都用点号路径在这棵树里定位叶子，存储层只认 Field 编号。",
+  sym:"MappingNode { branches: {\"user\": Node(...), \"tags\": Leaf(...)}, branches_order: [\"user\",\"tags\"] }"}
+];
+var BEFORE=[
+'root',
+'  +- user : Object',
+'  |   +- name : Text(SingleValued)',
+'  |   +- age  : U64(SingleValued)',
+'  +- tags : Text(MultiValued)   <- array<text> 的归一结果'
+];
+var AFTER=[
+'root: MappingNode',
+'  +- branches["user"] -> MappingNode',
+'  |   +- branches["name"] -> MappingLeaf { field: Field(0), typ: Text, card: Single }',
+'  |   +- branches["age"]  -> MappingLeaf { field: Field(1), typ: U64,  card: Single }',
+'  +- branches["tags"] -> MappingLeaf { field: Field(2), typ: Text, card: Multi }',
+'',
+'schema (flat):  user.name -> Field(0)   user.age -> Field(1)   tags -> Field(2)'
+];
+function render(step){
+  var s=STEPS[step];
+  document.getElementById("before").textContent=BEFORE.join("\n");
+  var lines=AFTER.slice(0, 3+s.n*1+1);
+  document.getElementById("after").textContent=lines.join("\n");
+  document.getElementById("badge").textContent=s.n+" 个叶子";
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=step+1;
+  document.getElementById("prev").disabled=step===0;
+  document.getElementById("next").disabled=step===STEPS.length-1;
+}
+var cur=0;
+document.getElementById("total").textContent=STEPS.length;
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render(cur);}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render(cur);}};
+document.getElementById("reset").onclick=function(){cur=0;render(cur);};
+render(0);
+window.__viz={kind:"state-diff",steps:STEPS.length,get step(){return cur;},setStep:function(n){cur=Math.max(0,Math.min(STEPS.length-1,n));render(cur);},before:BEFORE,after:AFTER};
+</script>
+</body>
+</html>

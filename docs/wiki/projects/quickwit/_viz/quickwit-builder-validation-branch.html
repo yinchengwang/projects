@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>构建映射器时的校验分叉路径</title>
+<!-- viz: project=quickwit feature=docmapper-builder-validation
+     source: quickwit/quickwit-doc-mapper/src/doc_mapper/doc_mapper_impl.rs#validate_fields_tokenizers
+     kind: flow-chart
+     steps: 7 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;
+    --yes:#3ba17f;--no:#c8705c;--accent:#176b55;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:var(--box-line);stroke-width:1.4;rx:6}
+  .n-box text{font-size:11px;fill:#173d37}
+  .n-dec rect{fill:var(--dec);stroke:var(--dec-line);stroke-width:1.4}
+  .n-dec text{font-size:10.5px;fill:#6b4f28}
+  .n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.4;rx:14}
+  .n-term text{font-size:11.5px;fill:#14513f;font-weight:600}
+  .n-cur rect{filter:drop-shadow(0 0 0 2px var(--hot));stroke:var(--hot);stroke-width:2.2}
+  .n-cur text{font-weight:700}
+  .n-dim{opacity:.28}
+  .edge{fill:none;stroke:#a8c4be;stroke-width:1.3}
+  .edge.hot{stroke:var(--hot);stroke-width:2.2}
+  .edge-lab{font-size:9px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .edge-lab.no{fill:var(--no)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:78px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .bad{margin-top:6px;font-size:10.5px;color:#a5472f;font-family:Consolas,monospace}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>构建映射器时的字段校验分叉路径</h2>
+<div class="sub">每一步都有「通过→继续」与「失败→bail」两条出口：坏配置在建索引阶段就被引擎拒绝。</div>
+<svg id="flow" viewBox="0 0 760 470"></svg>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">7</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">节点类型：<b>圆角</b>=进入/返回、<b>方框</b>=动作、<b>菱形</b>=判定。失败边一律标 <b>bail</b>，通过边走进下一步。</div>
+
+<script>
+var NODES = [
+  { id:"start", kind:"term", x:300, y:12,  w:160, h:38, text:"try_build → try_into" },
+  { id:"tree",  kind:"box",  x:290, y:72,  w:180, h:40, text:"build_mapping_tree", sub:"重复字段/空 object" },
+  { id:"ts",    kind:"dec",  x:290, y:132, w:180, h:54, text:"时间戳是 datetime\n且单值 + fast?" },
+  { id:"tok",   kind:"dec",  x:290, y:206, w:180, h:54, text:"分词器名唯一\n且引用已注册?" },
+  { id:"sf",    kind:"dec",  x:290, y:280, w:180, h:54, text:"默认字段存在\n且 tag 类型合法?" },
+  { id:"pk",    kind:"box",  x:290, y:354, w:180, h:40, text:"RoutingExpr::new", sub:"自动扩 tag" },
+  { id:"ok",    kind:"term", x:300, y:416, w:160, h:38, text:"返回 DocMapper" },
+  { id:"fail",  kind:"box",  x:560, y:210, w:170, h:44, text:"bail → 索引创建失败", sub:"配置错在启动期暴露" }
+];
+var EDGES = [
+  {from:"start",to:"tree",label:"",kind:"normal"},
+  {from:"tree",to:"ts",label:"",kind:"normal"},
+  {from:"ts",to:"tok",label:"通过",kind:"yes"},
+  {from:"tok",to:"sf",label:"通过",kind:"yes"},
+  {from:"sf",to:"pk",label:"通过",kind:"yes"},
+  {from:"pk",to:"ok",label:"",kind:"normal"},
+  {from:"tree",to:"fail",label:"bail",kind:"no",curve:80},
+  {from:"ts",to:"fail",label:"bail",kind:"no",curve:48},
+  {from:"tok",to:"fail",label:"bail",kind:"no",curve:24},
+  {from:"sf",to:"fail",label:"bail",kind:"no",curve:16}
+];
+var STEPS = [
+  {node:"start", title:"入口只是一层薄包装", body:"try_build 仅调用 self.try_into()，所有校验都在 TryFrom<DocMapperBuilder> 里。配置错在这里就变成 Err。", bad:"入口无逻辑"},
+  {node:"tree", title:"先建映射树", body:"build_mapping_tree 递归展开字段：每个叶子拿到 tantivy Field 编号并挂树。重复字段、空 object、无子字段的 concatenate 当场 bail。", bad:"duplicated field definition"},
+  {node:"ts", title:"时间戳五连校验", body:"validate_timestamp_field 要求路径不以点开头/结尾、能在树里找到、类型是 DateTime、单值、且 fast 为真。", bad:"should be a fast field"},
+  {node:"tok", title:"分词器注册与闭环检查", body:"自定义名不能重名、不能撞内置名、必须能 text_analyzer() 构造；随后 validate_fields_tokenizers 遍历 schema，未注册的引用名一律 bail。", bad:"unknown tokenizer `rawr`"},
+  {node:"sf", title:"默认字段与 tag 校验", body:"默认字段要存在且 indexed；tag 必须是 str/u64/i64，text 型 tag 只能用 raw tokenizer，且必须被索引。", bad:"tags collection is only allowed on text fields with the raw tokenizer"},
+  {node:"pk", title:"分区表达式编译", body:"RoutingExpr::new 把分区键编译成表达式树；其中通过 validate_tag 的字段名自动加入 tag 集合，供查询侧剪枝。", bad:"failed to interpret the partition key"},
+  {node:"ok", title:"七步全过才产出 mapper", body:"任何一步失败都返回 Err，DocMapper 根本不会被构造——这就是「配置错在启动阶段就被拒绝」的完整路径。", bad:""}
+];
+var svg=document.getElementById("flow"),NS="http://www.w3.org/2000/svg",cur=0;
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e;}
+function byId(i){for(var j=0;j<NODES.length;j++)if(NODES[j].id===i)return NODES[j];return null;}
+function anchor(n,s){if(s==="l")return{x:n.x,y:n.y+n.h/2};if(s==="r")return{x:n.x+n.w,y:n.y+n.h/2};if(s==="t")return{x:n.x+n.w/2,y:n.y};return{x:n.x+n.w/2,y:n.y+n.h};}
+function geom(a,b,c){var dx=(b.x+b.w/2)-(a.x+a.w/2),dy=(b.y+b.h/2)-(a.y+a.h/2),f,t;
+  if(Math.abs(dx)>=Math.abs(dy)){f=anchor(a,dx>=0?"r":"l");t=anchor(b,dx>=0?"l":"r");}
+  else{f=anchor(a,dy>=0?"b":"t");t=anchor(b,dy>=0?"t":"b");}
+  if(!c)return{d:"M"+f.x+","+f.y+" L"+t.x+","+t.y,mid:{x:(f.x+t.x)/2,y:(f.y+t.y)/2}};
+  var sg=dx>=0?1:-1,cx=(f.x+t.x)/2+c*sg,cy=(f.y+t.y)/2;
+  return{d:"M"+f.x+","+f.y+" Q"+cx+","+cy+" "+t.x+","+t.y,mid:{x:(f.x+2*cx+t.x)/4,y:(f.y+2*cy+t.y)/4}};}
+function render(){
+  while(svg.firstChild)svg.removeChild(svg.firstChild);
+  var cn=STEPS[cur].node,hot={};
+  EDGES.forEach(function(e,i){if(e.from===cn)hot[i]=true;});
+  EDGES.forEach(function(e,i){var a=byId(e.from),b=byId(e.to);if(!a||!b)return;
+    var g=geom(a,b,e.curve||0);
+    svg.appendChild(el("path",{d:g.d,"class":"edge"+(hot[i]?" hot":"")}));
+    if(e.label){var t=el("text",{x:g.mid.x,y:g.mid.y-4,"class":"edge-lab"+(e.kind==="no"?" no":""),"text-anchor":"middle"},e.label);svg.appendChild(t);}
+  });
+  NODES.forEach(function(n){
+    var g=el("g",{"class":"n-"+n.kind+(n.id===cn?" n-cur":"")});
+    var cx=n.x+n.w/2,cy=n.y+n.h/2;
+    if(n.kind==="dec"){
+      g.appendChild(el("rect",{x:n.x+12,y:n.y,width:n.w-24,height:n.h,rx:8}));
+      var ls=n.text.split("\n");
+      ls.forEach(function(l,i){g.appendChild(el("text",{x:cx,y:cy-(ls.length-1)*6+i*12,"text-anchor":"middle"},l));});
+    }else{
+      g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:n.kind==="term"?14:6}));
+      var ty=n.y+(n.sub?n.h/2-3:n.h/2+4);
+      g.appendChild(el("text",{x:cx,y:ty,"text-anchor":"middle"},n.text));
+      if(n.sub)g.appendChild(el("text",{x:cx,y:ty+13,"text-anchor":"middle","font-size":9,fill:"#5d716e","font-family":"Consolas,monospace"},n.sub));
+    }
+    svg.appendChild(g);
+  });
+  var s=STEPS[cur];
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div>"+'<div class="body">'+s.body+"</div>"+(s.bad?'<div class="bad">'+s.bad+"</div>":"");
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={nodes:NODES,edges:EDGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

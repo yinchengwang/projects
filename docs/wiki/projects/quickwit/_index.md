@@ -97,6 +97,8 @@ Quickwit 的定位是一句话能说清的：它不做倒排索引，它把 tant
 
 - **v2 新增**：[`f13-sequencer-ordering.md`](f13-sequencer-ordering.md) —— Sequencer 顺序保证：oneshot 预约队列、并发上传与按序发布
 
+- **v2 新增**：[`f20-docmapper-builder-validation.md`](f20-docmapper-builder-validation.md) —— DocMapperBuilder 构造校验：三道关卡七步编译，坏配置在启动阶段被拒绝
+
 ## 关键取舍
 
 **源码事实：** split 格式文档的「a split consists in a single file, with the extension `.split`」；`metastore.proto` 的「If a split has a file in the storage, it MUST be registered in the metastore」与「Before creating any file, we need to stage the split.」；`split_metadata.rs` 的「can deserialize older format automatically but can only serialize to the last version」与 `footer_offsets` 的「single call to `.get_slice(...)`」；`stable_log_merge_policy.rs` 的「optimized for splits produced by a rather stable stream of splits」与 `merge_candidate_size` 的「We don't perform merge with a single segment.」；`root.rs` 的 `root_search` 四步注释与 `max_splits_per_search` 的 `InvalidArgument`；`cost.rs` 的 `FIXED_SPLIT_COST = 5`、`Q_WC_LEADING = 125.0`；`leaf.rs` 的「Tantivy search does not make it possible to fetch data asynchronously during search」；`storage.rs` 的「Storage does not have the notion of directory separators」；`garbage_collection.rs` 的 `DELETE_SPLITS_BATCH_SIZE = 10_000`；`cluster.rs` 的「live nodes is useful for cases where ready nodes isn't specific enough」。
@@ -112,6 +114,8 @@ Quickwit 的定位是一句话能说清的：它不做倒排索引，它把 tant
 **架构推论：** 多处显式的「不做」构成设计边界：不做单 split 合并（`TooSmall`）、不做 range over tag（`tag_pruning` 的「not supported at this point」）、不做 `bytes` 字段的 tag 收集、不做未编译后端的静默降级——这些「不做」都被写进代码而不是留在文档里。
 
 **而有一处主核明显更强：可变存储的事务性与运行期可查询性。** 主核 `engine/db/` 以 WAL + MVCC + buffer pool 为核心，删除是写新版本、目录变更有事务、`EXPLAIN ANALYZE` 与 `pg_stat_*` 给出「估算 vs 实际」的闭环；Quickwit 的删除要等规划器轮询与整 split 重写、三态迁移没有事务包裹、预热决策与代价权重都是进程内的静态表。换来的是 Quickwit 能在对象存储上做到「存储成本与索引体积线性、检索按需拉字节」——用一致性强度换了水平扩展与存储经济性。
+
+- **v2 新增**：[`f21-fieldmappingtype-recursive-expand.md`](f21-fieldmappingtype-recursive-expand.md) —— FieldMappingType 递归展开：嵌套对象与数组拍平成点号路径叶子字段
 
 ## 源码落点
 
