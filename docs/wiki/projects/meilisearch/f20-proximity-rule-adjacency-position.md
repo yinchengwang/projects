@@ -145,7 +145,7 @@ let backward_proximity = cost - right_term_ngram_len;
 
 ### 第八步：非前缀边的双向查询
 
-`compute_non_prefix_edges` 处理普通词对。它先把 universe 与所有涉及的短语句图求交，空则return。然后同样做两次取数：`get_db_word_pair_proximity_docids(universe, word1, word2, forward_proximity)` 查正向；若 `backward_proximity >= 1` 且两侧都不是短语，再查 `get_db_word_pair_proximity_docids(universe, word2, word1, backward_proximity)`。反向查询的额外条件是防止短语被颠倒后仍算邻近。两次结果用 `*docids |= new_docids` 并进同一张位图——这意味着同一篇文档可能同时满足正向与反向距离，位图并集天然去重。
+`compute_non_prefix_edges` 处理普通词对。它先把 universe 与所有涉及的短语句图求交，为空就提前返回。然后同样做两次取数：`get_db_word_pair_proximity_docids(universe, word1, word2, forward_proximity)` 查正向；若 `backward_proximity >= 1` 且两侧都不是短语，再查 `get_db_word_pair_proximity_docids(universe, word2, word1, backward_proximity)`。反向查询的额外条件是防止短语被颠倒后仍算邻近。两次结果用 `*docids |= new_docids` 并进同一张位图——这意味着同一篇文档可能同时满足正向与反向距离，位图并集天然去重。
 
 ### 第九步：封装成 ComputedCondition 交回框架
 
@@ -160,6 +160,26 @@ let backward_proximity = cost - right_term_ngram_len;
 ### 第十一步：读路径与写路径的距离口径对齐
 
 写期抽取用 `index_proximity` 算距离、只写 1 到 3 档；查期建边用 `cost` 生成 0 到 3 档 `Uninit` 边加一档兜底。两处的 `MAX_DISTANCE` 是同一个常量 4（注意 `tokenize_document.rs` 里另有一个值为 8 的局部常量，只用于跨硬分隔符的额外位置偏移，不是距离上限）。读 `word_pair_proximity_docids` 时传入的距离必须是 1 到 3 的小整数，所以 `forward_proximity` 与 `backward_proximity` 都落在有效范围内。若口径错位——比如写期把档 4 也入键——查询期就永远查不到那一档，邻近信息会静默丢失。这种「读写共用常量」的纪律是这条索引能自洽的基础。
+
+### 第十二步：ByWord 与 ByAttribute 两种精度口径
+
+`get_db_word_pair_proximity_docids` 开头读 `index.proximity_precision(txn)`，按 `ProximityPrecision` 分两条完全不同的路。`ByWord`（默认）直接对 `word_pair_proximity_docids` 做按键取值，距离档原样传入。`ByAttribute` 则把传入的 `proximity` 强制改成 0——注释解释：按属性精度只有两种距离，同属性里的词在库里存成 `(0, word1, word2)`，不同属性根本没有键。它改为遍历所有可搜索字段，对每个字段把 `get_db_word_fid_docids(word1, fid)` 与 `get_db_word_fid_docids(word2, fid)` 求交再并进一张位图，最后编码塞进缓存。也就是说，同样的「邻近查询」在两种精度下走的是两张不同的数据源：一个读预制词对距离库，一个现场按字段交集算。建边时生成的成本档在 `ByAttribute` 下被折叠——所有非零距离都不再区分，这是精度设置对规则行为的直接影响。
+
+### 第十三步：短语查询也复用这张库
+
+`word_pair_proximity_docids` 不只服务排名规则，`compute_phrase_docids` 在解析短语节点时也用它。它取短语的词序列，用 `winsize = words.len().min(3)` 做滑动窗口，对窗口里每一对词调用 `get_db_word_pair_proximity_docids`：相邻对（`dist == 0`）查距离 1，隔开的对则把距离 1 到 `dist+1` 的位图全部并起来。任一对查不到就返回空位图——短语不可能匹配。所有配对位图按长度排序后逐个与候选求交，先做小的交集以提前剪枝。这里复用的是同一张「词对 + 距离 → 位图」索引，说明邻近数据同时支撑「短语是否成立」与「短语排得多近」两件事；写期那一路抽取器的价值因此被放大。
+
+### 第十四步：ngram 切分靠邻近频次选点
+
+`split_best_frequency` 处理把长词拆成两个词的任务：它枚举原词所有切分点，对每个 `(left, right)` 调 `get_db_word_pair_proximity_docids_len(None, left, right, 1)`，取距离 1 的文档频次最高的那个切法。换句话说，「哪两个词在语料里挨得最紧」这件事被反过来用于决定 ngram 怎么拆。这条路径让邻近索引不只在查询期被读，在查询解析期也参与决策——一个词该不该拆、拆在哪，靠的是写期统计出的邻近频次。这也解释了为什么邻近边成本要为 ngram 叠加 `base_cost`：既然 ngram 来自拆词，它天然带着一层「相当于几个词」的语义，成本换算必须把这层扣掉才与实际间隙对齐。
+
+### 第十五步：配对前的 universe 相离剪枝
+
+`compute_docids` 在真正的配对循环里还有一道优化。对每个左词形，它先取右子集的派生集合 `right_derivs = first_word_of_term_iter(...)`；只有当派生多于一个词形时，才回头验证左端是否与 universe 相离——左短语用 `universe.is_disjoint(ctx.get_phrase_docids(left_phrase)?)`，左词用 `ctx.word_docids(Some(universe), left_word)?` 是否为空。相离就 `continue`，整批跳过这个左词的所有配对。源码注释说明这是为了避免「过多配对」：右侧派生多时，每个左词要配很多次，先在缓存里证明左词在当前桶里一条都不命中，就能省掉后面所有注定为空的库查询。它不改变结果，只是把「注定白跑」的分支提前砍掉——与死端缓存一个思路，一个作用于路径级，一个作用于词形配对级。
+
+### 第十六步：死端缓存与长查询的边界
+
+图框架的 `cheapest_paths` 与 `dead_ends_cache` 决定邻近规则在长查询上是否可用。每枚举一条路径，框架先查这条路径前缀是否已被标记为死端；某个词对在指定距离档位图为空时，对应的 `Uninit` 边被记进缓存，后续更高成本档不再为它查库。路径总成本相同时合成一个桶，桶产出后框架把「已返回文档」从 universe 里扣掉再进下一桶，保证一篇文档不会被多条路径重复吐出。代价是：查询词越多，路径组合越多，即使有剪枝，成本档的笛卡尔积仍是邻近规则的主要开销来源——这也是 `MAX_DISTANCE = 4` 不能随意调大的另一个理由：档数每增加一档，路径分支数就多一层。
 
 <figure class="wiki-viz" data-viz="meilisearch-proximity-ranking-diff" data-kind="state-diff" data-title="两段文档在 Words、Typo 同档时经 Proximity 分桶后的顺序差异"></figure>
 
