@@ -82,6 +82,8 @@ Sonic 是「只存 id 的轻量搜索索引」——用一条自定义 TCP 文�
 
 **而有一处主核明显更强：** 主核 `engine/db/` 把「边界」写成数据——`FtSegment` 的段头显式记录 `doc_count` / `total_len` / `dict_start` / `post_start`，页池按连续块发放，目录（catalog）可查询表与列的元数据，WAL 的 redo/undo 让每次写入可回放；Sonic 的边界全是**命名约定**：五种 idx 值只写在注释里、FST 与 KV 的一致性靠超限时的 `warn` 日志、关停只置一个全局布尔。差距不在代码量（Sonic 逻辑代码不足 7000 行），在于**可查询、可校验、可回退的状态**这一层几乎没有。
 
+- **v2 新增**：[`f14-fst-immutable-graph-pending.md`](f14-fst-immutable-graph-pending.md) —— FST 不可变图与 pending 增量：写集合攒批、去抖合并、临时文件 rename 原子替换
+
 ## 源码落点
 
 | 路径 | 符号 | 作用 |

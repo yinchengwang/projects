@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>多个桶的 consolidate 在 tasker tick 上的交错</title>
+<!-- viz: project=sonic feature=fst-immutable-graph-pending
+     source: core/src/store/fst/pool.rs#consolidate
+     source: core/src/store/fst/mod.rs#should_consolidate
+     kind: timeline-gantt
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f4f8f6;--hot:#176b55;--grid:#e8efed}
+  *{box-sizing:border-box}
+  body{margin:0;padding:20px;background:var(--bg);color:var(--ink);font:14px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:15px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:8px}
+  .timeline{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px}
+  .row{display:flex;align-items:center;margin-bottom:7px;font-size:11px}
+  .lab{width:92px;color:#14513f;font-family:Consolas,monospace;font-size:10.5px}
+  .track{position:relative;flex:1;height:26px;background:#fff;border:1px solid var(--line);border-radius:5px;overflow:hidden}
+  .bar{position:absolute;top:3px;height:18px;border-radius:4px;font-size:9px;color:#fff;display:flex;align-items:center;justify-content:center;white-space:nowrap;overflow:hidden}
+  .tick{position:absolute;top:0;bottom:0;width:1px;background:var(--grid)}
+  .axis{display:flex;justify-content:space-between;font-size:9.5px;color:#8a9a98;font-family:Consolas,monospace;margin-top:2px;padding-left:92px}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:5px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace}
+</style>
+</head>
+<body>
+<h2>tasker tick 每轮只合并到期的桶：一个桶写完才轮下一个</h2>
+<div class="sub">横轴为时间（秒，0–600）；绿条=consolidate_item 实际合并耗时，浅条=should_consolidate 重置后的等待期（consolidate_after=180s）。</div>
+<div class="timeline">
+  <div id="rows"></div>
+  <div class="axis"><span>0s</span><span>180s</span><span>360s</span><span>540s</span><span>600s</span></div>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var ROWS=[
+ {name:"bucket A",bars:[{s:0,e:180,type:"wait",lab:"安静等待"},{s:180,e:230,type:"work",lab:"consolidate"}]},
+ {name:"bucket B",bars:[{s:40,e:220,type:"wait",lab:"写后重置"},{s:230,e:265,type:"work",lab:"consolidate"}]},
+ {name:"bucket C",bars:[{s:90,e:270,type:"wait",lab:"写后重置"},{s:300,e:330,type:"work",lab:"consolidate"}]},
+ {name:"tasker tick",bars:[{s:0,e:600,type:"grid",lab:""}]}
+];
+var STEPS=[
+ {hot:0,title:"① 写操作重置计时器：每个桶各自的安静期",
+  body:"每次 push_word/pop_word 成功都调 should_consolidate：把桶 id 放进 graph_consolidate 并把 last_consolidated 重置为 now。A 在 t=0 最后一次写，B 在 t=40、C 在 t=90 各有写入，所以它们的「可合并时刻」分别是 180、220、270。",
+  sym:"*last_consolidated.write().unwrap() = SystemTime::now();"},
+ {hot:1,title:"② t=180：consolidate 只挑到期的 A",
+  body:"consolidate 持 graph_rebuild_lock 与 graph_access_lock 写锁，遍历登记表：elapsed() >= consolidate_after 的只有 A。B、C 没到期留在登记表里，本轮不处理。筛选后先要把 A 从登记表移除，再进入合并循环。",
+  sym:"if force || not_consolidated_for.as_secs() >= consolidate_after { keys_consolidate.push(*key) }"},
+ {hot:2,title:"③ 逐个合并、逐个让出：A 完才到 B，C 等下一轮",
+  body:"合并循环对每个 key 重新拿 graph_access_lock 写锁，调 consolidate_item 后 drop 锁并 thread::yield_now()。所以 B 的合并在 A 完成（约 t=230）之后才开始，C 到 t=270 才到期、在 t=300 轮到；一个 tick 不会并行合并多个桶。",
+  sym:"drop(access_guard); std::thread::yield_now();"},
+ {hot:3,title:"④ 去抖的意义：频繁写的桶不会被反复重建",
+  body:"如果 B 在 t=100 又写了一次，它的 last_consolidated 会重置到 100，可合并时刻推到 280；若一直写就一直推迟。写放大因此被压在「最多每 consolidate_after 秒重建一次」，代价是繁忙桶的新词可见性变慢。",
+  sym:"should_consolidate 已在 graph_consolidate 中则直接 return，不重复登记"}
+];
+function render(){
+  var s=STEPS[cur];
+  var re=document.getElementById("rows");re.innerHTML="";
+  ROWS.forEach(function(r,ri){
+    var row=document.createElement("div");row.className="row";
+    row.innerHTML='<div class="lab">'+r.name+'</div>';
+    var track=document.createElement("div");track.className="track";
+    [180,360,540].forEach(function(t){var tk=document.createElement("div");tk.className="tick";tk.style.left=(t/600*100)+"%";track.appendChild(tk);});
+    r.bars.forEach(function(b){
+      var bar=document.createElement("div");bar.className="bar";
+      bar.style.left=(b.s/600*100)+"%";bar.style.width=((b.e-b.s)/600*100)+"%";
+      if(b.type==="wait"){bar.style.background=ri===s.hot?"#9cc9b8":"#d5e3de";bar.style.color="#14513f";}
+      else if(b.type==="work"){bar.style.background="#176b55";}
+      else{bar.style.background="transparent";}
+      bar.textContent=b.lab;track.appendChild(bar);
+    });
+    row.appendChild(track);re.appendChild(row);
+  });
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+var cur=0;
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render();}};
+document.getElementById("reset").onclick=function(){cur=0;render();};
+render();
+window.__viz={kind:"timeline-gantt",steps:STEPS.length,get step(){return cur;},setStep:function(n){cur=Math.max(0,Math.min(STEPS.length-1,n));render();},rows:ROWS};
+</script>
+</body>
+</html>

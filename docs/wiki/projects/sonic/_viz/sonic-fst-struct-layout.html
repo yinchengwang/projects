@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>FstStore 的字段布局</title>
+<!-- viz: project=sonic feature=fst-immutable-graph-pending
+     source: core/src/store/fst/mod.rs#FstStore
+     source: core/src/store/fst/mod.rs#FstStorePending
+     kind: struct-layout
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f4f8f6;--hot:#176b55;--cell:#eef4f2}
+  *{box-sizing:border-box}
+  body{margin:0;padding:20px;background:var(--bg);color:var(--ink);font:14px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:15px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:8px}
+  table{border-collapse:separate;border-spacing:4px;width:100%;font-size:11px}
+  th{text-align:left;color:#14513f;font-size:10.5px;padding:3px 6px}
+  td{border:1px solid #b8ccc6;border-radius:5px;background:#fff;padding:5px 7px;vertical-align:top}
+  td.hot{border-color:var(--hot);background:#e2f0ea;box-shadow:0 0 0 2px rgba(23,107,85,.15)}
+  td.dim{opacity:.35}
+  td .ty{font-family:Consolas,monospace;font-size:10px;color:#14513f}
+  td .w{font-family:Consolas,monospace;font-size:10px;color:#5d716e}
+  .note{margin-top:8px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:8px 11px;font-size:11px;line-height:1.65;min-height:52px}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .explain{margin-top:8px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:5px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace}
+</style>
+</head>
+<body>
+<h2>FstStore 的七个字段：图、目标、pending、两个时间戳、登记表与查询开关</h2>
+<div class="sub">宽度按 64 位平台 std 类型口径；Rust 的 repr(Rust) 允许编译器重排字段，所以看的是逻辑字段与类型宽度，不是固定偏移。</div>
+<table id="t"></table>
+<div class="note" id="note"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var FIELDS=[
+ {n:"graph",ty:"fst::Set",w:"opaque（mmap 句柄）",why:"只读状态图；所有 lookup 只读它，不查 pending"},
+ {n:"target",ty:"FstStoreId",w:"8 B（两个 u32）",why:"{collection_hash, bucket_hash}，决定路径与登记键"},
+ {n:"pending",ty:"FstStorePending",w:"16 B（两个 Arc）",why:"push / pop 两个 Arc<RwLock<HashSet<Vec<u8>>>>"},
+ {n:"last_used",ty:"Arc<RwLock<SystemTime>>",w:"8 B 指针",why:"janitor 判断闲置回收的计时器"},
+ {n:"last_consolidated",ty:"Arc<RwLock<SystemTime>>",w:"8 B 指针",why:"去抖计时：每次写成功重置为 now"},
+ {n:"graph_consolidate",ty:"Arc<RwLock<HashSet<FstStoreId>>>",w:"8 B 指针",why:"pool 级待合并登记表，多个 store 共享"},
+ {n:"action_config",ty:"FstStoreActionConfig",w:"2 B（两个 bool）",why:"prefix_matching_enabled / fuzzy_matching_enabled"}
+];
+var STEPS=[
+ {hot:["graph"],title:"① graph：唯一被查询读取的字段",
+  body:"graph 是从 .fst 文件 mmap 出来的 fst::Set。lookup_begins_ 用受限正则查它、lookup_typos_ 用 Levenshtein 自动机查它、list_words 直接流式枚举它。push_word / pop_word 不修改 graph——它不可变。",
+  sym:"pub fn lookup_begins_(&self, word: &str) -> Result<fst::set::Stream<'_, fst_regex::Regex>, ()>"},
+ {hot:["pending"],title:"② pending：两个集合分别记增与删",
+  body:"FstStorePending { pop, push } 都是 Arc<RwLock<HashSet<Vec<u8>>>>。键是词的 UTF-8 字节而非 String，合并时直接按字节比较与插入；Arc 让 pool 里的多个 store 共享同一份 pending 句柄。",
+  sym:"struct FstStorePending { pop: Arc<RwLock<HashSet<Vec<u8>>>>, push: Arc<RwLock<HashSet<Vec<u8>>>> }"},
+ {hot:["last_used","last_consolidated"],title:"③ 两个时间戳：回收与去抖",
+  body:"last_used 由 janitor 用来判断桶闲置多久可关闭；last_consolidated 在每次写成功时被 should_consolidate 重置为 now，consolidate 判断 elapsed() >= consolidate_after 才真正合并——持续写入会不断推迟合并。",
+  sym:"*last_consolidated.write().unwrap() = SystemTime::now();"},
+ {hot:["graph_consolidate","action_config","target"],title:"④ 登记表、目标与查询开关",
+  body:"graph_consolidate 是 pool 共享的待合并桶集合，store 只持有它的 Arc；target 是 (collection_hash, bucket_hash)，既用于拼 .fst 路径也用于在登记表里定位自己；action_config 控制 prefix/fuzzy 查询是否启用。",
+  sym:"store_path(target, Permanent) → <path>/<collection_hash:x>/<bucket_hash:x>.fst"}
+];
+function render(){
+  var s=STEPS[cur];
+  var t=document.getElementById("t");
+  var html="<tr><th>字段</th><th>类型</th><th>宽度</th><th>作用</th></tr>";
+  FIELDS.forEach(function(f){
+    var hot=s.hot.indexOf(f.n)>=0;
+    html+='<tr><td class="'+(hot?"hot":"dim")+'"><b>'+f.n+'</b><div class="ty">'+f.ty+'</div><div class="w">'+f.w+'</div></td>';
+    html+='<td class="'+(hot?"hot":"dim")+'" colspan="2">'+f.why+'</td></tr>';
+  });
+  t.innerHTML=html;
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+var cur=0;
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render();}};
+document.getElementById("reset").onclick=function(){cur=0;render();};
+render();
+window.__viz={kind:"struct-layout",steps:STEPS.length,get step(){return cur;},setStep:function(n){cur=Math.max(0,Math.min(STEPS.length-1,n));render();},fields:FIELDS};
+</script>
+</body>
+</html>

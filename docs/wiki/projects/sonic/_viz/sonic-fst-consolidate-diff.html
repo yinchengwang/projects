@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>consolidate 前后 .fst 与 .fst.tmp</title>
+<!-- viz: project=sonic feature=fst-immutable-graph-pending
+     source: core/src/store/fst/pool.rs#consolidate_item
+     source: core/src/store/fst/mod.rs#FstStorePathMode
+     kind: state-diff
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f4f8f6;--hot:#176b55;--new:#c3e3d6;--bad:#f6dcd4}
+  *{box-sizing:border-box}
+  body{margin:0;padding:20px;background:var(--bg);color:var(--ink);font:14px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:15px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:8px}
+  .panes{display:flex;gap:10px;flex-wrap:wrap}
+  .pane{flex:1;min-width:240px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 11px}
+  .pane h3{margin:0 0 6px;font-size:11.5px;color:#14513f}
+  .file{border:1px solid #b8ccc6;border-radius:6px;background:#fff;padding:5px 8px;font-family:Consolas,monospace;font-size:10.5px;margin-bottom:5px}
+  .file.new{border-color:var(--hot);background:var(--new)}
+  .file.gone{border-color:#c8705c;background:var(--bad);text-decoration:line-through;color:#9a4030}
+  .file.dim{opacity:.35}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:5px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace}
+</style>
+</head>
+<body>
+<h2>合并过程：.fst 旧图始终完好，新图写进 .fst.tmp 后 rename 顶替</h2>
+<div class="sub">集合目录下桶 7a3f 的三个文件状态；右边是磁盘与内存句柄的变化。</div>
+<div class="panes">
+  <div class="pane"><h3>磁盘文件</h3><div id="files"></div></div>
+  <div class="pane"><h3>内存与 pending</h3><div id="mem"></div></div>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var STEPS=[
+ {files:[{n:"7a3f.fst",v:"{apple, banana, cherry}",cls:"",note:"旧图，读路径 mmap 它"}, {n:"7a3f.fst.tmp",v:"不存在",cls:"dim"}],
+  mem:"graph_pool[B] → FstStore{graph: 旧图, push:{date}, pop:{banana}}",
+  title:"① 合并前：旧图完整，pending 记着净变化",
+  body:"push_word(date) 与 pop_word(banana) 只改 pending 集合；.fst 仍是旧版本，读路径照常工作。consolidate 筛选出该桶（elapsed >= consolidate_after 或 force），从登记表移除后进入 consolidate_item。",
+  sym:"keys_consolidate.push(*key); graph_consolidate.remove(key)"},
+ {files:[{n:"7a3f.fst",v:"{apple, banana, cherry}",cls:"",note:"旧图仍可读"}, {n:"7a3f.fst.tmp",v:"开始写入新图（有序归并）",cls:"new"}],
+  mem:"tmp_fst_builder 构建中；graph_access_lock 写锁挡住新 acquire",
+  title:"② 写临时文件：先清残留再建 SetBuilder",
+  body:"consolidate_item 拿 push/pop 写锁，open 旧图，拼出 Temporary 路径 .fst.tmp，先 remove_file 清掉上次崩溃残留，再 File::create + BufWriter + SetBuilder。push 词排序后与旧图流归并：push ≤ 旧词先插，旧词在 pop 里跳过，其余保留；每插一项检查上限。",
+  sym:"fs::remove_file(&bucket_tmp_path).ok(); fst::SetBuilder::new(BufWriter::new(tmp_fst_file))"},
+ {files:[{n:"7a3f.fst",v:"{apple, banana, cherry}",cls:"",note:"尚未替换"}, {n:"7a3f.fst.tmp",v:"{apple, cherry, date}",cls:"new",note:"finish() 成功"}],
+  mem:"tmp_fst_builder.finish() 返回 Ok；准备 rename",
+  title:"③ finish 成功：临时图已完整，旧图仍在",
+  body:"归并结束把剩余 push 词插入后调 finish()。若 finish 失败，返回 should_close=false 并打日志，pending 仍会被清空但旧图未被替换——这一轮结果不生效，下一轮再试。",
+  sym:"match tmp_fst_builder.finish() { Ok(()) => { rename...; true } Err(e) => false }"},
+ {files:[{n:"7a3f.fst",v:"{apple, cherry, date}",cls:"new",note:"rename 后新图"}, {n:"7a3f.fst.tmp",v:"已不存在（被改名）",cls:"gone"}],
+  mem:"pending 清空；graph_pool.remove(B)；下次 acquire 重新 open 新 .fst",
+  title:"④ rename 原子替换 + 关闭旧句柄",
+  body:"fs::rename(.fst.tmp, .fst) 同目录原子顶替旧图；随后清空 push/pop。回到 consolidate 循环，do_close 为真就 graph_pool.remove(key) 摘掉旧 FstStore，旧 mmap 由持有 Arc 的读者释放；下次 acquire 走 build 重新打开新图，新词 date 此时才对查询可见。",
+  sym:"fs::rename(&bucket_tmp_path, &bucket_final_path); self.graph_pool.write().unwrap().remove(key);"}
+];
+function render(){
+  var s=STEPS[cur];
+  var fe=document.getElementById("files");fe.innerHTML="";
+  s.files.forEach(function(f){
+    var d=document.createElement("div");
+    d.className="file"+(f.cls?" "+f.cls:"");
+    d.innerHTML="<b>"+f.n+"</b> : "+f.v+(f.note?"　<span style=\"opacity:.7\">"+f.note+"</span>":"");
+    fe.appendChild(d);
+  });
+  var me=document.getElementById("mem");me.innerHTML='<div class="file">'+s.mem+'</div>';
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+var cur=0;
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render();}};
+document.getElementById("reset").onclick=function(){cur=0;render();};
+render();
+window.__viz={kind:"state-diff",steps:STEPS.length,get step(){return cur;},setStep:function(n){cur=Math.max(0,Math.min(STEPS.length-1,n));render();},stepsData:STEPS};
+</script>
+</body>
+</html>

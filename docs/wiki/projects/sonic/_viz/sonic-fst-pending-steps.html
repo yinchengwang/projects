@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>push_word 与 pop_word 改的是内存集合</title>
+<!-- viz: project=sonic feature=fst-immutable-graph-pending
+     source: core/src/store/fst/mod.rs#push_word
+     source: core/src/store/fst/mod.rs#pop_word
+     kind: step-machine
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f4f8f6;--hot:#176b55;--ok:#c3e3d6;--bad:#f6dcd4}
+  *{box-sizing:border-box}
+  body{margin:0;padding:20px;background:var(--bg);color:var(--ink);font:14px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:15px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:8px}
+  .panes{display:flex;gap:10px;flex-wrap:wrap}
+  .pane{flex:1;min-width:200px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 11px}
+  .pane h3{margin:0 0 6px;font-size:11.5px;color:#14513f}
+  .chips{display:flex;gap:5px;flex-wrap:wrap;min-height:30px}
+  .chip{border:1px solid #b8ccc6;border-radius:5px;background:#fff;padding:4px 8px;font-family:Consolas,monospace;font-size:11px;color:#31514a}
+  .chip.added{border-color:var(--hot);background:var(--ok);font-weight:700}
+  .chip.gone{border-color:#c8705c;background:var(--bad);text-decoration:line-through;color:#9a4030}
+  .chip.hot{border-color:var(--hot);box-shadow:0 0 0 2px rgba(23,107,85,.15)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:5px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace}
+</style>
+</head>
+<body>
+<h2>graph 不动：push/pop 只改 pending 两个集合，并按规则互相抵消</h2>
+<div class="sub">磁盘图固定为 {apple, banana, cherry}；看每次调用后 push / pop 集合的变化。</div>
+<div class="panes">
+  <div class="pane"><h3>graph（磁盘 .fst，只读）</h3><div class="chips" id="graph"></div></div>
+  <div class="pane"><h3>pending.push</h3><div class="chips" id="push"></div></div>
+  <div class="pane"><h3>pending.pop</h3><div class="chips" id="pop"></div></div>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var GRAPH=["apple","banana","cherry"];
+var STEPS=[
+ {call:"push_word(\"date\")",push:["date"],pop:[],added:["date"],gone:[],ret:"true",title:"① 新词进 pending.push",
+  body:"date 不在 graph、不超过 40 字节、图未超限、push 集合未满。insert 字节后调 should_consolidate 登记该桶并重置 last_consolidated。graph 不变，所以此刻查询还看不到 date。",
+  sym:"pending.push.insert(word_bytes.to_vec()); self.should_consolidate(); true"},
+ {call:"push_word(\"apple\")",push:["date"],pop:[],added:[],gone:[],ret:"false",title:"② 已在图里的词直接拒绝",
+  body:"graph.contains(\"apple\") 为真，返回 false，不写集合。已在磁盘图里的词不需要再 push；若它之前在 pending.pop 里，pop_word 逻辑保证不会同时出现（push 会先移除 pop）。",
+  sym:"if self.graph.contains(&word) { return false; }"},
+ {call:"push_word(\"date\")",push:["date"],pop:[],added:[],gone:[],ret:"false",title:"③ 重复 push 被集合去重",
+  body:"pending.push.contains(\"date\") 为真，直接返回 false；HashSet 保证同一个词只记一次，合并时只重建一次。同时检查 len() >= max_words，集合满也拒绝。",
+  sym:"if pending_push_guard.contains(word_bytes) || pending_push_guard.len() >= max_words { return false; }"},
+ {call:"pop_word(\"banana\")",push:["date"],pop:["banana"],added:[],gone:[],ret:"true",title:"④ 删除词进 pending.pop",
+  body:"banana 在 graph 里且不在 pending.pop 里，插入 pop 集合后 should_consolidate。注意它只是被标记，读路径 lookup_begins/list_words 仍只看 graph，合并前 banana 依然能被查到。",
+  sym:"pending.pop.insert(word_bytes.to_vec()); self.should_consolidate(); true"},
+ {call:"pop_word(\"date\")",push:[],pop:["banana"],added:[],gone:["date"],ret:"false",title:"⑤ 抵消：pop 未合并的 push 词不登记 pop",
+  body:"pop_word 先看 pending.push 含 date，把它移除（抵消之前未合并的 push）；再判 graph.contains(\"date\") 为假，返回 false——磁盘图里本来就没有它，不需要进 pop。两个集合的净变化始终相对当前磁盘图。",
+  sym:"if pending.push.read().contains(word_bytes) { pending.push.write().remove(word_bytes); } if !self.graph.contains(word_bytes) { return false; }"}
+];
+function render(){
+  var s=STEPS[cur];
+  function draw(id,arr,isHot){
+    var el=document.getElementById(id);el.innerHTML="";
+    arr.forEach(function(w){
+      var d=document.createElement("span");
+      var cls="chip";
+      if(isHot&&s.added.indexOf(w)>=0)cls+=" added";
+      if(isHot&&s.gone.indexOf(w)>=0)cls+=" gone";
+      d.className=cls;d.textContent=w;el.appendChild(d);
+    });
+  }
+  draw("graph",GRAPH,false);draw("push",s.push,true);draw("pop",s.pop,true);
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body"><b>'+s.call+'</b> → '+s.ret+'。'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+var cur=0;
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render();}};
+document.getElementById("reset").onclick=function(){cur=0;render();};
+render();
+window.__viz={kind:"step-machine",steps:STEPS.length,get step(){return cur;},setStep:function(n){cur=Math.max(0,Math.min(STEPS.length-1,n));render();},stepsData:STEPS};
+</script>
+</body>
+</html>
