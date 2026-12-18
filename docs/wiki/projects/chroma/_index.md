@@ -184,6 +184,8 @@ refs:
 
 - **v2 新增**：[`f71-collection-sync-api.md`](f71-collection-sync-api.md) —— Collection 同步门面：add/get/query/update/upsert/delete 只转发，校验与嵌入收在 CollectionCommon，非法参数在发请求前拦下
 
+- **v2 新增**：[`f72-async-collection-api.md`](f72-async-collection-api.md) —— AsyncCollection：准备/校验/嵌入/转换仍同步，只在 _client 后端调用处 await，并发由调用方 gather 组织
+
 ## 源码落点
 
 | 路径 | 符号 | 作用 |

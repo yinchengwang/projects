@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>三个并发调用在事件循环上的重叠</title>
+<!-- viz: project=chroma feature=async-collection-api
+     source: chromadb/api/models/AsyncCollection.py#query
+     source: chromadb/api/models/AsyncCollection.py#get
+     kind: timeline-gantt
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f4f8f6;--hot:#176b55;--grid:#e8efed}
+  *{box-sizing:border-box}
+  body{margin:0;padding:20px;background:var(--bg);color:var(--ink);font:14px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:15px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:8px}
+  .timeline{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px}
+  .row{display:flex;align-items:center;margin-bottom:7px;font-size:11px}
+  .lab{width:92px;color:#14513f;font-family:Consolas,monospace;font-size:10.5px}
+  .track{position:relative;flex:1;height:26px;background:#fff;border:1px solid var(--line);border-radius:5px;overflow:hidden}
+  .bar{position:absolute;top:3px;height:18px;border-radius:4px;font-size:9px;color:#fff;display:flex;align-items:center;justify-content:center;white-space:nowrap;overflow:hidden}
+  .axis{display:flex;justify-content:space-between;font-size:9.5px;color:#8a9a98;font-family:Consolas,monospace;margin-top:2px;padding-left:92px}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:5px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace}
+</style>
+</head>
+<body>
+<h2>asyncio.gather 三个调用：准备阶段串行，等待 IO 时重叠</h2>
+<div class="sub">横轴为时间（毫秒，0–120）；深绿=同步准备，浅绿=await 网络等待，灰=排队未开始。</div>
+<div class="timeline">
+  <div id="rows"></div>
+  <div class="axis"><span>0</span><span>30</span><span>60</span><span>90</span><span>120ms</span></div>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var ROWS=[
+ {name:"query #1",bars:[{s:0,e:8,type:"prep",lab:"准备+嵌入"},{s:8,e:55,type:"io",lab:"await _query"},{s:55,e:60,type:"post",lab:"transform"}]},
+ {name:"query #2",bars:[{s:8,e:16,type:"prep",lab:"准备+嵌入"},{s:16,e:70,type:"io",lab:"await _query"},{s:70,e:74,type:"post",lab:"transform"}]},
+ {name:"get",bars:[{s:16,e:20,type:"prep",lab:"准备"},{s:20,e:40,type:"io",lab:"await _get"},{s:40,e:43,type:"post",lab:"transform"}]},
+ {name:"事件循环",bars:[{s:0,e:120,type:"loop",lab:""}]}
+];
+var STEPS=[
+ {hot:0,title:"① query#1 同步准备后让出",
+  body:"事件循环进入 query#1：同步执行 _validate_and_prepare_query_request（含嵌入文本 a），到 await self._client._query 时让出。8ms 后 query#2 开始。",
+  sym:"query_request = self._validate_and_prepare_query_request(...); await self._client._query(...)"},
+ {hot:1,title:"② 三个协程依次准备，IO 阶段重叠",
+  body:"query#2 在 8–16ms 做自己的准备；get 在 16–20ms 做校验。之后三条都在 await 后端调用，网络等待重叠：get 在 40ms 先回，query#1 在 55ms，query#2 在 70ms。总耗时约 74ms，而不是三者之和。",
+  sym:"q = asyncio.gather(col.query(query_texts=[\"a\"]), col.query(query_texts=[\"b\"]), col.get(ids=[\"x\"]))"},
+ {hot:2,title:"③ 响应回来各自同步转换",
+  body:"每条请求的 await 返回后同步执行 _transform_*_response（补齐 data），耗时很短（3–5ms），期间事件循环继续跑其它协程。准备与转换都不 await，所以不会被切换。",
+  sym:"return self._transform_query_response(response=query_results, include=query_request[\"include\"])"},
+ {hot:3,title:"④ 如果嵌入函数阻塞：时间轴会被拉直",
+  body:"若 _embed_record_set 调的是阻塞网络/重模型，query#1 的准备阶段会卡住事件循环几十到几百毫秒，query#2 与 get 连开始都开始不了，IO 重叠消失。要避免就用 asyncio.to_thread 包装嵌入或使用异步嵌入实现。",
+  sym:"_embed_record_set → _embed 是同步函数；AsyncCollection 不自动包线程池"}
+];
+function render(){
+  var s=STEPS[cur];
+  var re=document.getElementById("rows");re.innerHTML="";
+  ROWS.forEach(function(r,ri){
+    var row=document.createElement("div");row.className="row";
+    row.innerHTML='<div class="lab">'+r.name+'</div>';
+    var track=document.createElement("div");track.className="track";
+    [30,60,90].forEach(function(t){var tk=document.createElement("div");tk.className="tick";tk.style.position="absolute";tk.style.left=(t/120*100)+"%";tk.style.top="0";tk.style.bottom="0";tk.style.width="1px";tk.style.background="#e8efed";track.appendChild(tk);});
+    r.bars.forEach(function(b){
+      var bar=document.createElement("div");bar.className="bar";
+      bar.style.left=(b.s/120*100)+"%";bar.style.width=((b.e-b.s)/120*100)+"%";
+      if(b.type==="prep")bar.style.background="#176b55";
+      else if(b.type==="io")bar.style.background=ri===s.hot?"#9cc9b8":"#c3e3d6";
+      else if(b.type==="post")bar.style.background="#5d8f7f";
+      else{bar.style.background="transparent";}
+      if(b.type==="io")bar.style.color="#0d4a3b";
+      bar.textContent=b.lab;track.appendChild(bar);
+    });
+    row.appendChild(track);re.appendChild(row);
+  });
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+var cur=0;
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render();}};
+document.getElementById("reset").onclick=function(){cur=0;render();};
+render();
+window.__viz={kind:"timeline-gantt",steps:STEPS.length,get step(){return cur;},setStep:function(n){cur=Math.max(0,Math.min(STEPS.length-1,n));render();},rows:ROWS};
+</script>
+</body>
+</html>

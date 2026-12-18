@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>AsyncCollection 的 await 链路</title>
+<!-- viz: project=chroma feature=async-collection-api
+     source: chromadb/api/models/AsyncCollection.py#add
+     source: chromadb/api/async_fastapi.py#_add
+     kind: flow-chart
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f4f8f6;--hot:#176b55;--bad:#c8705c}
+  *{box-sizing:border-box}
+  body{margin:0;padding:20px;background:var(--bg);color:var(--ink);font:14px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:15px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:8px}
+  .flow{display:flex;flex-direction:column;gap:6px}
+  .node{border:1px solid #b8ccc6;border-radius:7px;background:var(--paper);padding:7px 10px;font-size:11.5px}
+  .node.async{border-color:#9cc9b8;background:#e2f0ea}
+  .node.hot{border-color:var(--hot);box-shadow:0 0 0 2px rgba(23,107,85,.18);background:#d8ecdf}
+  .node.dim{opacity:.35}
+  .node b{color:#14513f}
+  .node .s{font-family:Consolas,monospace;font-size:10px;color:#5d716e;margin-top:3px}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:5px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace}
+</style>
+</head>
+<body>
+<h2>await 链：AsyncCollection.add → AsyncClient._add → AsyncFastAPI._add → httpx</h2>
+<div class="sub">绿框 = async 函数；灰框 = 同步函数。整条链上只有 await 边界会让出事件循环。</div>
+<div class="flow" id="flow"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var NODES=[
+ {t:"AsyncCollection.add(...)  async def",s:"方法体第一段同步执行",async:true},
+ {t:"_validate_and_prepare_add_request(...)  同步",s:"normalize → validate → _embed_record_set → AddRequest",async:false},
+ {t:"await self._client._add(...)",s:"self._client 是 AsyncServerAPI（AsyncClient 的 _server）",async:true},
+ {t:"await AsyncClient._add(...)",s:"转发给 self._server._add(...) 并带 tenant/database",async:true},
+ {t:"await AsyncFastAPI._add(...)",s:"BaseHTTPClient 序列化 + httpx.AsyncClient 发请求",async:true},
+ {t:"await httpx.AsyncClient 响应",s:"IO 等待点：事件循环切换到其它协程",async:true},
+ {t:"回到 add：return None",s:"无响应转换（add 返回 None）",async:false}
+];
+var STEPS=[
+ {hot:[0,1],title:"① add 先同步跑完准备",
+  body:"AsyncCollection.add 虽是 async def，但方法体在第一个 await 之前是同步执行的：_validate_and_prepare_add_request 完成规范化、校验、缺 embeddings 时调嵌入函数。这段时间事件循环不会被让出。",
+  sym:"add_request = self._validate_and_prepare_add_request(ids=ids, embeddings=embeddings, ...)"},
+ {hot:[2,3],title:"② 第一次 await：交给 AsyncClient 再转给 AsyncServerAPI",
+  body:"await self._client._add(...) 把控制权交给 _client；_client 是创建集合时传入的 AsyncServerAPI（AsyncClient 的 self._server）。AsyncClient._add 自己也是 async def，只做一层转发：return await self._server._add(...)。",
+  sym:"return await self._server._add(ids=ids, collection_id=collection_id, embeddings=embeddings, ...)"},
+ {hot:[4,5],title:"③ 真正的 IO 在 AsyncFastAPI 的 httpx 调用",
+  body:"AsyncFastAPI._add 是 async def，继承 BaseHTTPClient 的请求辅助：序列化参数、用 httpx.AsyncClient 发请求并 await 响应。这是整条链上真正可能挂起的地方——事件循环在此切换到其它协程。",
+  sym:"async def _add(...): ... await self._client.request(...) ..."},
+ {hot:[6],title:"④ 响应返回后同步收尾",
+  body:"httpx 响应到达后逐层 return 回 add；add 没有响应转换，直接返回 None。get/query 则在 await 返回后同步调 _transform_*_response 补齐 data。整个过程中同步函数（校验/嵌入/转换）从不 await，也不会被打断。",
+  sym:"return self._transform_get_response(response=get_results, include=get_request[\"include\"])"}
+];
+function render(){
+  var s=STEPS[cur];
+  var fe=document.getElementById("flow");fe.innerHTML="";
+  NODES.forEach(function(n,i){
+    var d=document.createElement("div");
+    d.className="node"+(n.async?" async":"")+(s.hot.indexOf(i)>=0?" hot":"")+(s.hot.length&&s.hot.indexOf(i)<0?" dim":"");
+    d.innerHTML="<b>"+i+"</b> · "+n.t+'<div class="s">'+n.s+'</div>';
+    fe.appendChild(d);
+  });
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+var cur=0;
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render();}};
+document.getElementById("reset").onclick=function(){cur=0;render();};
+render();
+window.__viz={kind:"flow-chart",steps:STEPS.length,get step(){return cur;},setStep:function(n){cur=Math.max(0,Math.min(STEPS.length-1,n));render();},nodes:NODES};
+</script>
+</body>
+</html>

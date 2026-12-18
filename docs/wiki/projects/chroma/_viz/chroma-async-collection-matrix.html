@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>AsyncCollection 方法与异步落点矩阵</title>
+<!-- viz: project=chroma feature=async-collection-api
+     source: chromadb/api/models/AsyncCollection.py#AsyncCollection
+     source: chromadb/api/models/CollectionCommon.py#_validate_and_prepare_add_request
+     kind: matrix-grid
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f4f8f6;--hot:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:20px;background:var(--bg);color:var(--ink);font:14px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:15px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:8px}
+  table{border-collapse:separate;border-spacing:4px;width:100%;font-size:11px}
+  th{text-align:left;color:#14513f;font-size:10.5px;padding:3px 6px}
+  td{border:1px solid #b8ccc6;border-radius:5px;background:#fff;padding:5px 7px;vertical-align:top;font-size:10.5px}
+  td.mname{font-family:Consolas,monospace;font-weight:700;color:#14513f}
+  td.hot{border-color:var(--hot);background:#e2f0ea;box-shadow:0 0 0 2px rgba(23,107,85,.15)}
+  td.dim{opacity:.35}
+  .y{color:#176b55;font-weight:700}.n{color:#c8705c;font-weight:700}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:5px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace}
+</style>
+</head>
+<body>
+<h2>每个方法：准备同步、后端 await、转换同步</h2>
+<div class="sub">行 = AsyncCollection 的方法；列 = 同步准备 / await 后端 / 响应转换。绿=该列有动作，灰=不经过。</div>
+<table id="t"></table>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var ROWS=[
+ {m:"add / upsert / update",prep:"_validate_and_prepare_*_request",call:"_add / _upsert / _update",post:"—",key:0},
+ {m:"get / query",prep:"_validate_and_prepare_get/query_request",call:"_get / _query",post:"_transform_get/query_response",key:1},
+ {m:"delete",prep:"_validate_and_prepare_delete_request",call:"_delete",post:"—（直接返回 DeleteResult）",key:2},
+ {m:"count / peek / status",prep:"—（无参数准备）",call:"_count / _peek / _get_indexing_status",post:"_transform_peek_response（仅 peek）",key:3},
+ {m:"search / conditional",prep:"maybe_cast_one_to_many / _embed_search_string_queries",call:"_search / _begin_conditional_transaction",post:"—",key:4}
+];
+var STEPS=[
+ {hot:[0,1,2,3,4],col:0,title:"① 同步准备列：与 Collection 共用 CollectionCommon",
+  body:"add/upsert/update 调 normalize_insert_record_set + validate_insert_record_set；get/query 调 validate_include / validate_n_results 等；delete 检查至少一个条件。这些准备函数是同步的，AsyncCollection 直接调用，异常消息里的 in add. 后缀与同步版一致。",
+  sym:"add_request = self._validate_and_prepare_add_request(ids=ids, embeddings=embeddings, ...)"},
+ {hot:[0,1,2,3,4],col:1,title:"② await 后端列：唯一让出事件循环的地方",
+  body:"每个方法都 await self._client._xxx(...)；_client 是 AsyncServerAPI（AsyncClient 把 self._server 传给集合）。AsyncClient._add 再 await self._server._add，最终到 AsyncFastAPI 的 async def _add 用 httpx.AsyncClient 发请求。",
+  sym:"await self._client._add(collection_id=self.id, ids=..., embeddings=..., tenant=self.tenant, database=self.database)"},
+ {hot:[1,3],col:2,title:"③ 响应转换列：await 之后仍是同步函数",
+  body:"get/query 在 await 返回后调同步的 _transform_get_response / _transform_query_response 按 include 补齐 data；peek 的 _transform_peek_response 写在 await 的参数位置。转换不涉及 IO，不会再次让出。",
+  sym:"return self._transform_get_response(response=get_results, include=get_request[\"include\"])"},
+ {hot:[4],col:2,title:"④ search 与 conditional：嵌入/强转同步，只有后端调用异步",
+  body:"search 先 maybe_cast_one_to_many 归一列表，再同步 _embed_search_string_queries 嵌入字符串查询，最后 await _client._search；conditional 先 await _client._begin_conditional_transaction() 再包成 AsyncConditionalCollectionTransaction。嵌入函数若阻塞，会卡住事件循环。",
+  sym:"embedded_searches = [self._embed_search_string_queries(search) for search in searches_list]; await self._client._search(...)"}
+];
+function render(){
+  var s=STEPS[cur];
+  var t=document.getElementById("t");
+  var html="<tr><th>方法</th><th>同步准备</th><th>await 后端</th><th>响应转换</th></tr>";
+  ROWS.forEach(function(r){
+    var hot=s.hot.indexOf(r.key)>=0;
+    html+='<tr><td class="mname '+(hot?"hot":"dim")+'">'+r.m+'</td>';
+    [r.prep,r.call,r.post].forEach(function(v,ci){
+      var c="";
+      if(ci===s.col)c=" hot"; else if(hot)c=" dim";
+      html+='<td class="'+c.trim()+'">'+v+'</td>';
+    });
+    html+="</tr>";
+  });
+  t.innerHTML=html;
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+var cur=0;
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render();}};
+document.getElementById("reset").onclick=function(){cur=0;render();};
+render();
+window.__viz={kind:"matrix-grid",steps:STEPS.length,get step(){return cur;},setStep:function(n){cur=Math.max(0,Math.min(STEPS.length-1,n));render();},rows:ROWS};
+</script>
+</body>
+</html>
