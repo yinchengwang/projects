@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>过滤合成推进</title>
+<!-- viz: project=lancedb feature=queryfilter-and-compose
+     source: rust/lancedb/src/query.rs#add_filter
+     source: rust/lancedb/src/query.rs#and_filters
+     source: rust/lancedb/src/query.rs#check_filter
+     kind: step-machine
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --sql:#cfe8de;--df:#dce9f5;--err:#f3c6bd;--hot:#f3b8ac;--ok:#3ba17f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .track{display:flex;flex-direction:column;gap:5px}
+  .slot{border:1px solid #cbd9e4;border-radius:7px;background:var(--paper);padding:7px 10px;font-size:11.5px;display:flex;gap:10px;align-items:center;min-height:38px}
+  .slot .lab{font-weight:600;color:#33534d;min-width:90px}
+  .slot .val{font-family:Consolas,monospace;font-size:11px;color:#2c4a44;word-break:break-all}
+  .slot.on{background:var(--hot);box-shadow:inset 0 0 0 2px #d0604f}
+  .slot.sql{background:var(--sql)}.slot.df{background:var(--df)}.slot.err{background:var(--err)}
+  .controls{display:flex;gap:8px;align-items:center;margin-top:13px;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  button:disabled{opacity:.4;cursor:default}
+  .no{margin-left:auto;color:var(--muted);font-size:11.5px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:11px 13px;min-height:92px}
+  .explain .t{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .b{font-size:12px;line-height:1.7}
+  .explain .s{margin-top:7px;font-family:Consolas,monospace;font-size:11px;color:var(--muted)}
+</style>
+</head>
+<body>
+<h2>连续 only_if：第二个条件先加括号再 AND</h2>
+<div class="sub">每步只改一个状态格。绿色格是 SQL 形态，蓝色是 DataFusion 表达式，红色是记录的延迟错误。</div>
+<div class="track" id="track"></div>
+<div class="controls">
+  <button id="prev">← 上一步</button><button class="primary" id="next">下一步 →</button>
+  <button id="auto">自动播放</button><span class="no">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var STEPS=[
+ {t:"起点：三个空槽",b:"filter、filter_error、prepared_subquery 都是 None。执行会是无过滤查询。",s:"QueryRequest::default()",f:{},hot:"filter"},
+ {t:"第 1 条：直接放入",b:"only_if(\"tenant='acme'\") 造 Sql 过滤。filter 为 None，add_filter 走 None => new 分支，只做一次 SQL 规范化就把条件放进槽。",s:"add_filter -> None => new",f:{filter:"Sql(tenant='acme')"},hot:"filter",cls:"sql"},
+ {t:"第 2 条：同类 AND",b:"only_if(\"status='published'\") 命中 Sql+Sql 分支，生成 (tenant='acme') AND (status='published')。两边括号是主动加的，防止 OR/AND 优先级改义。",s:"and_filters(Sql,Sql)",f:{filter:"Sql((tenant='acme') AND (status='published'))"},hot:"filter",cls:"sql"},
+ {t:"第 3 条：跨类降级",b:"only_if_expr(col(\"score\").gt(lit(0.8))) 命中 DF+Sql 分支：表达式先经 expr_to_sql_string 降级成 SQL 串，再拼进 AND。结果整体降成 Sql 形态，类型安全在这一刻丢失。",s:"and_filters(Datafusion,Sql)",f:{filter:"Sql(((tenant...) AND (status...)) AND (score > 0.8))"},hot:"filter",cls:"sql"},
+ {t:"一次失败：记错不抛",b:"若叠加 Substrait 包，and_filters 进通配臂返回 Err。add_filter 把消息写进 filter_error 就返回，filter 保持原值。builder 仍返回 Self，链式调用毫无察觉。",s:"add_filter -> filter_error = Some(...)",f:{filter:"Sql(((tenant...) ...))",filter_error:"cannot combine a Substrait filter with another filter"},hot:"error",cls:"err"},
+ {t:"执行前统一抛出",b:"execute -> create_plan -> check_filter 读到 filter_error，返回 InvalidInput，查询根本不进扫描器配置。没有错误才按最终形态分派到扫描器。",s:"check_filter() -> Err(InvalidInput)",f:{filter:"Sql(...)",filter_error:"check_filter -> Err"},hot:"error",cls:"err"}
+];
+var KEYS=[{k:"filter",label:"filter（合成结果）"},{k:"error",label:"filter_error（延迟错误）"},{k:"sub",label:"prepared_subquery（缓存）"}];
+var i=0,timer=null;
+function render(){
+  var s=STEPS[i],f=s.f||{};
+  document.getElementById("track").innerHTML=KEYS.map(function(x){
+    var val=x.k==="filter"?(f.filter||"None"):x.k==="error"?(f.filter_error||"None"):(i===1||i===2||i===3?"已清空":"None");
+    var cls="slot";
+    if(s.hot===x.k){cls+=" on";if(s.cls==="sql"&&x.k==="filter")cls+=" sql";if(s.cls==="err"&&x.k==="error")cls+=" err";}
+    else if(x.k==="filter"&&f.filter)cls+=" sql";
+    else if(x.k==="error"&&f.filter_error)cls+=" err";
+    return '<div class="'+cls+'"><span class="lab">'+x.label+'</span><span class="val">'+val+'</span></div>';
+  }).join("");
+  document.getElementById("explain").innerHTML='<div class="t">'+s.t+'</div><div class="b">'+s.b+'</div><div class="s">'+s.s+'</div>';
+  document.getElementById("cur").textContent=String(i+1);
+  document.getElementById("prev").disabled=i===0;
+  document.getElementById("next").disabled=i>=STEPS.length-1;
+}
+function stop(){if(timer){clearInterval(timer);timer=null;}document.getElementById("auto").textContent="自动播放";}
+document.getElementById("prev").onclick=function(){stop();if(i>0){i--;render();}};
+document.getElementById("next").onclick=function(){stop();if(i<STEPS.length-1){i++;render();}};
+document.getElementById("auto").onclick=function(){if(timer){stop();return;}if(i>=STEPS.length-1){i=0;render();}this.textContent="暂停";timer=setInterval(function(){if(i>=STEPS.length-1){stop();return;}i++;render();},1800);};
+document.getElementById("total").textContent=String(STEPS.length);
+render();
+</script>
+</body>
+</html>

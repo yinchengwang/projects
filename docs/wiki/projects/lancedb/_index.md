@@ -99,6 +99,8 @@ refs:
 
 - **v2 新增**：[`f28-scan-pagination-projection.md`](f28-scan-pagination-projection.md) —— 普通扫描分页：limit/offset/select 三字段下推扫描器，结果按 Arrow 批次流返回
 
+- **v2 新增**：[`f29-queryfilter-and-compose.md`](f29-queryfilter-and-compose.md) —— QueryFilter 三态：SQL/表达式/Substrait 的 AND 合成九宫格与延迟报错
+
 ## 关键取舍
 
 **LanceDB 最重要的取舍是「不可变分片 + 版本指针」**。每次写入产生新版本，时间旅行只需换 manifest 指针；代价是查询句柄必须处理「看到哪个版本」的一致性策略。
@@ -112,6 +114,8 @@ refs:
 **与主核（多模态数据库内核 `engine/db/`）的关系**：两者在「版本可见性、索引访问方法、谓词下推、能力注册、编目分层」五个问题上同构；PG 的 `pg_index.indisvalid`、`pg_settings.source`、`pg_locks`、`pg_stat_activity.wait_event_type`、`EXPLAIN ANALYZE` 这些可查询视图，是 LanceDB 明显缺失的一层——**「系统当前是什么状态、为什么这样、实际做了什么」必须能回答**。
 
 **与 AI 工程的关系**：五个域直接可用——句柄级一致性、版本快照、组合检索、两路融合、写后维护；agent 必须能钉住快照、校验外部元数据、显式授权远程能力，并让所有状态与执行路径可观测。
+
+- **v2 新增**：[`f30-prefilter-fast-search.md`](f30-prefilter-fast-search.md) —— prefilter 与 fast_search：过滤与检索的先后、索引与实时的取舍
 
 ## 源码落点
 

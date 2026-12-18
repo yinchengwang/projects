@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>预过滤与后过滤的扫描顺序分叉</title>
+<!-- viz: project=lancedb feature=prefilter-fast-search
+     source: rust/lancedb/src/query.rs#postfilter
+     source: rust/lancedb/src/table/query.rs#configure_scanner
+     kind: flow-chart
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;
+    --hot:#176b55;--ok:#3ba17f;--no:#c8705c}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:var(--box-line);stroke-width:1.4;rx:6}
+  .n-dec rect{fill:var(--dec);stroke:var(--dec-line);stroke-width:1.4;rx:6}
+  .n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.4;rx:14}
+  .n-box text,.n-dec text,.n-term text{font-size:11px;fill:#173d37}
+  .n-cur rect{stroke:var(--hot);stroke-width:2.4;filter:drop-shadow(0 0 0 2px #176b55)}
+  .n-dim{opacity:.28}
+  .edge{fill:none;stroke:#a8c4be;stroke-width:1.3}
+  .edge.hot{stroke:var(--hot);stroke-width:2.2}
+  .edge-lab{font-size:9.5px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:5px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace}
+</style>
+</head>
+<body>
+<h2>同一次查询，prefilter 决定过滤发生在 ANN 之前还是之后</h2>
+<div class="sub">橙色菱形是请求字段上的判定；绿框是最终交给 Lance 扫描器的调用序列。</div>
+<svg id="chart" viewBox="0 0 680 320" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <marker id="ar" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#a8c4be"/></marker>
+    <marker id="arh" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#176b55"/></marker>
+  </defs>
+  <g id="nodes"></g>
+  <g id="edges"></g>
+</svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var NODES=[
+  {id:"q",x:40,y:20,w:150,h:40,t:"QueryRequest 构造",cls:"box"},
+  {id:"d1",x:250,y:14,w:190,h:52,t:"base.prefilter ?",cls:"dec"},
+  {id:"f1",x:20,y:130,w:180,h:54,t:"scanner.prefilter(true)\n先过滤缩小数据集",cls:"box"},
+  {id:"a1",x:250,y:130,w:190,h:54,t:"ANN 在过滤后集合上取 k\n再 refine 精排",cls:"term"},
+  {id:"a2",x:480,y:130,w:180,h:54,t:"ANN 先取 limit×refine_factor\n再按过滤条件筛候选",cls:"box"},
+  {id:"f2",x:250,y:236,w:190,h:50,t:"结果：可能少于 limit 行",cls:"dec"}
+];
+var EDGES=[
+  {a:"q",b:"d1",lab:"prefilter",hot:1},
+  {a:"d1",b:"f1",lab:"true（默认）",hot:1},
+  {a:"f1",b:"a1",lab:"",hot:1},
+  {a:"d1",b:"a2",lab:"false：postfilter()",hot:0},
+  {a:"a2",b:"f2",lab:"筛选后凑不满",hot:0}
+];
+var STEPS=[
+  {hot:["q","d1"],title:"① 请求里有两个独立布尔位",
+   body:"QueryRequest::default() 写 prefilter=true、fast_search=false。调用方带 only_if 过滤时，先看 prefilter 决定过滤发生在向量检索前还是 refine 阶段；fast_search 是另一个正交旋钮，这里先只走过滤顺序。",
+   sym:"QueryRequest { prefilter: bool, fast_search: bool, refine_factor: Option<u32> }"},
+  {hot:["f1","a1"],title:"② prefilter=true：先过滤，再 ANN",
+   body:"configure_scanner 调 scanner.prefilter(true)，过滤谓词在 ANN 之前生效：扫描器先把候选集合缩小到满足条件的行，再在缩小后的集合里取 k 个近邻。高选择性过滤下这能稳定返回 limit 条。",
+   sym:"scanner.prefilter(query.base.prefilter)"},
+  {hot:["a2","f2"],title:"③ postfilter()：先 ANN，再在候选上过滤",
+   body:"postfilter() 把 prefilter 改成 false 并清空 prepared_subquery。configure_scanner 下推 prefilter(false)，ANN 按 limit×refine_factor 先取候选，过滤在 refine 阶段施加；若候选里满足条件的不足，结果会少于 limit，甚至为空。",
+   sym:"fn postfilter(mut self) { self.mut_query().prepared_subquery = None; self.mut_query().prefilter = false; self }"},
+  {hot:["a2"],title:"④ 后过滤用 refine_factor 放大候选池",
+   body:"refine_factor 默认 None（内核约 1.5 倍 limit）；设为 3 就是先取 30 个候选（limit=10）再筛。放大倍数能补回被筛掉的命中，但评分与精排计算量线性上升——这是延迟换召回。",
+   sym:"scanner.refine(refine_factor)"},
+  {hot:["a1","a2"],title:"⑤ 两条路在 configure_scanner 合流",
+   body:"无论 prefilter 取真取假，configure_scanner 都依次设置 ordered_results、limit、prefilter、fast_search、filter、refine。本仓只到把字段翻译成 Scanner 调用为止，过滤与 ANN 的内部调度由 Lance 内核执行。",
+   sym:"configure_scanner → scanner.prefilter / scanner.fast_search / scanner.refine"}
+];
+function render(step){
+  var hot=STEPS[step].hot;
+  var ns=document.getElementById("nodes"), es=document.getElementById("edges");
+  ns.innerHTML=""; es.innerHTML="";
+  NODES.forEach(function(n){
+    var g=document.createElementNS("http://www.w3.org/2000/svg","g");
+    g.setAttribute("class","n-"+n.cls+(hot.indexOf(n.id)>=0?" n-cur":"")+(hot.length&&hot.indexOf(n.id)<0?" n-dim":""));
+    var r=document.createElementNS("http://www.w3.org/2000/svg","rect");
+    r.setAttribute("x",n.x);r.setAttribute("y",n.y);r.setAttribute("width",n.w);r.setAttribute("height",n.h);
+    g.appendChild(r);
+    var lines=n.t.split("\n");
+    lines.forEach(function(line,i){
+      var tx=document.createElementNS("http://www.w3.org/2000/svg","text");
+      tx.setAttribute("x",n.x+10);tx.setAttribute("y",n.y+(lines.length>1?20+i*15:26));
+      tx.textContent=line;g.appendChild(tx);
+    });
+    ns.appendChild(g);
+  });
+  EDGES.forEach(function(e){
+    var A=NODES.filter(function(n){return n.id===e.a})[0], B=NODES.filter(function(n){return n.id===e.b})[0];
+    var x1=A.x+A.w/2, y1=A.y+A.h, x2=B.x+B.w/2, y2=B.y;
+    if(A.y===B.y){x1=A.x+A.w;y1=A.y+A.h/2;x2=B.x;y2=B.y+B.h/2;}
+    var p=document.createElementNS("http://www.w3.org/2000/svg","path");
+    p.setAttribute("class","edge"+(e.hot&&hot.length?" hot":""));
+    p.setAttribute("marker-end",e.hot&&hot.length?"url(#arh)":"url(#ar)");
+    p.setAttribute("d","M"+x1+","+y1+" L"+x2+","+y2);
+    es.appendChild(p);
+    if(e.lab){
+      var t=document.createElementNS("http://www.w3.org/2000/svg","text");
+      t.setAttribute("class","edge-lab");
+      t.setAttribute("x",(x1+x2)/2-24);t.setAttribute("y",(y1+y2)/2-4);
+      t.textContent=e.lab;es.appendChild(t);
+    }
+  });
+  var s=STEPS[step];
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=step+1;
+  document.getElementById("prev").disabled=step===0;
+  document.getElementById("next").disabled=step===STEPS.length-1;
+}
+var cur=0;
+document.getElementById("total").textContent=STEPS.length;
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render(cur);}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render(cur);}};
+document.getElementById("reset").onclick=function(){cur=0;render(cur);};
+render(0);
+window.__viz={kind:"flow-chart",steps:STEPS.length,get step(){return cur;},setStep:function(n){cur=Math.max(0,Math.min(STEPS.length-1,n));render(cur);},nodes:NODES,edges:EDGES};
+</script>
+</body>
+</html>

@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>过滤合成失败分叉</title>
+<!-- viz: project=lancedb feature=queryfilter-and-compose
+     source: rust/lancedb/src/query.rs#add_filter
+     source: rust/lancedb/src/query.rs#check_filter
+     source: rust/lancedb/src/table/query.rs#configure_scanner
+     kind: flow-chart
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;
+    --yes:#3ba17f;--no:#c8705c;--hot:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:var(--box-line);stroke-width:1.4;rx:6}
+  .n-box text{font-size:11px;fill:#173d37}
+  .n-dec rect{fill:var(--dec);stroke:var(--dec-line);stroke-width:1.4}
+  .n-dec text{font-size:10.5px;fill:#6b4f28}
+  .n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.4;rx:14}
+  .n-term text{font-size:11px;fill:#14513f;font-weight:600}
+  .n-cur rect{stroke:var(--hot);stroke-width:2.4;filter:drop-shadow(0 0 0 1px var(--hot))}
+  .edge{fill:none;stroke:#a8c4be;stroke-width:1.3}
+  .edge.hot{stroke:var(--hot);stroke-width:2.2}
+  .edge-lab{font-size:9px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .edge-lab.no{fill:var(--no)}
+  .controls{display:flex;gap:9px;align-items:center;margin-top:12px;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:78px}
+  .explain .t{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .b{font-size:11.5px;line-height:1.7}
+  .explain .s{margin-top:7px;font-family:Consolas,monospace;font-size:10.5px;color:var(--muted)}
+</style>
+</head>
+<body>
+<h2>合成分叉：能合并就走下去，不能合并记错等执行</h2>
+<div class="sub">点「下一步」沿一次含 Substrait 的查询推进，看错误被记进请求、到最后才抛出的分叉。</div>
+<svg id="flow" viewBox="0 0 760 440"></svg>
+<div class="controls">
+  <button id="prev">上一步</button><button class="primary" id="next">下一步</button><button id="reset">重来</button>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var NODES=[
+ {id:"start",kind:"term",x:290,y:14,w:180,h:38,text:"only_if / only_if_expr"},
+ {id:"canon",kind:"box",x:290,y:80,w:180,h:42,text:"SQL 先规范化",sub:"canonicalize_sql_predicate"},
+ {id:"comb",kind:"dec",x:255,y:152,w:250,h:60,text:"and_filters 能合成？"},
+ {id:"ok",kind:"box",x:60,y:250,w:190,h:46,text:"更新 filter 槽",sub:"清除 prepared_subquery"},
+ {id:"err",kind:"box",x:500,y:250,w:200,h:46,text:"记 filter_error",sub:"filter 保持原值"},
+ {id:"check",kind:"dec",x:280,y:326,w:200,h:56,text:"执行前 check_filter"},
+ {id:"run",kind:"term",x:60,y:400,w:190,h:34,text:"分派到扫描器"},
+ {id:"stop",kind:"term",x:510,y:400,w:190,h:34,text:"Err(InvalidInput)"}
+];
+var EDGES=[
+ {from:"start",to:"canon"},{from:"canon",to:"comb"},
+ {from:"comb",to:"ok",label:"是",kind:"yes"},{from:"comb",to:"err",label:"否",kind:"no",curve:40},
+ {from:"ok",to:"check"},{from:"err",to:"check"},
+ {from:"check",to:"run",label:"无错",kind:"yes"},{from:"check",to:"stop",label:"有错",kind:"no",curve:40}
+];
+var STEPS=[
+ {node:"start",t:"进入构建器",b:"调用方链式写条件。方法返回 Self，所以这里不可能返回 Result——这是延迟报错的根源。",s:"QueryBase::only_if(...)"},
+ {node:"comb",t:"合成判定",b:"add_filter 先看 SQL 是否规范化成功，再调 and_filters。同类合并、跨类降级，含 Substrait 进通配臂返回 Err。",s:"add_filter -> and_filters(existing,new)"},
+ {node:"err",t:"失败记进请求",b:"合成失败时把错误字符串写进 filter_error 就返回。filter 保持原值，不会出现半合成状态；builder 照样返回 Self。",s:"self.filter_error = Some(err.to_string())"},
+ {node:"check",t:"执行前统一抛出",b:"check_filter 是各后端执行前的必经关口。有错就 Err(InvalidInput)，查询不进扫描器；没错才按最终形态分派。",s:"check_filter() -> Err / Ok"}
+];
+var svg=document.getElementById("flow"),NS="http://www.w3.org/2000/svg",cur=0;
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e;}
+function byId(id){for(var i=0;i<NODES.length;i++)if(NODES[i].id===id)return NODES[i];return null;}
+function anchor(n,s){if(s==="l")return{x:n.x,y:n.y+n.h/2};if(s==="r")return{x:n.x+n.w,y:n.y+n.h/2};if(s==="t")return{x:n.x+n.w/2,y:n.y};return{x:n.x+n.w/2,y:n.y+n.h};}
+function geom(a,b,c){var dx=(b.x+b.w/2)-(a.x+a.w/2),dy=(b.y+b.h/2)-(a.y+a.h/2),f,t;
+ if(Math.abs(dx)>=Math.abs(dy)){f=anchor(a,dx>=0?"r":"l");t=anchor(b,dx>=0?"l":"r");}else{f=anchor(a,dy>=0?"b":"t");t=anchor(b,dy>=0?"t":"b");}
+ if(!c)return{d:"M"+f.x+","+f.y+" L"+t.x+","+t.y,mid:{x:(f.x+t.x)/2,y:(f.y+t.y)/2}};
+ var sg=dx>=0?1:-1,cx=(f.x+t.x)/2+c*sg,cy=(f.y+t.y)/2;
+ return{d:"M"+f.x+","+f.y+" Q"+cx+","+cy+" "+t.x+","+t.y,mid:{x:(f.x+2*cx+t.x)/4,y:(f.y+2*cy+t.y)/4}};}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);
+ var cn=STEPS[cur].node,hot={};EDGES.forEach(function(e,i){if(e.from===cn)hot[i]=true;});
+ EDGES.forEach(function(e,i){var a=byId(e.from),b=byId(e.to),g=geom(a,b,e.curve||0);
+   svg.appendChild(el("path",{d:g.d,"class":"edge"+(hot[i]?" hot":"")}));
+   if(e.label)svg.appendChild(el("text",{x:g.mid.x,y:g.mid.y-4,"class":"edge-lab"+(e.kind==="no"?" no":""),"text-anchor":"middle"},e.label));});
+ NODES.forEach(function(n){var cls="n-"+n.kind+(n.id===cn?" n-cur":""),g=el("g",{"class":cls});
+   if(n.kind==="dec"){g.appendChild(el("rect",{x:n.x+14,y:n.y,width:n.w-28,height:n.h,rx:8}));g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+n.h/2+4,"text-anchor":"middle"},n.text));}
+   else{g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:n.kind==="term"?14:6}));g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+(n.sub?n.h/2-3:n.h/2+4),"text-anchor":"middle"},n.text));if(n.sub)g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+n.h/2+13,"text-anchor":"middle","font-size":9,fill:"#5d716e","font-family":"Consolas,monospace"},n.sub));}
+   svg.appendChild(g);});
+ var s=STEPS[cur];document.getElementById("explain").innerHTML='<div class="t">'+s.t+'</div><div class="b">'+s.b+'</div><div class="s">'+s.s+'</div>';
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur>=STEPS.length-1;}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render();}};
+document.getElementById("reset").onclick=function(){cur=0;render();};
+render();
+</script>
+</body>
+</html>
