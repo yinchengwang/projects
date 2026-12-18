@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>合并器读多段替换快照的时序</title>
+<!-- viz: project=bleve feature=segment-merge-doc-renumber
+     source: index/scorch/introducer.go#introduceMerge
+     kind: sequence-diagram
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --hot:#d0604f;--ok:#176b55;--lane:#eef4f2}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .chart{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:11px 12px;overflow:auto}
+  .cols{display:grid;grid-template-columns:repeat(5,1fr);gap:6px;margin-bottom:8px;min-width:600px}
+  .col{text-align:center;font-size:11px;font-weight:700;color:#14513f;background:var(--lane);border:1px solid var(--line);border-radius:5px;padding:5px 2px}
+  .row{display:grid;grid-template-columns:repeat(5,1fr);gap:6px;min-width:600px;margin-bottom:5px;align-items:center}
+  .cell{min-height:34px;border:1px solid var(--line);border-radius:5px;background:#fff;padding:4px 6px;font-size:9.5px;color:#5d716e;display:flex;align-items:center;justify-content:center;text-align:center}
+  .cell.done{background:#d8ecdf;color:#14513f;border-color:#8fc3ab}
+  .cell.hot{box-shadow:inset 0 0 0 2px var(--hot);background:#f8e3dd;color:#8a3a28;font-weight:700}
+  .cell.act{background:#f0f7f4;color:#1f6d59;border-color:#a8d0c1}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:76px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>合并写新段 → 投 merges → 引入器对账 → 一次性换根</h2>
+<div class="sub">红格=当前步骤；绿格=已完成。看换根（步骤 6）之前读者始终看到旧根，新段构建不阻塞查询。</div>
+<div class="chart">
+  <div class="cols"><div class="col">合并器 mergerLoop</div><div class="col">段插件 segPlugin</div><div class="col">merges 队列</div><div class="col">引入器 introducer</div><div class="col">读者 Reader</div></div>
+  <div id="rows"></div>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">慢操作（合并写盘）全部发生在换根之外；换根只是引入器里的一次快照构造 + 指针赋值，所以搜索全程无锁。</div>
+<script>
+var ACTORS=["merger","plugin","queue","intro","reader"];
+var STEPS=[
+ {act:0,title:"① 合并器建批次、分配新段 id",
+  body:"planMergeAtSnapshot 为每个 MergeTask 建 mergeBatch，分配 newSegmentID 与 .zap 文件名，收集源段、删除位图。读者此刻照常查旧段。",
+  sym:"newSegmentID := atomic.AddUint64(&s.nextSegmentID,1)"},
+ {act:1,title:"② 段插件 MergeUsing 写新段、回传映射",
+  body:"MergeUsing 从头遍历源段存活文档写出新段，返回 newDocNums 映射表。删除文档不写出；新段 DocId 从 0 连续。这步耗时最长，但在锁外。",
+  sym:"batch.newDocNums,_ = s.segPlugin.MergeUsing(...)"},
+ {act:2,title:"③ 打包 segmentMerge 投进 merges 队列",
+  body:"把新段列表、mergedSegHistory 映射表、notifyCh 装进 segmentMerge，select 投递到 s.merges（同时监听 closeCh）。合并器随后阻塞等回执。",
+  sym:"case s.merges <- sm"},
+ {act:3,title:"④ 引入器用映射对账新增删除",
+  body:"introduceMerge 比较当前根删除位图与合并开始时的快照，差值经 oldNewDocIDs 翻译成新段编号，写入 newSegmentsDeleted——合并期间的新删除不会复活。",
+  sym:"newDocNum := history.oldNewDocIDs[oldDocNum]"},
+ {act:3,title:"⑤ 构造新快照，推进 epoch",
+  body:"保留未合并的段、追加新段、重建 offsets，构造 IndexSnapshot；epoch = nextSnapshotEpoch 并自增。这一步还没换根，读者仍看旧根。",
+  sym:"newSnapshot.epoch = s.nextSnapshotEpoch"},
+ {act:4,title:"⑥ rootLock 下换根，读者切到新段",
+  body:"在 rootLock 下 s.root=newSnapshot，解锁后旧根 DecRef、旧段解除删除保护、notify 合并器。换根后发起的新查询看到新段；持有旧引用的老查询继续用旧段。",
+  sym:"s.root = newSnapshot; close(nextMerge.notifyCh)"}
+];
+var ROWS_LABEL=["合并批次","MergeUsing","投递 merges","对账删除","构造快照","换根通知"];
+var cur=0;
+function render(){var s=STEPS[cur];var h="";
+ ROWS_LABEL.forEach(function(label,ri){
+  h+='<div class="row">';
+  ACTORS.forEach(function(a,ci){
+   var cls="cell";
+   if(ri<s.act)cls+=" done";
+   else if(ri===s.act){cls+= (ci===s.act?" hot":" act");}
+   var txt="";
+   if(ri<s.act)txt="✓";
+   else if(ri===s.act){
+    if(ci===s.act)txt=label;
+    else if(ci===0&&s.act>0)txt="✓";
+    else txt="…";
+   }
+   h+='<div class="'+cls+'">'+txt+"</div>";
+  });
+  h+="</div>";
+ });
+ document.getElementById("rows").innerHTML=h;
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+"</div>";
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

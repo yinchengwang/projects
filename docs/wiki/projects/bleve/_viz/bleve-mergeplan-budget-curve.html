@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>合并阈值与段数、写放大曲线</title>
+<!-- viz: project=bleve feature=mergeplan-tiered-selection
+     source: index/scorch/mergeplan/merge_plan.go#CalcBudget
+     kind: curve-plot
+     steps: 4 -->
+<style>
+:root{--ink:#1b2f31;--muted:#6d7f80;--line:#d9e5e2;--bg:#fff;--paper:#f6faf8;--hot:#176b55;--write:#c96a52;--seg:#3ba17f}
+*{box-sizing:border-box}body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:15px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+.controls{display:flex;gap:8px;align-items:center;margin-bottom:12px}button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;cursor:pointer}button.primary{background:#176b55;border-color:#176b55;color:#fff}
+.chart{border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:12px}
+svg{width:100%;height:250px}
+.axis{stroke:#b9ccc7;stroke-width:1}.grid{stroke:#e2eae8;stroke-width:1}
+.curve{fill:none;stroke-width:2.5}.curve.write{stroke:var(--write)}.curve.seg{stroke:var(--seg)}
+.dim{opacity:.18}
+.legend{display:flex;gap:16px;font-size:11px;margin-top:7px}.lg{display:flex;align-items:center;gap:5px}.dot{width:10px;height:10px;border-radius:50%}
+.explain{border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 14px;margin-top:12px;min-height:72px}.explain .t{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .b{font-size:12px;line-height:1.7}
+.steps{display:flex;gap:4px;margin-top:10px}.st{height:3px;flex:1;border-radius:2px;background:#e2eae8;cursor:pointer}.st.done{background:#b8dcce}.st.cur{background:#3ba17f}
+.note{margin-top:10px;font-size:10.5px;color:#8a9a98}
+</style>
+</head>
+<body>
+<h2>CalcBudget 的阈值：段数上界与写放大反向变化</h2>
+<div class="sub">横轴=MaxSegmentsPerTier（每层允许段数，越大越宽松）。红=写放大，绿=查询时的段数。点下一步看取舍。</div>
+<div class="controls"><button id="prev">← 上一步</button><button id="next" class="primary">下一步 →</button><span id="stepno" style="margin-left:auto;color:#6d7f80;font-size:11.5px"></span></div>
+<div class="chart"><svg viewBox="0 0 600 250" id="svg"></svg>
+<div class="legend"><span class="lg"><span class="dot" style="background:#c96a52"></span>写放大</span><span class="lg"><span class="dot" style="background:#3ba17f"></span>查询段数</span></div></div>
+<div class="explain"><div class="t" id="et"></div><div class="b" id="eb"></div></div>
+<div class="steps" id="steps"></div>
+<div class="note">阈值越严（每层段数小），段数越少、查询越快，但重写越频繁、写放大越高。Bleve 把这条取舍显式交给 <b>MaxSegmentsPerTier / TierGrowth / SegmentsPerMergeTask</b> 三个旋钮。</div>
+<script>
+var states=[
+ {t:"两条曲线反向",b:"收紧预算 → 段数下降、查询更快，但每次合并重写更多数据 → 写放大升高。三条旋钮共同决定这个点落在哪里。",show:0},
+ {t:"宽松（每层 10 段）",b:"默认值 10：预算宽，少合并，写放大低；代价是索引里保留更多段，查询需归并更多 posting。适合写多读少。",show:1},
+ {t:"收紧（每层 3 段）",b:"改成 3：段数更少、查询延迟下降，但数据被更频繁重写，写放大上升。适合读多写少。",show:2},
+ {t:"极端：单段模式",b:"SingleSegmentMergePlanOptions 把每层段数设为 1、增长 1，预算恒为一段。查询最快、写放大最高——ForceMerge 的默认路径，适合离线整理。",show:3}
+];
+var i=0,svg=document.getElementById("svg"),steps=document.getElementById("steps");
+function draw(){var s=states[i];
+ var write="M60,60 C180,80 300,150 540,205",seg="M60,200 C180,170 300,90 540,45";
+ var html='<line class="axis" x1="50" y1="220" x2="580" y2="220"/><line class="axis" x1="50" y1="20" x2="50" y2="220"/>'+
+ '<line class="grid" x1="50" y1="120" x2="580" y2="120"/><line class="grid" x1="50" y1="70" x2="580" y2="70"/><line class="grid" x1="50" y1="170" x2="580" y2="170"/>'+
+ '<path class="curve write'+(s.show>=1?"":" dim")+'" d="'+write+'"/><path class="curve seg'+(s.show>=1?"":" dim")+'" d="'+seg+'"/>'+
+ '<text x="52" y="240" font-size="10" fill="#6d7f80">严（少段）</text><text x="470" y="240" font-size="10" fill="#6d7f80">松（多段）</text>'+
+ '<text x="8" y="30" font-size="10" fill="#6d7f80">高</text><text x="8" y="215" font-size="10" fill="#6d7f80">低</text>';
+ if(s.show>=1){html+='<circle cx="480" cy="45" r="5" fill="#3ba17f"/><text x="430" y="35" font-size="10" fill="#3ba17f">默认10</text>';}
+ if(s.show>=2){html+='<circle cx="200" cy="120" r="5" fill="#c96a52"/><text x="210" y="115" font-size="10" fill="#c96a52">收紧3</text>';}
+ if(s.show>=3){html+='<circle cx="62" cy="62" r="5" fill="#c96a52"/><text x="72" y="55" font-size="10" fill="#c96a52">单段</text>';}
+ svg.innerHTML=html;
+ document.getElementById("et").textContent="步骤 "+(i+1)+"/"+states.length+" —— "+s.t;document.getElementById("eb").textContent=s.b;document.getElementById("stepno").textContent=(i+1)+" / "+states.length;
+ steps.innerHTML=states.map(function(_,j){return '<div class="st '+(j<i?"done":(j===i?"cur":""))+'" data-j="'+j+'"></div>';}).join("");Array.prototype.forEach.call(steps.children,function(x){x.addEventListener("click",function(){i=+x.dataset.j;draw();});});}
+document.getElementById("next").addEventListener("click",function(){if(i<states.length-1){i++;draw();}});document.getElementById("prev").addEventListener("click",function(){if(i>0){i--;draw();}});draw();window.__viz={steps:states.length,ready:true};
+</script>
+</body>
+</html>

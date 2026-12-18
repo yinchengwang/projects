@@ -110,6 +110,10 @@ Bleve 不是服务，是库——没有进程、没有网络协议、没有集�
 
 - **v2 新增**：[`f13-persistence-rollback.md`](f13-persistence-rollback.md) —— 持久化与回滚：bolt 谱系作提交点、从新往旧恢复、删桶而非删段的离线回滚
 
+- **v2 新增**：[`f14-mergeplan-tiered-selection.md`](f14-mergeplan-tiered-selection.md) —— 合并计划的分层挑选：按对数预算与打分函数挑出该合并的段批次
+
+- **v2 新增**：[`f15-segment-merge-doc-renumber.md`](f15-segment-merge-doc-renumber.md) —— 段合并与文档重编号：重写存活段、回传 DocId 映射、一次性换根
+
 ## 关键取舍
 
 **源码事实：** 主接口 `Index` 只声明读写与生命周期方法，能力扩展全部走独立的单方法接口，由调用点用类型断言探测。**源码事实：** 两代索引共存，`index_meta.json` 的 `index_type` 决定开哪个；元数据里 `IndexType` 为空的老索引会静默回退成 `upside_down`。**源码事实：** scorch 的段文件名是 `%012x.zap` 格式的纪元号，删除从不改段文件、只改 roaring 位图。**源码事实：** BM25 与 tf-idf 的切换判据是 `avgDocLength > 0` 这个数值阈值，而 `BM25_k1`/`BM25_b` 是包级可变变量（1.2 / 0.75），全进程共享。**源码事实：** 最弱的 KV 后端（gtreap）没有持久化、没有批事务，而索引层把「批是否原子」的责任完全交给后端。

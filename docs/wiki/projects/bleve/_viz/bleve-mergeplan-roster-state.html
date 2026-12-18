@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>合并计划候选名单的状态</title>
+<!-- viz: project=bleve feature=mergeplan-tiered-selection
+     source: index/scorch/mergeplan/merge_plan.go#rosterCandidate
+     kind: collection-state
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --slot:#eef4f2;--slotline:#c9dcd6;--used:#c3e3d6;--best:#176b55;--hot:#d0604f;--del:#c8705c}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 11px;margin-bottom:8px}
+  .panel .hd{display:flex;align-items:baseline;gap:8px;margin-bottom:6px;flex-wrap:wrap}
+  .panel .hd b{font-size:11.5px;color:#123f39}
+  .panel .hd span{font-size:10px;color:#8a9a98;font-family:Consolas,monospace}
+  .slots{display:flex;gap:5px;flex-wrap:wrap}
+  .slot{width:80px;min-height:46px;border:1px solid var(--slotline);border-radius:5px;background:var(--slot);
+    display:flex;flex-direction:column;align-items:center;justify-content:center;font-size:9px;
+    font-family:Consolas,monospace;color:#5d716e;padding:2px}
+  .slot.hot{box-shadow:inset 0 0 0 2px var(--hot);background:#f8e3dd}
+  .slot.best{box-shadow:inset 0 0 0 2px var(--best);background:#d8ecdf}
+  .slot.del{box-shadow:inset 0 0 0 2px var(--del);background:#f6e0da}
+  .slot .id{font-size:11px;font-weight:700;color:#14513f}
+  .slot .tag{font-size:8px;color:#8a9a98}
+  .meter{margin-top:5px;font-size:10px;color:#5d716e;font-family:Consolas,monospace}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:76px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>候选池与 roster：按存活大小降序，逐轮挑分数最低的一批</h2>
+<div class="sub">红框=正在评估的起点；绿框=本轮最佳名单；粉框=删除比例高、被优先回收的段。</div>
+
+<div class="panel">
+  <div class="hd"><b>eligibles</b><span>候选池 · 按 LiveSize 降序，removeSegments 保持顺序稳定</span></div>
+  <div class="slots" id="elig"></div>
+  <div class="meter" id="eligMeter"></div>
+</div>
+<div class="panel">
+  <div class="hd"><b>roster 评分</b><span>从起点向后收集，受 SegmentsPerMergeTask 与 MaxSegmentSize 约束</span></div>
+  <div class="slots" id="roster"></div>
+  <div class="meter" id="rosterMeter"></div>
+</div>
+<div class="panel">
+  <div class="hd"><b>MergePlan.Tasks</b><span>已产出的任务 · 一个段最多进一个任务</span></div>
+  <div class="slots" id="tasks"></div>
+  <div class="meter" id="tasksMeter"></div>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">评分三项：<b>balance</b>（体量均衡）× <b>size^0.05</b>（温和惩罚大批次）× <b>nonDelRatio^weight</b>（删除回收）。分数越低越优先。</div>
+<script>
+function seg(id,v,del){return {id:id,v:v,del:del||0};}
+var STEPS=[
+ {title:"① 候选池按降序就位",
+  elig:[seg("400",400),seg("300",300),seg("200",200),seg("100",100),seg("50",50),seg("20",20)],
+  eligHot:-1, roster:[], rosterHot:-1, rosterBest:false, tasks:[],
+  body:"过滤后 400 及以下的段进入候选池，降序排列。入口处先剥离 LiveSize<=0 的全删段单独成批，避免它们干扰评分分母。",
+  sym:"sort.Sort(byLiveSizeDescending(segments)); empties → MergeTask"},
+ {title:"② 起点 400：收集一个 roster",
+  elig:[seg("400",400),seg("300",300),seg("200",200),seg("100",100),seg("50",50),seg("20",20)],
+  eligHot:0, roster:[seg("400",400),seg("300",300),seg("200",200)], rosterHot:0, rosterBest:true, tasks:[],
+  body:"从 400 向后收：400+300+200=900，没有顶到上限。这个名单体量递减，balance 偏高，分数不算最优——但它成为当前 best。",
+  sym:"candidate := &rosterCandidate{segments: roster, score: score}"},
+ {title:"③ 起点 300：更均衡的名单胜出",
+  elig:[seg("400",400),seg("300",300),seg("200",200),seg("100",100),seg("50",50),seg("20",20)],
+  eligHot:1, roster:[seg("300",300),seg("200",200),seg("100",100),seg("50",50)], rosterHot:-1, rosterBest:true, tasks:[],
+  body:"从 300 收 300+200+100+50=650，体量更均衡，balance 下降。betterThan 比较分数，这个名单替换上一个成为 best。",
+  sym:"if best==nil || candidate.betterThan(best) { best=candidate }"},
+ {title:"④ 删除多的段把分数压低",
+  elig:[seg("400",400),seg("300",300),seg("200",200,60),seg("100",100),seg("50",50),seg("20",20)],
+  eligHot:2, roster:[seg("200",200,30),seg("100",100,40),seg("50",50)], rosterHot:-1, rosterBest:true, tasks:[],
+  body:"200/100 两段各有 30/40 的删除量。nonDelRatio 下降，score 乘以 ratio^2 后大幅降低——回收删除的名单被优先选中。",
+  sym:"score *= math.Pow(nonDelRatio, o.ReclaimDeletesWeight)"},
+ {title:"⑤ 最佳名单固化成任务并移出候选",
+  elig:[seg("400",400),seg("300",300),seg("20",20)],
+  eligHot:-1, roster:[], rosterHot:-1, rosterBest:false,
+  tasks:[seg("200",200,30),seg("100",100,40),seg("50",50)],
+  body:"bestRoster 至少两段（或单段有删除），于是 append 一个 MergeTask，numMergeTasks++，再用 removeSegments 把它们移出 eligibles。循环直到段数降到预算以内。",
+  sym:"rv.Tasks=append(rv.Tasks,&MergeTask{Segments:bestRoster}); eligibles=removeSegments(eligibles,bestRoster)"}
+];
+var cur=0;
+function slotHtml(items,hot,best){
+  if(!items.length)return '<div class="slot" style="opacity:.45"><span>空</span></div>';
+  return items.map(function(s,i){
+    var c="slot"+(i===hot?" hot":"")+(best&&i>=0?" best":"")+(s.del>0?" del":"");
+    return '<div class="'+c+'"><span class="id">'+s.id+'</span><span>live '+s.v+'</span>'+(s.del?'<span class="tag">del '+s.del+'</span>':'<span class="tag">全存活</span>')+'</div>';
+  }).join("");
+}
+function render(){var s=STEPS[cur];
+  document.getElementById("elig").innerHTML=slotHtml(s.elig,s.eligHot,false);
+  document.getElementById("roster").innerHTML=slotHtml(s.roster,s.rosterHot,s.rosterBest);
+  document.getElementById("tasks").innerHTML=slotHtml(s.tasks,-1,false);
+  document.getElementById("eligMeter").textContent="候选 "+s.elig.length+" 段 · 预算内就停止挑批";
+  document.getElementById("rosterMeter").textContent="当前 roster "+s.roster.length+" 段 · 越低分越优先";
+  document.getElementById("tasksMeter").textContent="已产出 "+s.tasks.length+" 个任务 · 段不重复出现";
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+"</div>";
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

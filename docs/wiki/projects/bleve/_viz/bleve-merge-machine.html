@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>合并器逐段重写新段</title>
+<!-- viz: project=bleve feature=segment-merge-doc-renumber
+     source: index/scorch/merge.go#mergeBatch
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --src:#eef4f2;--hot:#d0604f;--ok:#176b55;--del:#c8705c;--new:#c3e3d6}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .stage{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:9px}
+  .seg{border:1px solid var(--line);border-radius:6px;background:var(--paper);padding:6px 8px;min-width:96px}
+  .seg.hot{box-shadow:inset 0 0 0 2px var(--hot);background:#f8e3dd}
+  .seg .t{font-size:10.5px;font-weight:700;color:#14513f}
+  .seg .docs{display:flex;gap:3px;margin-top:4px;flex-wrap:wrap}
+  .doc{width:20px;height:20px;border-radius:3px;background:var(--src);border:1px solid #a8c4be;font-size:9px;
+    display:flex;align-items:center;justify-content:center;color:#31514a}
+  .doc.del{background:#f6dcd4;border-color:var(--del);color:#9a4030;text-decoration:line-through}
+  .doc.new{background:var(--new);border-color:var(--ok)}
+  .arrow{display:flex;align-items:center;font-size:18px;color:#8a9a98}
+  .out{border:1px solid var(--ok);border-radius:8px;background:#eef7f2;padding:8px 10px;margin-top:5px}
+  .out .hd{font-size:10.5px;color:#14513f;font-weight:700;margin-bottom:5px}
+  .out .docs{display:flex;gap:3px;flex-wrap:wrap}
+  .map{font-size:10px;color:#5d716e;font-family:Consolas,monospace;margin-top:7px;line-height:1.7}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:76px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+</style>
+</head>
+<body>
+<h2>MergeUsing：逐段读存活文档，写进 DocId 从零开始的新段</h2>
+<div class="sub">红框=当前被读取的源段；删除文档（划掉）不写出；新段里的绿色 DocId 按写入顺序重新连续分配。</div>
+<div class="stage" id="stage"></div>
+<div class="out"><div class="hd" id="outHd">新段 N（待引入）</div><div class="docs" id="outDocs"></div><div class="map" id="map"></div></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var SEGS=[
+ {t:"S1",docs:[0,1,2],del:[1]},
+ {t:"S2",docs:[0,1],del:[]},
+ {t:"S3",docs:[0,1,2,3],del:[0,2]}
+];
+var STEPS=[
+ {hot:-1,written:0,txt:"",title:"① 三个待合并的源段",
+  body:"每段本地 DocId 都从 0 开始：S1 有 0/1/2（1 已删），S2 有 0/1，S3 有 0/1/2/3（0、2 已删）。计划器把它们挑进同一个 MergeTask，合并器为每个任务建一个 mergeBatch。",
+  sym:"mergeBatch{snapshots, segments, drops, newDocNums}"},
+ {hot:0,written:0,txt:"S1[0]→N[0]",title:"② 读 S1 的存活文档",
+  body:"遍历 S1，跳过删除的 1，把存活的 0 和 2 写进新段。新段的写入光标从 0 开始：S1 的本地 0 变成新段的 0。删除的文档根本不写出，所以不占新段空间。",
+  sym:"MergeUsing → newDocNums[0][0]=0, newDocNums[0][2]=1"},
+ {hot:1,written:2,txt:"S2[0,1]→N[2,3]",title:"③ 接着写 S2",
+  body:"S2 的本地 0、1 都存活，接着写到新段的 2、3。注意 S2 也有一个本地 0，但它在 S1 里已经用过——正因为每段本地编号各自从 0 起，才必须重编号，不能照搬。",
+  sym:"newDocNums[1][0]=2, newDocNums[1][1]=3"},
+ {hot:2,written:4,txt:"S3[1,3]→N[4,5]",title:"④ 最后写 S3",
+  body:"S3 跳过删除的 0 和 2，把存活的 1、3 写成新段的 4、5。三段共 9 个槽位，其中 3 篇删除未写出——新段只有 6 篇存活文档，空间被回收。映射表 newDocNums[j][d] 记录了每个旧编号的新去处。",
+  sym:"newDocNums[2][1]=4, newDocNums[2][3]=5"},
+ {hot:-1,written:6,txt:"映射表交给引入器",title:"⑤ 新段写出，映射表随批次投给引入器",
+  body:"MergeUsing 返回 newDocNums，新段文件用 OpenUsing 打开成 batch.new。代码把每个源段的映射包装进 mergedSegmentHistory（oldNewDocIDs=映射、oldSegment=旧快照），连同新段列表塞进 segmentMerge 投进 s.merges 队列。",
+  sym:"mergedSegHistory[ss.id]={batchID, oldNewDocIDs, oldSegment}"},
+ {hot:-1,written:6,txt:"换根后读者看新段",title:"⑥ 引入器换根，旧段失去资格",
+  body:"引入器用映射表把合并期间的新删除翻译到新段编号，构造新快照、推进 epoch、在 rootLock 下换根。读者要么看旧三段、要么看新段，没有中间态。旧段解除删除保护，清理器随后回收。",
+  sym:"s.root = newSnapshot; unmarkIneligibleForRemoval(oldFiles)"}
+];
+var cur=0;
+function docsHtml(list,del,newDoc,upto){
+  return list.map(function(d,i){
+    var isDel=del.indexOf(d)>=0;
+    var cls="doc"+(isDel?" del":"")+(newDoc?" new":"");
+    if(newDoc&&i>=upto)cls+=" del"; // 尚未写出的槽位灰掉
+    return '<div class="'+cls+'">'+d+'</div>';
+  }).join("");
+}
+function render(){var s=STEPS[cur];var html="";
+  SEGS.forEach(function(seg,i){
+    var upto=(i<s.hot||s.hot<0)?seg.docs.length:(i===s.hot?seg.docs.length:0);
+    html+='<div class="seg'+(i===s.hot?" hot":"")+'"><div class="t">'+seg.t+'</div><div class="docs">'+docsHtml(seg.docs,seg.del,false,upto)+'</div></div>';
+    if(i<SEGS.length-1)html+='<div class="arrow">＋</div>';
+  });
+  document.getElementById("stage").innerHTML=html;
+  var out=[0,1,2,3,4,5].map(function(n,i){return '<div class="doc'+(i<s.written?" new":"")+'" style="'+(i>=s.written?"opacity:.25":"")+'">'+n+'</div>';}).join("");
+  document.getElementById("outDocs").innerHTML=out;
+  document.getElementById("map").innerHTML=s.txt?("映射："+s.txt):"映射表 newDocNums[j][d] 随写入逐步生成";
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+"</div>";
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

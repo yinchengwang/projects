@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>旧段 DocId 到新段 DocId 的映射</title>
+<!-- viz: project=bleve feature=segment-merge-doc-renumber
+     source: index/scorch/introducer.go#oldNewDocIDs
+     kind: matrix-grid
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --ok:#176b55;--del:#c8705c;--hot:#d0604f;--cell:#eef4f2;--new:#c3e3d6}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .grid{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;overflow:auto}
+  table{border-collapse:collapse;font-family:Consolas,monospace;font-size:11px;min-width:100%}
+  th,td{border:1px solid var(--line);padding:5px 8px;text-align:center;min-width:54px}
+  th{background:#e7f0ed;color:#123f39;font-weight:700}
+  td.live{background:var(--new);color:#14513f}
+  td.del{background:#f6dcd4;color:#9a4030;text-decoration:line-through}
+  td.hot{box-shadow:inset 0 0 0 2px var(--hot)}
+  td.none{background:#f4f6f5;color:#b8c4c1}
+  .cap{font-size:10.5px;color:#7b8f8b;margin:7px 0 3px}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:76px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>newDocNums[j][d]：旧槽位到新槽位的映射网格</h2>
+<div class="sub">绿=存活文档映射到新段槽；红删除线=旧文档已删、不映射；红框=合并期间新增删除经映射翻译到新段编号。</div>
+<div class="grid"><table id="tbl"></table></div>
+<div class="note">行的 d 是源段本地 DocId（每段都从 0 起）；列 N 是新段槽位（0..5 连续）。删除槽位填 ∅ 表示不写出。</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var STEPS=[
+ {hot:"",title:"① 三段各自的本地编号空间",
+  body:"S1(0/1/2)、S2(0/1)、S3(0/1/2/3) 都从 0 开始。三段各有一个本地 0，若照搬会撞车——必须给每个存活文档重新分配新段的连续槽位。",
+  sym:"newDocNums [][]uint64"},
+ {hot:"2-1",title:"② 存活文档映射到新槽",
+  body:"S1 的本地 0→N0、2→N1；S2 的 0→N2、1→N3；S3 的 1→N4、3→N5。绿格展示映射结果：新段槽位按写入顺序连续，不保留旧编号的空洞。",
+  sym:"newDocNums[j][d] = newDocNum"},
+ {hot:"1-1",title:"③ 删除文档不映射",
+  body:"S1 的 1、S3 的 0 和 2 是合并前就删除的文档，映射表对应项为 ∅——它们没有被写进新段，因此不占任何槽位。这是合并回收空间的方式。",
+  sym:"deleted → 不出现在新段"},
+ {hot:"2-0",title:"④ 合并期间的新删除经映射翻译",
+  body:"假设写出 N 之后用户又删了 S1 的本地 2。当前根删除位图比合并开始时多了 {2}，引入器用 oldNewDocIDs[2]=1 翻译，把新段的 1 加进删除位图——那篇文档在新段里被标记删除，不会复活。",
+  sym:"newDocNum := history.oldNewDocIDs[oldDocNum]"},
+ {hot:"1-0",title:"⑤ 对账完成，换根生效",
+  body:"新段的删除位图 = 已知删除（构建时未写出）+ 合并期间新增删除（映射翻译）。构造新快照、推进 epoch、换根；读者从旧三段切到新段，删除集合保持一致。",
+  sym:"newSegmentsDeleted[batchID].Add(uint32(newDocNum))"}
+];
+var ROWS=[
+ {seg:"S1",cells:[{d:0,n:"N0",t:"live"},{d:1,n:"∅",t:"del"},{d:2,n:"N1",t:"live"}]},
+ {seg:"S2",cells:[{d:0,n:"N2",t:"live"},{d:1,n:"N3",t:"live"}]},
+ {seg:"S3",cells:[{d:0,n:"∅",t:"del"},{d:1,n:"N4",t:"live"},{d:2,n:"∅",t:"del"},{d:3,n:"N5",t:"live"}]}
+];
+var cur=0;
+function render(){var s=STEPS[cur];var h="<tr><th>源段\\本地 d</th>";ROWS.forEach(function(r){r.cells.forEach(function(c){h+="<th>"+c.d+"</th>";});});h+="</tr>";
+ var col=0;ROWS.forEach(function(r){
+  h+="<tr><th>"+r.seg+"</th>";
+  r.cells.forEach(function(c){var key=r.seg.toLowerCase()+"-"+c.d;
+   var cls=c.t==="live"?"live":(c.t==="del"?"del":"none");if(key===s.hot)cls+=" hot";
+   h+='<td class="'+cls+'">'+c.n+"</td>";});
+  h+="</tr>";
+ });
+ document.getElementById("tbl").innerHTML=h;
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+"</div>";
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>
