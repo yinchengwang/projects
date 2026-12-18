@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>checkedList 与 failures 集合状态</title>
+<!-- viz: project=vald feature=correction-index-job
+     source: pkg/index/job/correction/service/corrector.go#checkedList
+     kind: collection-state
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#eef5f2;--slot:#eef4f2;--slotline:#c9dcd6;--used:#c3e3d6;--best:#176b55;--hot:#d0604f;--skip:#b98a2e;--empty:#f8faf9;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:22px;background:var(--bg);color:var(--ink);font:14.5px/1.65 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 11px;margin-bottom:8px}
+  .panel .hd{display:flex;align-items:baseline;gap:8px;margin-bottom:6px}
+  .panel .hd b{font-size:11.5px;color:#123f39}
+  .panel .hd span{font-size:10px;color:#8a9a98;font-family:Consolas,monospace}
+  .slots{display:flex;gap:3px;flex-wrap:wrap}
+  .slot{width:56px;height:40px;border:1px solid var(--slotline);border-radius:5px;background:var(--slot);display:flex;flex-direction:column;align-items:center;justify-content:center;font-size:9px;font-family:Consolas,monospace;color:#5d716e}
+  .slot .id{font-size:11px;font-weight:700;color:#14513f}
+  .slot.used{background:var(--used)}
+  .slot.empty{background:var(--empty);color:#c0ccc9}
+  .slot.hot{box-shadow:inset 0 0 0 2px var(--hot);background:#f8e3dd}
+  .slot.skip{box-shadow:inset 0 0 0 2px var(--skip);background:#fbf4e0}
+  .meter{margin-top:5px;font-size:10px;color:#5d716e;font-family:Consolas,monospace}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>checkedList 与 failures：两套不同的内存策略</h2>
+<div class="sub">已检 id 落盘去重（绿），失败 id 内存截断（红），超限只加计数（黄）。点“下一步”看它们怎么分叉。</div>
+<div class="panel">
+  <div class="hd"><b>checkedList (pogreb DB)</b><span>persist · checked_id.db</span></div>
+  <div class="slots" id="checked"></div>
+  <div class="meter" id="checkedMeter"></div>
+</div>
+<div class="panel">
+  <div class="hd"><b>failures + dropped</b><span>memory · maxReportedFailures=100</span></div>
+  <div class="slots" id="fails"></div>
+  <div class="meter" id="failsMeter"></div>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>为什么分离</b>：checkedList 让同一 id 在后续 agent 的流里被跳过；failures 只存真正没纠正成功的 id 且封顶 100 条。一个落盘、一个内存截断，百万级扫描也不会吃穿内存。</div>
+<script>
+var STEPS=[
+  {title:"① 启动：两个集合都空",checked:[],fails:[],incomplete:0,dropped:0,
+   body:"New 在 TempDir/checked 打开 checked_id.db；failures 列表为空，dropped 计数为零。",
+   sym:"pogreb.New(pogreb.WithPath(path), ...); var failures []error"},
+  {title:"② 处理 id x：成功纠正",checked:["x"],fails:[],incomplete:0,dropped:0,
+   body:"x 完成三方对齐，defer 里 Set(x, emptyByte) 落盘，checkedIndexCount+1；它不会进 failures。",
+   sym:"c.checkedList.Set(id, emptyByte); c.checkedIndexCount.Add(1)"},
+  {title:"③ 处理 id y：副本信息不全",checked:["x","y"],fails:[],incomplete:1,dropped:0,
+   body:"y 的 loadReplicaInfo 出错，记进 incomplete 并放弃；但 defer 依然把 y 写进 checkedList——本轮不再重试。",
+   sym:"incomplete.Add(1); return nil"},
+  {title:"④ 处理 id z：纠正被拒",checked:["x","y","z"],fails:["z"],incomplete:1,dropped:0,
+   body:"z 的 Insert 被 agent 拒绝，correctShortage 返回 errReplicaCorrectionFailed，deferFailure 把它收进 failures（第 1 条）。",
+   sym:"failures = append(failures, err)"},
+  {title:"⑤ 再来 100 条被拒：超限只计数",checked:["x","y","z", "…"],fails:["z","…"],incomplete:1,dropped:101,
+   body:"failures 到第 100 条封顶，之后每条只把 dropped+1。收尾 errors.Join 带上 100 条明细和“101 more”，内存不随索引规模增长。",
+   sym:"if len(failures) < maxReportedFailures { append } else { dropped++ }"}
+];
+var cur=0;
+function slots(el,items,max,kind){
+  var html="";
+  for(var i=0;i<max;i++){
+    var v=items[i];
+    if(v===undefined){html+='<div class="slot empty">空</div>';continue;}
+    var cls="slot used"+(kind==="fail"?" hot":"");
+    html+='<div class="'+cls+'"><span class="id">'+v+'</span></div>';
+  }
+  el.innerHTML=html;
+}
+function render(){
+  var s=STEPS[cur];
+  slots(document.getElementById("checked"),s.checked,6,"check");
+  slots(document.getElementById("fails"),s.fails,4,"fail");
+  document.getElementById("checkedMeter").textContent="已检 "+s.checked.length+" 个 id · 持久去重";
+  document.getElementById("failsMeter").textContent="失败明细 "+s.fails.length+" 条 · incomplete="+s.incomplete+" · dropped="+s.dropped;
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

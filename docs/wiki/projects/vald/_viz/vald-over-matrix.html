@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>found 与 skipped 组合下的处置矩阵</title>
+<!-- viz: project=vald feature=oversupply-replica-correction
+     source: pkg/index/job/correction/service/corrector.go#correctOversupply
+     source: pkg/index/job/correction/service/corrector.go#loadReplicaInfo
+     kind: matrix-grid
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--hot:#176b55;--bad:#c8705c;--ok:#c3e3d6}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  table{border-collapse:separate;border-spacing:5px;width:100%;font-size:11px}
+  th{font-weight:600;color:#14513f;text-align:left;padding:4px 6px;font-size:10.5px}
+  td{border:1px solid #b8ccc6;border-radius:6px;background:#fff;padding:6px 8px;vertical-align:top;line-height:1.5}
+  td.hot{border-color:var(--hot);background:#eef7f2;box-shadow:0 0 0 2px rgba(23,107,85,.15)}
+  td.bad{border-color:var(--bad);background:#fdf0ea}
+  td.dim{opacity:.4}
+  td b{display:block;font-size:10.5px;color:#14513f;margin-bottom:2px}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:5px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace}
+</style>
+</head>
+<body>
+<h2>一个 agent 在 oversupply 里被怎么处置：看它在 found 里、是不是源、以及当前 diff</h2>
+<div class="sub">行 = agent 在副本映射里的位置；列 = 处置结果。灰格表示与裁剪无关。</div>
+<table id="matrix"></table>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var ROWS=[
+ {name:"源 agent selfAddr",cells:["在 found 外，daddr==selfAddr → 候选，可删","它一定持有该 id，删掉也不影响别的副本","删成功 diff++"],
+  },
+ {name:"found 中的其它 agent",cells:["_, ok := found[daddr] 成立 → 候选","按 GetAddrs 地址顺序决定先后","成功/NotFound → diff++；Canceled → 不增"],
+  },
+ {name:"skipped 中的 agent",cells:["stored==0 && uncommitted==0，不在 found","也不是 selfAddr → 不是候选","裁剪循环完全不碰它"],
+  }
+];
+var STEPS=[
+ {hot:[[0,0],[0,1]],bad:[],title:"① 源 agent：不在 found 里但总是候选",
+  body:"id 就是从源 agent 的流里读出来的，所以它必然有这个 id；但 loadReplicaInfo 收集的 found 只装其它 agent。循环用 daddr == selfAddr 把源补回候选集合，否则源上那份永远不会被裁掉。",
+  sym:"if ok || daddr == selfAddr"},
+ {hot:[[1,0],[1,1]],bad:[],title:"② found 里的 agent：只看键，不看时间戳",
+  body:"found 的键是地址，值是 *payload.Object_Timestamp。删除循环只做 _, ok := found[daddr]，值从未解引用——所以「保留最新那份」不在这个函数里发生。删谁由 GetAddrs 的地址顺序决定。",
+  sym:"for _, daddr := range addrs { if _, ok := found[daddr]; ok || daddr == selfAddr { ... } }"},
+ {hot:[[2,0],[2,1],[2,2]],bad:[],title:"③ skipped 里的 agent：索引为空，不参与裁剪",
+  body:"skipped 是 loadReplicaInfo 判定「该 agent 既无已提交也无未提交数据」后单独收集的，不在 found 里。它本来就没有这个 id，裁剪循环不会给它发 Remove。",
+  sym:"loadReplicaInfo 把 stored==0 && uncommitted==0 的 agent 放进 skipped"},
+ {hot:[[0,2],[1,2]],bad:[],title:"④ 三种结果如何记账：diff 只认成功与 NotFound",
+  body:"成功或 NotFound → diff++、correctedReplicationCount.Add(1)；Canceled → Do 返回 (nil,nil) 但 diff 不动；其它错误 → rerrs 追加带 id 与地址的包装错误。收尾只有 diff<0 && rerrs!=nil 才返回 errReplicaCorrectionFailed。",
+  sym:"NotFound: diff++；Canceled: 不增；error: rerrs = errors.Join(...)"}
+];
+function render(step){
+  var s=STEPS[step];
+  var t=document.getElementById("matrix");
+  var html='<tr><th>agent 角色</th><th>是否候选</th><th>条件依据</th><th>记账 / 结果</th></tr>';
+  ROWS.forEach(function(r,ri){
+    html+="<tr><td><b>"+r.name+"</b></td>";
+    r.cells.forEach(function(c,ci){
+      var hot=s.hot.some(function(p){return p[0]===ri&&p[1]===ci;});
+      html+='<td class="'+(hot?"hot":"dim")+'">'+c+'</td>';
+    });
+    html+="</tr>";
+  });
+  t.innerHTML=html;
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=step+1;
+  document.getElementById("prev").disabled=step===0;
+  document.getElementById("next").disabled=step===STEPS.length-1;
+}
+var cur=0;
+document.getElementById("total").textContent=STEPS.length;
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render(cur);}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render(cur);}};
+document.getElementById("reset").onclick=function(){cur=0;render(cur);};
+render(0);
+window.__viz={kind:"matrix-grid",steps:STEPS.length,get step(){return cur;},setStep:function(n){cur=Math.max(0,Math.min(STEPS.length-1,n));render(cur);},rows:ROWS};
+</script>
+</body>
+</html>

@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>一个多余副本被删除的完整轨迹</title>
+<!-- viz: project=vald feature=oversupply-replica-correction
+     source: pkg/index/job/correction/service/corrector.go#correctOversupply
+     source: internal/net/grpc/codes/codes.go#Canceled
+     kind: trace-path
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#eef5f2;--hot:#176b55;--bad:#c8705c}
+  *{box-sizing:border-box}
+  body{margin:0;padding:22px;background:var(--bg);color:var(--ink);font:14.5px/1.65 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .state{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:8px}
+  .box{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:7px 10px;font-size:11px;min-width:130px}
+  .box b{display:block;font-size:10px;color:#14513f}
+  .steps{display:flex;flex-direction:column;gap:6px}
+  .step{border:1px solid #b8ccc6;border-radius:7px;background:#fff;padding:6px 9px;font-size:11px;display:flex;gap:8px;align-items:flex-start}
+  .step.hot{border-color:var(--hot);background:#eef7f2}
+  .step.dim{opacity:.35}
+  .step .k{font-family:Consolas,monospace;color:#14513f;min-width:70px}
+  .step.bad{border-color:var(--bad);background:#fdf0ea}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:5px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace}
+</style>
+</head>
+<body>
+<h2>indexReplica=2、实际 4 份（diff=-2），按地址顺序删到 diff=0</h2>
+<div class="sub">A=源(ts500)、B(ts500)、C(ts480)、D(ts490)；GetAddrs 返回 [A,B,C,D]。</div>
+<div class="state">
+  <div class="box"><b>diff</b><span id="diff">-2</span></div>
+  <div class="box"><b>correctedReplicationCount</b><span id="cnt">0</span></div>
+  <div class="box"><b>rerrs</b><span id="err">nil</span></div>
+  <div class="box"><b>剩余副本</b><span id="left">A B C D</span></div>
+</div>
+<div class="steps" id="steps"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var TRACE=[
+ {k:"A",act:"daddr==selfAddr → Remove",res:"A 回 nil",diff:-1,cnt:1,left:"B C D",err:"nil",cls:""},
+ {k:"B",act:"found[B] 存在 → Remove",res:"B 回 nil",diff:0,cnt:2,left:"C D",err:"nil",cls:""},
+ {k:"C",act:"外层 diff<0 不成立",res:"跳过，不删",diff:0,cnt:2,left:"C D",err:"nil",cls:"dim"},
+ {k:"D",act:"外层 diff<0 不成立",res:"跳过，不删",diff:0,cnt:2,left:"C D",err:"nil",cls:"dim"}
+];
+var STEPS=[
+ {upto:0,title:"① 进入裁剪：diff=-2，按地址表顺序遍历",
+  body:"配置 2 副本、实际查到 4 份，diff=2-4=-2。Remove_Request{Id:\"m\"} 构造一次，随后 for _, daddr := range addrs 按 [A,B,C,D] 的顺序逐个检查；只有 found 命中或 daddr==selfAddr 才发 Remove。",
+  sym:"diff := indexReplica - (len(found)+1) = -2"},
+ {upto:1,title:"② 删 A：源 agent 在候选里，成功 diff++",
+  body:"A 是 selfAddr，不在 found 里但一定持有该 id，所以成为第一个候选。Remove 成功，diff 从 -2 到 -1，correctedReplicationCount 从 0 到 1。",
+  sym:"if daddr == selfAddr → Do(Remove) → diff++"},
+ {upto:2,title:"③ 删 B：found 命中，diff 归零",
+  body:"B 在 found 里，发 Remove 成功，diff 从 -1 到 0，计数到 2。此时集群剩 C、D 两份，恰好等于配置的 indexReplica=2。注意被删的 A、B 时间戳都是 500（最新），留下的 C(480)、D(490) 更旧——源码不比较时间戳。",
+  sym:"diff == 0 → 达标"},
+ {upto:4,title:"④ C、D：diff 已不为负，循环体空转",
+  body:"遍历到 C、D 时外层 diff<0 不成立，不再发 Remove。收尾条件 diff<0 && rerrs!=nil 为假，返回 nil。若 B 的 Remove 返回 Canceled，则 diff 不增、继续删 C 补足；若 B 返回 Internal，错误进 rerrs 但继续删 C、D，最终 diff 归零仍返回 nil。",
+  sym:"if diff < 0 && rerrs != nil { return errors.Join(errReplicaCorrectionFailed, rerrs) }"}
+];
+function render(step){
+  var s=STEPS[step];
+  var st=TRACE[Math.min(s.upto,TRACE.length-1)];
+  document.getElementById("diff").textContent=st.diff;
+  document.getElementById("cnt").textContent=st.cnt;
+  document.getElementById("err").textContent=st.err;
+  document.getElementById("left").textContent=st.left;
+  var se=document.getElementById("steps"); se.innerHTML="";
+  TRACE.forEach(function(t,i){
+    var d=document.createElement("div");
+    d.className="step"+(i===s.upto-1||(s.upto===4&&i>=2)?" hot":"")+(i>=s.upto&&s.upto<4?" dim":"")+(t.cls?" "+t.cls:"");
+    d.innerHTML='<span class="k">'+t.k+'</span><span>'+t.act+' → '+t.res+'（diff='+t.diff+'）</span>';
+    se.appendChild(d);
+  });
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=step+1;
+  document.getElementById("prev").disabled=step===0;
+  document.getElementById("next").disabled=step===STEPS.length-1;
+}
+var cur=0;
+document.getElementById("total").textContent=STEPS.length;
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render(cur);}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render(cur);}};
+document.getElementById("reset").onclick=function(){cur=0;render(cur);};
+render(0);
+window.__viz={kind:"trace-path",steps:STEPS.length,get step(){return cur;},setStep:function(n){cur=Math.max(0,Math.min(STEPS.length-1,n));render(cur);},trace:TRACE};
+</script>
+</body>
+</html>

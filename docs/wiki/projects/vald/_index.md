@@ -86,6 +86,10 @@ refs:
 - **v2 新增**：[`f24-save-index-job.md`](f24-save-index-job.md) —— save 索引保存作业：Job 发空 payload 全量触发，agent 用 nocie/lastNocie 代数去重与失败回滚决定是否写盘
 - **v2 新增**：[`f25-deletion-index-job.md`](f25-deletion-index-job.md) —— deletion 索引删除作业：按 ID 全集群 Remove，FailedPrecondition 与 NotFound 算跳过，账本汇总真实失败
 
+- **v2 新增**：[`f26-correction-index-job.md`](f26-correction-index-job.md) —— correction 纠偏作业总览：按 agent 顺序流式读 id，对齐时间戳与副本数
+
+- **v2 新增**：[`f27-shortage-replica-correction.md`](f27-shortage-replica-correction.md) —— correctShortage 补齐缺失副本：按差额往缺它的 agent 搬运向量，时间戳单独设
+
 ## 关键取舍
 
 **Vald 最重要的取舍是「agent 后端可插拔、网关不感知索引算法」。** NGT 与 Faiss 实现同一服务接口，**换后端只换二进制与配置**。
@@ -99,6 +103,8 @@ refs:
 **与主核（多模态数据库内核）的关系**：**两者在「索引状态可见性」「配置来源可追溯」「执行路径可观测」「副作用原子性」「并行与背压」五个问题上同构**，*但成熟度差距明显*。**PG 有 `pg_index.indisvalid`、`pg_settings.source`、`EXPLAIN ANALYZE`、`VACUUM FULL`、`pg_locks`，vald 只有 metrics 与分散的日志**——**「系统当前处于什么状态、为什么这样、跑了什么」要能查询，是主核值得坚持的方向**。
 
 **与 AI 工程的关系**：**agent 系统可直接借鉴五条**。*其一，**「后端可插拔」**——*检索器实现与编排解耦*。*其二，**「quorum + 提前终止」**——*多模型/多检索器投票要能容忍慢节点*。*其三，**「有界并行与背压」**——*errgroup 信号量限制 fan-out*。*其四，**「备份一致性窗口校验」**——*长事务导出要校验源未变*。*其五，**「输入验证前置」**——*NaN/Inf 在 CGO 边界前拦截*。
+
+- **v2 新增**：[`f28-oversupply-replica-correction.md`](f28-oversupply-replica-correction.md) —— correctOversupply 裁多余副本：按地址顺序删、成功或 NotFound 才 diff++，删够即停不按时间戳挑
 
 ## 源码落点
 

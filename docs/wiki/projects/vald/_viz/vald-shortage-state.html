@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>补写前后目标 agent 状态对比</title>
+<!-- viz: project=vald feature=shortage-replica-correction
+     source: pkg/agent/core/ngt/handler/grpc/index.go#Uncommitted
+     kind: state-diff
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--same:#eef4f2;--chg:#fdf0e6;--add:#d8ecdf;--del:#f8e3dd;--hot:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .pair{display:flex;gap:10px;flex-wrap:wrap}
+  .panel{flex:1;min-width:260px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:10px 12px}
+  .panel h3{font-size:12px;margin:0 0 7px;color:#123f39}
+  .when{font-size:10px;color:#8a9a98;font-family:Consolas,monospace;margin-bottom:7px}
+  .row{display:flex;justify-content:space-between;align-items:center;border:1px solid var(--line);border-radius:5px;padding:5px 8px;margin-bottom:4px;background:var(--same);font-size:11px}
+  .row .k{color:#456863;font-family:Consolas,monospace}
+  .row .v{font-weight:700;color:#14513f}
+  .row.chg{background:var(--chg)}.row.add{background:var(--add)}.row.del{background:var(--del)}
+  .row.chg .v{color:#a85a2e}.row.add .v{color:#176b55}
+  .legend{display:flex;gap:14px;margin-top:10px;font-size:10.5px;color:#5d716e;flex-wrap:wrap}
+  .legend i{display:inline-block;width:11px;height:11px;border-radius:3px;margin-right:4px;vertical-align:-1px}
+  .legend .sw{background:var(--same)}.legend .sw.chg{background:var(--chg)}.legend .sw.add{background:var(--add)}.legend .sw.del{background:var(--del)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .stat{margin-top:6px;font-size:10.5px;color:#5d716e;font-family:Consolas,monospace}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>补副本前后：目标 agent 的 stored / uncommitted</h2>
+<div class="sub">Insert 只把向量放进 vqueue（uncommitted+1），CreateIndex 才让它进图（stored+1）。点“下一步”看四步变化。</div>
+<div class="pair">
+  <div class="panel"><h3>操作前</h3><div class="when" id="bw"></div><div id="before"></div></div>
+  <div class="panel"><h3>操作后</h3><div class="when" id="aw"></div><div id="after"></div></div>
+</div>
+<div class="legend"><span><i class="sw"></i>未变</span><span><i class="sw chg"></i>值改写</span><span><i class="sw add"></i>新增</span><span><i class="sw del"></i>清零</span></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>为什么 stored 不立刻变</b>：<code>Uncommitted = InsertVQueueBufferLen()+DeleteVQueueBufferLen()</code>，Insert 只进队列；agent 的 <code>CreateIndex</code> 把队列合并进图后才更新 stored。补写要经过一次建索引才真生效。</div>
+<script>
+var STEPS=[
+  {title:"① 补写前：C 上没这个 id",b:[["stored","60",""],["uncommitted","0",""],["id k 在图中","否","del"]],a:[["stored","60",""],["uncommitted","0",""],["id k 在图中","否","del"]],
+   body:"目标 C 的 stored=60、uncommitted=0。found 里没有 C，差额 diff>0，它被选为补写目标。",stat:"diff=1 · found={A?源,B} · 目标=C"},
+  {title:"② Insert 进 vqueue",b:[["stored","60",""],["uncommitted","0","chg"],["id k 在图中","否","del"]],a:[["stored","60",""],["uncommitted","1","add"],["id k 在图中","否","del"]],
+   body:"Insert 把向量放进 C 的插入队列，uncommitted 从 0 变 1；图还没动，stored 仍 60。此时 RPC 已回 nil，correctedReplicationCount+1、diff--。",stat:"uncommitted 0 → 1 · stored 不变 · diff 1 → 0"},
+  {title:"③ CreateIndex 合并队列",b:[["stored","60","chg"],["uncommitted","1","chg"],["id k 在图中","否","del"]],a:[["stored","61","add"],["uncommitted","0","del"],["id k 在图中","是","add"]],
+   body:"index-manager 下一轮 CreateIndex 把 vqueue 里的向量合并进 NGT 图：stored 60→61、uncommitted 1→0，id k 这时才真正可被搜索。",stat:"stored +1 · uncommitted 归零 · 图更新代数 nocie+1"},
+  {title:"④ 集群视角：三副本对齐",b:[["A 有 k","是",""],["B 有 k","是",""],["C 有 k","否","del"]],a:[["A 有 k","是",""],["B 有 k","是",""],["C 有 k","是","add"]],
+   body:"补写前只有 A/B 有 k；补写并经建图后 C 也有 k，副本数达到 indexReplica=3。下一轮 correction job 扫到 k 时 diff=0，不再补。",stat:"indexReplica=3 · len(found)+1=3 · diff=0"}
+];
+var cur=0;
+function rows(el,items){el.innerHTML=items.map(function(r){return '<div class="row '+r[2]+'"><span class="k">'+r[0]+'</span><span class="v">'+r[1]+'</span></div>';}).join("");}
+function render(){var s=STEPS[cur];rows(document.getElementById("before"),s.b);rows(document.getElementById("after"),s.a);
+  document.getElementById("bw").textContent="step "+(cur+1)+" · before";document.getElementById("aw").textContent="step "+(cur+1)+" · after";
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="stat">'+s.stat+'</div>';
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>
