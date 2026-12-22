@@ -126,6 +126,7 @@ refs:
 - **v2 新增**：[`f32-range-search-radius-expansion.md`](f32-range-search-radius-expansion.md) —— 范围搜索与半径扩展：初始 KNN、外环判定与两轮续搜
 - **v2 新增**：[`f33-filtered-range-search-predicate.md`](f33-filtered-range-search-predicate.md) —— 带谓词的过滤范围搜索：接受与拒绝都保留导航路径
 - **v2 新增**：[`f34-paged-search-resume.md`](f34-paged-search-resume.md) —— 分页搜索断点续搜：可增长队列、页缓冲与优先队列淘汰
+- **v2 新增**：[`f35-diverse-search-determinant.md`](f35-diverse-search-determinant.md) —— 多样性搜索：行列式去冗余
 
 ## 关键取舍
 

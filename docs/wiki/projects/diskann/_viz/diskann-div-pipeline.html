@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>行列式多样性：束搜索之后的重排位置</title>
+<!--
+viz: project=diskann
+feature: diverse-search-determinant
+kind: flow-chart
+source: diskann-disk/src/search/provider/disk_provider.rs#DeterminantDiversityAndFilter
+steps: 5
+-->
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f3f6fb;color:#1c2a3a;font:14px/1.55 "Segoe UI","Microsoft YaHei",sans-serif}
+.wrap{max-width:1060px;margin:0 auto;padding:18px 16px 22px}
+h1{font-size:19px;margin:0 0 4px}
+.sub{color:#51637a;font-size:13px;margin:0 0 14px}
+.flow{display:grid;grid-template-columns:repeat(5,1fr);gap:18px;position:relative}
+.step{background:#fff;border:1px solid #cdd8e6;border-radius:12px;padding:12px 10px;min-height:158px;cursor:pointer;text-align:left;font:inherit;color:inherit;transition:.15s;position:relative}
+.step:hover{border-color:#2c6fb8}
+.step .n{display:inline-flex;width:22px;height:22px;border-radius:50%;background:#dce8f6;color:#1d4d80;align-items:center;justify-content:center;font-weight:700;font-size:12px;margin-bottom:6px}
+.step b{display:block;font-size:14px;margin-bottom:4px}
+.step small{display:block;color:#4d5f74;font-size:12.5px;line-height:1.45}
+.step.on{background:#10517f;color:#fff;border-color:#10517f;box-shadow:0 6px 16px rgba(16,81,127,.28)}
+.step.on .n{background:#ffd166;color:#513700}
+.step.on small{color:#d9e9f6}
+.step::after{content:"→";position:absolute;right:-15px;top:42%;color:#7d91a8;font-weight:700}
+.step:last-child::after{display:none}
+.panel{margin-top:16px;background:#fff;border:1px solid #cdd8e6;border-radius:12px;padding:14px 16px;min-height:220px}
+.ctrl{display:flex;gap:8px;align-items:center;margin-top:12px;flex-wrap:wrap}
+button.bt{border:1px solid #1d5b90;background:#fff;color:#1d5b90;border-radius:8px;padding:5px 14px;cursor:pointer;font:inherit}
+button.bt:hover{background:#e6f0fa}
+.hint{color:#5b6c80;font-size:12.5px;margin-left:auto}
+pre{margin:6px 0 6px;white-space:pre-wrap;font:13px/1.5 Consolas,"Cascadia Mono",monospace;background:#f1f5f9;border-radius:8px;padding:10px}
+.bar{display:flex;gap:6px;margin:8px 0}
+.cel{flex:1;height:34px;border-radius:6px;display:flex;align-items:center;justify-content:center;color:#fff;font-weight:700;font-size:13px}
+.tag{display:inline-block;padding:2px 8px;border-radius:20px;font-size:12px;font-weight:600}
+.t-a{background:#dbeafe;color:#173e72}
+.t-b{background:#fdecd6;color:#7a3f00}
+.t-c{background:#e3f2e8;color:#1e5b32}
+footer{margin-top:12px;color:#5a6b80;font-size:12px}
+</style>
+</head>
+<body>
+<div class="wrap">
+<h1>束搜索之后，才轮到行列式多样性</h1>
+<p class="sub">磁盘路径 <code>SearchMode::DiverseGraph</code> 的五个环节。点击卡片查看每一步的输入与产出；全程候选池大小不变。</p>
+<div class="flow" id="flow"></div>
+<div class="panel" id="panel"></div>
+<div class="ctrl">
+<button class="bt" id="prev">上一步</button>
+<button class="bt" id="next">下一步</button>
+<span class="hint" id="hint"></span>
+</div>
+<footer>教学示意：池中放 6 条候选，最后只保留前 3 条；距离与坐标仅作演示。</footer>
+</div>
+<script>
+const steps=[
+ {t:"构造检索参数",d:"DiverseGraph 携带 params(power, eta) 与可选 filter，内部取 l 与 beam_width 建 Knn。",
+  body:()=>`<span class="tag t-a">输入参数</span><pre>power = 1.0   eta = 0.0
+l = 32   beam_width = 4   return k = 3
+filter = None（无硬过滤）</pre>图搜索对 filter 一无所知，仍是普通贪心束搜索。`},
+ {t:"图搜索收满 L 池",d:"search_with 跑普通 Knn，得到最多 L 条按距离排序的候选。",
+  body:()=>`<span class="tag t-a">候选池（按距离）</span><pre>候选 A d=0.10   B d=0.11   C d=0.38   D d=0.40   E d=0.52   F d=0.60</pre>此时尚未做任何多样性考量，也不查 filter。`},
+ {t:"加载向量并算距离",d:"按 filter 收 candidate_ids，ensure_vertex_loaded，逐条取全精度向量并重算到查询距离。",
+  body:()=>`<span class="tag t-b">候选矩阵 6×dim</span><pre>已为 A..F 加载全精度向量，复制到 rowmajor 矩阵
+candidate_distances = [0.10, 0.11, 0.38, 0.40, 0.52, 0.60]</pre>额外读盘发生在这里。`},
+ {t:"加权正交重排",d:"调用 determinant_diversity，k=usize::MAX：全部候选按挑选顺序排出。",
+  body:()=>`<span class="tag t-c">挑选顺序</span><pre>1. A   2. D   3. F   4. B   5. C   6. E   （示例）</pre>与 A 同向的 B 被排在尾部；每条的距离不变。`},
+ {t:"截断写回输出",d:"extend_output 把重排后的 ID、原距离、关联数据写入缓冲，缓冲容量决定最终条数。",
+  body:()=>`<span class="tag t-c">返回前 3 条</span><pre>(A, 0.10)   (D, 0.40)   (F, 0.60)</pre>相关性从 0.10 升到 0.60：换来的是覆盖面，输出不再按距离单调。`}
+];
+let cur=0;
+const flow=document.getElementById('flow');
+steps.forEach((s,i)=>{const b=document.createElement('button');b.className='step';b.innerHTML=`<span class="n">${i+1}</span><b>${s.t}</b><small>${s.d}</small>`;b.onclick=()=>show(i);flow.appendChild(b);});
+function show(i){cur=Math.max(0,Math.min(steps.length-1,i));document.querySelectorAll('.step').forEach((e,j)=>e.classList.toggle('on',j===cur));document.getElementById('panel').innerHTML=`<b>第 ${cur+1} 步 / ${steps.length}：${steps[cur].t}</b>`+steps[cur].body();document.getElementById('hint').textContent=`${cur+1} / ${steps.length}`;}
+document.getElementById('prev').onclick=()=>show(cur-1);
+document.getElementById('next').onclick=()=>show(cur+1);
+show(0);
+</script>
+</body>
+</html>

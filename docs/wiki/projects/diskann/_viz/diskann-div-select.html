@@ -1,0 +1,110 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>贪婪正交挑选：每步选最大残差并消元</title>
+<!--
+viz: project=diskann
+feature: diverse-search-determinant
+kind: step-machine
+source: diskann-providers/src/model/graph/provider/determinant_diversity.rs#greedy_orthogonal_select
+steps: 6
+-->
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f2f6f4;color:#182b26;font:14px/1.55 "Segoe UI","Microsoft YaHei",sans-serif}
+.wrap{max-width:1060px;margin:0 auto;padding:18px 16px 22px}
+h1{font-size:19px;margin:0 0 4px}
+.sub{color:#4c645c;font-size:13px;margin:0 0 16px}
+.cols{display:grid;grid-template-columns:1.15fr 1fr;gap:18px}
+.card{background:#fff;border:1px solid #c9dcd3;border-radius:12px;padding:14px 14px 10px}
+.card h2{font-size:14px;margin:0 0 10px;color:#245c4b}
+table{border-collapse:collapse;width:100%;font-size:13px}
+th,td{padding:7px 8px;border-bottom:1px solid #e3ece8;text-align:left}
+th{color:#4d6a60;font-weight:600;font-size:12px}
+td.num{font-family:Consolas,monospace;text-align:right}
+.bar{height:9px;border-radius:5px;background:#e5eeea;overflow:hidden}
+.bar i{display:block;height:100%;background:#2b8a6a;border-radius:5px}
+tr.pivot td{background:#d9f3e8;font-weight:700}
+tr.gone td{color:#9aa8a2}
+tr.gone .bar i{background:#c3cec9}
+svg{display:block;width:100%;height:auto;background:#fbfdfc;border-radius:8px;border:1px solid #e0ebe6}
+.note{margin:10px 2px 0;color:#3b544b;font-size:13px;min-height:60px}
+.ctrl{display:flex;gap:8px;align-items:center;margin-top:14px;flex-wrap:wrap}
+button.bt{border:1px solid #246a57;background:#fff;color:#1f5a4a;border-radius:8px;padding:5px 14px;cursor:pointer;font:inherit}
+button.bt:hover{background:#e1f2ea}
+button.bt.primary{background:#246a57;color:#fff}
+.hint{color:#5b6f67;font-size:12.5px;margin-left:auto}
+.formula{font:12.5px/1.5 Consolas,monospace;background:#eef5f1;border-radius:8px;padding:8px 10px;margin-top:8px;color:#26463b}
+</style>
+</head>
+<body>
+<div class="wrap">
+<h1>每一步：选残差最大的行，再把其余行沿它消元</h1>
+<p class="sub">点“下一步”推进 <code>greedy_orthogonal_select</code>。右侧是当前残差向量，左侧是 <code>norms_sq</code> 与可用标记。</p>
+<div class="cols">
+ <div class="card">
+  <h2>左侧：候选残差平方范数</h2>
+  <table id="tbl"><thead><tr><th>候选</th><th>状态</th><th style="text-align:right">‖r‖²</th><th style="width:34%">相对大小</th></tr></thead><tbody></tbody></table>
+  <div class="formula">更新式：norms_sq[i] ← (norms_sq[i] − π²·best_norm_sq).max(0)</div>
+ </div>
+ <div class="card">
+  <h2>右侧：残差向量（二维教学）</h2>
+  <svg id="svg" viewBox="0 0 360 260"></svg>
+  <div class="note" id="note"></div>
+ </div>
+</div>
+<div class="ctrl">
+ <button class="bt" id="prev">上一步</button>
+ <button class="bt primary" id="next">下一步</button>
+ <button class="bt" id="reset">从头</button>
+ <span class="hint" id="hint"></span>
+</div>
+</div>
+<script>
+// 教学：为便于手算，此处直接用未加权行（alpha=1）：A=(3.0,0) B=(2.9,0.3) C=(0.4,2.2) D=(-0.6,0.9)。
+// 真实实现里先乘 alpha_i = similarity(d_i)^power / sqrt(eta)。
+const evals=[];
+let res={},ns={},avail={},order=[],pivot=null,note='';
+const raw={A:[3.0,0],B:[2.9,0.3],C:[0.4,2.2],D:[-0.6,0.9]};
+const names=['A','B','C','D'];
+const evals=[];
+let res={},ns={},avail={},order=[],pivot=null,note='';
+function dot(a,b){return a[0]*b[0]+a[1]*b[1];}
+function reset(){for(const n of names){res[n]=raw[n].slice();ns[n]=dot(raw[n],raw[n]);avail[n]=true;}order=[];pivot=null;note='初始：残差 r_i = α_i·v_i，平方范数直接算内积（此图用未加权行，故 α=1）。';evals.length=0;push();render(0);}
+function push(){evals.push({res:JSON.parse(JSON.stringify(res)),ns:Object.assign({},ns),avail:Object.assign({},avail),order:order.slice(),pivot,note});}
+function step(){
+ if(order.length>=names.length)return;
+ const cand=names.filter(n=>avail[n]);
+ let bi=cand[0];cand.forEach(n=>{if(ns[n]>ns[bi])bi=n;});
+ pivot=bi;order.push(bi);avail[bi]=false;
+ const best=ns[bi];let msg=`第 ${order.length} 步：选 ${bi}（‖r‖²=${best.toFixed(2)}），置 unavailable。`;
+ if(order.length<names.length && best>0){
+  const star=res[bi].slice();const pi={};
+  names.forEach(n=>{if(avail[n])pi[n]=dot(res[n],star)/best;});
+  names.forEach(n=>{if(avail[n]){res[n]=[res[n][0]-pi[n]*star[0],res[n][1]-pi[n]*star[1]];ns[n]=Math.max(0,ns[n]-pi[n]*pi[n]*best);}});
+  const parts=names.filter(n=>avail[n]).map(n=>`${n}: π=${pi[n].toFixed(3)} → ‖r‖²=${ns[n].toFixed(3)}`);
+  msg+=' '+parts.join('；')+'。';
+ }else if(best<=0){msg+=' 主元范数为零，跳过消元避免除零。';}
+ note=msg;push();render(evals.length-1);
+}
+let idx=0;
+function render(i){idx=i;const s=evals[i];const max=Math.max(...names.map(n=>dot(raw[n],raw[n])));
+ document.querySelector('#tbl tbody').innerHTML=names.map(n=>`<tr class="${s.order.includes(n)?'gone':''} ${s.pivot===n?'pivot':''}"><td><b>${n}</b></td><td>${s.order.includes(n)?'已选 #'+(s.order.indexOf(n)+1):'available'}</td><td class="num">${s.ns[n].toFixed(3)}</td><td><div class="bar"><i style="width:${(100*s.ns[n]/max).toFixed(1)}%"></i></div></td></tr>`).join('');
+ document.getElementById('note').textContent=s.note;
+ const X=v=>60+(v+1)*95,Y=v=>220-(v+0.5)*90;
+ let g='';
+ g+=`<text x="110" y="26" font-size="12" fill="#6b837a">挑选顺序：${s.order.join(' → ')||'（未开始）'}</text>`;
+ for(const n of names){const [x,y]=s.res[n];const c=s.order.includes(n)?'#9fb5ac':(s.pivot===n?'#1f7a5e':'#e08a2c');
+  g+=`<line x1="60" y1="220" x2="${X(x)}" y2="${Y(y)}" stroke="${c}" stroke-width="${s.pivot===n?3:2}"/><circle cx="${X(x)}" cy="${Y(y)}" r="4" fill="${c}"/><text x="${X(x)+7}" y="${Y(y)-6}" font-size="12" font-weight="700" fill="${c}">${n}</text>`;}
+ document.getElementById('svg').innerHTML=g;
+ document.getElementById('hint').textContent=`步骤 ${i+1} / ${evals.length}　已选 ${s.order.length} 个`;
+}
+document.getElementById('next').onclick=()=>{if(evals.length===names.length&&idx===evals.length-1)return;step();};
+document.getElementById('prev').onclick=()=>{if(idx>0)render(idx-1);};
+document.getElementById('reset').onclick=reset;
+reset();
+</script>
+</body>
+</html>
