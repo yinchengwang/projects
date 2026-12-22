@@ -226,6 +226,7 @@ refs:
 - [Hugging Face：all-MiniLM-L6-v2](https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2)：默认模型的原始 Sentence-Transformers 版本。
 - [ONNX Runtime 文档](https://onnxruntime.ai/docs/)：`InferenceSession`、`SessionOptions` 与 Execution Providers。
 - [Python 官方文档：functools.cached_property](https://docs.python.org/3/library/functools.html#functools.cached_property)：惰性属性语义。
+- [Chroma 文档：嵌入函数](https://docs.trychroma.com/docs/embeddings/embedding-functions)：默认嵌入函数与配置的用法。
 
 ## 与主核 / AI 的关系
 

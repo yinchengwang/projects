@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>磁盘使用升高时超限保释余量的滞回</title>
+<!-- viz: project=qdrant feature=quota-manager-memory-disk-gates
+     source: lib/shard/src/quota/manager/enforce.rs#threshold
+     kind: curve-plot
+     steps: 3 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --c1:#176b55;--c2:#c8705c;--c3:#7b8f8b;--grid:#eef3f1;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .grid{stroke:var(--grid);stroke-width:1}
+  .axis{stroke:#b8ccc6;stroke-width:1.2}
+  .axis-lab{font-size:9.5px;fill:#8a9a98;font-family:Consolas,monospace}
+  .line1{stroke:var(--c1);stroke-width:2.2;fill:none}
+  .line2{stroke:var(--c2);stroke-width:2.2;fill:none;stroke-dasharray:5 3}
+  .line3{stroke:var(--c3);stroke-width:1.6;fill:none;stroke-dasharray:2 3}
+  .marker{fill:var(--c1)}
+  .marker-lab{font-size:9.5px;fill:var(--c1);font-weight:700}
+  .legend{display:flex;gap:16px;font-size:10.5px;color:#5d716e;margin-top:6px;flex-wrap:wrap}
+  .legend i{display:inline-block;width:18px;height:2px;vertical-align:middle;margin-right:4px}
+  .legend .l1 i{background:var(--c1)}
+  .legend .l2 i{background:var(--c2)}
+  .legend .l3 i{background:var(--c3)}
+
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>磁盘使用升高时超限保释余量的滞回</h2>
+<div class="sub">限值 90、释放余量 5：读数跨 90 触发拒绝；回落到 85 以下（图中 84）才解除。滞回只在退出方向生效。</div>
+
+<svg id="plot" viewBox="0 0 700 300"></svg>
+<div class="legend">
+  <span class="l1"><i></i>召回率 recall@10</span>
+  <span class="l2"><i></i>每次查询的距离计算次数</span>
+  <span class="l3"><i></i>索引内存（MB）</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>为什么这张图必须画</b>：<code>efSearch</code> 调大一倍，召回能涨几个点，但距离计算次数也涨一倍。
+  这个让步关系用文字写「会变慢」等于没说——读者需要看到「涨到多少开始不值」。
+</div>
+
+<script>
+
+var XS = [76, 80, 84, 86, 88, 90, 92, 86, 84, 82, 88, 92];
+var RECALL = [0.76, 0.80, 0.84, 0.86, 0.88, 0.90, 0.92, 0.86, 0.84, 0.82, 0.88, 0.92];
+var NDIS = [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1];
+var MEM = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+var STEPS = [
+  { title: "① 未超限：门槛 = 配置上限 90%", body: "读数 76→80→84→86→88 都在 90 以下，每次都放行。门槛就是 limit。", sym: "threshold(90, false, 5) = 90", mark: 0 },
+  { title: "② 达到 90%：触发拒绝", body: "used >= 90，标记 was_exceeded 置 true。此后门槛变成 90−5 = 85: 即便读数回落到 88，`88 >= 85` 仍拒。", sym: "threshold(90, true, 5) = 85", mark: 5 },
+  { title: "③ 回落到 84% 才解除，且要重新越过 90 才再触发", body: "从 90 一路下跌：92/88 仍拒，86/84 直到 84 < 85 才解除；随后 82 放行、88 也放行——滞回只在退出方向生效。", sym: "used < 85 → was_exceeded.store(false)", mark: 8 }
+];
+var NS = "http://www.w3.org/2000/svg";
+var svg = document.getElementById("plot");
+var cur = 0;
+var PAD = { l: 56, r: 24, t: 24, b: 52 };
+var W = 720, H = 300;
+function el(tag, attrs, text) { var e = document.createElementNS(NS, tag); for (var k in attrs) e.setAttribute(k, attrs[k]); if (text != null) e.textContent = text; return e; }
+var LO = 75, HI = 95;
+function cx(i) { return PAD.l + i * ((W - PAD.l - PAD.r) / (XS.length - 1)); }
+function cy(v) { return H - PAD.b - (Math.min(HI, Math.max(LO, v)) - LO) / (HI - LO) * (H - PAD.t - PAD.b); }
+function render() {
+  while (svg.firstChild) svg.removeChild(svg.firstChild);
+  var s = STEPS[cur];
+  for (var v = 75; v <= 95; v += 5) {
+    var y = cy(v);
+    svg.appendChild(el("line", { x1: PAD.l, y1: y, x2: W - PAD.r, y2: y, "class": "grid" }));
+    svg.appendChild(el("text", { x: 14, y: y + 4, "class": "axis-lab" }, v + "%"));
+  }
+  XS.forEach(function (x, i) {
+    svg.appendChild(el("text", { x: cx(i), y: H - PAD.b + 16, "class": "axis-lab", "text-anchor": "middle" }, String(x)));
+  });
+  svg.appendChild(el("line", { x1: PAD.l, y1: H - PAD.b, x2: W - PAD.r, y2: H - PAD.b, "class": "axis" }));
+  svg.appendChild(el("line", { x1: PAD.l, y1: PAD.t, x2: PAD.l, y2: H - PAD.b, "class": "axis" }));
+  svg.appendChild(el("text", { x: W / 2, y: H - 10, "class": "axis-lab", "text-anchor": "middle" }, "第 k 次读数 · 磁盘使用率 %"));
+  // 阈值线 90 与释放线 85
+  // 滞回带 85..90：底色
+  svg.appendChild(el("rect", { x: PAD.l, y: cy(90), width: W - PAD.l - PAD.r, height: cy(85) - cy(90), fill: "#fdeee6", opacity: 0.65 }));
+  svg.appendChild(el("line", { x1: PAD.l, y1: cy(90), x2: W - PAD.r, y2: cy(90), stroke: "#d0604f", "stroke-width": 2, "stroke-dasharray": "6 4" }));
+  svg.appendChild(el("text", { x: W - PAD.r - 4, y: cy(90) - 6, "class": "axis-lab", "text-anchor": "end", fill: "#b0462f" }, "上限 limit = 90%"));
+  svg.appendChild(el("line", { x1: PAD.l, y1: cy(85), x2: W - PAD.r, y2: cy(85), stroke: "#176b55", "stroke-width": 2, "stroke-dasharray": "3 3" }));
+  svg.appendChild(el("text", { x: W - PAD.r - 4, y: cy(85) - 6, "class": "axis-lab", "text-anchor": "end", fill: "#14513f" }, "释限 threshold = 85%"));
+  var d = XS.map(function (x, i) { return (i ? "L" : "M") + cx(i) + "," + cy(x); }).join(" ");
+  svg.appendChild(el("path", { d: d, "class": "line1" }));
+  // 第一步：三次读数的条形底衬，填充图下方区域
+  ["#e7f2ec", "#e7f2ec", "#e7f2ec"].forEach(function (c, i) {
+    var y = cy(XS[i]);
+    svg.appendChild(el("rect", { x: cx(i) - 14, y: y, width: 28, height: H - PAD.b - y, fill: c, opacity: 0.6 }));
+  });
+  ["#fdeee6", "#fdeee6", "#fdeee6", "#fdeee6"].forEach(function (c, k) {
+    var i = 5 + k;
+    var y = cy(XS[i]);
+    svg.appendChild(el("rect", { x: cx(i) - 14, y: y, width: 28, height: H - PAD.b - y, fill: c, opacity: 0.8 }));
+  });
+  XS.forEach(function (x, i) { svg.appendChild(el("circle", { cx: cx(i), cy: cy(x), r: 5, "class": "marker" })); });
+  XS.forEach(function (x, i) {
+    svg.appendChild(el("circle", { cx: cx(i), cy: cy(x), r: 4, "class": "marker" }));
+    var refused = (i >= 5 && i <= 8);
+    svg.appendChild(el("text", { x: cx(i), y: cy(x) - 9, "class": "axis-lab", "text-anchor": "middle", fill: refused ? "#b0462f" : "#14513f" }, refused ? "拒" : "过"));
+  });
+  var mi = s.mark;
+  svg.appendChild(el("line", { x1: cx(mi), y1: PAD.t, x2: cx(mi), y2: H - PAD.b, stroke: "#d0604f", "stroke-width": 1, "stroke-dasharray": "3 3" }));
+  svg.appendChild(el("circle", { cx: cx(mi), cy: cy(XS[mi]), r: 6, "class": "marker" }));
+  document.getElementById("explain").innerHTML = '<div class="title">' + s.title + "</div>" + '<div class="body">' + s.body + "</div>" + (s.sym ? '<div class="sym">' + s.sym + "</div>" : "");
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+render();
+window.__viz = { xs: XS, recall: RECALL, ndis: NDIS, steps: STEPS, set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); }, get: function () { return cur; } };
+
+</script>
+</body>
+</html>

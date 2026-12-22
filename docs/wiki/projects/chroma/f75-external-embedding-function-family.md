@@ -269,6 +269,8 @@ OpenAI、Cohere、Voyage、Mistral、Nomic、Morph、Ollama、Bedrock 都优先�
 - [Jina 文档：Embeddings](https://jina.ai/embeddings/)：请求载荷中的 `input`、`task`、`dimensions` 与响应 `data[].index`。
 - [VoyageAI 文档](https://docs.voyageai.com/docs/embeddings)：`input_type`、`truncation` 参数。
 - [Hugging Face 推理 API](https://huggingface.co/docs/inference-providers/tasks/feature-extraction)：feature extraction 端点。
+- [Cohere 文档：Embed](https://docs.cohere.com/reference/embed)：`embed` 接口的 `texts`、`images`、`model`、`input_type` 参数说明。
+- [Chroma 文档：嵌入函数](https://docs.trychroma.com/docs/embeddings/embedding-functions)：内置厂商函数与集合配置的用法。
 
 ## 与主核 / AI 的关系
 

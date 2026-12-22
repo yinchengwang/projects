@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>配额管理器此刻各资源读数与超限判定</title>
+<!-- viz: project=qdrant feature=quota-manager-memory-disk-gates
+     source: lib/shard/src/quota/manager/enforce.rs#evaluate
+     kind: collection-state
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --slot:#eef4f2;--slotline:#c9dcd6;--used:#c3e3d6;--best:#176b55;
+    --hot:#d0604f;--empty:#f8faf9;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);
+         padding:9px 11px;margin-bottom:8px}
+  .panel .hd{display:flex;align-items:baseline;gap:8px;margin-bottom:6px}
+  .panel .hd b{font-size:11.5px;color:#123f39}
+  .panel .hd span{font-size:10px;color:#8a9a98;font-family:Consolas,monospace}
+  .slots{display:flex;gap:3px;flex-wrap:wrap}
+  .slot{width:52px;height:42px;border:1px solid var(--slotline);border-radius:5px;
+        background:var(--slot);display:flex;flex-direction:column;
+        align-items:center;justify-content:center;font-size:9px;
+        font-family:Consolas,monospace;color:#5d716e;position:relative}
+  .slot .id{font-size:11.5px;font-weight:700;color:#14513f}
+  .slot.used{background:var(--used)}
+  .slot.empty{background:var(--empty);color:#c0ccc9}
+  .slot.hot{box-shadow:inset 0 0 0 2px var(--hot);background:#f8e3dd}
+  .slot.top::after{content:"top";position:absolute;top:-1px;right:2px;
+                   font-size:7.5px;color:var(--hot);letter-spacing:.5px}
+  .slot.pick{box-shadow:inset 0 0 0 2px var(--best);background:#d8ecdf}
+  .meter{margin-top:5px;font-size:10px;color:#5d716e;font-family:Consolas,monospace}
+
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>配额管理器此刻各资源读数与超限判定</h2>
+<div class="sub">两个资源各有一份读数（当前用量）与一个超限判定位；quota 判定位决定 check_update 是否返回 Err。</div>
+
+<div class="panel">
+  <div class="hd"><b>candidates</b><span>MinimaxHeapT，容量 ef=4，是个<b>大顶堆</b></span></div>
+  <div class="slots" id="cand"></div>
+  <div class="meter" id="candMeter"></div>
+</div>
+
+<div class="panel">
+  <div class="hd"><b>result handler</b><span>结果集，容量 k=3，也是大顶堆</span></div>
+  <div class="slots" id="res"></div>
+  <div class="meter" id="resMeter"></div>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>为什么两个都是大顶堆</b>：候选池要「取出最近的」，结果集要「踢掉最远的」。
+  前者靠 <code>pop_min</code> 每次都扫一遍找最小，后者靠堆顶就是要踢的那个。
+  这两个反直觉的设计正是 HNSW 高效的原因。
+</div>
+
+<script>
+
+var STEPS = [
+  {
+    title: "① 配额启用：内存 70%、磁盘 80%",
+    cand: [{ id: "内存70%", d: 0.70 }, { id: "磁盘80%", d: 0.80 }], candCap: 4,
+    res: [{ id: "内存未超", d: 0.70 }, { id: "磁盘未超", d: 0.80 }], resCap: 2,
+    body: "两侧都低于阈值（90）。两个超限标记都是 false，缓和余量 5 还不起作用。更新继续放行。",
+    sym: "evaluate(Resource::ResidentMemory / DiskUsage)",
+    hot: { cand: [0, 1], res: [] }
+  },
+  {
+    title: "② 磁盘冲到 91%：跨过 90 阈值",
+    cand: [{ id: "内存72%", d: 0.72 }, { id: "磁盘91%", d: 0.91 }], candCap: 4,
+    res: [{ id: "内存未超", d: 0.72 }, { id: "磁盘超限", d: 0.85 }], resCap: 2,
+    body: "used >= limit（91 >= 90）→ 磁盘这一票每次评估都重新测量（因为不满足 reusable），并标 exceeded.disk_usage = true。check_update 返回 Err(DiskUsage)，本地副本被判失败。",
+    sym: "used_percent >= threshold → Err(resource.rejected(...))",
+    hot: { cand: [1], res: [1] }
+  },
+  {
+    title: "③ 回落到 88%：仍在缓和余量之内，继续拒",
+    cand: [{ id: "内存72%", d: 0.72 }, { id: "磁盘88%", d: 0.88 }], candCap: 4,
+    res: [{ id: "内存未超", d: 0.72 }, { id: "磁盘超限", d: 0.85 }], resCap: 2,
+    body: "阈值仍按 limit - margin = 90 - 5 = 85 计算：88 >= 85，继续判超限。读数已经低于配置上限，但错误文案会说「已到过阈值、需回落到 85% 以下」。这正是滞回的意义。",
+    sym: "threshold(90, was_exceeded=true, 5) = 85",
+    hot: { cand: [1], res: [1] }
+  },
+  {
+    title: "④ 掉到 84%：解除超限，阈值回到 90",
+    cand: [{ id: "内存72%", d: 0.72 }, { id: "磁盘84%", d: 0.84 }], candCap: 4,
+    res: [{ id: "内存未超", d: 0.72 }, { id: "磁盘未超", d: 0.84 }], resCap: 2,
+    body: "84 < 85 → exceeded.disk_usage 写回 false，门槛恢复成 90。此后读数 89 也不会再触发——滞回只在退出方向生效，恢复后要重新到 90 才拒。",
+    sym: "was_exceeded.store(false, Ordering::Relaxed)",
+    hot: { cand: [1], res: [] }
+  }
+];
+var cur = 0;
+function renderSlots(el, items, cap, hotSet, meterEl, label) {
+  var html = "";
+  for (var i = 0; i < cap; i++) {
+    var it = items[i];
+    var cls = "slot";
+    if (!it) cls += " empty";
+    else { cls += " used"; if (hotSet && hotSet.indexOf(i) >= 0) cls += " hot"; }
+    html += '<div class="' + cls + '">' + (it ? '<span class="id">' + it.id + '</span><span>' + Math.round(it.d * 100) + "%</span>" : '<span>空</span>') + "</div>";
+  }
+  el.innerHTML = html;
+  var used = items.filter(Boolean).length;
+  meterEl.textContent = label + "：" + used + " / " + cap;
+}
+function render() {
+  var s = STEPS[cur];
+  renderSlots(document.getElementById("cand"), s.cand, s.candCap, s.hot.cand, document.getElementById("candMeter"), "当前读数");
+  renderSlots(document.getElementById("res"), s.res, s.resCap, s.hot.res, document.getElementById("resMeter"), "判定");
+  document.getElementById("explain").innerHTML = '<div class="title">' + s.title + "</div>" + '<div class="body">' + s.body + "</div>" + (s.sym ? '<div class="sym">' + s.sym + "</div>" : "");
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+render();
+window.__viz = { steps: STEPS, set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); }, get: function () { return cur; } };
+
+</script>
+</body>
+</html>

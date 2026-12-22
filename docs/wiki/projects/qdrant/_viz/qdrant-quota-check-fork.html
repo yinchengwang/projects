@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>check_update 放行与超限拒绝的分叉判定</title>
+<!-- viz: project=qdrant feature=quota-manager-memory-disk-gates
+     source: lib/shard/src/quota/manager/enforce.rs#check_update
+     kind: flow-chart
+     steps: 8 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;
+    --yes:#3ba17f;--no:#c8705c;--accent:#176b55;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:var(--box-line);stroke-width:1.4;rx:6}
+  .n-box text{font-size:11.5px;fill:#173d37}
+  .n-dec rect{fill:var(--dec);stroke:var(--dec-line);stroke-width:1.4}
+  .n-dec text{font-size:11px;fill:#6b4f28}
+  .n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.4;rx:14}
+  .n-term text{font-size:11.5px;fill:#14513f;font-weight:600}
+  .n-cur rect{filter:drop-shadow(0 0 0 2px var(--hot));
+              stroke:var(--hot);stroke-width:2.2}
+  .n-cur text{font-weight:700}
+  .n-dim{opacity:.32}
+  .edge{fill:none;stroke:#a8c4be;stroke-width:1.3}
+  .edge.hot{stroke:var(--hot);stroke-width:2.2}
+  .edge-lab{font-size:9.5px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .edge-lab.yes{fill:var(--yes)}
+  .edge-lab.no{fill:var(--no)}
+
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;
+                display:inline-block}
+
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>check_update 放行与超限拒绝的分叉判定</h2>
+<div class="sub">每个资源先看「有没有设阈值」，再取读数（可能复用缓存），最后 used >= threshold 比一比：超限拒、不超放行。</div>
+<svg id="flow" viewBox="0 0 720 400"></svg>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  节点类型：<b>圆角</b>=进入/返回、<b>方框</b>=动作、<b>菱形</b>=判定。
+  判定节点的两条出边必须标条件（是/否、成功/失败），否则读者不知道该看哪条。
+</div>
+
+<script>
+
+var NODES = [
+  { id: "start", kind: "term", x: 300, y: 14, w: 200, h: 40, text: "收到更新 / 读配额" },
+  { id: "enabled", kind: "dec", x: 290, y: 80, w: 220, h: 56, text: "enabled 为真？" },
+  { id: "limit", kind: "dec", x: 290, y: 160, w: 220, h: 56, text: "该资源设了阈值？" },
+  { id: "skip", kind: "term", x: 20, y: 86, w: 220, h: 44, text: "Ok(None)：无限制", sub: "作业继续" },
+  { id: "measure", kind: "box", x: 300, y: 240, w: 200, h: 44, text: "取读数（复用或重测）", sub: "Meter::measure" },
+  { id: "cmp", kind: "dec", x: 290, y: 306, w: 220, h: 60, text: "used >= threshold？" },
+  { id: "pass", kind: "box", x: 305, y: 396, w: 190, h: 44, text: "通过：写继续", sub: "Ok(Some(false))" },
+  { id: "reject", kind: "term", x: 560, y: 398, w: 210, h: 44, text: "超出：拒绝这次更新", sub: "Err(LimitReached)" }
+];
+var EDGES = [
+  { from: "start", to: "enabled", label: "", kind: "normal" },
+  { from: "enabled", to: "skip", label: "否（任何资源都不限）", kind: "no", curve: 36 },
+  { from: "enabled", to: "limit", label: "是", kind: "yes" },
+  { from: "limit", to: "skip", label: "否", kind: "no", curve: -40 },
+  { from: "limit", to: "measure", label: "是", kind: "yes" },
+  { from: "measure", to: "cmp", label: "", kind: "normal" },
+  { from: "cmp", to: "pass", label: "否", kind: "yes" },
+  { from: "cmp", to: "reject", label: "是", kind: "no" }
+];
+var STEPS = [
+  { node: "start", title: "进入 check_update", body: "调用点都在写入口：ShardReplicaSet::update_impl 在本地可更新且 consumes_quota 时调用；创建 payload 索引、创建命名向量这类共识操作在提案前调用。段层不做这个判断。", sym: "shard::quota::global().check_update()" },
+  { node: "enabled", title: "先看配额是否启用", body: "QuotaConfig::limits() 在 enabled=false 时把上限解析为 None；等于「所有资源不限」。停用不是把阈值设成 100，而是不设任何阈值。", sym: "QuotaConfig::limits()" },
+  { node: "limit", title: "每个资源各有阈值", body: "max_resident_memory_percent 与 max_disk_usage_percent 都可是 Option；None 表示这个资源不设限。", sym: "QuotaLimits { max_resident_memory_percent, max_disk_usage_percent, release_margin_percent }" },
+  { node: "skip", title: "不设限 → 直接不管", body: "evaluate 把该资源的上次判定清成 false 并返回 Ok(None)，reported 得 None。上报里是 None 而不是 false，表示「这个资源不会被这道闸拦住」。", sym: "return Ok(None)" },
+  { node: "measure", title: "取读数", body: "resident_memory_percent(limit) 与 disk_usage_percent(path, limit) 都走 Meter：未超 TTL（5 秒）且读数低于阈值的样本可复用；否则重新测。门槛由 was_exceeded 与余量算出来。", sym: "threshold(limit, was_exceeded, release_margin_percent)" },
+  { node: "cmp", title: "阈值比较", body: "used_percent >= threshold 就是超限。threshold 是「本次比较的门槛」：未超限时=limit；已超限时=limit - margin（至少 1）。", sym: "used_percent >= threshold" },
+  { node: "pass", title: "放行", body: "标记写 false 并返回 Ok(Some(false))。注意：这个判断用的是上一次读数（可能已缓存几秒），不是「本次更新会不会把它推过线」的预测。", sym: "was_exceeded.store(false, ...)" },
+  { node: "reject", title: "拒绝", body: "写回 true 并返回 Err(LimitReached)，文案区分「确实超过 limit」与「回落到低于 limit 但仍须低于 threshold」两种情况，并给出参数名与建议。", sym: "QuotaError::LimitReached(...)" }
+];
+var svg = document.getElementById("flow");
+var NS = "http://www.w3.org/2000/svg";
+var cur = 0;
+function el(tag, attrs, text) { var e = document.createElementNS(NS, tag); for (var k in attrs) e.setAttribute(k, attrs[k]); if (text != null) e.textContent = text; return e; }
+function nodeById(id) { for (var i = 0; i < NODES.length; i++) if (NODES[i].id === id) return NODES[i]; return null; }
+function anchor(n, side) { if (side === "l") return { x: n.x, y: n.y + n.h / 2 }; if (side === "r") return { x: n.x + n.w, y: n.y + n.h / 2 }; if (side === "t") { return { x: n.x + n.w / 2, y: n.y }; } return { x: n.x + n.w / 2, y: n.y + n.h }; }
+function render() {
+  while (svg.firstChild) svg.removeChild(svg.firstChild);
+  var curNode = STEPS[cur].node;
+  EDGES.forEach(function (e) {
+    var a = nodeById(e.from), b = nodeById(e.to);
+    var dx = (b.x + b.w / 2) - (a.x + a.w / 2), dy = (b.y + b.h / 2) - (a.y + a.h / 2);
+    var from, to;
+    if (Math.abs(dx) >= Math.abs(dy)) { from = anchor(a, dx >= 0 ? "r" : "l"); to = anchor(b, dx >= 0 ? "l" : "r"); }
+    else { from = anchor(a, dy >= 0 ? "b" : "t"); to = anchor(b, dy >= 0 ? "t" : "b"); }
+    var hot = e.from === curNode;
+    var path = el("path", { d: "M" + from.x + "," + from.y + " Q" + ((from.x + to.x) / 2 + (e.curve || 0)) + "," + ((from.y + to.y) / 2) + " " + to.x + "," + to.y, "class": "edge" + (hot ? " hot" : "") });
+    svg.appendChild(path);
+    if (e.label) svg.appendChild(el("text", { x: ((from.x + to.x) / 2), y: ((from.y + to.y) / 2 - 4), "class": "edge-lab " + e.kind, "text-anchor": "middle" }, e.label));
+  });
+  NODES.forEach(function (n) {
+    var g = el("g", { "class": "n-" + n.kind + (n.id === curNode ? " n-cur" : "") });
+    if (n.kind === "dec") {
+      g.appendChild(el("rect", { x: n.x + 16, y: n.y, width: n.w - 32, height: n.h, rx: 8 }));
+      g.appendChild(el("text", { x: n.x + n.w / 2, y: n.y + n.h / 2 + 4, "text-anchor": "middle" }, n.text));
+    } else {
+      g.appendChild(el("rect", { x: n.x, y: n.y, width: n.w, height: n.h, rx: n.kind === "term" ? 14 : 6 }));
+      var ty = n.y + (n.sub ? n.h / 2 - 4 : n.h / 2 + 4);
+      g.appendChild(el("text", { x: n.x + n.w / 2, y: ty, "text-anchor": "middle" }, n.text));
+      if (n.sub) g.appendChild(el("text", { x: n.x + n.w / 2, y: ty + 15, "text-anchor": "middle", "font-size": 9.5, fill: "#5d716e", "font-family": "Consolas,monospace" }, n.sub));
+    }
+    svg.appendChild(g);
+  });
+  var s = STEPS[cur];
+  document.getElementById("explain").innerHTML = '<div class="title">' + s.title + "</div>" + '<div class="body">' + s.body + "</div>" + '<div class="sym">' + s.sym + "</div>";
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+render();
+window.__viz = { nodes: NODES, edges: EDGES, steps: STEPS, set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); }, get: function () { return cur; } };
+
+</script>
+</body>
+</html>
