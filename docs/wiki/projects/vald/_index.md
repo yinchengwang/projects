@@ -110,6 +110,10 @@ refs:
 
 - **v2 新增**：[`f30-freshness-timestamp-correction.md`](f30-freshness-timestamp-correction.md) —— 时间戳纠偏：回源读最新对象，定向调用 UpdateTimestamp，按代理实际队列状态检查版本
 
+- **v2 新增**：[`f31-exportation-stream-dedup.md`](f31-exportation-stream-dedup.md) —— exportation 导出作业：流式接收多副本，按 ID 分片加锁并只保留较新时间戳
+
+- **v2 新增**：[`f32-readreplica-rotate.md`](f32-readreplica-rotate.md) —— readreplica 轮转：从快照派生新 PVC，重写 Deployment，再清理旧卷
+
 ## 源码落点
 
 | 路径 | 符号 | 作用 |

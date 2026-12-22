@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>四步轮转：每次切换前后发生了什么</title>
+<!-- viz: project=vald
+ source: pkg/index/job/readreplica/rotate/service/rotator.go#rotate
+ kind: step-machine
+ steps: 6 -->
+<style>
+*{box-sizing:border-box}body{margin:0;padding:20px;background:#fff;color:#1b3036;font:14px/1.65 "Microsoft YaHei","Segoe UI",sans-serif}
+h2{font-size:18px;margin:0 0 4px}.sub{color:#526a70;margin-bottom:16px;font-size:13px}
+button{font:inherit;border:1px solid #c7d9d9;border-radius:5px;background:#f4f8f8;color:#245257;padding:5px 12px;margin:0 3px 8px 0;cursor:pointer}
+button:hover{background:#e0eeee}button:disabled{opacity:.4;cursor:default}
+.panel{border:1px solid #cfe0e0;background:#f7fbfb;border-radius:7px;padding:14px 16px;margin:7px 0 14px}
+b{font-weight:700}.tag{display:inline-block;border-radius:4px;background:#d4e8e3;padding:1px 7px;margin-right:6px}
+table{width:100%;border-collapse:collapse;table-layout:fixed}
+td,th{border:1px solid #c8dada;text-align:left;padding:8px 10px;vertical-align:middle;overflow-wrap:anywhere}
+th{background:#e2f0ec;font-size:12px}.node{border-radius:7px;border:1px solid #86bcae;background:#e5f4ec;padding:12px 15px;margin:8px 0}
+.bad{background:#ffeadf;border-color:#e2a68b}.good{background:#e9f3de;border-color:#a9bf71}
+.hot{background:#fff0d4;border-color:#d3a66d}.off{background:#edf0f3;border-color:#a3b1c0;opacity:.64}
+.on{box-shadow:inset 4px 0 #278c82;background:#d7f1eb}.row{margin:8px 0}
+.buy{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+.lane{padding:10px;min-height:130px;border:1px solid #abcac3;border-radius:6px;background:#f5faf8}
+.track{height:30px;border:1px solid #b1c9c4;background:#eaf2f1;position:relative}
+.bar{height:25px;position:absolute;top:0;background:#57ad99;border-radius:3px}.axis{display:flex;justify-content:space-between;font-size:11px;color:#607b82}
+.ok{color:#156656;font-weight:bold}.err{color:#9d3c27;font-weight:bold}.muted{color:#556f75;font-size:12px}
+.hint{display:flex;justify-content:space-between;align-items:center;margin-top:12px}.out{border-left:4px solid #2c9280;padding:7px 12px;background:#f1f8f7;margin-top:12px}
+code{font:12px Consolas,monospace;color:#236256;background:#edf5f3;padding:1px 4px;border-radius:3px}
+</style></head><body>
+<h2>四步轮转：每次切换前后发生了什么</h2><div class="sub">对象变化按步骤演算；失败分支独立于正常四步。</div>
+<div id="draw"></div><div><button onclick="go(cur-1)" id="b">上一步</button><button onclick="go(cur+1)" id="n">下一步</button><button onclick="go(0)">起点</button><button id="play" onclick="play()">自动播放</button><span class="muted" id="idx"></span></div><div class="panel" id="out"></div>
+<script>
+function content(i){
+    var right={0:['部署 · 旧 PVC 已挂载','快照请求创建中','尚无新 PVC','旧引用保留'],1:['部署 · 旧 PVC 仍挂载','旧快照','新 PVC → 新快照','DataSource 来源'],2:['部署 · 新 PVC 已挂载','旧快照','新 PVC ← 模板卷','所需卷校验'],3:['部署 · 新 PVC 仍挂载','旧快照：删','旧 PVC：删','保留新卷'],4:['部署 · 旧 PVC 仍挂载','新快照：清理尝试','新 PVC 未建成','原失败保留'],5:['部署 · 旧 PVC 挂载不变','新快照：删','新 PVC：删','原错误合并']}[i];
+    var txt=right.map(function(r){return '<div class="row '+((i==4||i==5)?'off bad hot':'')+'">'+r+'</div>';}).join('');
+    var old=['模板卷：旧 PVC','资源 UID 与卷名','调用更新后清旧'];
+    var swapped=['模板卷：新 PVC','资源 UID 与卷名','调用更新后清旧'];
+    var arr=(i==2||i==3)?swapped:old;
+    var left=arr.map(function(d,j){return '<div class="row good '+(((i==4||i==5)&&j==0)?'off hot':'')+'">'+d+'</div>';}).join('');
+    return '<div class="buy"><div><b>Deployment</b>'+left+'</div><div><b>新卷及其来源</b>'+txt+'</div><div><b>清理结果</b>'+['尚未切卷','尚无新声明','准备提交','旧对象逐个删','删新快照','删新 PVC 与快照'][i]+'</div></div>';
+}
+var STEPS=[{"t": "读取 Deployment 与旧快照", "c": "加载标签选中的 Deployment，深拷贝旧快照；填写 UID、名称及控制者引用，创建新 VolumeSnapshot。", "out": "新建快照 0 → 1；Deployment 仍挂旧 PVC。", "sym": "createSnapshot"}, {"t": "从新快照派生 PVC", "c": "找实际模板卷所指的旧 PVC，建同标签新声明，DataSource 指向新快照。", "out": "新 PVC 0 → 1；旧挂载仍不变。", "sym": "createPVC"}, {"t": "更新 Deployment", "c": "模板重启注解和快照时间已改写；匹配卷名后换成新 PVC。找不到就保留错误。", "out": "更新成功后卷名改指新 PVC；两代仍可被读到。", "sym": "updateDeployment"}, {"t": "删除旧快照和旧 PVC", "c": "切换后先清理旧快照再清理旧 PVC，两者各自尝试，错误合并。", "out": "成功路径上换卷完成；失败或超时按实际删除状态报告。", "sym": "deleteOld"}, {"t": "建 PVC 失败：删新快照", "c": "只撤销本轮已经建立的新快照；建 PVC 的原始失败不改写成成功。", "out": "旧 PVC 与 Deployment 留原样；删除结果另报。", "sym": "rollbackContext"}, {"t": "更新失败：删除两者", "c": "先删新 PVC，再删新快照；没有对 Deployment 发起反向删除。", "out": "新资源留下删除尝试后的结果；旧 Deployment 挂载未改。", "sym": "rollbackContext"}];
+var steps=STEPS; var cur=0; var timer=null;
+function draw(i){cur=i;document.getElementById('draw').innerHTML=content(i);document.getElementById('idx').textContent=(i+1)+' / '+steps.length;var s=steps[i];document.getElementById('out').innerHTML='<b class="tag">步骤 '+(i+1)+'</b><b>'+s.t+'</b><p>'+s.c+'</p><div class="out">'+s.out+'</div><code>'+s.sym+'</code>';document.getElementById('b').disabled=!i;document.getElementById('n').disabled=i==steps.length-1;}
+function go(i){if(timer){clearInterval(timer);timer=null;document.getElementById('play').textContent='自动播放';}if(i>=0&&i<steps.length)draw(i);}
+function play(){if(timer){go(cur);return;}var t=setInterval(function(){if(cur>=steps.length-1){go(cur);}else{cur++;draw(cur);}},1500);timer=t;document.getElementById('play').textContent='暂停';}
+draw(0);
+</script></body></html>
