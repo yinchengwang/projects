@@ -112,6 +112,7 @@ refs:
 - **v2 新增**：[`f43-narrow-scalar-mixed-arithmetic.md`](f43-narrow-scalar-mixed-arithmetic.md) —— i4x2 与 u4x2：两个四位数装进一个字节，四档套件只绑 NumKong 仿函数，解包与累加发生在 NumKong 的 `nk_dot_*` 里，累加器升到 i32
 - **v2 新增**：[`f44-cross-isa-same-source.md`](f44-cross-isa-same-source.md) —— 跨指令集的同一份源码：`invoke_scores_` 只写一份，kit 常量定指令，`invoke_under_target_` 的 `requires` 与 `target` 把流程包进各自编译域
 - **v2 新增**：[`f45-search-if-filter.md`](f45-search-if-filter.md) —— search_if：过滤只发生在候选的准入这一步，`predicate_fold::absorb` 先让 `contends_` 预筛再调 `ask_quad`，被拒节点照常展开，半径由匹配堆决定
+- **v2 新增**：[`f46-predicate-cost-batch.md`](f46-predicate-cost-batch.md) —— 谓词代价分级与批量大小：`usearch_predicate_cost_t` 只有 cheap/expensive 两档，`predicate_of` 把回调装进 `cheap_predicate_t` 或按线程缓冲的 `expensive_predicate`，按一次调用的开销决定多久问一次
 
 ## 关键取舍
 

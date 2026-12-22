@@ -238,3 +238,4 @@ Vespa 是大规模实时搜索与向量检索平台：把文档建模、查询�
 - **v2 新增**：[f82-attribute-header.md](f82-attribute-header.md) —— 属性头的标签映射、关闭补写、类型门控与 HNSW 图复用边界。
 - **v2 新增**：[f83-tensor-distance-calculation.md](f83-tensor-distance-calculation.md) —— 张量距离的查询绑定、指标与量化工厂、最近子空间及原始分。
 - **v2 新增**：[f84-distribution.md](f84-distribution.md) —— Distribution 的确定性种子、分组副本预算、节点评分与扩缩容边界。
+- **v2 新增**：[f85-cluster-state.md](f85-cluster-state.md) —— ClusterState 的节点视图、版本快照、广播激活与路由保护。

@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>逐路回调和成批回调：同样处理 40 个键的调用时间轴</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;padding:14px;background:#fff;color:#17343a;font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{margin:0 0 4px;font-size:17px;color:#123c44}
+.sub{margin:0 0 12px;color:#4d6b72;font-size:12px}
+.rowline{display:grid;grid-template-columns:168px 1fr;gap:10px;align-items:center;margin:10px 0}
+.who{font:12px Consolas,monospace;color:#16414b;font-weight:600}
+.track{display:flex;height:34px;border:1px solid #c9dade;border-radius:6px;overflow:hidden;background:#f6fafa}
+.blk{display:flex;align-items:center;justify-content:center;font:11px Consolas,monospace;color:#0f4b3f;border-right:1px solid #ffffff;background:#cfece0;min-width:0}
+.blk.fast{background:#8bd0b1}
+.blk.slow{background:#f3c98b;color:#6b4611;border-right:2px solid #fff}
+.axis{display:grid;grid-template-columns:168px 1fr;gap:10px;font-size:11px;color:#526c72;margin-top:2px}
+.axis .marks{display:flex;justify-content:space-between}
+.legend{display:flex;gap:14px;flex-wrap:wrap;font-size:11.5px;color:#34555e;margin:6px 0 0}
+.dot{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:5px;vertical-align:-1px}
+.num{color:#125c50;font-weight:600}
+.panel{margin-top:12px;padding:10px 12px;border:1px solid #d7e4e4;border-radius:8px;background:#f6fafa;min-height:86px}
+.panel b{color:#125c50}
+.note{margin-top:8px;color:#6a7c80;font-size:11px}
+.ctrl{display:flex;align-items:center;gap:7px;flex-wrap:wrap;margin-top:10px}
+button{font:inherit;font-size:12px;background:#fff;color:#204a55;border:1px solid #bfd3d8;border-radius:6px;padding:5px 12px;cursor:pointer}
+button:hover{background:#e0f2ec;border-color:#27846f;color:#125747}
+button:disabled{opacity:.45;cursor:default}
+.primary{background:#176e5e;color:#fff;border-color:#176e5e}
+.stepno{margin-left:auto;color:#526c72;font-size:12px}
+.tick{opacity:.25}
+.tick.on{opacity:1}
+</style>
+</head>
+<body>
+<!-- viz: project=usearch feature=predicate-cost-batch
+     source: src/lib.hpp#expensive_predicate
+     kind: timeline-gantt
+     steps: 5 -->
+<h2>同样的 40 个键：10 次小调用 vs 1 次大调用</h2>
+<div class="sub">横轴是时间，方块宽度是回调一次本身的开销（示意：每次固定成本 1 单位，再加每个键的画像成本；数值非实测）。</div>
+<div class="rowline"><span class="who">cheap：每四路一次回调</span>
+ <div class="track" id="t-cheap">
+  <div class="blk slow" style="flex:1 1 0"></div><div class="blk" style="flex:0 0 3%"></div>
+  <div class="blk slow" style="flex:1 1 0"></div><div class="blk" style="flex:0 0 3%"></div>
+  <div class="blk slow" style="flex:1 1 0"></div><div class="blk" style="flex:0 0 3%"></div>
+  <div class="blk slow" style="flex:1 1 0"></div><div class="blk" style="flex:0 0 3%"></div>
+  <div class="blk slow" style="flex:1 1 0"></div><div class="blk" style="flex:0 0 3%"></div>
+  <div class="blk slow" style="flex:1 1 0"></div><div class="blk" style="flex:0 0 3%"></div>
+  <div class="blk slow" style="flex:1 1 0"></div><div class="blk" style="flex:0 0 3%"></div>
+  <div class="blk slow" style="flex:1 1 0"></div><div class="blk" style="flex:0 0 3%"></div>
+  <div class="blk slow" style="flex:1 1 0"></div><div class="blk" style="flex:0 0 3%"></div>
+  <div class="blk slow" style="flex:1 1 0"></div>
+ </div></div>
+<div class="rowline"><span class="who">expensive：一轮攒完一次回调</span>
+ <div class="track" id="t-expensive">
+  <div class="blk" style="flex:0 0 10%">攒</div>
+  <div class="blk slow" style="flex:1 1 0">1 次回调 · 40 个键</div>
+ </div></div>
+<div class="axis"><span>两次回调之间的等待：走图、评分、把下一批邻居评分掉</span><span class="marks"><span>轮开始</span><span>轮结束</span></span></div>
+<div class="legend"><span><span class="dot" style="background:#f3c98b"></span>每次回调的固定成本（进入 trampoline、跨语言边界）</span><span><span class="dot" style="background:#8bd0b1"></span>按交付键数累计的工作</span><span><span class="dot" style="background:#cfece0"></span>攒键与走图（engine）</span></div>
+<div class="ctrl">
+  <button id="prev">上一步</button><button id="next" class="primary">下一步</button><button id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <b id="total">5</b> 步</span>
+</div>
+<div class="panel" id="explain"></div>
+<div class="note">时间轴是教学示意。<code>cheap</code> 侧的时间主要花在把 4 个键送进回调再返回；<code>expensive</code> 侧把同样多的回调次数压到一次，但一次要处理的键更多。若单键工作很轻，批量回调的缓冲与整理开销未必划算。</div>
+<script>
+const STEPS=[
+ {t:"两边交付的都是 40 个键",b:"假设一轮游走凑出 40 个 contenders：cheap 版会把它们分成 10 批、每批 4 个送给 <code>cheap_predicate_t</code>；expensive 版攒完一轮，<code>drain</code> 调一次回调，一次性交付 40 个。"},
+ {t:"cheap：10 次固定成本叠加",b:"橙色段是回调每一次进入的开销：从 C++ 进入 <code>usearch_predicate_t.callback</code>，跨过一次语言边界、做一次状态查表。10 次调用就有 10 份这样的固定成本，除此之外每段还要处理 4 个键。"},
+ {t:"expensive：固定成本只付一次",b:"同样是 40 个键的画像工作量，expensive 只在 <code>drain</code> 里调用一次 C 回调，所以橙色段只有一份；剩余时间都在大块绿色段里按 40 个键做实际判定。把两头固定成本从 10 降到 1，是 expensive 唯一的收益来源。"},
+ {t:"收益取决于“单次回调成本 / 单键成本”",b:"若单键工作很轻（比如只检查节点编号奇偶），多键带来的收益会被 <code>growing_buffer</code> 的追加与回读抵消；若单键是查外部数据库或解密这类昂贵操作，固定成本占比很大，expensive 的收益就显著。<code>c/test.c</code> 里的 <code>admits_even</code> 记录最宽批量，用来断言 cheap 的批量不超过四路，而不是断言 expensive 一定更快。"},
+ {t:"批量的边界不是无限大",b:"<code>expensive_predicate</code> 的缓冲区由 <code>reserve_predicate</code> 预留，容量按一轮可能攒下的候选上限（与连接度、<code>expansion_factor</code> 相关）设定；同一实体还要用同一块内存跑多轮，所以每条线程有自己的一份。<code>of_thread</code> 会让你取到本线程的那份，而共享同一份的 cheap 包装则更省内存。"}
+];
+let i=0;
+function render(){
+ const s=STEPS[i];
+ document.getElementById("explain").innerHTML="<b>第 "+(i+1)+" 步 · "+s.t+"</b><br>"+s.b;
+ document.getElementById("cur").textContent=i+1;
+ document.getElementById("prev").disabled=i==0;
+ document.getElementById("next").disabled=i==STEPS.length-1;
+ const c=document.getElementById("t-cheap"), e=document.getElementById("t-expensive");
+ c.style.filter=(i==2||i==3)?"brightness(.94)":"none";
+ e.style.filter=(i==1)?"brightness(.94)":"none";
+}
+document.getElementById("total").textContent=STEPS.length;
+document.getElementById("prev").onclick=function(){if(i>0){i--;render();}};
+document.getElementById("next").onclick=function(){if(i<STEPS.length-1){i++;render();}};
+document.getElementById("reset").onclick=function(){i=0;render();};
+window.__viz={steps:STEPS,set:function(n){i=Math.max(0,Math.min(STEPS.length-1,n));render();},get:function(){return i;},next:function(){if(i<STEPS.length-1){i++;render();}}};
+render();
+</script>
+</body>
+</html>

@@ -49,7 +49,7 @@ refs:
 
 ### 与全量查询的关系
 
-当谓词恒接受（`dummy_predicate_t` 或总返回 `admit_k` 的谓词）时，测试用 `all_pass` 验证：过滤查询与 `search` 返回的节点 ID 和距离逐位一致。但两者走的不是同一路径：`search` 直接合并入 `results`，不经过 `predicate_fold` 的 `contends_` 与 `ask_quad`。所以恒接受的谓词不保证内部计数（访问过的节点数、计算过的距离数）相同，只保证对外结果一致。对一个真正做筛选的谓词，`search` 的前 k 个结果与 `search_if` 的 k 个结果不构成子集关系：过滤堆把半径推得更远后，`search_if` 可能报告全量查询从未到过的节点。这两者在“找得到多少最近匹配”上同构，而不是简单过滤后的子集。
+当谓词恒接受（`dummy_predicate_t` 或总返回 `admit_k` 的谓词）时，测试用 `all_pass` 验证：过滤查询与 `search` 返回的节点 ID 和距离逐位一致。但两者走的不是同一路径：`search` 直接合并入 `results`，不经过 `predicate_fold` 的 `contends_` 与 `ask_quad`。所以恒接受的谓词不保证内部计数（访问过的节点数、计算过的距离数）相同，只保证对外结果一致。对一个真正做筛选的谓词，`search` 的前 k 个结果与 `search_if` 的 k 个结果不构成子集关系：过滤堆把半径推得更远后，`search_if` 可能报告全量查询从未到过的节点，所以两者不是“对 `search` 结果过滤一下”的子集关系。
 
 ### 精确扫描的 `search_if`
 

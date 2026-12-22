@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>代价是两个档位，决定“每 N 条问一次”</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;padding:14px;background:#fff;color:#17343a;font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{margin:0 0 4px;font-size:17px;color:#123c44}
+.sub{margin:0 0 10px;color:#4d6b72;font-size:12px}
+table{border-collapse:collapse;width:100%;font-size:12px}
+th,td{border:1px solid #c9d9dd;padding:5px 8px;vertical-align:top}
+th{background:#edf5f6;color:#12564b;font-weight:600;text-align:left}
+td.code{font-family:Consolas,monospace;font-size:11.5px}
+tr[data-step]{transition:background .15s}
+tr.on{background:#fff6dc}
+tr.on td{border-color:#d7b56a}
+.ctrl{display:flex;align-items:center;gap:7px;flex-wrap:wrap;margin-top:10px}
+button{font:inherit;font-size:12px;background:#fff;color:#204a55;border:1px solid #bfd3d8;border-radius:6px;padding:5px 12px;cursor:pointer}
+button:hover{background:#e0f2ec;border-color:#27846f;color:#125747}
+button:disabled{opacity:.45;cursor:default}
+.stepno{margin-left:auto;color:#526c72;font-size:12px}
+.row{display:flex;align-items:center;gap:6px;margin:10px 0 2px;flex-wrap:wrap}
+.lbl{font-size:12px;color:#34555e;width:176px}
+.blk{min-width:26px;text-align:center;font:11px Consolas,monospace;padding:3px 5px;border-radius:4px;border:1px solid #b9d3d8;background:#eef6f7}
+.blk.hot{background:#dff3e8;border-color:#1a7b68}
+.explain{margin-top:10px;padding:10px 12px;min-height:78px;border:1px solid #d7e4e4;border-radius:8px;background:#f6fafa}
+.explain b{color:#125c50}
+.note{margin-top:8px;color:#6a7c80;font-size:11px}
+</style>
+</head>
+<body>
+<!-- viz: project=usearch feature=predicate-cost-batch
+     source: c/usearch/types.h#usearch_predicate_cost_t
+     kind: matrix-grid
+     steps: 5 -->
+<h2>代价是两个档位，决定“每 N 条问一次”</h2>
+<div class="sub">它是调用开销声明，不是精度或算法参数；枚举里没有第三档。</div>
+<table>
+<thead><tr><th>档位（枚举值）</th><th>包装类型 / 分派</th><th>何时调用回调</th><th>一次带来的键数</th><th>谁省掉了什么</th></tr></thead>
+<tbody>
+<tr data-step="0" class="on"><td class="code">usearch_predicate_cost_cheap_k = 0</td><td class="code">cheap_predicate_t</td><td>每次 <code>ask_quad</code>（候选被评为四路时）</td><td class="code">1–4，通常为 4</td><td>省内存：无缓冲区</td></tr>
+<tr data-step="0"><td class="code">usearch_predicate_cost_expensive_k = 1</td><td class="code">expensive_predicate_t → expensive_predicate</td><td>每轮结束 <code>settle_predicate</code> 时一次</td><td class="code">本轮该线程攒下的全部键</td><td>省调用次数</td></tr>
+<tr data-step="0"><td class="code">cost = 0 且 callback = NULL</td><td class="code">no_predicate_t</td><td>不调用</td><td class="code">0</td><td>整个过滤机器被编译期消掉</td></tr>
+</tbody>
+</table>
+<div class="row" data-step="3"><span class="lbl">cheap：逐条 / 逐四路问</span>
+ <span class="blk">4</span><span class="blk">4</span><span class="blk">4</span><span class="blk">4</span><span class="blk">4</span><span class="blk">4</span><span class="blk">4</span><span class="blk">4</span><span class="blk">4</span><span class="blk">4</span></div>
+<div class="row" data-step="4"><span class="lbl">expensive：一轮一次的批量</span>
+ <span class="blk hot">40</span><span class="blk">—</span></div>
+<div class="ctrl">
+  <button id="prev">上一步</button><button id="next" class="primary">下一步</button><button id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <b id="total">5</b> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">“一次带来的键数”是上限不是承诺：<code>ask_quad</code> 末尾不足四路时只带实际数量；expensive 每轮交出的键数取决于谓词预筛后剩下的 contenders，可能只有几个甚至为 0。</div>
+<script>
+const STEPS=[
+ {t:"表里只有两行有效档位",b:"<code>usearch_predicate_cost_t</code> 定义 <code>cheap_k = 0</code> 与 <code>expensive_k = 1</code> 两个值。读取配置时 <code>cost</code> 未写或为 0 一律按 cheap 处理，只有显式写出 expensive 才走批量路径。"},
+ {t:"cheap 侧：引擎直接分派到 search_if",b:"<code>cheap_predicate_t</code> 只带一个 <code>usearch_predicate_t</code> 字段，没有缓冲区。它的 <code>operator()</code> 在每次引擎请求四路判定时把键数组转成 C 类型，回调一次，再把结果写回。这就是 <code>ask_quad</code> 的固定节奏。"},
+ {t:"expensive 侧：先转成 expensive_predicates 家族",b:"走 <code>search_with_expensive_predicate</code> 时，<code>expensive_predicates&lt;payload_type_&gt;</code> 被构造后传给 <code>search_if</code>。它按执行线程数建立若干个 <code>expensive_predicate</code>，每个持有三个 <code>growing_buffer</code>。引擎会先调 <code>open_predicate</code> 与 <code>reserve_predicate</code> 给它们留好容量。"},
+ {t:"cheap：批大小由引擎固定",b:"对每个候选四路，<code>cheap_predicate_t</code> 都被调一次，回调里 <code>count</code> 不超过 4。<code>test/abi/dense.cpp</code> 的 <code>admit_listed</code> 与 <code>c/test.c</code> 的 <code>admits_even</code> 正是用 <code>cost=cheap</code> 或记为 <code>widest_batch</code> 的方式验证这一点：<code>widest_batch != 0 && widest_batch &lt;= 4</code>。"},
+ {t:"expensive：一轮攒完再一次性回调",b:"同一时间轴上的十次 <code>cheap</code> 调用（每次 4 条）在 expensive 侧合并成一次回调。<code>drain</code> 只在 <code>keys</code> 非空时调用；回调把 <code>admissions</code> 写满之后，<code>expensive_predicate</code> 遍历 <code>payloads</code>，把被接受的那些交给上层回调，然后清空三个缓冲区供下一轮复用。因此昂贵的收益取决于“一轮攒下多少键”相对“每次调用开销”的比值，而不是固定倍数。"}
+];
+let i=0;
+function render(){
+ const s=STEPS[i];
+ document.getElementById("explain").innerHTML="<b>第 "+(i+1)+" 步 · "+s.t+"</b><br>"+s.b;
+ document.getElementById("cur").textContent=i+1;
+ document.getElementById("prev").disabled=i==0;
+ document.getElementById("next").disabled=i==STEPS.length-1;
+ document.querySelectorAll("tr[data-step]").forEach(function(e){e.classList.toggle("on",(e.getAttribute("data-step")||"").split(",").indexOf(String(i))>=0);});
+ document.querySelectorAll(".row[data-step]").forEach(function(e){e.style.opacity=(e.getAttribute("data-step")||"").split(",").indexOf(String(i))>=0?1:.35;});
+}
+document.getElementById("total").textContent=STEPS.length;
+document.getElementById("prev").onclick=function(){if(i>0){i--;render();}};
+document.getElementById("next").onclick=function(){if(i<STEPS.length-1){i++;render();}};
+document.getElementById("reset").onclick=function(){i=0;render();};
+window.__viz={steps:STEPS,set:function(n){i=Math.max(0,Math.min(STEPS.length-1,n));render();},get:function(){return i;},next:function(){if(i<STEPS.length-1){i++;render();}}};
+render();
+</script>
+</body>
+</html>
