@@ -204,6 +204,7 @@ Qdrant 的价值在于**把一条向量查询从 API 入口到磁盘的全链路
 - **v2 新增**：[`f89-scroll-cursor-pagination.md`](f89-scroll-cursor-pagination.md) —— Scroll 范围游标：多取一个判尾点、按可见编号接续，区分字段序与相似度搜索
 - **v2 新增**：[`f90-facet-payload-value-counts.md`](f90-facet-payload-value-counts.md) —— Facet 分布统计：入口预展开与段内候选抽样，精确路径逐值读取可见点
 - **v2 新增**：[`f91-group-by-two-phase-fill.md`](f91-group-by-two-phase-fill.md) —— GroupBy 分组检索：GroupByDriver 登记已读点、发现热组、按未满组白名单补齐
+- **v2 新增**：[`f92-formula-score-and-order-by-rescore.md`](f92-formula-score-and-order-by-rescore.md) —— Formula 与 OrderBy：有限前置上重算公式分数，或按字段索引域值重新定序
 
 ## 关键取舍
 
