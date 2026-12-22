@@ -19,7 +19,7 @@ refs:
 
 ## 先讲个场景
 
-业务群里有人用编号找订单，有人按价格筛选，有人检查标签数组是否含有某个值，还有人检索原始字节里的片段、查地理坐标与一个区域的交集。这些条件都写在筛选表达式中，但它们不是在同一个有序索引上换一个比较符号。`Index` 有八个专用标量变体，每个都有独立名称、字段要求和参数面；筛选结果还受具体谓词和查询计划影响。有人把 `Index::NGram` 放到地理列，又有人把 `Index::Bitmap` 加到数组列，在相近的时间收到不同层的错误。先分清族、先核对列的类型，再决定谓词走哪一个索引，不仅更准确，也避免“有索引却从一开始就没用于这个条件”的困惑。
+业务群里有人用编号找订单，有人按价格筛选，有人检查标签数组是否含有某个值，还有人检索原始字节里的片段、查地理坐标与一个区域的交集。这些条件都写在筛选表达式中，但它们不是在同一个有序索引上换一个比较符号。`Index` 有八个专用标量变体，每个都有独立名称、字段要求和参数面；筛选结果还受具体谓词和查询计划影响。有人把 `Index::NGram` 放到地理列，又有人把 `Index::Bitmap` 加到数组列，在相近的时间收到不同层的错误。先分清族、先核对列的类型，再决定谓词走哪一个索引，不仅更准确，也能及时发现执行计划没有使用预期索引。索引可以更省筛选工作，但不是每一列、每一个条件都值得建索引；数据大小、值的分布和查询频率都属于决定因素。
 
 <figure class="wiki-viz" data-viz="lancedb-scalar-request-layout" data-kind="struct-layout" data-title="八种标量构建器与请求 JSON 中出现的字段"></figure>
 
@@ -65,7 +65,7 @@ refs:
 
 ### 同一条请求先找到具体族，再选择检查
 
-`get_index_type_for_field` 对八个显式变体按枚举返回对应的 `IndexType`，Auto 才看 `AutoIndex::resolve` 的结果。NativeTable 的 `make_index_params` 在匹配中注意区分调用：BTree、Bitmap、LabelList、Fm 经由 `scalar_index_params` 检查事先算出的 `supports`；ZoneMap 先 `supports_zonemap_field`；NGram 直接选择内置 `ScalarIndexParams::for_builtin(BuiltinIndexType::NGram)`。它们是不完全对称的代码路径。不能认为每个标量族都走一个包罗万象的类型表，或所有无效列都在同一函数抛出同一个错误。`scalar_index_params` 检查失败时包装成带索引名和字段 Arrow 类型信息的 `Error::Schema`，无误后才构造一索引对象。
+`get_index_type_for_field` 对八个显式变体按枚举返回对应的 `IndexType`，Auto 才看 `AutoIndex::resolve` 的结果。NativeTable 的 `make_index_params` 在匹配中注意区分调用：BTree、Bitmap、LabelList、Fm 经由 `scalar_index_params` 检查事先算出的 `supports`；ZoneMap 先 `supports_zonemap_field`；NGram 直接选择内置 `ScalarIndexParams::for_builtin(BuiltinIndexType::NGram)`。它们是不完全对称的代码路径。不能认为每个标量族都走一个包罗万象的类型表，或所有无效列都在同一函数抛出同一个错误。`NGram` 这种未经本地支持探查而直接组装参数的路线，也不等于不会报错；若后端拒绝排除了不合格字段，外层仍可能接收依赖返回的错误。另一条路径是用插件名称创建内建索引，它没有专用的构建器方法，也不因此跳过内建的训练规则。`scalar_index_params` 检查失败时包装成带索引名和字段 Arrow 类型信息的 `Error::Schema`，无误后才构造一索引对象。
 
 ### 检查逻辑在哪里：条件接受的证明来自插件
 

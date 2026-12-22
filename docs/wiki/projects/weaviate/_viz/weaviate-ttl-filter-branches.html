@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><title>TTL 字段与过滤开关的分支</title>
 <!-- viz: project=weaviate feature=object-ttl-expiration
-     source: usecases/traverser/explorer.go#isTTLEnabled
+     source: usecases/traverser/explorer.go#keepObjectsWithTTL
      kind: flow-chart
      steps: 4 -->
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -12,13 +12,13 @@
 <script>
 const scenarios=[
  {name:'开启过滤 · 已到阈值',date:'02:40 + 10m = 02:50',enable:true,active:true,result:'隐藏（不返回过期对象）。后台不一定已经写好删除；对象状态通常需等批删，物理段回收再往后。',g:0},
- {name:'开启过滤 · 尚未到阈值',date:'02:55 + 10m = 03:05',enable:true,active:false,result:'保留。日期远于此刻减去 DefaultTTL 的阈值也可保留，TTL 不是按写入秒表由检索函数判断的。',g:2},
- {name:'Enabled 但 FilterExpiredObjects=false',date:'02:40，按 TTL 计算本应过期',enable:true,active:true,result:'过滤条件在开关处直接放行。后台还可能执行实际删除；不要把“读时不隐藏”说成“数据永远不会被删”。',g:1},
- {name:'不在生效 TTL 设定内',date:'字段还在，规则未启用',enable:false,active:false,result:'在读过滤处直接放行；TTL 与普通属性清除、下一次写入覆盖是不同规则。',g:1},
- {name:'searchStartTime 为零',date:'查询上下文表示不启用 TTL 过滤',enable:true,active:true,result:'这里直接返回保留，不做过期判断。不能只凭对象有 TTL 就说任何搜索入口都自动触发过滤。',g:0},
- {name:'过滤开启 · 未到时间（额外看查询口径）',date:'到期点在 03:05，搜索起点是 03:00',enable:true,active:false,result:'非过期过滤维持。注意若另一个带不同 searchStartTime 的查询调用同一路径，这里结果由查询时钟的具体值决定，而不是由后台扫描进度决定。',g:2},
- {name:'开启过滤 · 业务日期缺失',date:'缺失业务字段时，搜索过滤的早期分支放行',enable:true,active:false,result:'在读取过滤层，源码对缺失的自定义属性执行保留。后台扫描用日期过滤不能凭空找到不存在的值；设计清理规则要分开考虑缺字段。',g:2}
+ {name:'开启过滤 · 尚未到阈值',date:'02:55 + 10m = 03:05',always:true,g:2},
+ {name:'Enabled 但 FilterExpiredObjects=false',date:'02:40 + 10m ≈ 02:50',flags:'Enabled=true · FilterExpiredObjects=false',g:1},
+ {name:'不在生效 TTL 设定内',date:'未启用；下面开关结果仅指 FilterExpiredObjects',always:false,flags:'Enabled=false · FilterExpiredObjects=true',g:1},
+ {name:'searchStartTime 为零',date:'查询时间上下文中没有启用',g:0},
+ {name:'开启过滤 · 02:45 + 10m ≈ 02:55',date:'02:45（阈值 02:55）',g:2},
+ {name:'开启过滤 · 业务日期缺失',date:'未设置此属性',g:2}
 ];let cur=0;const $=id=>document.getElementById(id),esc=s=>String(s).replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
-function draw(){const s=scenarios[cur];$('cases').innerHTML=scenarios.map((t,j)=>'<button type="button" data-j="'+j+'" aria-pressed="'+(j===cur)+'">'+esc(t.name)+'</button>').join('');$('g0').className='branch'+(s.g>0?' dim':(s.active?' false':' true'));$('g1').className='branch'+(s.g>1?' dim':(s.enable?' true':' false'));$('g2').className='branch'+(s.g<2?' dim':(s.active?' false':' true'));$('g0d').textContent=s.date;$('g1d').textContent='Enabled='+s.enable;$('g2d').textContent=s.active?'当前例按未过期/应隐藏判定':'当前例保留';$('out').innerHTML='<strong></strong><p></p>';$('out').querySelector('strong').textContent=s.name;$('out').querySelector('p').textContent=s.result;}
+function draw(){const s=scenarios[cur];const verdict=['该字段被隐藏；实际删除与否另看后台管线','叶子保留；日期还没到'+(cur===5?'（若同一次搜索传的是 02:55 而非 03:00，则该日期已过期；searchStartTime 会改变判定）。':''),'到期点还在查询阈值之后'+(cur===5?'（若同一次搜索传的是 02:55，则此日期不再晚于已到期点）。':''),'过滤开关直接放行；后台 Enabled=true 仍可能实际删掉对象。','Enabled 为否直接放行；不在自动删除集合。','searchStartTime 为零：不经过日期过滤，保留。','过滤逻辑对缺失的业务日期返回保留；删除扫描也不能为不存在值构造匹配。'][cur];$('cases').innerHTML=scenarios.map((t,j)=>'<button type="button" data-j="'+j+'" aria-pressed="'+(j===cur)+'">'+esc(t.name)+'</button>').join('');$('g0').className='branch'+(s.g>0?' dim pop':'');$('g1').className='branch'+(s.g>1?' dim pop':'');$('g2').className='branch'+(s.g<2?' dim pop':''+(cur===0||cur===4?' false':' true'));$('g0d').textContent=s.date;$('g1d').textContent=(s.g===1)?s.flags:'Enabled=true · FilterExpiredObjects=true';$('g2d').textContent=(cur===0||cur===4)?'未保留：小于等于阈值':'此处保留';$('out').innerHTML='<strong>'+s.name+'</strong><p>'+verdict+'</p>';}
 $('cases').onclick=e=>{let b=e.target.closest('button[data-j]');if(b){cur=+b.dataset.j;draw();}};draw();
 </script></body></html>
