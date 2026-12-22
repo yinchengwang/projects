@@ -33,7 +33,7 @@ refs:
 
 ### 三个动作不是同义词：`Compact`、`Index`、`Prune`
 
-源码注释把优化与 PostgreSQL 的 `VACUUM` 类比，但三个动作的落点完全不同。`Compact` 合并小文件：文档明确说 Lancedb 使用只读文件系统，每次 `add`、`delete`、`update`、`merge insert` 都会产生新文件，小文件多了既伤读也伤写。`Prune` 清理旧版本：每次变更只增不改，被删数据仍在旧版本里，这正是时间旅行的前提，但也会占满磁盘；清理后旧版本不能再用 `checkout` 打开。`Index` 的方向相反——它不碰数据文件，只把未索引数据补进既有索引，避免每次追加后都从头训练。
+源码注释把优化与 PostgreSQL 的 `VACUUM` 类比，但三个动作的落点完全不同。`Compact` 合并小文件：文档明确说 Lancedb 使用只读文件系统，每次 `add`、`delete`、`update`、`merge insert` 等写操作都会产生新文件，小文件多了既伤读也伤写。`Prune` 清理旧版本：每次变更只增不改，被删数据仍在旧版本里，这正是时间旅行的前提，但也会占满磁盘；清理后旧版本不能再用 `checkout` 打开。`Index` 的方向相反——它不碰数据文件，只把未索引数据补进既有索引，避免每次追加后都从头训练。
 
 <figure class="wiki-viz" data-viz="lancedb-index-opt-state-diff" data-kind="state-diff" data-title="优化前后：数据版本、段与策略开关各自怎么变"></figure>
 
