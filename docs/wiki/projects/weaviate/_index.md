@@ -218,3 +218,4 @@ Weaviate 与多模态数据库内核 `engine/db/`（PostgreSQL 风格：catalog 
 - [f76 text2vec 外部向量模块：写入、查询与复用边界](f76-text2vec-external-vectorization.md)
 - [f78 生成式模块：上下文组装、逐对象生成与错误投影](f78-generative-context-answer.md)
 - [f79 重排式 Reranker：候选文本、逐项分数与结果顺序](f79-reranker-candidate-rescore.md)
+- [f80 模块注册表：名称索引、能力判定与配置校验](f80-module-registry-capabilities.md)
