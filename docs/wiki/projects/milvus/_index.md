@@ -257,3 +257,4 @@ Milvus 与主核（多模态数据库内核 `engine/db/`）在五个核心问题
 
 - **v2 新增**：[`f81-proxy-metacache-consistency.md`](f81-proxy-metacache-consistency.md) —— MetaCache：网关元数据缓存与变更失效
 - **v2 新增**：[`f82-view-preparation-retry-backoff.md`](f82-view-preparation-retry-backoff.md) —— 加载准备失败：分片退避与失败原因缓存
+- **v2 新增**：[`f83-etcd-session-node-discovery.md`](f83-etcd-session-node-discovery.md) —— 节点发现：etcd Session 租约、心跳与协调者视图
