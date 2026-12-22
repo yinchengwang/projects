@@ -198,6 +198,7 @@ Qdrant 的价值在于**把一条向量查询从 API 入口到磁盘的全链路
 - **v2 新增**：[`f83-wal-recovery-after-crash.md`](f83-wal-recovery-after-crash.md) —— WAL 恢复：崩溃后按序重演增量，点、段版本守卫与回收确认
 - **v2 新增**：[`f84-wal-segment-rotation-and-retention.md`](f84-wal-segment-rotation-and-retention.md) —— SegmentCreator 预建、按段轮换与确认回收，逻辑首号和物理首号的边界
 - **v2 新增**：[`f85-segment-holder-swap-new.md`](f85-segment-holder-swap-new.md) —— SegmentHolder 短写窗发布与交接：成员表、旧引用、磁盘清单各有边界
+- **v2 新增**：[`f86-ordered-segment-flush-and-versions.md`](f86-ordered-segment-flush-and-versions.md) —— 刷盘顺序、点版本门槛与 WAL 兜底：先落数据不等于整段已确认
 
 ## 关键取舍
 
