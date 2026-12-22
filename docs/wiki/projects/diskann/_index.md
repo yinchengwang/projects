@@ -120,6 +120,7 @@ refs:
 - **v2 新增**：[`f26-knn-greedy-beam-convergence.md`](f26-knn-greedy-beam-convergence.md) —— Knn 贪心束搜索：候选窗口、异步展开与可复核的搜索轨迹
 - **v2 新增**：[`f27-knn-beam-width-expansion.md`](f27-knn-beam-width-expansion.md) —— 搜索束宽：同一轮多个前沿、后端并行与存储无关的代价边界
 - **v2 新增**：[`f28-priority-queue-bounded-insertion.md`](f28-priority-queue-bounded-insertion.md) —— 邻居优先队列：定长修剪、分离存储与可增长的插入路径
+- **v2 新增**：[`f29-search-scratch-pool.md`](f29-search-scratch-pool.md) —— 搜索暂存区复用：对象池借出、单次搜索独占与清空边界
 
 ## 关键取舍
 
