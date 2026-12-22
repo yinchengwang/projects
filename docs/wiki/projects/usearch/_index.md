@@ -113,6 +113,8 @@ refs:
 - **v2 新增**：[`f44-cross-isa-same-source.md`](f44-cross-isa-same-source.md) —— 跨指令集的同一份源码：`invoke_scores_` 只写一份，kit 常量定指令，`invoke_under_target_` 的 `requires` 与 `target` 把流程包进各自编译域
 - **v2 新增**：[`f45-search-if-filter.md`](f45-search-if-filter.md) —— search_if：过滤只发生在候选的准入这一步，`predicate_fold::absorb` 先让 `contends_` 预筛再调 `ask_quad`，被拒节点照常展开，半径由匹配堆决定
 - **v2 新增**：[`f46-predicate-cost-batch.md`](f46-predicate-cost-batch.md) —— 谓词代价分级与批量大小：`usearch_predicate_cost_t` 只有 cheap/expensive 两档，`predicate_of` 把回调装进 `cheap_predicate_t` 或按线程缓冲的 `expensive_predicate`，按一次调用的开销决定多久问一次
+- **v2 新增**：[`f47-multiply-sparse-fold.md`](f47-multiply-sparse-fold.md) —— multiply：稀疏乘积折叠与输出预算；写完 span 后仍计准入，fold 是输出观察者，不是逐边乘法累加器
+- **v2 新增**：[`f48-attend-online-softmax.md`](f48-attend-online-softmax.md) —— attend：在线 softmax 与跨分片注意力合并；同一最大与分母同步重标度，RAM 延续 carry，GPU 归一分支另行合并
 
 ## 关键取舍
 

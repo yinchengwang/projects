@@ -1,0 +1,24 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>Flash 合并：先归一的分片，用联合尺度和份额合成它</title><style>*{box-sizing:border-box}body{margin:0;padding:14px;background:white;color:#17343a;font:13px/1.55 "Microsoft YaHei",sans-serif}h2{margin:0 0 3px;font-size:17px}.sub{color:#496873;font-size:12px;margin-bottom:8px}svg{display:block;width:100%;height:auto;max-height:310px}svg text{font-family:"Microsoft YaHei",sans-serif}pre,.mono{font-family:Consolas,monospace}svg .node rect{fill:#edf5f7;stroke:#8eb2be;stroke-width:1.4}svg .hot rect{fill:#dcf2e6;stroke:#1a7b68;stroke-width:2.5}svg .dim{opacity:.25}svg .ev{fill:#173d45;font-size:12px}svg .lab{fill:#496873;font-size:10px}button{font:12px inherit;background:white;color:#184c53;border:1px solid #93b9bc;border-radius:5px;padding:4px 11px;cursor:pointer}button.primary,.on{background:#176e5e;color:white}button:disabled{opacity:.35}.ctrl{display:flex;gap:6px;align-items:center;margin-top:8px}.stepno{margin-left:auto;color:#496873}.box{min-height:67px;background:#f2f7f6;border:1px solid #c9ddda;border-radius:7px;padding:9px 11px;margin-top:8px}.box b{color:#125c50}.note{font-size:11px;color:#586e73;margin-top:6px}.lanes{display:grid;grid-template-columns:145px repeat(3,1fr);gap:4px;margin:8px 0}.lanes b{padding:7px 3px;text-align:center;background:#eff6f5;border:1px solid #b8d2d6;border-radius:4px;font:12px Consolas,monospace}.lanes b.head{background:#d5e8e5;color:#165c52}.lanes b.hot{background:#e9d79c;border-color:#a38437}.lanes b.done,.lanes b.dim{opacity:.42}.split{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:11px 0}.card{border:1px solid #b8d2d6;border-radius:7px;padding:10px;background:#f4f9f8}.card.hot{background:#e7f4eb;border-color:#21846c}.card b{display:block;margin-bottom:5px;color:#145c52}.card code{display:block;white-space:pre-wrap;line-height:1.7;color:#20505a}</style></head><body>
+<!-- viz: project=usearch feature=attend-online-softmax
+     source: include/usearch/dense/vram_index.cuh#vram_merge_attention
+     kind: state-diff
+ -->
+     kind: state-diff
+     steps: 5
+<h2>Flash 合并：先归一的分片，用联合尺度和份额合成它</h2><div class="sub">与 RAM 共用 carry 依次走各分片不同：这里是 GPU vram_merge_attention 的已归一化 partials。</div>
+<div class="split"><div class="card"><b>分片甲：已完成归一</b><code>T₁=0.75   N₁=0.50
+q₁=m₁+ln p₁
+m₁=1.25
+U₁=[1.50, 0.50]
+O₁=U₁/p₁=[3.0, 1.0]</code></div><div class="card hot"><b>分片乙：已完成归一</b><code>T₂=0.25   N₂=0.50
+q₂=m₂+ln p₂
+m₂=1.25
+U₂=[0.25, 0.75]
+O₂=[0.5, 1.5]</code></div></div><div class="lanes" data-step="0,1,2,3"><b class="head">FSE 下一步</b><b class="head" data-step="0">甲的 log/state</b><b class="head" data-step="1,2">乙的 log/state</b><b class="head" data-step="3">合并后的 U</b><b>5a</b><b>(1.25, N₁=0.50)</b><b>(1.25, N₂=0.50)</b><b>0.50×3 + 0.50×0.5 = 1.75</b><b>5b</b><b>0.75 甲的总权重</b><b>0.25 乙的总权重</b><b>0.50×1 + 0.50×1.5 = 1.25</b><b>输出 3,1 / 0.5,1.5</b><b>q₁ = mmax = 1.25</b><b>q₂ = mmax = 1.25</b><b>输出 = U / (0.5+0.5) = [3.5,2.5]</b></div><text x="4" y="10" text-anchor="start" font-size="11" fill="#355c67" >vm_merge_attention：相同最大值时无须再放大，直接按 partition 加权。两边各 N=0.5。</text>
+<div class="ctrl"><button id="prev">上一步</button><button id="next" class="primary">下一步</button><button id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / 5 步</span></div>
+<div class="box" id="explain"></div><div class="note">左侧为真实逻辑公式的示意数值，非性能数据。q=m+ln p；T=p/p总，U=T造成总权重之和为1。</div>
+<script>
+const STEPS=[{"t": "读两份独立状态", "b": "GPU 分片各保留归一化行 Oₛ 与自然对数最大值 mₛ、partition。RAM 的 carry 是未归一化累加器；此处不是直接平均两个输出数组。"}, {"t": "选联合最大值", "b": "最大值取所有分片的 max；每个分片对联合最大值的指数修正和 partition 相乘，得到它的压缩权重。合并的是两个整个分支的行，不改变每个分片自己走过的节点。"}, {"t": "算每个分支的份额", "b": "二次遍历权重与 partition 的总和，再依次用 shard ? merged + share×partial : 0 + share×partial 就地归并。就地写入需要先读旧值。"}, {"t": "保存后续可继续用的状态", "b": "最大是自然对数口径，exp2 时再乘 log2e；partition 也换成合并总和，以便下次走图或调用方的 carry 继续。"}, {"t": "可重排序的数学结构与有限精度", "b": "权重公式对调换分片次序保持数学等价；浮点实现和归并不同，字节级不保证完全相同。失败的一窗口须报告，不能继续当作完整 softmax。"}];let i=0;
+function render(){let s=STEPS[i];document.getElementById("explain").innerHTML="<b>第 "+(i+1)+" 步 · "+s.t+"</b><br>"+s.b;document.getElementById("cur").textContent=i+1;document.getElementById("prev").disabled=i===0;document.getElementById("next").disabled=i===STEPS.length-1;document.querySelectorAll("[data-step]").forEach(e=>{let a=(e.getAttribute("data-step")||"").split(",");e.classList.toggle("hot",a.indexOf(String(i))>=0);e.classList.toggle("dim",(e.getAttribute("data-dim")||"").split(",").indexOf(String(i))>=0);e.classList.toggle("done",a.length>0&&Math.max(...a.map(Number))<i)})}
+prev.onclick=()=>{if(i>0){i--;render()}};next.onclick=()=>{if(i<STEPS.length-1){i++;render()}};reset.onclick=()=>{i=0;render()};render();
+</script></body></html>
