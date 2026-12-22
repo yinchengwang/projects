@@ -1,0 +1,269 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>EmbeddingFunction 协议的指向关系：谁持有谁、谁调谁</title>
+<!-- viz: project=chroma feature=embedding-function-protocol
+     source: chromadb/api/types.py#EmbeddingFunction
+     source: chromadb/api/models/CollectionCommon.py#_embed
+     source: chromadb/utils/embedding_functions/__init__.py#register_embedding_function
+     source: chromadb/api/collection_configuration.py#collection_configuration_to_json
+     source: chromadb/utils/embedding_functions/config_validation.py#validate_embedding_function_config_is_safe
+     kind: graph-relate
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --edge:#8aa8a2;--hot:#e8b3a6;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .canvas{position:relative;border:1px solid var(--line);border-radius:10px;background:var(--paper);
+          overflow:auto;min-height:300px}
+  svg{display:block}
+  .node-rect{cursor:pointer;transition:filter .12s}
+  .node-rect:hover{filter:brightness(1.06)}
+  .node-label{font-size:11.5px;font-weight:600;pointer-events:none;fill:#1b3f39}
+  .node-sub{font-size:9.5px;pointer-events:none;fill:#5d716e}
+  .edge-line{stroke:var(--edge);stroke-width:1.4;fill:none;transition:stroke .15s,stroke-width .15s}
+  .edge-label{paint-order:stroke;stroke:#f7faf9;stroke-width:3px;stroke-linejoin:round}
+  .edge-line.hot{stroke:#d0604f;stroke-width:2.4}
+  .node-rect.hot{stroke:#d0604f;stroke-width:2}
+  .badge{position:absolute;right:10px;top:8px;font-size:10px;color:#7b8f8b}
+  .step-banner{margin-top:9px;font-size:12px;font-weight:700;color:#14705a}
+  .detail{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:10px 12px;min-height:70px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}
+  .detail .meta{color:var(--muted);font-size:10.5px;margin-top:2px;font-family:Consolas,monospace}
+  .detail ul{margin:5px 0 0;padding-left:18px}
+  .detail li{margin:2px 0}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+</style>
+</head>
+<body>
+<h2>EmbeddingFunction 指向关系：集合、协议、注册表与具体实现谁连着谁</h2>
+<div class="sub">点一个节点看它指向谁、被谁指向；「上一步 / 下一步」按一次调用的顺序高亮涉及的边。</div>
+<div class="canvas" id="canvas"></div>
+<div class="detail" id="detail"><span class="k">点一个节点</span></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">
+  边的标签只写真实字段名、方法名或继承关系：<code>_embedding_function</code>、<code>known_embedding_functions[name]=cls</code>、
+  <code>build_from_config</code>、<code>embed_query</code> 等；没有「相关联」这类空标签。
+</div>
+<script>
+var W = 700, H = 560;
+var NODES = [
+  { id: "col", label: "CollectionCommon", sub: "集合实例 · _embedding_function", x: 36, y: 30, w: 190, h: 50,
+    detail: { title: "CollectionCommon 集合对象", meta: "_embedding_function / _embed / _embed_record_set",
+      lines: [
+        "__init__ 里调 validate_embedding_function 校验签名后存入 _embedding_function。",
+        "_embed 先在对象上找非默认函数，再退到 configuration 与 schema。",
+        "_embed_record_set 取第一个非空可嵌入字段（documents / images / uris）交给 _embed。"
+      ] } },
+  { id: "cfg", label: "CollectionConfiguration", sub: "配置里的 embedding_function", x: 470, y: 30, w: 200, h: 50,
+    detail: { title: "集合配置里的 embedding_function", meta: "CollectionConfiguration.embedding_function",
+      lines: [
+        "序列化：非 legacy 时写 {name, type: known, config}，并顺手 register_embedding_function(type(ef))。",
+        "反序列化：按 name 查注册表，再 build_from_config(config)。",
+        "_embed 第二层分支读它，DefaultEmbeddingFunction 在这种集合里被跳过。"
+      ] } },
+  { id: "proto", label: "EmbeddingFunction (Protocol)", sub: "__call__ / embed_query / name / get_config", x: 210, y: 150, w: 250, h: 54,
+    detail: { title: "EmbeddingFunction 协议", meta: "chromadb.api.types.EmbeddingFunction",
+      lines: [
+        "__call__(self, input) -> Embeddings 是唯一抽象方法；__init_subclass__ 自动包装它做 normalize + validate。",
+        "embed_query 默认回落到 __call__；embed_with_retries 用 tenacity 重试 __call__。",
+        "name / get_config / build_from_config 默认发告警返回 NotImplemented，is_legacy 据此判定。"
+      ] } },
+  { id: "reg", label: "known_embedding_functions", sub: "Dict[str, Type[EmbeddingFunction]]", x: 40, y: 300, w: 220, h: 50,
+    detail: { title: "进程级注册表", meta: "chromadb.utils.embedding_functions.known_embedding_functions",
+      lines: [
+        "模块导入时填充约 30 个内置名字：openai、cohere、jina、default、onnx_mini_lm_l6_v2 等。",
+        "register_embedding_function 装饰器或直接调用都走 _register：known_embedding_functions[cls.name()] = cls。",
+        "config_to_embedding_function 与配置反序列化都按名字从这里取类。"
+      ] } },
+  { id: "ins", label: "具体实现实例", sub: "OpenAI / Cohere / Jina / ONNXMiniLM_L6_V2 ...", x: 440, y: 300, w: 230, h: 50,
+    detail: { title: "嵌入函数实例", meta: "ef : EmbeddingFunction[Embeddable]",
+      lines: [
+        "由 build_from_config 或构造函数创建，持有模型会话或 API 客户端。",
+        "调用方走 ef(input) 或 ef.embed_query(input)；返回值是 list[np.ndarray]。",
+        "Jina 的 embed_query 用 is_query=True 组装请求载荷，与文档编码不对称。"
+      ] } },
+  { id: "emb", label: "Embeddings", sub: "list[np.ndarray] · float32/float64/int32...", x: 230, y: 470, w: 230, h: 50,
+    detail: { title: "规范化后的向量列表", meta: "normalize_embeddings -> validate_embeddings",
+      lines: [
+        "normalize_embeddings 把一维/二维 ndarray、list[float]、list[list[float]] 统一成 ndarray 列表。",
+        "validate_embeddings 检查非空、元素为 ndarray、不是 0 维、size>0，dtype 在五种白名单内。",
+        "集合把它放进请求的 embeddings 字段，之后的段与索引不再关心向量怎么算出来。"
+      ] } }
+];
+var EDGES = [
+  { from: "col", to: "proto", label: "_embedding_function", curve: 0 },
+  { from: "col", to: "cfg", label: "configuration.get", curve: -34 },
+  { from: "reg", to: "proto", label: "Type[EmbeddingFunction]", curve: 0 },
+  { from: "reg", to: "ins", label: "build_from_config", curve: 0 },
+  { from: "ins", to: "proto", label: "子类 / 协议实例", curve: 0 },
+  { from: "proto", to: "emb", label: "normalize+validate", curve: 0 },
+  { from: "ins", to: "emb", label: "embed_query 返回", curve: 0 },
+  { from: "cfg", to: "ins", label: "反序列化重建", curve: 0 }
+];
+var STEPS = [
+  { title: "① 构造集合：只认签名，不认实现", nodes: ["col", "proto"],
+    body: "CollectionCommon.__init__ 收到 embedding_function 后调 validate_embedding_function：取 ef.__class__.__call__ 的参数名，与协议要求的 (self, input) 比较，通过就存进 _embedding_function。集合此时不需要知道它是本地 ONNX 还是远程 API。",
+    sym: "validate_embedding_function(embedding_function)" },
+  { title: "② 写入：_embed 第一层命中对象上的函数", nodes: ["col", "ins", "emb"],
+    body: "_embed_record_set 找到第一个非空可嵌入字段后调 _embed(input, is_query=False)。因为 self._embedding_function 非空且不是 DefaultEmbeddingFunction，第一层直接用它；调 __call__，子类包装层先规范化再校验，得到 list[ndarray]。",
+    sym: "return self._embedding_function(input=input)" },
+  { title: "③ 查询：同一条边改走 embed_query", nodes: ["col", "ins", "proto"],
+    body: "query 时 _embed(..., is_query=True) 调 ef.embed_query(input=...)。协议默认让它回落到 __call__，所以普通模型两侧输出同构；Jina 之类重写后按 is_query 组装不同载荷，返回仍是 Embeddings。",
+    sym: "return self._embedding_function.embed_query(input=input)" },
+  { title: "④ 持久化：配置只存名字与参数，再登记类", nodes: ["col", "cfg", "reg"],
+    body: "collection_configuration_to_json 调 ef.is_legacy() 与 ef.get_config()：非 legacy 写成 {name, type: known, config}，并调 register_embedding_function(type(ef)) 把类按名放进注册表；legacy 则只写 {type: legacy}。实例本身不序列化。",
+    sym: 'ef_config = {"name": ef.name(), "type": "known", "config": ef.get_config()}' },
+  { title: "⑤ 重建：注册表按名找类，build_from_config 造实例", nodes: ["cfg", "reg", "ins", "proto"],
+    body: "反序列化遇到 type=known 时从 known_embedding_functions[name] 取类，先过 validate_embedding_function_config_is_safe，再调类方法 build_from_config(config) 得到新实例。同一份协议因此能跨进程恢复出可调用的嵌入函数。",
+    sym: "known_embedding_functions[name].build_from_config(ef_config)" }
+];
+var cur = 0;
+
+function nodeById(id) { for (var i = 0; i < NODES.length; i++) if (NODES[i].id === id) return NODES[i]; return null; }
+function center(n, side) {
+  if (side === "l") return { x: n.x, y: n.y + n.h / 2 };
+  if (side === "r") return { x: n.x + n.w, y: n.y + n.h / 2 };
+  if (side === "t") return { x: n.x + n.w / 2, y: n.y };
+  return { x: n.x + n.w / 2, y: n.y + n.h };
+}
+function edgePath(a, b, curve) {
+  var dx = (b.x + b.w / 2) - (a.x + a.w / 2);
+  var dy = (b.y + b.h / 2) - (a.y + a.h / 2);
+  var from, to;
+  if (Math.abs(dx) >= Math.abs(dy)) {
+    from = center(a, dx >= 0 ? "r" : "l");
+    to = center(b, dx >= 0 ? "l" : "r");
+  } else {
+    from = center(a, dy >= 0 ? "b" : "t");
+    to = center(b, dy >= 0 ? "t" : "b");
+  }
+  if (!curve) {
+    return { d: "M" + from.x + "," + from.y + " L" + to.x + "," + to.y,
+             mid: { x: (from.x + to.x) / 2, y: (from.y + to.y) / 2 } };
+  }
+  var cx = (from.x + to.x) / 2 + curve;
+  var cy = (from.y + to.y) / 2 - Math.abs(curve) * 0.4;
+  return { d: "M" + from.x + "," + from.y + " Q" + cx + "," + cy + " " + to.x + "," + to.y,
+           mid: { x: (from.x + 2 * cx + to.x) / 4, y: (from.y + 2 * cy + to.y) / 4 } };
+}
+
+function render() {
+  var svg = ['<svg viewBox="0 0 ' + W + ' ' + H + '" width="100%" height="' + H + '" xmlns="http://www.w3.org/2000/svg">'];
+  svg.push('<rect x="0" y="0" width="' + W + '" height="' + H + '" fill="#f7faf9"></rect>');
+  svg.push('<rect x="12" y="12" width="676" height="86" rx="10" fill="#e3f0ea" stroke="#b9d6c8"></rect>');
+  svg.push('<rect x="12" y="116" width="676" height="80" rx="10" fill="#eef5f1" stroke="#cfe0d8"></rect>');
+  svg.push('<rect x="12" y="216" width="676" height="100" rx="10" fill="#f1f6f3" stroke="#cfe0d8"></rect>');
+  svg.push('<rect x="12" y="340" width="676" height="110" rx="10" fill="#e9f2ee" stroke="#cfe0d8"></rect>');
+  svg.push('<rect x="12" y="456" width="676" height="92" rx="10" fill="#e3f0ea" stroke="#b9d6c8"></rect>');
+  svg.push('<text x="24" y="30" font-size="10" fill="#7f918d" font-family="Consolas,monospace">collection layer · 集合对象与配置</text>');
+  svg.push('<text x="24" y="134" font-size="10" fill="#7f918d" font-family="Consolas,monospace">protocol layer · 协议声明</text>');
+  svg.push('<text x="24" y="234" font-size="10" fill="#7f918d" font-family="Consolas,monospace">registry / implementation layer · 注册表与实例</text>');
+  svg.push('<text x="24" y="356" font-size="10" fill="#7f918d" font-family="Consolas,monospace">persistence layer · 持久化与重建</text>');
+  svg.push('<text x="24" y="474" font-size="10" fill="#7f918d" font-family="Consolas,monospace">output · 规范化向量</text>');
+  var s = STEPS[cur];
+  var stepOn = {};
+  (s.nodes || []).forEach(function (id) { stepOn[id] = true; });
+  EDGES.forEach(function (e, i) {
+    var a = nodeById(e.from), b = nodeById(e.to);
+    if (!a || !b) return;
+    var p = edgePath(a, b, e.curve);
+    var hot = stepOn[e.from] && stepOn[e.to];
+    svg.push('<path class="edge-line' + (hot ? ' hot' : '') + '" data-edge="' + i + '" d="' + p.d + '"></path>');
+    var ly = p.mid.y - 5;
+    if (e.label.length > 26) ly -= 10;
+    svg.push('<text class="edge-label" x="' + p.mid.x + '" y="' + ly + '" text-anchor="middle">' + e.label + "</text>");
+  });
+  NODES.forEach(function (n) {
+    var hot = stepOn[n.id];
+    svg.push('<g data-node="' + n.id + '">');
+    svg.push('<rect class="node-rect' + (hot ? ' hot' : '') + '" x="' + n.x + '" y="' + n.y + '" width="' + n.w +
+             '" height="' + n.h + '" rx="8" fill="' + (hot ? '#f3d9d0' : '#cfe8de') + '" stroke="#a9cfc2"></rect>');
+    svg.push('<text class="node-label" x="' + (n.x + n.w / 2) + '" y="' + (n.y + 20) +
+             '" text-anchor="middle">' + n.label + "</text>");
+    svg.push('<text class="node-sub" x="' + (n.x + n.w / 2) + '" y="' + (n.y + 36) +
+             '" text-anchor="middle">' + n.sub + "</text>");
+    svg.push("</g>");
+  });
+  svg.push("</svg>");
+  document.getElementById("canvas").innerHTML = svg.join("");
+  document.getElementById("canvas").innerHTML += '<div class="step-banner">当前步：' + s.title + ' — 橙边即本步走过的调用关系</div>';
+  bindNode();
+  showNode(nodeById(s.nodes[0]));
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+  document.getElementById("explain").innerHTML =
+    '<span class="k">' + s.title + '</span><div>' + s.body + '</div>' +
+    '<div class="meta">' + s.sym + '</div>';
+}
+
+function bindNode() {
+  document.querySelectorAll("[data-node]").forEach(function (g) {
+    g.addEventListener("click", function () {
+      var n = nodeById(g.dataset.node);
+      highlight(n.id);
+      showNode(n);
+    });
+  });
+}
+function highlight(id) {
+  document.querySelectorAll(".edge-line").forEach(function (line) {
+    var e = EDGES[Number(line.dataset.edge)];
+    line.classList.toggle("hot", e.from === id || e.to === id);
+  });
+  document.querySelectorAll("[data-node]").forEach(function (g) {
+    var related = g.dataset.node === id || EDGES.some(function (e) {
+      return (e.from === id && e.to === g.dataset.node) || (e.to === id && e.from === g.dataset.node);
+    });
+    g.querySelector(".node-rect").classList.toggle("hot", g.dataset.node === id);
+    g.style.opacity = related ? "1" : "0.42";
+  });
+}
+function showNode(n) {
+  var out = [];
+  out.push('<span class="k">' + n.detail.title + "</span>");
+  out.push('<div class="meta">' + n.detail.meta + "</div>");
+  if (n.detail.lines && n.detail.lines.length) {
+    out.push("<ul>" + n.detail.lines.map(function (l) { return "<li>" + l + "</li>"; }).join("") + "</ul>");
+  }
+  var into = EDGES.filter(function (e) { return e.to === n.id; });
+  var outof = EDGES.filter(function (e) { return e.from === n.id; });
+  if (into.length) out.push('<div style="margin-top:6px;font-size:11px;color:#5d716e">被谁指向：' +
+    into.map(function (e) { return nodeById(e.from).label + "（" + e.label + "）"; }).join("；") + "</div>");
+  if (outof.length) out.push('<div style="font-size:11px;color:#5d716e">指向谁：' +
+    outof.map(function (e) { return nodeById(e.to).label + "（" + e.label + "）"; }).join("；") + "</div>");
+  document.getElementById("detail").innerHTML = out.join("");
+}
+
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+render();
+showNode(NODES[0]);
+window.__viz = { nodes: NODES, edges: EDGES, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; } };
+</script>
+</body>
+</html>

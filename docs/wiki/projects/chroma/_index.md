@@ -186,6 +186,10 @@ refs:
 
 - **v2 新增**：[`f72-async-collection-api.md`](f72-async-collection-api.md) —— AsyncCollection：准备/校验/嵌入/转换仍同步，只在 _client 后端调用处 await，并发由调用方 gather 组织
 
+- **v2 新增**：[`f73-embedding-function-protocol.md`](f73-embedding-function-protocol.md) —— EmbeddingFunction 协议：__init_subclass__ 自动包装 __call__ 做规范化与校验，name + get_config 进注册表按名重建，embed_query 默认可被非对称模型覆盖
+
+- **v2 新增**：[`f74-default-embedding-function.md`](f74-default-embedding-function.md) —— DefaultEmbeddingFunction 默认模型：壳类延迟导入 ONNXMiniLM_L6_V2，首次调用才下载校验解压六个 ONNX 文件，按 32 条分批、每条 ≤256 token，掩码均值池化后 L2 归一化
+
 ## 源码落点
 
 | 路径 | 符号 | 作用 |

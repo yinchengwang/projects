@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>恢复前缺副本与恢复后追齐两态差异</title>
+<!-- viz: project=qdrant feature=snapshot-recover-join-cluster
+     source: lib/collection/src/shards/replica_set/snapshots.rs#restore_local_replica_from
+     kind: state-diff
+     steps: 3 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --cell:#eef4f2;--cell-line:#c9dcd6;--chg:#f8dfd7;--chg-line:#d0604f;
+    --add:#d8ecdf;--add-line:#4f9d78;--del:#e8e5e2;--del-line:#9aaba7;
+    --accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+
+  .pair{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  @media (max-width:720px){.pair{grid-template-columns:1fr}}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 10px}
+  .panel h3{margin:0 0 7px;font-size:11.5px;color:#3c5250;font-weight:700}
+  .panel .when{font-size:9.5px;color:#9aa8a5;font-family:Consolas,monospace;margin-bottom:6px}
+
+  .bytes{display:flex;flex-wrap:wrap;gap:0;border:1px solid var(--cell-line);border-radius:5px;
+         overflow:hidden;background:#fff}
+  .byte{width:26px;height:30px;display:flex;align-items:center;justify-content:center;
+        font:10px/1 Consolas,monospace;color:#3d5a55;border-right:1px solid var(--cell-line);
+        position:relative}
+  .byte:last-child{border-right:0}
+  .byte.chg{background:var(--chg);box-shadow:inset 0 -2px 0 var(--chg-line);color:#8a3a28;font-weight:700}
+  .byte.add{background:var(--add);box-shadow:inset 0 -2px 0 var(--add-line);color:#215c42;font-weight:700}
+  .byte.del{background:var(--del);color:#8f9f9b}
+  .byte .off{position:absolute;top:-1px;left:1px;font-size:7px;color:#a8b6b3}
+  .byte.gap{background:repeating-linear-gradient(45deg,#f4f8f7,#f4f8f7 4px,#e9f1ef 4px,#e9f1ef 8px);
+            color:#8aa8a2;font-size:9px}
+
+  .legend{display:flex;gap:11px;margin-top:9px;font-size:9.5px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--cell-line)}
+  .sw.chg{background:var(--chg);border-color:var(--chg-line)}
+  .sw.add{background:var(--add);border-color:var(--add-line)}
+  .sw.del{background:var(--del);border-color:var(--del-line)}
+
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .stat{margin-top:6px;font-size:10.5px;color:#5d716e;font-family:Consolas,monospace}
+
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>恢复前缺副本与恢复后追齐两态差异</h2>
+<div class="sub">从 Dead 到 Active：恢复先补文件，再按优先级决定要不要追。恢复不是零成本——它多出一份要追同步的副本。</div>
+
+<div class="pair">
+  <div class="panel">
+    <h3>操作前</h3>
+    <div class="when" id="beforeWhen"></div>
+    <div class="bytes" id="before"></div>
+  </div>
+  <div class="panel">
+    <h3>操作后</h3>
+    <div class="when" id="afterWhen"></div>
+    <div class="bytes" id="after"></div>
+  </div>
+</div>
+
+<div class="legend">
+  <span><i class="sw"></i>未变</span>
+  <span><i class="sw chg"></i>值被改写</span>
+  <span><i class="sw add"></i>新增</span>
+  <span><i class="sw del"></i>失效/丢弃</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>两侧必须逐字节对得上</b>：偏移相同的位置表示同一个字节。中间用波浪段表示「这段省略了 N 字节」，
+  不要让读者以为页只有这么长。
+</div>
+
+<script>
+
+var STEPS = [
+  {
+    title: "① 恢复前：C 缺副本",
+    before: [{ v: "A:Active", off: 1, cls: "" }, { v: "B:Active", off: 2, cls: "" }, { v: "C:Dead", off: 3, cls: "del" }],
+    after: [{ v: "A:Active", off: 1, cls: "" }, { v: "B:Active", off: 2, cls: "" }, { v: "C:Dead", off: 3, cls: "del" }],
+    body: "三副本分片里 C 是 Dead。集群只靠 A、B 两份服务，C 既不可读也不可写。快照这时还只是一份文件。",
+    stat: "可写 2 · 可读 2 · C 的选票不参与"
+  },
+  {
+    title: "② 恢复后：C 有数据但先做 Replica",
+    before: [{ v: "A:Active", off: 1, cls: "" }, { v: "B:Active", off: 2, cls: "" }, { v: "C:Dead", off: 3, cls: "del" }],
+    after: [{ v: "A:Active", off: 1, cls: "" }, { v: "B:Active", off: 2, cls: "" }, { v: "C:Recovery", off: 3, cls: "chg" }],
+    body: "C 的文件装好、LocalShard 加载成功，但选 Replica 优先级时它被提回 Dead/等同步：数据是旧的，要先从 A 或 B 追。多出来的是一份「可能还要追」的副本，没多出可用性。",
+    stat: "可写 2 · C 有文件但不服务 · 需要追增量"
+  },
+  {
+    title: "③ 追齐后：C 回到 Active，三份一致",
+    before: [{ v: "A:Active", off: 1, cls: "" }, { v: "B:Active", off: 2, cls: "" }, { v: "C:Recovery", off: 3, cls: "chg" }],
+    after: [{ v: "A:Active", off: 1, cls: "" }, { v: "B:Active", off: 2, cls: "" }, { v: "C:Active", off: 3, cls: "add" }],
+    body: "C 追平后重新成为可读写的一员：读可以分流给它，写也会再发给它。代价是 C 追同步期间 A、B 承担了全部写入，以及追同步本身吃掉的一部分带宽与磁盘。",
+    stat: "可写 3 · 可读 3 · 恢复完成 = 回到恢复前拓扑"
+  }
+];
+var cur = 0;
+function render() {
+  function cards(list) {
+    return list.map(function (b) {
+      var bg = b.cls === "del" ? "#f3dcd7" : b.cls === "chg" ? "#fff3cc" : b.cls === "add" ? "#d8ecdf" : "#e3f0e8";
+      var bd = b.cls === "del" ? "#c8705c" : b.cls === "chg" ? "#c9a227" : b.cls === "add" ? "#4f9d78" : "#7fb39e";
+      return '<div style="flex:1;min-width:0;padding:10px 12px;border-radius:6px;background:' + bg +
+        ';border:1px solid ' + bd + ';text-align:center;line-height:1.4"><div style="font-weight:700;font-size:13px">' + b.v +
+        '</div><div style="font-size:9.5px;color:#4f6360">slot ' + b.off + '</div></div>';
+    }).join("");
+  }
+  var s = STEPS[cur];
+  ["before", "after"].forEach(function (k) {
+    var el = document.getElementById(k);
+    el.style.display = "flex"; el.style.gap = "8px"; el.style.border = "0"; el.style.background = "transparent";
+    el.innerHTML = cards(s[k]);
+  });
+  document.getElementById("beforeWhen").textContent = "恢复前（缺副本）";
+  document.getElementById("afterWhen").textContent = "恢复后（有副本）";
+  document.getElementById("explain").innerHTML = '<div class="title">' + s.title + "</div>" + '<div class="body">' + s.body + "</div>" + '<div class="stat">' + s.stat + "</div>";
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+render();
+window.__viz = { steps: STEPS, set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); }, get: function () { return cur; } };
+
+</script>
+</body>
+</html>

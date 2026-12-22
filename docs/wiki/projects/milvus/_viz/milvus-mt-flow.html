@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>元数据写入：原子事务与分块回退的两条路</title>
+<!-- viz: project=milvus feature=metatable-etcd-persistence
+     source: internal/metastore/kv/txn/commit.go#Commit
+     source: internal/metastore/kv/rootcoord/update.go#Update
+     kind: flow-chart
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--ok:#176b55;--bad:#b5452f;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .lane{display:flex;flex-direction:column;gap:6px}
+  .node{border:1px solid #a8c4be;border-radius:7px;background:#fff;padding:6px 9px;font-size:11.5px;color:#2c4a44}
+  .node.ok{background:#e6f3ec;border-color:var(--ok);color:#123f39;font-weight:700}
+  .node.bad{background:#fdf1ee;border-color:var(--bad);color:var(--bad);font-weight:700}
+  .node.cur{box-shadow:0 0 0 2px var(--ink)}
+  .branch{display:flex;gap:6px}
+  .branch > div{flex:1}
+  .panel{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 12px;min-height:72px;font-size:11.5px;line-height:1.7}
+  .panel .t{font-weight:700;color:#123f39;margin-bottom:2px}
+  .controls{display:flex;gap:8px;margin-top:9px}
+  .controls button{font:inherit;font-size:11px;border:1px solid var(--line);border-radius:7px;padding:4px 10px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--ok);border-color:var(--ok);color:#fff}
+  .note{margin-top:9px;font-size:10.5px;color:#8a9a98}
+</style>
+</head>
+<body>
+<h2>一次 CreateCollection 的落盘：放进一个事务，还是拆成若干批？</h2>
+<div class="sub">按「下一步」沿真实分支走。最后一步看写失败时 MetaTable 怎么样。</div>
+<div class="lane" id="lane"></div>
+<div class="controls"><button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button><span id="no" style="font-size:11px;color:#728182"></span></div>
+<div class="panel" id="panel"></div>
+<div class="note">分支条件来自 internal/metastore/kv/txn/commit.go 的 Commit：total = len(b.ops)，limit = txn.MaxTxnOps()（etcd 是 metastore.maxEtcdTxnNum）；带 Require 谓词的 composite 写走 CommitWithoutFallback，永不回退。</div>
+<script>
+var PATHS=[
+ {t:"RootCoord ite::MetaTable.AddCollection",k:"",d:"RootCoord 收到 ack 回调，要落的是 coll 与它的一串子键：分片、字段、结构数组字段、函数。先确认 State 是 Created 或 Restoring。",b:0},
+ {t:"catalog.CreateCollection → kc.Update(ctx, ts, metastore.CreateCollection(coll))",k:"",d:"Update 新建 txn.Builder；对 CollectionEntry / ActionAdd 调 buildCollectionKV 得主键与值、buildCreateCollectionChildKvs 得子键 map。",b:1},
+ {t:"Builder: 子键 b.Save，主键 b.CommitSave",k:"",d:"分片、字段、函数逐个 Save；集合主键用 CommitSave 记下——它是整次写入的可见性标记。",b:2},
+ {t:"txn.Commit：total ≤ limit ？",k:"",d:"total = len(b.ops)。limit = txn.MaxTxnOps()，etcd 实现读 metastore.maxEtcdTxnNum（热更新）。",b:3},
+ {t:"是 → commitAtomic：一次 MultiSaveAndRemove",k:"ok",d:"等价的 etcdKV.MultiSaveAndRemove 把 saves 与 removals 拼成 clientv3.Op 数组，executeTxn 一次 txn.Then(ops...).Commit()。成功返回后回调继续，catalog 读得到它。",b:4},
+ {t:"否 → commitFallback：先刷非提交操作，最后提交主键",k:"",d:"若 total &gt; limit：非提交ops按记录顺序、同类连续切成 limit 大小的批，逐批 MultiSave；最终 MultiSaveAndRemove 提交主键。中途失败则主键未写，恢复时没有 collection key，不加载半成品。",b:5},
+ {t:"落盘失败 → AddCollection 直接返回错误",k:"bad",d:"catalog.CreateCollection 出错时 MetaTable.AddCollection 把错误原样上抛：没有 setCollectionLocked，没有 names.insert，没有重算计数，也没有 collHooks.NotifyAdded。",b:6},
+ {t:"内存未动：对外看不到这次集合",k:"bad",d:"内存视图仍停留在写入之前，反射式地证明“先写表、再发布视图”。ack 回调因此返回错误，回调重试会再次进入 AddCollection（幂等覆盖已落盘的子键）。",b:7}
+];
+var i=0, lane=document.getElementById('lane'), panel=document.getElementById('panel');
+function render(){
+  lane.innerHTML='';
+  PATHS.forEach(function(p,k){
+    var d=document.createElement('div'); d.className='node '+(k===i?'cur':'')+(k<i?' '+p.k:'');
+    if(k>i && k>4) d.style.opacity='.4';
+    d.textContent=(k+1)+'. '+p.t;
+    d.onclick=function(){i=k;render();};
+    lane.appendChild(d);
+  });
+  panel.innerHTML='<div class="t">第 '+(i+1)+' 步</div>'+PATHS[i].d;
+}
+document.getElementById('next').onclick=function(){i=Math.min(PATHS.length-1,i+1);render();};
+document.getElementById('prev').onclick=function(){i=Math.max(0,i-1);render();};
+document.getElementById('reset').onclick=function(){i=0;render();};
+render();
+</script>
+</body>
+</html>

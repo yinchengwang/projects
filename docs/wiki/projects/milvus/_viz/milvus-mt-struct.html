@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>元数据键的路径与值编码布局</title>
+<!-- viz: project=milvus feature=metatable-etcd-persistence
+     source: internal/metastore/kv/rootcoord/rootcoord_constant.go#CollectionInfoMetaPrefix
+     source: internal/metastore/kv/rootcoord/kv_catalog.go#BuildPartitionKey
+     source: internal/metastore/kv/rootcoord/kv_catalog.go#buildCollectionKV
+     kind: struct-layout
+-->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--hot:#176b55;--seg:#cfe8de;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .tabs{display:flex;gap:6px;margin-bottom:10px}
+  .tabs button{font:inherit;font-size:11px;border:1px solid var(--line);border-radius:14px;padding:3px 10px;background:#fff;cursor:pointer}
+  .tabs button.sel{background:var(--ink);border-color:var(--ink);color:#fff}
+  .path{display:flex;flex-wrap:wrap;align-items:center;gap:0;border:1px solid #a8c4be;border-radius:7px;overflow:hidden;margin-bottom:8px}
+  .seg{padding:5px 8px;background:var(--seg);border-right:1px solid #fff;font:11px/1.5 Consolas,monospace;cursor:pointer}
+  .seg.var{background:#f6e9c8}.seg.id{background:#e3ecf8}.seg.lit{background:#f2f2ee}
+  .seg.hot{outline:2px solid var(--hot);outline-offset:-2px}
+  .slash{color:#8aa8a2;padding:0 2px}
+  .layout{margin-top:8px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 12px;min-height:96px;font-size:11.5px;line-height:1.7}
+  .layout .t{font-weight:700;color:#123f39;margin-bottom:2px}
+  .layout code{font-family:Consolas,monospace;font-size:11px}
+  .legend{display:flex;gap:10px;font-size:10.5px;color:#5d716e;margin-top:8px}
+  .legend i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:3px;vertical-align:-1px}
+  .note{margin-top:9px;font-size:10.5px;color:#8a9a98}
+</style>
+</head>
+<body>
+<h2>路径是分段的：前缀靠固定字面量，变长字段靠 &quot;/&quot; 隔开，列表靠前缀扫描</h2>
+<div class="sub">选一种元数据类型，再点路径里的任意一段看它为什么在那里。点“值”一块看 protobuf 消息的主要字段。</div>
+<div class="tabs" id="tabs"></div>
+<div class="path" id="path"></div>
+<div class="layout" id="layout"></div>
+<div class="legend"><span><i style="background:var(--seg)"></i>字面量前缀</span><span><i style="background:#f6e9c8"></i>运行期变量（ID 或名字）</span><span><i style="background:#e3ecf8"></i>数值 ID</span></div>
+<div class="note">前缀全集来自 rootcoord_constant.go（ComponentPrefix、DatabaseMetaPrefix、CollectionInfoMetaPrefix、PartitionMetaPrefix 等）。路径拼接在 kv_catalog.go 的 Build*Key 函数里：统一用 Sprintf 把 ID 当十进制写入路径。</div>
+<script>
+var KINDS=[
+ {name:"数据库",segs:[
+   {t:"root-coord/database/db-info/&lt;dbID&gt;",d:"BuildDatabaseKey(dbID) → DBInfoMetaPrefix + \"/\" + dbID。DBInfoMetaPrefix = DatabaseMetaPrefix + \"/db-info\"，DatabaseMetaPrefix = \"root-coord/database\"。列表用 LoadWithPrefix(DBInfoMetaPrefix + \"/\")。",cls:"lit"},
+   {t:"值：DatabaseInfo（protobuf）",d:"CreateDatabase 中 model.MarshalDatabaseModel(db) 后 proto.Marshal 成字节串存入 etcd。恢复时 ListDatabases 逐个 proto.Unmarshal 回 model.Database。",cls:"id"}
+ ]},
+ {name:"集合",segs:[
+   {t:"root-coord/database/collection-info/&lt;dbID&gt;/&lt;collID&gt;",d:"BuildCollectionKeyWithDBID(dbID, collectionID) → CollectionInfoMetaPrefix + \"/%d/%d\"。这是有 database 之后的路径；dbID 为 NonDBID 时退回 root-coord/collection/<collID>（旧格式，恢复时迁移到默认库）。",cls:"lit"},
+   {t:"值：CollectionInfo / model.Collection",d:"buildCollectionKV 用 model.MarshalCollectionModel(coll) 得到 etcdpb.CollectionInfo，再 proto.Marshal。这是“提交标记”键：分片、字段、函数等子键先写，它最后写或同事务写。",cls:"id"}
+ ]},
+ {name:"分区",segs:[
+   {t:"root-coord/partitions/&lt;collID&gt;/&lt;partID&gt;",d:"BuildPartitionKey(collectionID, partitionID) → PartitionMetaPrefix + \"/%d/%d\"。按集合 ID 做前缀 BuildPartitionPrefix(collectionID) 可列出该集合全部分区；恢复时一次扫描全部分区键再按 collID 归并。",cls:"lit"},
+   {t:"值：PartitionInfo（protobuf）",d:"buildCreateCollectionChildKvs 对 coll.Partitions 逐个 MarshalPartitionModel(partition) + proto.Marshal；Catalog.CreatePartition 对 2.1.0 之后的集合直接 Save 这个键，不重写集合主键。",cls:"id"}
+ ]},
+ {name:"字段",segs:[
+   {t:"root-coord/fields/&lt;collID&gt;/&lt;fieldID&gt;",d:"BuildFieldKey(collectionID, fieldID) → FieldMetaPrefix + \"/%d/%d\"。buildCreateCollectionChildKvs 对 coll.Fields 直接 proto.Marshal(field)（值就是 schemapb.FieldSchema）。",cls:"lit"},
+   {t:"值：FieldSchema（protobuf）",d:"不改写字段对象结构，直接在 catalog 的 KV 里存序列化后的字段定义。恢复时 listFieldsAfter210 扫前缀、proto.Unmarshal 成 model.Field。",cls:"id"}
+ ]},
+ {name:"别名",segs:[
+   {t:"root-coord/database/aliases/&lt;dbID&gt;/&lt;alias&gt;",d:"BuildAliasKeyWithDB(dbID, aliasName) → DatabaseMetaPrefix + \"/aliases/%d/%s\"。旧版本键有 root-coord/aliases/<name> 与 root-coord/collection-alias/<name>，CreateAlias 会把这两个旧键一起删除（MultiSaveAndRemove）。",cls:"lit"},
+   {t:"值：AliasInfo（protobuf）",d:"model.MarshalAliasModel(alias) 后 proto.Marshal。同一事务里还删除 oldKBefore210 与 oldKeyWithoutDb；AlterAlias 直接复用 CreateAlias。",cls:"id"}
+ ]},
+ {name:"函数",segs:[
+   {t:"root-coord/functions/&lt;collID&gt;/&lt;functionID&gt;",d:"BuildFunctionKey(collectionID, functionID) → FunctionMetaPrefix + \"/%d/%d\"。",cls:"lit"},
+   {t:"值：FunctionInfo（protobuf）",d:"buildCreateCollectionChildKvs 对 coll.Functions 逐个 model.MarshalFunctionModel 后 marshal。",cls:"id"}
+ ]},
+ {name:"结构数组字段",segs:[
+   {t:"root-coord/struct-array-fields/&lt;collID&gt;/&lt;fieldID&gt;",d:"BuildStructArrayFieldKey(collectionId, fieldId) → StructArrayFieldMetaPrefix + \"/%d/%d\"。",cls:"lit"},
+   {t:"值：StructArrayFieldInfo（protobuf）",d:"MarshalStructArrayFieldModel(structArrayField) 后 proto.Marshal。",cls:"id"}
+ ]}
+];
+var cur=0, sel=-1, tabs=document.getElementById('tabs'), path=document.getElementById('path'), layout=document.getElementById('layout');
+function draw(){
+  tabs.innerHTML='';
+  KINDS.forEach(function(k,i){var b=document.createElement('button');b.textContent=k.name;if(i===cur)b.className='sel';b.onclick=function(){cur=i;sel=0;draw();};tabs.appendChild(b);});
+  path.innerHTML=''; var k=KINDS[cur];
+  k.segs.forEach(function(s,i){
+    var d=document.createElement('div'); d.className='seg '+s.cls+(i===sel?' hot':''); d.innerHTML=s.t; d.onclick=function(){sel=i;draw();}; path.appendChild(d);
+  });
+  layout.innerHTML='<div class="t">'+(sel<0?'':k.segs[sel].t.replace(/&lt;[^&]+&gt;/g,'…'))+'</div>'+(sel<0?'点击段看说明':k.segs[sel].d);
+}
+draw();
+</script>
+</body>
+</html>

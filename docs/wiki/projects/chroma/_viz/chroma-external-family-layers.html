@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>外部厂商嵌入函数家族：协议层、SDK 封装层与 REST 直连层各自承担什么</title>
+<!-- viz: project=chroma feature=external-embedding-function-family
+     source: chromadb/api/types.py#EmbeddingFunction
+     source: chromadb/utils/embedding_functions/__init__.py#known_embedding_functions
+     source: chromadb/utils/embedding_functions/openai_embedding_function.py#OpenAIEmbeddingFunction
+     source: chromadb/utils/embedding_functions/cohere_embedding_function.py#CohereEmbeddingFunction
+     source: chromadb/utils/embedding_functions/jina_embedding_function.py#JinaEmbeddingFunction
+     kind: layer-graph
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--hot:#d0604f;--hit:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .band{fill:#f6faf8;stroke:#dfeae5}
+  .bandlab{font-size:10px;fill:#5d716e;font-family:Consolas,monospace;font-weight:700}
+  .edge{stroke:#9ab8b1;stroke-width:1.4;fill:none}
+  .edge.hot{stroke:var(--hot);stroke-width:2.4}
+  .node rect{fill:#dfe9e5;stroke:#b9cfc6;stroke-width:1.2}
+  .node text{font-size:10px;fill:#5f7570;font-family:Consolas,monospace;text-anchor:middle;dominant-baseline:middle}
+  .node.hot rect{fill:#f8d7c8;stroke:var(--hot);stroke-width:2.2}
+  .node.hit rect{fill:#cfe8de;stroke:var(--hit)}
+  .node.hit text{fill:#123f39}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.8px;line-height:1.7}
+  .explain .sym{margin-top:5px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.65}
+</style>
+</head>
+<body>
+<h2>外部厂商函数的三层落位：协议层统一、SDK 封装层与 REST 直连层分家</h2>
+<div class="sub">四个横带：协议层 → 注册表 → 厂商实现（SDK 封装 / httpx REST）→ 远端服务。点「下一步」沿一次调用从下往上或从上往下高亮；边标签是调用关系。</div>
+<svg id="cg" viewBox="0 0 720 360"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">
+  边标签只写真实调用：<code>embeddings.create</code>、<code>client.embed</code>、<code>httpx.post(_api_url, json=...)</code>、
+  <code>embed_query(input)</code>。实现节点分两列：SDK 封装（OpenAI、Cohere、Mistral、Nomic、Voyage）与 REST 直连（Jina、HuggingFace、Together、Cloudflare）。
+</div>
+<script>
+var NODES = [
+  { id: "coll", label: "CollectionCommon._embed", x: 250, y: 20, w: 220, h: 42,
+    detail: "第一层分支：非默认的实例传 is_query 调 embed_query 或 __call__；第二层 configuration, 第三层 schema。" },
+  { id: "ef", label: "EmbeddingFunction 协议", x: 20, y: 112, w: 210, h: 42,
+    detail: "定义 __call__(self,input)、embed_query 默认回落 __call__、name/get_config/build_from_config/validate_config。" },
+  { id: "reg", label: "known_embedding_functions", x: 480, y: 112, w: 220, h: 42,
+    detail: "模块导入时被内置厂商类填满；register_embedding_function 追加；按 name 查类并 build_from_config。" },
+  { id: "sdk", label: "SDK 封装簇", x: 30, y: 222, w: 220, h: 42,
+    detail: "OpenAI：openai.OpenAI.embeddings.create(model,input,dimensions)；Cohere：cohere.Client.embed(texts,images,input_type)；Mistral/Nomic/Morph：SDK embeddings.create；Voyage：voyageai.Client.embed(input_type,truncation)。" },
+  { id: "rest", label: "httpx REST 簇", x: 290, y: 222, w: 210, h: 42,
+    detail: "Jina：POST _api_url，_build_payload + _convert_resp 按 index 排序；HuggingFace：POST pipeline/feature-extraction/{model}；Together：POST ENDPOINT；Cloudflare：POST ai/run/{model}。" },
+  { id: "svc", label: "远端推理服务", x: 230, y: 306, w: 180, h: 38,
+    detail: "OpenAI / Cohere / Jina / Mistral / Nomic / Voyage / Hugging Face / Together / Cloudflare 各自端点，返回向量数组。" }
+];
+var EDGES = [
+  { from: "coll", to: "ef", label: "is_query ? embed_query : __call__" },
+  { from: "coll", to: "sdk", label: "self._embedding_function(input)" },
+  { from: "coll", to: "rest", label: "self._embedding_function(input)" },
+  { from: "reg", to: "ef", label: "cls : Type[EmbeddingFunction]" },
+  { from: "reg", to: "sdk", label: "build_from_config(config)" },
+  { from: "reg", to: "rest", label: "build_from_config(config)" },
+  { from: "sdk", to: "svc", label: "SDK 方法" },
+  { from: "rest", to: "svc", label: "httpx.post / session.post" }
+];
+var STEPS = [
+  { title: "① 构造：类名与配置进入注册表",
+    body: "导入 chromadb.utils.embedding_functions 时 known_embedding_functions 已经装好 openai、cohere、jina、mistral、nomic、voyageai 等内置类。用户自己接入一座新厂商时装饰 @register_embedding_function，类按 cls.name() 进同一字典。",
+    hot: ["reg", "sdk", "rest"], edges: [4, 5] },
+  { title: "② 调用：集合只认协议，不看厂商",
+    body: "集合构造时 validate_embedding_function 比较 ef.__class__.__call__ 签名；_embed 第一层非默认实例直接调：is_query=True 走 embed_query（Jina、Nomic 重写；OpenAI、Cohere 回落 __call__），检查的是方法存在性与签名。",
+    hot: ["coll", "ef", "sdk", "rest"], edges: [0, 1, 2] },
+  { title: "③ 发出：SDK 封装与 REST 直连两条路",
+    body: "OpenAI/Cohere/Mistral/Nomic/Morph/Voyage 走厂商 SDK 的方法（embeddings.create / client.embed / embeddings.create）；Jina/HuggingFace/Together/Cloudflare 用 httpx.Client 发 POST 并手写解析。两条路都返回 list[np.ndarray]。",
+    hot: ["sdk", "rest", "svc"], edges: [6, 7] },
+  { title: "④ 重建：按名字选择工厂，两种实现同样恢复",
+    body: "集合配置把 ef.name() 与 ef.get_config() 写进 {name, type:known, config}；读取侧常见 known_embedding_functions[ef_name].build_from_config(config)，其中 SDK 类按 config 重造 cliente，REST 类重造 httpx.Client 与 URL。配置里永不含 api_key。",
+    hot: ["reg", "sdk", "rest"], edges: [3, 4, 5] }
+];
+var NS = "http://www.w3.org/2000/svg";
+var svg = document.getElementById("cg");
+var cur = 0;
+function el(tag, attrs, text) {
+  var e = document.createElementNS(NS, tag);
+  for (var k in attrs) e.setAttribute(k, attrs[k]);
+  if (text != null) e.textContent = text;
+  return e;
+}
+function byId(id) { for (var i = 0; i < NODES.length; i++) if (NODES[i].id === id) return NODES[i]; return null; }
+function render() {
+  while (svg.firstChild) svg.removeChild(svg.firstChild);
+  var s = STEPS[cur];
+  var hotSet = {};
+  (s.hot || []).forEach(function (k) { hotSet[k] = true; });
+  var hotEdges = {};
+  (s.edges || []).forEach(function (i) { hotEdges[i] = true; });
+  [[0, "调用层 · CollectionCommon"], [86, "协议层 · EmbeddingFunction / 注册表"], [196, "实现层 · SDK 封装 vs httpx REST"], [284, "服务层 · 远端推理 API"]].forEach(function (b) {
+    svg.appendChild(el("rect", { x: 10, y: b[0], width: 700, height: b[0] === 196 ? 98 : 78, rx: 10, "class": "band", fill: "#f6faf8", stroke: "#dfeae5" }));
+    svg.appendChild(el("text", { x: 20, y: b[0] + 13, "class": "bandlab" }, b[1]));
+  });
+  EDGES.forEach(function (e, i) {
+    var a = byId(e.from), b = byId(e.to);
+    if (!a || !b) return;
+    var ax = a.x + a.w / 2, ay = a.y + a.h / 2, bx = b.x + b.w / 2, by = b.y + b.h / 2;
+    var cy = (ay + by) / 2;
+    svg.appendChild(el("path", { d: "M" + ax + "," + ay + " Q" + ((ax + bx) / 2 + 24) + "," + cy + " " + bx + "," + by, "class": "edge" + (hotEdges[i] ? " hot" : "") }));
+    svg.appendChild(el("text", { x: (ax + bx) / 2, y: cy - 4, "font-size": 8.8, fill: hotEdges[i] ? "#d0604f" : "#7b8f8b", "text-anchor": "middle", "font-family": "Consolas,monospace" }, e.label));
+  });
+  NODES.forEach(function (n) {
+    var cls = "node" + (hotSet[n.id] ? (n.id === "coll" ? " hot" : " hit") : "");
+    var g = el("g", { "class": cls });
+    g.appendChild(el("rect", { x: n.x, y: n.y, width: n.w, height: n.h, rx: 8 }));
+    g.appendChild(el("text", { x: n.x + n.w / 2, y: n.y + n.h / 2 + 1 }, n.label));
+    g.appendChild(el("title", {}, n.detail));
+    svg.appendChild(g);
+  });
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + '</div><div class="body">' + s.body + '</div>';
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+render();
+window.__viz = { nodes: NODES, edges: EDGES, steps: STEPS, set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); }, get: function () { return cur; } };
+</script>
+</body>
+</html>

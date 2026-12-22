@@ -1,0 +1,212 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>子类调用 __call__ 时包装层逐帧做的四件事</title>
+<!-- viz: project=chroma feature=embedding-function-protocol
+     source: chromadb/api/types.py#__init_subclass__
+     source: chromadb/api/types.py#normalize_embeddings
+     source: chromadb/api/types.py#validate_embeddings
+     kind: step-machine
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--hot:#d0604f;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .panel{border:1px solid #c9dad3;border-radius:10px;background:#eef5f1;padding:12px 14px;margin-bottom:10px}
+  .hd{display:flex;align-items:baseline;gap:8px;margin-bottom:6px}
+  .hd b{font-family:Consolas,monospace;font-size:12px;color:#14513f}
+  .hd span{font-size:11px;color:var(--muted);margin-left:auto}
+  .slots{display:flex;gap:6px;flex-wrap:wrap}
+  .slots + .slots{margin-top:8px}
+  .slots .tagline{font-size:10.5px;color:var(--muted);width:100%;margin-top:4px}
+  .slot{flex:1;min-width:120px;border:1px solid #b8ccc6;border-radius:6px;background:#fff;padding:6px 8px;font-family:Consolas,monospace;font-size:11px;display:flex;flex-direction:column;gap:2px}
+  .slot .k{font-size:9.5px;color:#7b8f8b;font-family:"Segoe UI","Microsoft YaHei",sans-serif}
+  .slot.warm{background:#fbe7d6;border-color:#d99b6a}
+  .slot.hot{background:#ffd9c2;border-color:var(--hot);box-shadow:0 0 0 2px rgba(224,132,105,.3)}
+  .slot.done{border-color:#4f9c82;background:#cde9dc}
+  .slot.empty{color:#b8c6c3;font-style:italic;background:#f0f5f3}
+  .flow{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:10px}
+  .arrow{color:var(--muted);font-family:Consolas,monospace}
+  .gate{border:1px dashed #b8ccc6;border-radius:6px;padding:4px 8px;font-size:11px;font-family:Consolas,monospace;color:#5d716e}
+  .gate.pass{border-color:#7fb6a0;color:#14513f;background:#eef7f2}
+  .gate.fail{border-color:var(--hot);color:#b24a36;background:#fbeee9}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .explain{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:84px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.8px;line-height:1.7}
+  .explain .sym{margin-top:5px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.65}
+</style>
+</head>
+<body>
+<h2>子类调用 __call__ 时包装层的逐帧状态</h2>
+<div class="sub">每帧只看四个位置：class.__call__、调用中的 result、normalize 后的形态、validate 后的形态。</div>
+
+<div class="panel">
+  <div class="hd"><b>包装层寄存器（一次调用内）</b><span id="who">—</span></div>
+  <div class="slots" id="regs"></div>
+  <div class="slots" id="shapes"></div>
+</div>
+
+<div class="flow" id="gates"></div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">
+  注意：<code>__init_subclass__</code> 在<strong>定义类时</strong>就执行，把原 <code>__call__</code> 包成一层闭包；后四帧是<strong>每次调用时</strong>这层闭包内部的状态。原实现返回物经过 <code>normalize_embeddings</code> 与 <code>validate_embeddings</code> 后才交给调用方。
+</div>
+<script>
+var STEPS = [
+  { phase: "类创建", title: "① 定义类时：__init_subclass__ 拿到原 __call__",
+    body: "子类 class Foo(EmbeddingFunction) 定义 def __call__(self, input): return [1, 2, 3] 的那一刻，Python 调用 __init_subclass__，它 getattr(cls, '__call__') 拿到这个原实现，并把这个函数对象收进闭包。",
+    sym: "call = getattr(cls, '__call__')",
+    regs: [
+      { k: "cls.__call__（原）", v: "Foo.__call__(self, input)", s: "hot" },
+      { k: "闭包 call", v: "指向原实现", s: "hot" },
+      { k: "调用栈中的 result", v: "（尚无）", s: "empty" },
+      { k: "待注册", v: "类对象本身", s: "" }
+    ],
+    shapes: [
+      { k: "输入 input", v: '["hello"]', s: "" },
+      { k: "原返回值", v: "—", s: "empty" },
+      { k: "normalize 后", v: "—", s: "empty" },
+      { k: "validate 后", v: "—", s: "empty" }
+    ],
+    gates: [
+      { t: "getattr(cls, '__call__')", s: "pass" },
+      { t: "setattr(cls, '__call__', wrapper)", s: "pass" },
+      { t: "调用时 assert result is not None", s: "" },
+      { t: "normalize_embeddings", s: "" },
+      { t: "validate_embeddings", s: "" }
+    ] },
+  { phase: "调用", title: "② 调用 ef(['hello'])：进入闭包并执行原实现",
+    body: "用户代码执行 Foo()(['hello'])，实际进入的是 __init_subclass__ 塞进类字典的那个 wrapper。它先调原 call(self, input)，本例里原实现只返回一个普通的 Python 列表 [1, 2, 3]。",
+    sym: "result = call(self, input)  # -> [1, 2, 3]",
+    regs: [
+      { k: "cls.__call__（已包）", v: "wrapper(self, input)", s: "hot" },
+      { k: "闭包 call", v: "Foo.__call__", s: "done" },
+      { k: "result", v: "[1, 2, 3]  ← list[int]", s: "hot" },
+      { k: "返回去向", v: "尚未返回", s: "" }
+    ],
+    shapes: [
+      { k: "输入 input", v: '["hello"]', s: "done" },
+      { k: "原返回值", v: "list[int] · 长度 3", s: "hot" },
+      { k: "normalize 后", v: "—", s: "empty" },
+      { k: "validate 后", v: "—", s: "empty" }
+    ],
+    gates: [
+      { t: "getattr(cls, '__call__')", s: "pass" },
+      { t: "setattr(cls, '__call__', wrapper)", s: "pass" },
+      { t: "调用时 assert result is not None", s: "pass" },
+      { t: "normalize_embeddings", s: "" },
+      { t: "validate_embeddings", s: "" }
+    ] },
+  { phase: "断言", title: "③ 断言非 None",
+    body: "wrapper 里写的是 assert result is not None。result 是 [1, 2, 3]，断言通过。这一步在 -O 模式下会被 Python 去掉，但后续校验照样会拦住 None，见边界与常见误解。",
+    sym: "assert result is not None",
+    regs: [
+      { k: "cls.__call__（已包）", v: "wrapper(self, input)", s: "done" },
+      { k: "闭包 call", v: "Foo.__call__", s: "done" },
+      { k: "result", v: "[1, 2, 3]", s: "done" },
+      { k: "下一步", v: "normalize_embeddings(result)", s: "hot" }
+    ],
+    shapes: [
+      { k: "输入 input", v: '["hello"]', s: "done" },
+      { k: "原返回值", v: "list[int] · 长度 3", s: "done" },
+      { k: "normalize 后", v: "—", s: "empty" },
+      { k: "validate 后", v: "—", s: "empty" }
+    ],
+    gates: [
+      { t: "getattr(cls, '__call__')", s: "pass" },
+      { t: "setattr(cls, '__call__', wrapper)", s: "pass" },
+      { t: "assert result is not None", s: "pass" },
+      { t: "normalize_embeddings", s: "" },
+      { t: "validate_embeddings", s: "" }
+    ] },
+  { phase: "规范化", title: "④ normalize_embeddings：list[float] 变 float32 单元素列表",
+    body: "normalize_embeddings 看到 list 且首元素是数值（且不是 bool），把它包成 [np.array([1, 2, 3], dtype=np.float32)]。一维 ndarray、二维 ndarray、list[list[float]] 也各有分支，最终统一成 ndarray 组成的列表。",
+    sym: "np.array(target, dtype=np.float32) 装进单元素 list",
+    regs: [
+      { k: "cls.__call__（已包）", v: "wrapper(self, input)", s: "done" },
+      { k: "闭包 call", v: "Foo.__call__", s: "done" },
+      { k: "result", v: "[1, 2, 3]", s: "warm" },
+      { k: "normalized", v: "[array([1., 2., 3.], float32)]", s: "hot" }
+    ],
+    shapes: [
+      { k: "输入 input", v: '["hello"]', s: "done" },
+      { k: "原返回值", v: "list[int] · 长度 3", s: "done" },
+      { k: "normalize 后", v: "list[ndarray[3]] · float32", s: "hot" },
+      { k: "validate 后", v: "—", s: "empty" }
+    ],
+    gates: [
+      { t: "getattr(cls, '__call__')", s: "pass" },
+      { t: "setattr(cls, '__call__', wrapper)", s: "pass" },
+      { t: "assert result is not None", s: "pass" },
+      { t: "normalize_embeddings", s: "pass" },
+      { t: "validate_embeddings", s: "pass" }
+    ] },
+  { phase: "校验", title: "⑤ validate_embeddings：通过后作为返回值交给调用方",
+    body: "validate_embeddings 检查：是 list/ndarray、非空、每个元素都是 ndarray、不是 0 维、size>0、dtype 在 float16/float32/float64/int32/int64 内。通过后 wrapper 返回这个列表，调用方（或集合的 _embed）拿到的就是这一形态。",
+    sym: "return validate_embeddings(cast(Embeddings, normalize_embeddings(result)))",
+    regs: [
+      { k: "cls.__call__（已包）", v: "wrapper(self, input)", s: "done" },
+      { k: "闭包 call", v: "Foo.__call__", s: "done" },
+      { k: "result", v: "[1, 2, 3]", s: "done" },
+      { k: "返回值", v: "[ndarray([1.,2.,3.], float32)]", s: "done" }
+    ],
+    shapes: [
+      { k: "输入 input", v: '["hello"]', s: "done" },
+      { k: "原返回值", v: "list[int] · 长度 3", s: "done" },
+      { k: "normalize 后", v: "list[ndarray[3]] · float32", s: "done" },
+      { k: "validate 后", v: "同一列表 · 通过五项检查", s: "done" }
+    ],
+    gates: [
+      { t: "getattr(cls, '__call__')", s: "pass" },
+      { t: "setattr(cls, '__call__', wrapper)", s: "pass" },
+      { t: "assert result is not None", s: "pass" },
+      { t: "normalize_embeddings", s: "pass" },
+      { t: "validate_embeddings", s: "pass" }
+    ] }
+];
+var cur = 0;
+
+function renderRegs(el, items) {
+  el.innerHTML = items.map(function (it) {
+    return '<div class="slot ' + (it.s || '') + '"><span class="k">' + it.k + '</span><span>' + it.v + '</span></div>';
+  }).join("");
+}
+function render() {
+  var s = STEPS[cur];
+  document.getElementById("who").textContent = "阶段：" + s.phase;
+  renderRegs(document.getElementById("regs"), s.regs);
+  renderRegs(document.getElementById("shapes"), s.shapes);
+  document.getElementById("gates").innerHTML = s.gates.map(function (g) {
+    return '<span class="gate ' + (g.s || '') + '">' + g.t + (g.s ? " · " + g.s : "") + '</span>';
+  }).join('<span class="arrow">→</span>');
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + '</div><div class="body">' + s.body + '</div><div class="sym">' + s.sym + '</div>';
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+render();
+window.__viz = { steps: STEPS, set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); }, get: function () { return cur; } };
+</script>
+</body>
+</html>

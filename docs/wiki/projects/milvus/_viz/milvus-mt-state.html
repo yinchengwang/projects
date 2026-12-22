@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>重启前后内存视图与 etcd 内容的对比</title>
+<!-- viz: project=milvus feature=metatable-etcd-persistence
+     source: internal/rootcoord/meta_table.go#reload
+     source: internal/metastore/kv/rootcoord/recovery_loader.go#ListCollectionsForRecovery
+     kind: state-diff
+-->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--ok:#176b55;--bad:#b5452f;--chg:#8a5a00;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .grid{display:grid;grid-template-columns:1.1fr 1.1fr 1fr;gap:8px}
+  .col{border:1px solid var(--line);border-radius:8px;overflow:hidden}
+  .col h3{margin:0;font-size:11px;padding:4px 8px;background:var(--paper);border-bottom:1px solid var(--line);color:#123f39}
+  .row{padding:4px 8px;border-bottom:1px solid var(--line);font-size:11px;font-family:Consolas,monospace;min-height:26px}
+  .row:last-child{border-bottom:0}
+  .row.ok{background:#eef7f1}.row.chg{background:#fff6e5}.row.miss{background:#fdf1ee;color:var(--bad)}
+  .row .tag{float:right;font-size:9.5px;color:var(--muted);font-family:"Segoe UI",sans-serif}
+  .panel{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 12px;min-height:64px;font-size:11.5px;line-height:1.7}
+  .panel .t{font-weight:700;color:#123f39;margin-bottom:2px}
+  .controls{display:flex;gap:8px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11px;border:1px solid var(--line);border-radius:7px;padding:4px 10px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--ok);border-color:var(--ok);color:#fff}
+  .controls button.sel{background:var(--ink);border-color:var(--ink);color:#fff}
+  .note{margin-top:9px;font-size:10.5px;color:#8a9a98}
+</style>
+</head>
+<body>
+<h2>重启时 MetaTable 不信任旧内存：它清空五张表，再从 etcd 的键值重建</h2>
+<div class="sub">选一种重启前发生的变更，看 etcd 内容、内存视图与两者关系怎样变化。</div>
+<div class="controls" id="scenes"></div>
+<div class="grid" style="margin-top:9px">
+  <div class="col"><h3>etcd（权威）</h3><div id="etcd"></div></div>
+  <div class="col"><h3>重启前 MetaTable 内存</h3><div id="before"></div></div>
+  <div class="col"><h3>重启后重建的视图</h3><div id="after"></div></div>
+</div>
+<div class="panel" id="panel"></div>
+<div class="note">reload 在 ddLock 独占下执行：清空 dbName2Meta、collID2Meta、partitionName2ID、names、aliases，并移除 collViews / dbViews 的全部条目；然后 ListDatabases → 确保 default 库 → ListCollectionsForRecovery → 重建别名 → RecoverPChannelStatsManager → ListFileResource。</div>
+<script>
+var SCENES=[
+ {name:"无变更：表没变",
+  etcd:[["root-coord/database/db-info/1","v1"],["…/collection-info/1/462…","v1"],["…/partitions/462…/462…","v1"],["…/fields/462…/100","v1"],["…/aliases/1/docs_live","v1"]],
+  before:["dbName2Meta{default→…}","collID2Meta{462…→…}","partitionName2ID{462…:{…}}","names{default:{docs→462…}}","aliases{default:{docs_live→462…}}"],
+  after:["dbName2Meta{default→…}","collID2Meta{462…→…}","partitionName2ID{462…:{…}}","names{default:{docs→462…}}","aliases{default:{docs_live→462…}}"],
+  msg:"键值一字未变，重建后的内存视图与重启前逐步对得上。差别只在来源：旧内存是上一轮请求累积出来的，新内存是 ListDatabases→ListCollectionsForRecovery→ListAliases 扫描出来的——持久化表是权威，内存只是它的一个可丢弃副本。"},
+ {name:"重启前新增了一个集合",
+  etcd:[["root-coord/database/db-info/1","v1"],["…/collection-info/1/462…","v1"],["…/collection-info/1/462…002","v1"],["…/partitions/462…002/…","v1"],["…/aliases/1/docs_live","v1"]],
+  before:["（可能只有旧集合，新集合尚未发布）","collID2Meta{462…→…}","names{default:{docs→462…}}"],
+  after:["dbName2Meta{default→…}","collID2Meta{462…,462…002}","partitionName2ID 重建两个集合","names{default:{docs,logs}}"],
+  msg:"新集合的键先落盘（子键 → 集合主键 CommitSave），ack 回调随后再改 MetaTable 内存。如果进程在两者之间崩溃，内存没有它、etcd 有它：重启后 ListCollectionsForRecovery 把它读回来，视图与表对齐。反过来若恢复视图少了这一条，名字解析会说不存在——所以权威必须是表。"},
+ {name:"重启前集合状态被改写成 Dropping",
+  etcd:[["…/collection-info/1/462…","state=Dropping"],["…/partitions/462…/462…","v1"],["…/aliases/1/docs_live","v1"]],
+  before:["collID2Meta{462…→state=Dropping}","（内存可能尚未更新）","names{default:{docs→462…}}"],
+  after:["collID2Meta{462…→state=Dropping}","names 仍保留 docs（只插入 state Available/Restoring）","aliases 仍保留 docs_live"],
+  msg:"reload 里只有 `collection.Available() || State == CollectionRestoring` 的集合才进 names 索引并计数。所以墓碑态集合在重启后还在 collID2Meta 里，但名字索引被有意重建为“不可见”。这保证恢复流程不会把一个删到一半的集合当成可查资产。"},
+ {name:"重启前别名被删掉了（etcd 没有它、旧内存有它）",
+  etcd:[["…/collection-info/1/462…","v1"],["…/partitions/462…/462…","v1"],["…/fields/462…/100","v1"]],
+  before:["names{default:{docs→462…}}","aliases{default:{docs_live→462…}}"],
+  after:["names{default:{docs→462…}}","aliases{default:{}}"],
+  msg:"aliases 是 ListAliases 从 etcd 里扫出来的，不是从旧内存复制来的。旧内存里残留的绑定在重启后被丢弃，新视图与 etcd 一致。这正是“持久化是权威、内存是缓存”的直接证据。"}
+];
+var cur=0;
+function renderRows(el,rows,right){
+  el.innerHTML='';
+  rows.forEach(function(r){
+    var s=r.indexOf(' ')>0?r:r;
+    var d=document.createElement('div'); d.className='row';
+    d.textContent=r;
+    el.appendChild(d);
+  });
+}
+function draw(){
+  var sc=SCENES[cur];
+  var box=document.getElementById('scenes'); box.innerHTML='';
+  SCENES.forEach(function(s,i){var b=document.createElement('button');b.className=i===cur?'primary':'';b.textContent=s.name;b.onclick=function(){cur=i;draw();};box.appendChild(b);});
+  var etcd=document.getElementById('etcd'), before=document.getElementById('before'), after=document.getElementById('after');
+  etcd.innerHTML=''; before.innerHTML=''; after.innerHTML='';
+  sc.etcd.forEach(function(pair){var d=document.createElement('div');d.className='row ok';d.innerHTML='<span class="tag">'+pair[1]+'</span>'+pair[0];etcd.appendChild(d);});
+  sc.before.forEach(function(s){var d=document.createElement('div');d.className='row';d.textContent=s;before.appendChild(d);});
+  sc.after.forEach(function(s){var d=document.createElement('div');d.className='row ok';d.textContent=s;after.appendChild(d);});
+  document.getElementById('panel').innerHTML='<div class="t">'+sc.name+'</div>'+sc.msg;
+}
+draw();
+</script>
+</body>
+</html>

@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>外部厂商函数的请求与解析分叉：SDK 还是 httpx、纯文本还是图像、校验与错误处理</title>
+<!-- viz: project=chroma feature=external-embedding-function-family
+     source: chromadb/utils/embedding_functions/openai_embedding_function.py#__call__
+     source: chromadb/utils/embedding_functions/cohere_embedding_function.py#__call__
+     source: chromadb/utils/embedding_functions/jina_embedding_function.py#_build_payload
+     source: chromadb/utils/embedding_functions/jina_embedding_function.py#_convert_resp
+     kind: flow-chart
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--hot:#d0604f;--hit:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .box rect{fill:#eef7f2;stroke:#9abfb0;stroke-width:1.2}
+  .box.dia rect{fill:#e7f0ec;stroke:#9abfb0}
+  .box.hot rect{fill:#f8d7c8;stroke:#d0604f;stroke-width:2.2}
+  .box text{font-size:10px;fill:#123f39;font-family:Consolas,monospace;text-anchor:middle;dominant-baseline:middle}
+  .link{stroke:#a9c3b8;stroke-width:1.4;fill:none;marker-end:url(#arr)}
+  .link.hot{stroke:#d0604f;stroke-width:2.2}
+  .llab{font-size:9px;fill:#7b8f8b;font-family:"Segoe UI","Microsoft YaHei",sans-serif}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.8px;line-height:1.7}
+  .explain .sym{margin-top:5px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.65}
+</style>
+</head>
+<body>
+<h2>外部厂商函数的请求分叉：入口、是否空、文本/图像、SDK/httpx、解析与返回</h2>
+<div class="sub">从「调用 __call__(input)」出发：不同实现走不同分支（橙 = 当前步选中的节点）。</div>
+<svg id="flow" viewBox="0 0 720 420"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">
+  方框/菱形标签全部取自真实判断与调用：<code>if not input</code>、<code>all(is_document(item) ...)</code>、<code>isinstance(image_np, np.ndarray)</code>、
+  <code>client.embeddings.create</code>、<code>client.embed</code>、<code>_session.post</code>、<code>sorted(..., key=index)</code>。
+</div>
+<script>
+var NODES = [
+  { id: "in",   x: 250, y: 14,  w: 220, h: 34, label: "__call__(self, input)" },
+  { id: "empty",x: 18,  y: 78,  w: 170, h: 42, dia: true, label: "if not input ?" },
+  { id: "cohere",x: 230, y: 74, w: 200, h: 48, dia: true, label: "all(is_document) / all(is_image)" },
+  { id: "jina", x: 490, y: 78,  w: 215, h: 42, label: "_build_payload(input,is_query)" },
+  { id: "guard",x: 18,  y: 146, w: 170, h: 40, label: "return [] → 包装层再校验" },
+  { id: "mix",  x: 230, y: 150, w: 200, h: 40, label: "全文本 / 全图像分支" },
+  { id: "deep", x: 500, y: 146, w: 200, h: 40, dia: true, label: "if is_query and query_config" },
+  { id: "sdk",  x: 18,  y: 226, w: 188, h: 42, label: "client.embeddings.create / client.embed" },
+  { id: "post", x: 490, y: 226, w: 212, h: 42, label: "_session.post(_api_url, json=payload, timeout=60)" },
+  { id: "parse",x: 490, y: 300, w: 212, h: 42, label: "_convert_resp → sorted(key=index)" },
+  { id: "wrap", x: 230, y: 300, w: 200, h: 42, label: "[np.array(..., float32)] → 基类包装" },
+  { id: "err",  x: 18,  y: 300, w: 188, h: 42, label: "RuntimeError(detail) / ValueError" },
+  { id: "out",  x: 230, y: 368, w: 200, h: 38, label: "list[ndarray] 交回集合" }
+];
+var EDGES = [
+  ["in", "empty", ""], ["empty", "guard", "真"], ["empty", "cohere", "非空"],
+  ["cohere", "mix", "纯文本或纯图像"], ["cohere", "jina", "非纯文本（Jina 逐项）"],
+  ["empty", "jina", "Jina 直接构造载荷"],
+  ["jina", "deep", ""], ["deep", "post", "覆盖 task 等字段"], ["deep", "post", "保持原字段"],
+  ["mix", "sdk", "Cohere client.embed(texts=..)"], ["sdk", "wrap", ""],
+  ["parse", "wrap", ""], ["post", "parse", ""], ["jina", "post", ""],
+  ["cohere", "err", "混合文本与图像 ValueError"],
+  ["wrap", "out", ""]
+];
+var STEPS = [
+  { title: "① 入口：三个类都有 __call__(self, input) 与签名兼容",
+    body: "集合调用 ef(input)；基类包装在类创建时把每个子类 __call__ 叠加 normalize_embeddings + validate_embeddings。具体方法在 OpenAI/Cohere/Jina 各自定义，签名都是 (self, input)。",
+    hot: ["in"], edges: [] },
+  { title: "② 空输入与输入类型分流（各家不同）",
+    body: "OpenAI 若 not input 返回 []（随后在包装层判空报错）；Cohere 用 all(is_document) 与 all(is_image) 分文本/图像，两者混合抛 ValueError；Jina 不按文档类型拒绝，逐项把 str 包为 {\"text\": ...}、图像转 PNG base64 后 {"image": ...}，其它对象被忽略。",
+    hot: ["cohere", "deep", "guard"], edges: [] },
+  { title: "③ 组装载荷：Cohere 的 input_type 固定，Jina 允许查询覆盖",
+    body: "Cohere 文本待入 client.embed(texts, model, input_type='search_document')，图像分支传 data:image/png;base64,... 与 input_type='image'。Jina 的 _build_payload 先写 input/model，再把非 None 的 task、truncate、dimensions、normalized 等写进字典；is_query 且 query_config 非空时覆盖。",
+    hot: ["jina", "mix", "deep"], edges: [] },
+  { title: "④ 发出请求：SDK 方法与 httpx POST 两条线",
+    body: "SDK 分支：OpenAI 调 client.embeddings.create(model,input[,dimensions])，Cohere 调 client.embed，Voyage/Mistral/Nomic 各自 SDK。REST 分支：Jina、HuggingFace、Together、Cloudflare 用 httpx.Client.post，Jina 超时 60 秒且显式设置 Bearer 头与 Accept-Encoding: identity。",
+    hot: ["sdk", "post"], edges: [] },
+  { title: "⑤ 解析与失败：一家一套错误文本",
+    body: "Jina 响应无 data 抛 RuntimeError(resp.get('detail','Unknown error'))，有则按每项 index 排序后转 float32 ndarray；Together 先 response.raise_for_status() 再取 data；失败在基类包装层统一表现为 ValueError，或由 SDK 抛出自身异常类型。",
+    hot: ["parse", "wrap", "err", "out"], edges: [] }
+];
+var NS = "http://www.w3.org/2000/svg";
+var svg = document.getElementById("flow");
+var cur = 0;
+function el(tag, attrs, text) {
+  var e = document.createElementNS(NS, tag);
+  for (var k in attrs) e.setAttribute(k, attrs[k]);
+  if (text != null) e.textContent = text;
+  return e;
+}
+function byId(id) { for (var i = 0; i < NODES.length; i++) if (NODES[i].id === id) return NODES[i]; return null; }
+function render() {
+  while (svg.firstChild) svg.removeChild(svg.firstChild);
+  svg.appendChild(el("defs", {}, null));
+  var defs = svg.firstChild;
+  var marker = el("marker", { id: "arr", viewBox: "0 0 10 10", refX: 8, refY: 5, markerWidth: 6, markerHeight: 6, orient: "auto-start-reverse" });
+  marker.appendChild(el("path", { d: "M0,0 L10,5 L0,10 z", fill: "#9ab8b1" }));
+  defs.appendChild(marker);
+  var s = STEPS[cur];
+  var hotSet = {};
+  (s.hot || []).forEach(function (k) { hotSet[k] = true; });
+  EDGES.forEach(function (e, i) {
+    var a = byId(e[0]), b = byId(e[1]);
+    if (!a || !b) return;
+    var x1 = a.x + a.w / 2, y1 = a.y + a.h, x2 = b.x + b.w / 2, y2 = b.y;
+    if (Math.abs(x2 - x1) < 3 || Math.abs(y1 - y2) < 3) {
+      x1 = a.x + a.w; y1 = a.y + a.h / 2; x2 = b.x; y2 = b.y + b.h / 2;
+    }
+    var hot = hotSet[e[0]] && hotSet[e[1]];
+    svg.appendChild(el("path", { d: "M" + x1 + "," + y1 + " L" + x2 + "," + y2, "class": "link" + (hot ? " hot" : "") }));
+    if (e[2]) {
+      var lx = (x1 + x2) / 2 + 4, ly = (y1 + y2) / 2 + 10;
+      svg.appendChild(el("text", { x: lx, y: ly, "class": "llab" }, e[2]));
+    }
+  });
+  NODES.forEach(function (n) {
+    var hot = hotSet[n.id];
+    var g = el("g", { "class": "box" + (n.dia ? " dia" : "") + (hot ? " hot" : "") });
+    if (n.dia) {
+      var cx = n.x + n.w / 2, cy = n.y + n.h / 2;
+      g.appendChild(el("path", { d: "M" + cx + "," + n.y + " L" + (n.x + n.w) + "," + cy + " L" + cx + "," + (n.y + n.h) + " L" + n.x + "," + cy + " Z" }));
+    } else {
+      g.appendChild(el("rect", { x: n.x, y: n.y, width: n.w, height: n.h, rx: 7 }));
+    }
+    g.appendChild(el("text", { x: n.x + n.w / 2, y: n.y + n.h / 2 + 1 }, n.label));
+    svg.appendChild(g);
+  });
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + '</div><div class="body">' + s.body + '</div>';
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+render();
+window.__viz = { nodes: NODES, edges: EDGES, steps: STEPS, set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); }, get: function () { return cur; } };
+</script>
+</body>
+</html>

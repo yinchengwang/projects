@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>DefaultEmbeddingFunction 随参数变化的取舍：批大小、token 上限与 providers</title>
+<!-- viz: project=chroma feature=default-embedding-function
+     source: chromadb/utils/embedding_functions/onnx_mini_lm_l6_v2.py#_forward
+     source: chromadb/utils/embedding_functions/onnx_mini_lm_l6_v2.py#tokenizer
+     source: chromadb/utils/embedding_functions/onnx_mini_lm_l6_v2.py#model
+     kind: curve-plot
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--hot:#d0604f;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .panel{border:1px solid var(--line);border-radius:10px;background:var(--paper);padding:10px 12px}
+  svg{display:block;width:100%;height:auto}
+  .axis{stroke:#aebfba;stroke-width:1}
+  .grid{stroke:#e3ece8;stroke-width:1;stroke-dasharray:2 3}
+  .tick{font-size:9.5px;fill:#8a9a98;font-family:Consolas,monospace}
+  .lab{font-size:10.5px;fill:#5d716e;font-family:Consolas,monospace}
+  .bar{fill:#cfe8de;stroke:#8fbda6}
+  .bar.hot{fill:#f6c9b7;stroke:#d0604f;stroke-width:1.6}
+  .barlab{font-size:10px;fill:#14513f;font-family:Consolas,monospace}
+  .ref{stroke:#d0604f;stroke-width:1;stroke-dasharray:4 3;fill:none}
+  .reflab{font-size:10px;fill:#b24a36;font-family:"Segoe UI","Microsoft YaHei",sans-serif}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.8px;line-height:1.7}
+  .explain .sym{margin-top:5px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.65}
+</style>
+</head>
+<body>
+<h2>参数取舍：批大小与批次数的关系（源码公式），以及 providers 与 token 上限的硬边界</h2>
+<div class="sub">左图：n 条文档在 <code>_forward</code> 里按 <code>batch_size=32</code> 切片后需跑多少次 <code>model.run</code>（ceil(n/32)，真实公式）。右图：三条源码硬边界。</div>
+<div class="panel"><svg id="plot" viewBox="0 0 700 300"></svg></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">
+  左图纵轴是 <em>model.run 次数</em>，由 <code>range(0, len(documents), batch_size)</code> 决定；不是耗时。右侧三条边界是源码里的常量/判断：<code>max_tokens() → 256</code>、<code>batch_size: int = 32</code>、<code>_preferred_providers</code> 必须是 <code>get_available_providers()</code> 的子集且启动时不保留 CoreML。
+</div>
+<script>
+var BATCH = 32;
+var NS = "http://www.w3.org/2000/svg";
+var svg = document.getElementById("plot");
+var cur = 0, W = 700, H = 300;
+var STEPS = [
+  { title: "① 批大小 32：n 从 1 到 256 的批次数是一条阶梯",
+    body: "_forward 的默认 batch_size=32 写死在签名里，文档列表按 range(0, len, batch_size) 切片。n 每多 32 条就多一次 InferenceSession.run；首次会话建立（第 1 批）是最贵的一次，之后每批只是前向。",
+    highlight: { n: 0 },
+    sym: "def _forward(self, documents, batch_size: int = 32)" },
+  { title: "② n=256 时 8 批：翻倍输入约翻倍前向，但会话只建一次",
+    body: "256 条对应 8 次 model.run。模型文件、分词器、ONNX 会话在首次访问之后由 cached_property 缓存；只有默认壳每次新建实例才会重来。所以批量编码时应显式持有 ONNXMiniLM_L6_V2 实例。",
+    highlight: { n: 7 },
+    sym: "self.model.run(None, onnx_input)  # 每批一次" },
+  { title: "③ 硬边界一：单条 token 数不能超过 256",
+    body: "tokenizer 启用了截断与填充到 256，但 _forward 在 encode 后仍检查 len(doc_tokens.ids) > self.max_tokens()，超过就抛 ValueError。DefaultEmbeddingFunction.max_tokens 与 ONNXMiniLM_L6_V2.max_tokens 都是 256。",
+    highlight: { boundary: 0 },
+    sym: "if len(doc_tokens.ids) > self.max_tokens(): raise ValueError(...)" },
+  { title: "④ 硬边界二：providers 必须是可用子集，CoreML 被剔除",
+    body: "_preferred_providers 为空时取 get_available_providers() 全集；非空但含可用集合之外的项抛 ValueError；含 CoreMLExecutionProvider 则从列表 remove（理由：优化不如 CPU）。会话选项开 ORT_ENABLE_ALL、降低告警级别。",
+    highlight: { boundary: 1 },
+    sym: "raises ValueError if not set(preferred_providers).issubset(available)" }
+];
+function el(tag, attrs, text) {
+  var e = document.createElementNS(NS, tag);
+  for (var k in attrs) e.setAttribute(k, attrs[k]);
+  if (text != null) e.textContent = text;
+  return e;
+}
+function render() {
+  while (svg.firstChild) svg.removeChild(svg.firstChild);
+  var s = STEPS[cur];
+  var bx = 34, by = 24, bw = 360, bh = 232;
+  var xs = [16, 32, 64, 128, 192, 256];
+  var maxB = 8;
+  for (var g = 0; g <= 8; g++) {
+    var gy = by + bh - g / maxB * bh;
+    svg.appendChild(el("line", { x1: bx, y1: gy, x2: bx + bw, y2: gy, "class": "grid" }));
+    if (g % 2 === 0) svg.appendChild(el("text", { x: bx - 6, y: gy + 3, "class": "tick", "text-anchor": "end" }, String(g)));
+  }
+  svg.appendChild(el("line", { x1: bx, y1: by, x2: bx, y2: by + bh, "class": "axis" }));
+  svg.appendChild(el("line", { x1: bx, y1: by + bh, x2: bx + bw, y2: by + bh, "class": "axis" }));
+  svg.appendChild(el("text", { x: bx + bw / 2, y: H - 14, "class": "lab", "text-anchor": "middle" }, "文档条数 n（每 32 条一个批次）"));
+  svg.appendChild(el("text", { x: 10, y: 14, "class": "lab" }, "model.run 次数"));
+  var cw = bw / xs.length;
+  xs.forEach(function (n, i) {
+    var b = Math.ceil(n / BATCH);
+    var x = bx + i * cw + cw * 0.16, w = cw * 0.68;
+    var h = b / maxB * bh;
+    var hot = s.highlight && s.highlight.n === i;
+    svg.appendChild(el("rect", { x: x, y: by + bh - h, width: w, height: Math.max(h, 1.5), rx: 3, "class": "bar" + (hot ? " hot" : "") }));
+    svg.appendChild(el("text", { x: x + w / 2, y: by + bh - h - 5, "class": "barlab", "text-anchor": "middle" }, String(b)));
+    svg.appendChild(el("text", { x: x + w / 2, y: by + bh + 14, "class": "barlab", "text-anchor": "middle" }, String(n)));
+  });
+  // 右侧三条硬边界
+  var rx = 424, ry = 26;
+  var bounds = [
+    ["max_tokens = 256", "单条 ids 超过即 ValueError"],
+    ["batch_size = 32", "def _forward(..., batch_size=32)"],
+    ["providers ⊆ available", "CoreML 从列表移除"]
+  ];
+  bounds.forEach(function (b, i) {
+    var y = ry + i * 76;
+    var hot = s.highlight && s.highlight.boundary === i;
+    svg.appendChild(el("rect", { x: rx, y: y, width: 250, height: 62, rx: 8, fill: hot ? "#f8d7c8" : "#eef7f2", stroke: hot ? "#d0604f" : "#8fbda6", "stroke-width": hot ? 1.8 : 1 }));
+    svg.appendChild(el("text", { x: rx + 12, y: y + 24, "class": "lanetxt", "font-size": 12, "font-weight": 700 }, b[0]));
+    svg.appendChild(el("text", { x: rx + 12, y: y + 46, "class": "lanetxt" }, b[1]));
+  });
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + '</div><div class="body">' + s.body + '</div><div class="sym">' + s.sym + '</div>';
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+render();
+window.__viz = { steps: STEPS, set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); }, get: function () { return cur; } };
+</script>
+</body>
+</html>
