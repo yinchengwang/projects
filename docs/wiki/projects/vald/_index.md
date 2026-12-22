@@ -137,6 +137,8 @@ refs:
 
 - **v2 新增**：[`f44-agent-grpc-search-error-mapping.md`](f44-agent-grpc-search-error-mapping.md) —— agent 搜索错误分类：Aborted 是索引状态，Internal 不限于 NGT 核心
 
+- **v2 新增**：[`f45-agent-upsert-exists-then-write.md`](f45-agent-upsert-exists-then-write.md) —— agent Upsert 的先探后写：Exists 返回布尔值，路由、并发与时间戳各自决定结果
+
 ## 源码落点
 
 | 路径 | 符号 | 作用 |
