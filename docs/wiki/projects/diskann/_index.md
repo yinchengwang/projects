@@ -130,6 +130,7 @@ refs:
 - **v2 新增**：[`f36-multihop-filter-search.md`](f36-multihop-filter-search.md) —— 多跳过滤搜索：穿过不匹配点一步够到匹配邻居
 - **v2 新增**：[`f37-inline-filter-adaptive-l.md`](f37-inline-filter-adaptive-l.md) —— 内联过滤搜索与自适应 L：导航与命中分离，按样本命中率放大窗口
 - **v2 新增**：[`f38-search-record-and-stats.md`](f38-search-record-and-stats.md) —— 搜索记录与统计：前沿出队钩子与累计计数是两条观察通道
+- **v2 新增**：[`f39-disk-layout-sector-nodes.md`](f39-disk-layout-sector-nodes.md) —— 磁盘索引布局：第 0 块放头，等长节点按扇区就地寻址
 
 ## 关键取舍
 
