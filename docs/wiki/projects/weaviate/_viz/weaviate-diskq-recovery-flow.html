@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Init 到 DequeueBatch 的恢复与去向</title>
+<!-- viz: project=weaviate feature=disk-queue-chunk-recovery
+     source: adapters/repos/db/queue/queue.go#analyzeDisk
+     kind: flow-chart
+     steps: 5 -->
+<style>
+*{box-sizing:border-box}body{margin:0;padding:16px;background:#fff;color:#1b2f31;font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:15px;margin:0 0 3px}.sub{color:#5f7375;font-size:12px;margin-bottom:10px}
+.flow{display:flex;flex-direction:column;gap:6px}.node{border:1px solid #d5e3e7;border-radius:8px;padding:8px 10px;background:#f6fafb;transition:.15s}
+.node .who{font:700 12px Consolas,monospace;color:#1d5f78}.node .res{font-size:12px;color:#33484b;margin-top:2px}
+.node.hot{background:#e8f4f7;border-color:#3a8aa3}.node.warn{background:#fdf4e3;border-color:#d9a441}.node.dim{opacity:.4;border-style:dashed}
+.arr{text-align:center;color:#5f8a6f;font-size:14px}
+.ctr{display:flex;gap:8px;margin-top:11px;align-items:center}button{font:inherit;font-size:12px;border:1px solid #c9d9de;border-radius:7px;padding:5px 11px;background:#fff;color:#1a4d66;cursor:pointer}
+button.primary{background:#1a6a80;border-color:#1a6a80;color:#fff}.pos{margin-left:auto;color:#5f7375;font-size:12px}
+.exp{margin-top:10px;border:1px solid #d5e3e7;border-radius:8px;background:#f6fafb;padding:9px 12px;font-size:12px;min-height:56px}
+.note{margin-top:8px;font-size:11px;color:#5f7375}
+</style>
+</head>
+<body>
+<h2>Init 到 DequeueBatch 的恢复与去向</h2>
+<div class="sub">重启时先盘点目录与文件头，修补能修的损坏，再让写端接管最后一块；读端只处理未处理块。</div>
+<div id="viz"></div>
+<div class="ctr"><button id="prev">上一步</button><button id="next" class="primary">下一步</button><button id="reset">重来</button><span class="pos">第 <b id="cur">1</b> / <span id="tot">5</span> 步</span></div>
+<div class="exp" id="exp"></div>
+<div class="note">头部损坏的大块改名 .corrupt 保留现场；半条尾部记录被 Truncate 到最后完整记录之后。</div>
+<script>
+var NODES=[
+ {who:"Init → analyzeDisk",res:"清 .processed 墓碑、挑 chunk-*.bin、删空文件、读文件头累加 recordCount 与 diskUsage"},
+ {who:"salvageUnreadableChunk",res:"短头直接删；头坏但够长改名 .corrupt；环境错误/未知版本则初始化失败"},
+ {who:"chunkWriter.Open 接管最后一块",res:"已有计数则新建下一块；否则逐条读长度 Discard，遇到不完整尾部 Truncate 并 Sync"},
+ {who:"DequeueBatch → readChunk",res:"取最旧未处理块；遇到 processed/缺失/空块/坏头各自跳过并收尾"},
+ {who:"decodeChunk → Batch{OnDone}",res:"截尾校验后解出任务；成功刷盘才 finishChunk 删块或隔离"}
+];
+var STEPS=[
+ {title:"启动加锁盘点",body:"Init 调 analyzeDisk 拿着 q.m 锁遍历目录，只认匹配 chunk-\\d+\\.bin 的条目，派生文件一律忽略。"},
+ {title:"抢救读不出头的块",body:"salvageUnreadableChunk 只在 errBadMagic、EOF、UnexpectedEOF 这类证据上动手；权限或 IO 错误、更新的版本号都会让初始化失败而不丢任务。"},
+ {title:"写端接管最后一块并截掉撕裂尾巴",body:"chunkWriter.Open 检查最后一名；有记录数就完整，另起新块；否则边读长度边 Discard，遇 io.ErrUnexpectedEOF 就 Truncate 到最后一个完整记录并 Sync。"},
+ {title:"读取最旧未处理块",body:"readChunk 循环处理 errChunkProcessed、fs.ErrNotExist、errEmptyChunk、坏头，然后读最旧的未处理块；没有就 checkIfStale 看活动块是否空闲超时。"},
+ {title:"解出 Batch 并把成功回执绑到刷盘",body:"decodeChunk 限制声称计数、校验每条长度、跳过不可解码记录；Batch.OnDone 里先 OnBatchProcessed 刷索引，成功才 finishChunk 删除或隔离。"}
+];
+var i=0,box=document.getElementById("viz");
+function show(){
+  var html="";
+  NODES.forEach(function(n,k){
+    var cls=(k===i)?" hot":(k<i?" dim":"");
+    html+="<div class='node"+cls+"'><div class='who'>"+n.who+"</div><div class='res'>"+n.res+"</div></div>";
+    if(k<NODES.length-1)html+="<div class='arr'>▼</div>";
+  });
+  box.innerHTML=html;
+  document.getElementById("exp").innerHTML="<b>第 "+(i+1)+" 步 · "+STEPS[i].title+"</b><br>"+STEPS[i].body;
+  document.getElementById("cur").textContent=i+1;document.getElementById("tot").textContent=STEPS.length;
+}
+document.getElementById("prev").onclick=function(){if(i>0){i--;show();}};
+document.getElementById("next").onclick=function(){if(i<STEPS.length-1){i++;show();}};
+document.getElementById("reset").onclick=function(){i=0;show();};
+show();
+</script>
+</body>
+</html>

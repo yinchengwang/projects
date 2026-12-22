@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>入队到 Flush：一次写入触发的任务往返</title>
+<!-- viz: project=weaviate feature=disk-queue-chunk-recovery
+     source: adapters/repos/db/queue/queue.go#DequeueBatch
+     source: adapters/repos/db/vector_index_queue.go#Insert
+     kind: sequence-diagram
+     steps: 5 -->
+<style>
+*{box-sizing:border-box}body{margin:0;padding:16px;background:#fff;color:#1b2f31;font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:15px;margin:0 0 3px}.sub{color:#5f7375;font-size:12px;margin-bottom:10px}
+svg{display:block;width:100%;height:auto}.life{stroke:#c9dcd6;stroke-width:1.2;stroke-dasharray:4 4;fill:none}
+.actor rect{fill:#eef4f2;stroke:#b8ccc6;stroke-width:1.3;rx:5}.actor text{font-size:11px;fill:#173d37;font-weight:600}
+.msg{stroke:#8aa8a2;stroke-width:1.4;fill:none;marker-end:url(#arrow)}.msg.back{stroke:#d0604f;stroke-dasharray:5 3;marker-end:url(#arrow-back)}
+.msg.hot{stroke:#176b55;stroke-width:2.6}.msg-lab{font-size:10.5px;fill:#456863}.msg-lab.back{fill:#a14434}
+.focus-band{fill:rgba(23,107,85,.06)}.num-bg{fill:#7b8f8b}.num-bg.hot{fill:#176b55}.num{font-size:9px;fill:#fff}
+.controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid #dbe7e4;border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+.controls button:disabled{opacity:.4;cursor:default}.stepno{margin-left:auto;font-size:11.5px;color:#5f7375}
+.explain{margin-top:12px;border:1px solid #e0e9e7;border-radius:9px;background:#f7faf9;padding:11px 13px;min-height:72px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+.note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>入队到 Flush：一次写入触发的任务往返</h2>
+<div class="sub">写入线程把任务追加到磁盘块就返回；调度器稍后读出块、交给 worker 执行，成功刷盘后才删块。</div>
+<svg id="seq" viewBox="0 0 760 420">
+  <defs>
+    <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#8aa8a2"/></marker>
+    <marker id="arrow-back" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#d0604f"/></marker>
+  </defs>
+</svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">Push 只在队列关闭或记录为空时报错；它不检查容量，也没有"队列已满"的返回。</div>
+<script>
+var ACTORS=[{id:"shard",label:"Shard 写入线程"},{id:"dq",label:"DiskQueue 写端"},{id:"sched",label:"Scheduler 读端"},{id:"idx",label:"VectorIndex / worker"}];
+var MSGS=[
+ {from:"shard",to:"dq",label:"Insert → Push(编码记录)：加 4 字节长度前缀",kind:"fwd",step:0},
+ {from:"dq",to:"dq",label:"写 chunk-<ts>.bin；recordCount+1",kind:"self",step:1},
+ {from:"sched",to:"dq",label:"DequeueBatch → readChunk 取最旧未处理块",kind:"fwd",step:2},
+ {from:"sched",to:"idx",label:"decodeChunk → Batch → 按 key 分区并组批执行 AddBatch",kind:"fwd",step:3},
+ {from:"idx",to:"sched",label:"Execute 成功 → batch.Done()",kind:"back",step:3},
+ {from:"sched",to:"dq",label:"OnDone → OnBatchProcessed：写 WAL 并 Flush 索引",kind:"fwd",step:4},
+ {from:"dq",to:"dq",label:"成功后 finishChunk 删块、forgetChunk 减记录数",kind:"self",step:4}
+];
+var STEPS=[
+ {title:"写入只做追加",body:"Insert 校验向量、编码 op/docID/float 位，Push 加长度前缀写入当前块；写完 recordCount 与 diskUsage 立即更新。"},
+ {title:"块满或空闲超时再封",body:"chunkWriter.Write 写满 maxSize 就 Promote 再新建；空闲超过 staleTimeout 时 checkIfStale 也会封当前块让读端取走。"},
+ {title:"调度器读最旧未处理块",body:"scheduleQueues 随机遍历队列，跳过有活跃任务、退避中或为空的；dispatchQueue 调 DequeueBatch 取块。"},
+ {title:"按 key 分区并组批执行",body:"任务按 Key()%workers 分到同一 worker，compressTasks 把连续同类操作合成 TaskGroup；全部成功才 batch.Done()。"},
+ {title:"刷盘成功才删块",body:"OnBatchProcessed 先 store.WriteWALs 再 vectorIndex.Flush；成功则 finishChunk 删块并减计数，失败则保留块、retryLater 下一轮回放。"}
+];
+var X0=95,DX=190,TOP=14,ACTOR_H=32,Y0=72,DY=44;
+var svg=document.getElementById("seq"),NS="http://www.w3.org/2000/svg",cur=0;
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e;}
+function render(){
+  var defs=svg.querySelector("defs");
+  while(svg.lastChild&&svg.lastChild!==defs)svg.removeChild(svg.lastChild);
+  var H=Y0+MSGS.length*DY+40;svg.setAttribute("viewBox","0 0 760 "+H);
+  MSGS.forEach(function(m,i){if(m.step===cur)svg.appendChild(el("rect",{x:24,y:Y0+i*DY-20,width:712,height:38,"class":"focus-band"}));});
+  ACTORS.forEach(function(a,i){var x=X0+i*DX;svg.appendChild(el("line",{x1:x,y1:TOP+ACTOR_H,x2:x,y2:H-18,"class":"life"}));});
+  ACTORS.forEach(function(a,i){var x=X0+i*DX,w=150;var g=el("g",{"class":"actor"});g.appendChild(el("rect",{x:x-w/2,y:TOP,width:w,height:ACTOR_H}));g.appendChild(el("text",{x:x,y:TOP+21,"text-anchor":"middle"},a.label));svg.appendChild(g);});
+  MSGS.forEach(function(m,i){
+    var y=Y0+i*DY,ia=ACTORS.findIndex(function(a){return a.id===m.from}),ib=ACTORS.findIndex(function(a){return a.id===m.to}),hot=m.step===cur;
+    if(m.kind==="self"){
+      var x=X0+ia*DX;svg.appendChild(el("path",{d:"M"+x+","+(y-12)+" h46 v22 h-46","class":"msg"+(hot?" hot":"")}));
+      svg.appendChild(el("text",{x:x+54,y:y+2,"class":"msg-lab"},m.label));
+    }else{
+      var xa=X0+ia*DX,xb=X0+ib*DX,back=m.kind==="back";
+      svg.appendChild(el("line",{x1:xa,y1:y,x2:xb,y2:y,"class":"msg"+(back?" back":"")+(hot?" hot":"")}));
+      svg.appendChild(el("text",{x:(xa+xb)/2,y:y-6,"text-anchor":"middle","class":"msg-lab"+(back?" back":"")},m.label));
+    }
+    var dx=(m.kind==="back"?X0+ib*DX:X0+ia*DX)+26,g=el("g",{});
+    g.appendChild(el("circle",{cx:dx,cy:y,r:8,"class":"num-bg"+(hot?" hot":"")}));
+    g.appendChild(el("text",{x:dx,y:y+3.5,"text-anchor":"middle","class":"num"},String(i+1)));
+    svg.appendChild(g);
+  });
+  var s=STEPS[cur];document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div>';
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render();}};
+document.getElementById("reset").onclick=function(){cur=0;render();};
+render();
+</script>
+</body>
+</html>
