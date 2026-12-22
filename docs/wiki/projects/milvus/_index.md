@@ -259,3 +259,4 @@ Milvus 与主核（多模态数据库内核 `engine/db/`）在五个核心问题
 - **v2 新增**：[`f82-view-preparation-retry-backoff.md`](f82-view-preparation-retry-backoff.md) —— 加载准备失败：分片退避与失败原因缓存
 - **v2 新增**：[`f83-etcd-session-node-discovery.md`](f83-etcd-session-node-discovery.md) —— 节点发现：etcd Session 租约、心跳与协调者视图
 - **v2 新增**：[84-msgstream-batch-transfer-dispatch.md](f84-msgstream-batch-transfer-dispatch.md) —— MsgStream：批量收发、分桶与确认边界
+- **v2 新增**：[`f85-dml-wire-dispatch-and-delete-visibility.md`](f85-dml-wire-dispatch-and-delete-visibility.md) —— 插入、删除与 Upsert：线格式、分派和那条删除轨迹
