@@ -203,6 +203,7 @@ refs:
 - **v2 新增**：[`f85-truncate-dirty-log-gc.md`](f85-truncate-dirty-log-gc.md) —— TruncateDirtyLog：仅按当前成员及游标做旧调度日志的 WAL3 三阶段回收，先持久更新清单再删段；区分跳过与部分失败
 - **v2 新增**：[`f86-storage-s3-object-backends.md`](f86-storage-s3-object-backends.md) —— Storage 与 S3Storage：枚举门面统一调用但不抹平后端条件写与流能力；Key、桶与分片边界，ObjectStorage 为 GCS 适配
 - **v2 新增**：[`f87-admissioncontrolleds3.md`](f87-admissioncontrolleds3.md) —— AdmissionControlledS3Storage：存储入口的计数槽并发许可与普通读合并，优先级升级、取消、强一致与多段写的真实边界
+- **v2 新增**：[`f88-foyer-cache-layer.md`](f88-foyer-cache-layer.md) —— Foyer 缓存层：CacheConfig 四变体的工厂分派，内存与混合缓存的真实参数、加权单位与命中计数
 
 ## 源码落点
 

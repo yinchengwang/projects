@@ -1,0 +1,45 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>一次混合缓存读取与直写磁盘的时序</title>
+<!-- viz: project=chroma feature=foyer-cache-layer
+source: rust/cache/src/foyer.rs#FoyerHybridCache
+source: rust/cache/src/lib.rs#PersistentCache
+kind: sequence-diagram
+steps: 5 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:22px;color:#193743;background:#fff;font:15px/1.55 "Segoe UI","Microsoft YaHei",sans-serif}main{max-width:1080px;margin:auto}h1{font-size:25px;margin:0 0 6px}p{color:#536d7b;margin:4px 0 12px}button{border:1px solid #a0bece;border-radius:6px;background:#ecf6fa;cursor:pointer;font:inherit;padding:7px 12px;margin:2px 4px 4px 0;color:#153845}button[aria-pressed=true]{background:#086d6b;color:#fff}svg{display:block;width:100%;height:auto;margin:10px 0;border:1px solid #a8c7d8;border-radius:9px;background:#f3f8fb}aside{background:#e9f5f1;border-left:4px solid #08706c;padding:10px 16px}</style></head><body><main>
+<h1>逐步看一次读或直写</h1><p>点选步骤，高亮该步跨越的生命线。横轴是参与方，纵轴顺序从上到下。</p><div id="choices"></div>
+<svg id="seq" viewBox="0 0 860 420" role="img" aria-label="读取与直写时序示意"></svg><aside id="info" aria-live="polite"></aside></main><script>
+const lanes=['业务组件','FoyerHybridCache','Foyer HybridCache','内存层','磁盘层'];
+const steps=[
+ {t:'1. get(key)：包装器启动 Stopwatch，转发异步 get',l:'0→1'},
+ {t:'2. 缓存查找：先查内存层，未命中可查磁盘层',l:'2→3 / 2→4'},
+ {t:'3. 返回 Option 后计数：Some 记 cache_hit，None 记 cache_miss，再克隆 value 返回',l:'1↔2'},
+ {t:'4. insert_to_disk(key,value)：走 storage_writer(key).insert(value)，不经过内存层',l:'1→2'},
+ {t:'5. close()：with_flush_on_close(true) 且 WriteOnEviction，把内存条目刷到磁盘',l:'1→2→4'}
+];
+const svg=document.getElementById('seq');const X=i=>70+i*180;
+const hl=[[null],[[0,1],[1,2]],[[2,3],[2,4]],[],[[1,2]],[[1,2],[2,4]]];
+function draw(k){let s='';
+ lanes.forEach((l,i)=>{s+=`<rect x="${X(i)-62}" y="14" width="124" height="34" rx="6" fill="#cfe5ee" stroke="#8fb0c2"/><text x="${X(i)}" y="36" text-anchor="middle" font-size="13" font-weight="700">${l}</text><path d="M${X(i)} 50 v350" stroke="#9ab6c6" stroke-dasharray="4 4"/>`;});
+ const rowY=[92,152,226,290,364];
+ const msg=(a,b,y,label,active,desc)=>{const x1=X(a),x2=X(b);const dir=Math.sign(x2-x1);const color=active?'#b45309':'#5c8a99';
+  const mx=(x1+x2)/2;
+  s+=`<path d="M${x1} ${y} H${x2-dir*9}" stroke="${color}" stroke-width="${active?3:1.6}" marker-end="url(#ar-${active?'on':'off'})"/><text x="${mx}" y="${y-8}" text-anchor="middle" font-size="12.5" font-weight="${active?700:400}" fill="${active?'#7c3a06':'#33586a'}">${label}</text>`;
+  if(desc)s+=`<text x="${mx}" y="${y+18}" text-anchor="middle" font-size="11.5" fill="#536d7b">${desc}</text>`;};
+ msg(0,1,rowY[0],'get(key) / obtain(key)',k===0,'Stopwatch 计时');
+ msg(1,2,rowY[1],'cache.get(key).await',k===0||k===1,'异步：可能读盘或等待');
+ msg(2,3,rowY[2],'查内存层',k===1,'命中即返回');
+ msg(2,4,rowY[3],'内存未命中才查磁盘',k===1,'磁盘命中同样算 cache_hit');
+ msg(1,2,rowY[4],'None 时 cache_miss / Some 时 cache_hit',k===2,'');
+ msg(1,2,rowY[4],'close() → cache.close().await',k===4,'flush_on_close 刷盘');
+ const ins=document.createElementNS('http://www.w3.org/2000/svg','g');
+ svg.innerHTML=s+`<defs><marker id="ar-on" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto"><path d="M0 0 L8 4.5 L0 9" fill="#b45309"/></marker><marker id="ar-off" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto"><path d="M0 0 L8 4.5 L0 9" fill="#5c8a99"/></marker></defs>`;
+ if(k===3){const g=document.createElementNS('http://www.w3.org/2000/svg','g');
+  g.innerHTML=`<path d="M${X(1)} 286 H${X(2)-10}" stroke="#b45309" stroke-width="3" marker-end="url(#ar-on)"/><text x="${(X(1)+X(2))/2}" y="278" text-anchor="middle" font-size="12.5" font-weight="700" fill="#7c3a06">insert_to_disk(key, value)</text><text x="${(X(1)+X(2))/2}" y="306" text-anchor="middle" font-size="11.5" fill="#536d7b">storage_writer(key).insert(value)，绕开内存层</text>`;
+  // 覆盖在步骤 5 位置上
+  g.innerHTML=`<rect x="10" y="336" width="840" height="62" fill="#f3f8fb" stroke="#b45309" stroke-dasharray="5 4" rx="6"/><path d="M${X(1)} 362 H${X(2)}" stroke="#b45309" stroke-width="3" marker-end="url(#ar-on)"/><text x="${(X(1)+X(2))/2}" y="356" text-anchor="middle" font-size="12.5" font-weight="700" fill="#7c3a06">insert_to_disk(key, value)</text><text x="${(X(1)+X(2))/2}" y="386" text-anchor="middle" font-size="11.5" fill="#536d7b">storage_writer(key).insert(value)：不经过内存层</text>`;
+  svg.appendChild(g);}
+ document.getElementById('info').textContent=steps[k].t;
+ document.querySelectorAll('button').forEach(b=>b.setAttribute('aria-pressed',String(+b.dataset.i===k)));
+}
+document.getElementById('choices').innerHTML=steps.map((st,i)=>`<button data-i="${i}">${st.t.slice(0,22)}</button>`).join('');
+document.getElementById('choices').onclick=e=>{if(e.target.dataset.i!==undefined)draw(+e.target.dataset.i)};draw(0);
+</script></body></html>
