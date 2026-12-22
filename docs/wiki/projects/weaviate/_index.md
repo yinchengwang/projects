@@ -205,3 +205,4 @@ Weaviate 与多模态数据库内核 `engine/db/`（PostgreSQL 风格：catalog 
 - [f64 异步复制配置：三层优先级、Effective 快照与最近一次状态](f64-async-replication-config-effective.md)
 - [f65 分片磁盘队列：chunk 任务日志、重启恢复与队列长度观测](f65-disk-queue-chunk-recovery.md)
 - [f66 队列调度器 Scheduler：键分区、同型组批与跨类并行](f66-queue-scheduler-partitioning.md)
+- [f67 检查点与日志回收：LSMKV 删旧 WAL、HNSW 合并提交日志的持久化门槛](f67-checkpoint-log-reclamation.md)

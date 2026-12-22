@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>谁有新副本就删谁？先区分两份日志</title>
+<!-- viz: project=weaviate feature=checkpoint-log-reclamation
+source: adapters/repos/db/vector/hnsw/compact/compactor.go#convertToSorted
+kind: flow-chart
+steps: 4 -->
+<style>
+body{margin:0;background:#eef5f8;color:#163246;font:16px/1.68 "Microsoft YaHei","Segoe UI",sans-serif}main{max-width:1050px;margin:auto;padding:23px}h1{font-size:25px;margin:0 0 5px}.lead{color:#516a7e}.choice{display:flex;gap:9px;flex-wrap:wrap;margin:13px 0}button{font:inherit;cursor:pointer;padding:6px 13px;border:1px solid #869fb2;border-radius:8px;background:white}button[aria-pressed=true]{background:#12566e;color:white;border-color:#12566e}.stage{border:1px solid #ccdce6;border-radius:12px;background:white;min-height:145px;padding:16px}.stages{display:flex;align-items:flex-start;gap:10px}.box{padding:10px 15px;border:1px solid #9eb8c9;border-radius:9px;background:#eff8fb;flex:0 1 33%}.box.origin{background:#f5f0e1;border-color:#ba9e63}.box.output{background:#e8f1fc;border-color:#7399c5}.box.hot{box-shadow:4px 4px 0 #208f82}.arrow{color:#406c80;margin-top:15px}.branchbox{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:12px}.decision{padding:12px 15px;background:#e5f4ef;border-left:4px solid #258472;border-radius:8px;color:#184739}.decision.no{background:#fff1d8;border-color:#ba7e2b;color:#614316}.note{margin:11px 0 0;font-size:14px;color:#3e596e}.why{background:#173b50;color:#f2fbfc;border-radius:10px;padding:14px 19px;min-height:63px;margin-top:17px}.why b{color:#fff}.why p{margin:3px 0}.bar{display:flex;gap:8px;align-items:center;margin-top:15px}output{margin-left:auto;font-size:14px;color:#506d7e}.tag{display:inline-block;font:12px Consolas,monospace;padding:3px 7px;border-radius:4px;background:#e9eff3;margin-top:8px}.fine{font-size:13px;color:#587380}.seg{width:80%;height:16px;margin:8px 0 0;border:1px solid #aabbce;background:repeating-linear-gradient(135deg,#c5d1e4 0,#c5d1e4 5px,#dce7f4 5px,#dce7f4 10px)}.seg.done{background:#a5d8d0}.seg.bad{background:#e0ccb8}
+</style></head><body><main><h1>「已有新文件」到底是谁的提交证明？</h1><p class="lead">同一个小场景，三种分支。先决定读的是 LSMKV 的 WAL/重放，还是 HNSW 的转换输入；再把失败放在同名文件出现之后、提交确认之前。</p><div class="choice" aria-label="选择状态分支"><button id="lsmFail" aria-pressed="false">LSM · 段未完成</button><button id="lsmOk" aria-pressed="true">LSM · 已提交</button><button id="hnswFail" aria-pressed="false">HNSW · 输出未提交</button></div><div class="stage"><div id="path" class="stages"></div><div class="branchbox"><div class="decision" id="verdict"></div><div class="decision" id="keep"></div></div></div><p class="note" id="technical"></p><div class="why"><b id="headline"></b><p id="body"></p></div><div class="bar"><button id="prev">上一步</button><button id="next">下一步</button><output id="counter" aria-live="polite"></output></div><p class="fine">LSMKV 的重放提交点是 WAL 的 unlink，不是模板对同编号段的无条件拥有；HNSW 输出提交后才移除所列来源。这里不是“读取一个水位然后删所有小于它的日志”。</p><p class="tag">memtable_flush.go · writeSegmentTo ｜ compactor.go · RunCycle</p></main>
+<script>
+'use strict';
+const $=id=>document.getElementById(id);let mode='lsmOk',i=0;
+const steps=[
+ {title:'同一个现象：目录同时看见来源和新编号的文件',desc:'必须先看目录的恢复规则：LSMKV 看到正长度的 segment-ID.wal 与疑似重放段；HNSW 看到同范围输出名，但也有可能是 .tmp 或尚未 Commit 的对象。文件存在只是观察，不是判断持久性。'},
+ {title:'回到这次提交操作确认真实状态',desc:'用下面的分支对照。LSM 要看刷出写入的持久结果；重放还看它产出的全部块及配套保护。HNSW 要看 SafeFileWriter.Commit 是否返回正常。任一尚未确认，老记录都有用作回退或重放依据的可能。'},
+ {title:'先给出“谁能够回收、谁必须留待后续”',desc:'LSM 正常刷出成功可删自己的 WAL；只重放到部分新段时不算提交完成。HNSW 转换后 Commit 成功可删这一个被转换的源；失败时该源保留，之后仍可按全流程重新生成。压缩器不因为有个旧目录就删所有 WAL。'},
+ {title:'方向的提醒：清扫临时段不是这两处回收',desc:'LSM 的 removeSegmentsOfSurvivingWALs 在 WAL 尚存但其重放输出尚不能认定已提交时，清理同编号候选段；这与正式刷出之后删旧 WAL 方向相反。可以用它检查边界，却不要把它的清理记作已持久化水位的回收。'}
+];
+const cases={lsmFail:['文件WAL','段未提交','重试恢复'],lsmOk:['文件WALDONE','新段持久','提交点后删WAL'],hnswFail:['旧S1','新S1.tmp','保留S1']};
+function render(){const c=cases[mode];$('path').innerHTML=c.map((x,k)=>'<span class="box '+(k===0?'origin':k===1?'output':'')+' '+((k===i%3||i>0)?'hot':'')+'"><b>'+x+'</b></span>'+(k<2?'<span class="arrow">→</span>':'')).join('');
+ $('verdict').className='decision '+(mode==='lsmOk'?'':'no');$('verdict').innerHTML=mode==='lsmOk'?'<b>正常刷出：可回到 delete 点</b><br>只有已写出的段及其索引/校验完成同步与正式命名，才调用来源日志删除。':'<b>没有完整提交：保留旧依据</b><br>'+(mode==='lsmFail'?'不能仅因一个可能同源的新段出现就认为 WAL 已被取代。':'未提交的输出是临时结果，不应拿走原来的排序源。');
+ $('keep').className='decision '+(mode==='lsmOk'?'':'no');$('keep').innerHTML=mode==='lsmFail'?'<b>重启侧需区分候选段</b><br>Surviving WAL 的整理存在方向相反的清理路径，不等价于日志已完成的历史回收。':mode==='lsmOk'?'<b>剩余工作：删除后可继续挂载</b><br>删除与提交是先后档位，不能借挂载错误反推旧日志必须回来。':'<b>已经能终止本次转换</b><br>错误上抛后旧来源仍在；下次清理重新判断，不能靠 Abort 代替 Commit 成功。';
+ $('technical').textContent=steps[i].desc;$('headline').textContent=steps[i].title;$('body').textContent=i===0?'切换三个按钮，比较输入、尚未生效的新文件和生效后的保留结果。这不是一个算法执行全部通用情形，而是两条源码流程的关键分叉。':'把「输出有效」这件事拆成是产物、在持久存储、和已取代旧来源三次核对。';
+ $('prev').disabled=i===0;$('next').disabled=i===2;$('counter').textContent='第 '+(i+1)+' / 3 步 · '+mode;(i<2?null:null);
+ ['lsmFail','lsmOk','hnswFail'].forEach(b=>$(b).setAttribute('aria-pressed',String(b===mode)));}
+$('prev').onclick=()=>{if(i>0){i--;render()}};$('next').onclick=()=>{if(i<2){i++;render()}};
+['lsmFail','lsmOk','hnswFail'].forEach(b=>$(b).onclick=()=>{mode=b;i=0;render()});render();
+</script></body></html>

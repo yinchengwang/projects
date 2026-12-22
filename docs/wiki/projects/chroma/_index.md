@@ -198,6 +198,7 @@ refs:
 - **v2 新增**：[`f80-compact-orchestrator-execution.md`](f80-compact-orchestrator-execution.md) —— CompactOrchestrator 执行编排：compact() 经 CompactionContext 串起 run_get_logs→run_apply_logs→run_register，偏移修复与函数回填是正常返回，apply/commit/flush 三 writer 并行，注册先 SysDB 后日志位点并带版本校验
 - **v2 新增**：[`f81-local-compaction-manager.md`](f81-local-compaction-manager.md) —— LocalCompactionManager 本地合拢：本地执行器 try_backfill_collection 与 SQLite 日志 push_logs 请求 BackfillMessage / PurgeLogsMessage，按两段水位较小值拉日志、掩码双写 SQLite 元数据与 HNSW，截断前取双段持久水位并验证检查点
 - **v2 新增**：[`f82-gc-orchestrator-version-reclaim.md`](f82-gc-orchestrator-version-reclaim.md) —— GarbageCollectorOrchestrator 版本回收：先构建版本图、核对保留约束标删；多集合并发列文件，Keep 加一、Delete 补零后删除零引用，等待日志/文件双回执再逆拓扑硬删目录
+- **v2 新增**：[`f83-version-graph-lineage-build.md`](f83-version-graph-lineage-build.md) —— VersionGraph 构建与 lineage 追溯：当前与邻接集合版本文件经 SysDB 批量定位后读入，用历史补 Alive、谱系补 Deleted 占位、加相邻边与分叉边并校验连通性，供版本保留及路径检查
 
 ## 源码落点
 

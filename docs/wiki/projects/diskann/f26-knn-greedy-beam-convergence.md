@@ -137,7 +137,7 @@ refs:
 - [DiskANN 仓库](https://github.com/microsoft/DiskANN)：Rust workspace 的 `diskann` crate，是本文所有符号与行为的来源。
 - [搜索入口参数](https://docs.rs/diskann/latest/diskann/graph/search/struct.Knn.html)：`Knn` 的参数及构建约束；同站的 `SearchAccessor` 文档对应工作区所见的异步访问接口。
 
-本页所绘例子不是性能基准。[并行参数入口](f27-knn-beam-width.md) 在下一页继续解释同一循环如何一次取出多个前沿编号。
+本页所绘例子不是性能基准。[并行参数入口](f27-knn-beam-width-expansion.md) 在下一页继续解释同一循环如何一次取出多个前沿编号。
 
 ## 与主核 / AI 的关系
 

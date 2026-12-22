@@ -118,7 +118,7 @@ refs:
 - **v2 新增**：[`f24-quantizer-serialization-schema.md`](f24-quantizer-serialization-schema.md) —— 量化器序列化与模式演进：版本写在文件标识符里，按字段槽位解析而不是按固定偏移硬读
 - **v2 新增**：[`f25-kmeans-plusplus-lloyds.md`](f25-kmeans-plusplus-lloyds.md) —— k-means 与 k-means++ 初始化：D² 加权播种、交替分配/更新，以及为什么仓库里没有「收敛阈值」
 - **v2 新增**：[`f26-knn-greedy-beam-convergence.md`](f26-knn-greedy-beam-convergence.md) —— Knn 贪心束搜索：候选窗口、异步展开与可复核的搜索轨迹
-- **v2 新增**：[`f27-knn-beam-width.md`](f27-knn-beam-width.md) —— 搜索束宽：同一轮多个前沿、后端并行与存储无关的代价边界
+- **v2 新增**：[`f27-knn-beam-width-expansion.md`](f27-knn-beam-width-expansion.md) —— 搜索束宽：同一轮多个前沿、后端并行与存储无关的代价边界
 
 ## 关键取舍
 
