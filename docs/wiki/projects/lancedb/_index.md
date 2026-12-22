@@ -186,3 +186,4 @@ LanceDB 与主核（多模态数据库内核 `engine/db/`）在五个核心问�
 - **v2 新增**：[`f59-hybrid-query-shape-validation.md`](f59-hybrid-query-shape-validation.md) —— 混合检索的限制与查询形态校验
 
 - **v2 新增**：[`f60-connect-and-python-sync-async.md`](f60-connect-and-python-sync-async.md) —— connect 入口与 Python 连接双面
+- **v2 新增**：[`f61-async-connection-sync-wrapper.md`](f61-async-connection-sync-wrapper.md) —— AsyncConnection 与同步包装

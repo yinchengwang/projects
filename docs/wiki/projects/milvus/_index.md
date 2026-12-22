@@ -267,3 +267,4 @@ Milvus 与主核（多模态数据库内核 `engine/db/`）在五个核心问题
 - **v2 新增**：[`f90-proxy-channel-blacklist-retry.md`](f90-proxy-channel-blacklist-retry.md) —— Proxy 渠道黑名单：失败节点的渠道级剔除与重试
 - **v2 新增**：[`f91-mvcc-visibility-watermark-read.md`](f91-mvcc-visibility-watermark-read.md) —— 可见性前沿与固定水位读：两套时间刻度的前后分界
 - **v2 新增**：[`f92-insert-write-trajectory-batch-flush.md`](f92-insert-write-trajectory-batch-flush.md) —— 插入双入口到统一落盘：小包成批、大包分包的写入轨迹
+- **v2 新增**：[`f93-end-to-end-trace-propagation.md`](f93-end-to-end-trace-propagation.md) —— 端到端追踪：写入、压缩、查询各自的上下文边界

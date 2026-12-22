@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>在途计数的借用、拒绝与归还</title>
+<!-- viz: project=weaviate feature=rate-limiter-and-usage-limits
+     source: usecases/ratelimiter/limiter.go#TryInc
+     kind: collection-state
+     steps: 7 -->
+<style>
+*{box-sizing:border-box}body{margin:0;background:#ecf1ed;color:#19363b;font:15px/1.55 "Microsoft YaHei",system-ui,sans-serif}main{max-width:1100px;margin:18px auto;padding:0 14px}.viz{border:1px solid #b4c7b9;border-radius:14px;background:#fff;padding:20px 24px;box-shadow:0 4px 15px #244c3620}h3{margin:0 0 3px;font-size:22px}.sub{margin:0 0 12px;color:#52676b}.state{display:grid;grid-template-columns:minmax(160px,1fr) minmax(260px,2.5fr) minmax(150px,1fr);gap:15px;align-items:center;background:#142d32;color:#f2fbfb;border-radius:10px;padding:20px}.count{text-align:center}.count strong{font-size:44px;color:#8ce7ce;display:block;line-height:1.12}.count small{display:block;color:#c4dcda}.cells{display:flex;gap:10px}.cell{flex:1;border:1px solid #62948d;border-radius:7px;padding:11px 5px;text-align:center;background:#24464b}.cell.filled{background:#287266;border-color:#80dfc0;color:#effffb;font-weight:bold}.cell.over{color:#ffc4b5;text-decoration:line-through;background:#513532;border-color:#d97561}.result{text-align:center;font-size:19px;font-weight:bold;color:#ffcd83}.result.pass{color:#9cefcf}.arrows{display:flex;justify-content:space-between;margin:10px 8px;color:#667d7d;font-size:13px}.reason{min-height:74px;border-left:4px solid #388c76;background:#edf6f1;border-radius:5px;padding:10px 13px;margin:12px 0 7px}.reason b{display:block}.reason code{font-family:Consolas,monospace;color:#115b4b}.rail{display:flex;gap:9px;align-items:center;justify-content:center;margin-top:7px}.rail span{display:inline-block;min-width:80px;text-align:center;padding:4px 10px;border-radius:999px;background:#f0f2ef;color:#526765;font-size:13px}.rail span.active{background:#1d6859;color:white;font-weight:bold}.toolbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center}.toolbar button{color:#164e43;background:#fff;border:1px solid #97b2a5;border-radius:7px;padding:7px 13px;cursor:pointer;font:inherit}.toolbar button:disabled{opacity:.42;cursor:default}.toolbar button[aria-pressed="true"]{background:#286d61;color:#fff;border-color:#185b4e}.toolbar input{width:230px;max-width:100%;margin-left:auto;font:inherit;padding:6px 10px;border:1px solid #98b6a9;border-radius:7px}.note{font-size:12px;color:#496363;margin:11px 0 0}@media(max-width:640px){.state{grid-template-columns:1fr}.count strong{font-size:33px}.toolbar input{margin-left:0}.viz{padding:15px}}
+</style></head><body><main><section class="viz"><h3>在途计数：一个原子整数，不按时间清零</h3><p class="sub">每次尝试只做一次准入或拒绝；同时占位的名额有一个上限。</p><div class="state"><div class="count"><small id="phase">尚无尝试</small><strong id="count">0 / 3</strong><small id="limit">上限 max = 3</small></div><div><div class="cells" id="slots" aria-label="三个在途槽位"></div></div><div class="result" id="outcome">等待操作</div></div><div class="arrows"><span>借位 ─ 计数 +1</span><span>归还 ─ 计数 −1</span></div><div class="reason" aria-live="polite"><b id="captionTitle"></b><span id="captionText"></span></div><div class="rail" id="rail"></div><div class="toolbar"><button id="prev" type="button">上一步</button><button id="next" type="button">下一步</button><span id="stepno"></span><label for="cap">试验上限 <input id="cap" type="number" min="-1" max="12" step="1" value="3"></label><button id="reset" type="button">从头重放</button></div><p class="note">图是源码机制的同步推演。按键左、右箭头也可切换步骤；修改上限会重置演示。上限 ≤ 0 时 TryInc/Dec 都旁路计数；零在演示中表示真实配置 0，不等于未设置。</p></section></main>
+<script>
+const steps=[
+ {op:'start',title:'初始状态：还没有占位',text:'计数为 0。前三个已获准的请求分别持有 A、B、C 的占位，尚未有任何作业结束。'},
+ {op:'inc',id:'A',ok:true,title:'A 到达：原子加一，得到 1',text:'新值不超过上限 3，TryInc 返回 true。A 开始工作，此后须在退出时负责 Dec。'},
+ {op:'inc',id:'B',ok:true,title:'B 到达：原子加一，得到 2',text:'仍低于上限。A 还没归还，B 也取得自己的一份；两者共享同一个 current。'},
+ {op:'inc',id:'C',ok:true,title:'C 到达：原子加一，得到 3',text:'新值等于上限，仍可准入。三个槽位都已有持有者，第四个会看到超出上限的中间值。'},
+ {op:'inc',id:'D',ok:false,title:'D 到达：尝试加一得到 4，随后撤回',text:'TryInc 在决定拒绝后立即以 -1 回滚自己加出的份额，有效计数回到 3。D 没获得位置，不能再归还一次；也不进入等待队列。'},
+ {op:'dec',id:'B',ok:true,title:'B 结束：归还占位的 1 份',text:'B 的 Dec 把计数原子减到 2。A 和 C 仍各占一份，所以空位出现，但不是事先为某个客户端保留的位置。'},
+ {op:'inc',id:'E',ok:true,title:'E 到达：与空位竞争成功，再次到 3',text:'E 取得空出的名额，TryInc 为真。若上限改为 2，第三步 C 的加一会到 3、回滚到 2、遭拒绝；上界不是时间或令牌刷新。'}
+];
+const $=id=>document.getElementById(id);
+let current=0,limit=3,holders=[];function draw(){let s=steps[current],count=holders.length;let effective=limit;
+ $('limit').textContent=effective<=0?'上限 max ≤ 0：无限制，不计数':'上限 max = '+effective;
+ $('count').textContent=effective<=0?'— / ∞':count+' / '+effective;
+ $('phase').textContent=s.op==='start'?'尚无尝试':s.op==='inc'?'TryInc()':'Dec()';
+ $('outcome').textContent=s.op==='start'?'等待操作':effective<=0?'放行 · 无占位':s.ok?'放行 · 持有占位':s.forced?'超限 · 已回滚':'拒绝 · 原子回滚';
+ $('outcome').className='result '+((s.ok||effective<=0)?'pass':'');
+ $('slots').innerHTML=effective<=0?'<div class="cell">不读写 current</div>':[0,1,2].map(i=>'<div class="cell '+((holders[i]||s.ghost&&i===s.ghost[0])?(s.ghost&&i===s.ghost[0]?'over':'filled'):'')+'">'+(holders[i]||(s.ghost&&i===s.ghost[0]?'第 '+(s.ghost[1]||'?')+' 位': '空位'))+'</div>').join('');
+ $('captionTitle').textContent=s.title+'　';$('captionText').textContent=s.text;
+ $('rail').innerHTML=['自增','满额判定','拒绝回滚','正常归还'].map((t,i)=>{let a=(s.op==='inc'&&(i===0||s.forced&&i>0||s.ok&&i===1))||(s.op==='dec'&&i===3);return '<span class="'+(a?'active':'')+'">'+t+'</span>'}).join('');
+ $('prev').disabled=current===0;$('next').disabled=current===steps.length-1;$('stepno').textContent=(current+1)+' / '+steps.length;
+}
+function apply(i){current=i;let s=steps[i];holders=[];if(i===0){hold=0;return;}hold=Math.min(3,Math.max(0,i));if(i===4){holders=['A','B','C'];return;}holders=hold===1?['A']:hold===2?['A','B']:hold===3&&i===5?['A','C']:hold===3?['A','C','E']:[];}
+function move(i){if(i<0||i>=steps.length)return;let s=steps[i];delete s.cap;delete s.forced;delete s.ghost;apply(i);if(s.op!=='start'&&Number(limit)!==3&&!(i===6&&limit===2)){let desired=limit,forced=false;if(s.op==='inc'&&i===4&&limit===3){forced=true;desired=4;}if(s.op==='inc'&&i===3&&limit===2){forced=true;desired=3;}s.ghost=[3,desired];if(forced){holders=desired>0?holders.slice(0,Math.min(holders.length,desired)):[];s.forced=true;s.ok=desired<=limit;}if(limit<=0){holders=[];s.ok=true;}}
+ const c=$('count');if(s.forced&&!(s.op==='inc'&&s.ok)){c.textContent='+'+(s.ghost[1]-1)+' → 回滚';}draw();}
+$('prev').onclick=()=>move(current-1);$('next').onclick=()=>move(current+1);document.addEventListener('keydown',e=>{if(e.target.tagName==='INPUT')return;if(e.key==='ArrowLeft'){e.preventDefault();move(current-1)}if(e.key==='ArrowRight'){e.preventDefault();move(current+1)}});$('cap').onchange=e=>{const n=Number(e.target.value);limit=Number.isFinite(n)?Math.max(-1,Math.min(12,Math.floor(n))):3;e.target.value=limit;move(0)};$('reset').onclick=()=>move(0);move(0);
+</script></body></html>
