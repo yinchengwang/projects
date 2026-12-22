@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>三角取舍：存储位宽、每向量内存、召回率</title>
+<!-- viz: project=usearch feature=quantization-tiers-memory-recall
+     source: include/usearch/dense/ram_index.hpp#memory_usage
+     source: include/usearch/utilities/types.hpp#dtype_bits
+     kind: curve-plot
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --axis:#9db7b1;--grid:#e8efed;--acc1:#176b55;--acc2:#d0604f;--acc3:#4a7fa8;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .grid{stroke:var(--grid);stroke-width:1}
+  .axis{stroke:var(--axis);stroke-width:1.2}
+  .axis-lab{font:10px Consolas,monospace;fill:#7b8f8b}
+  .line1{fill:none;stroke:var(--acc1);stroke-width:2.4}
+  .line2{fill:none;stroke:var(--acc2);stroke-width:1.8;stroke-dasharray:5 3}
+  .line3{fill:none;stroke:var(--acc3);stroke-width:1.6}
+  .marker{fill:var(--acc1);stroke:#fff;stroke-width:1.5}
+  .marker-lab{font:10px Consolas,monospace;fill:#14513f;font-weight:700}
+  .legend{display:flex;gap:16px;margin-top:6px;font-size:10.5px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:5px}
+  .legend i{display:inline-block;width:18px;height:3px}
+  .legend .l1 i{background:var(--acc1)}
+  .legend .l2 i{background:var(--acc2)}
+  .legend .l3 i{background:var(--acc3)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:78px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;
+                display:inline-block}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>三角取舍：每维位宽越窄，内存越低，召回越低——三条曲线的形状</h2>
+<div class="sub">横轴是每维存储位宽（f64→f32→bf16/f16→i8→u1x8 的方向，对数刻度）。三条曲线：每向量内存线性降、单位数据召回随量化变粗而下降、总成本还要加上量化/补偿的算力。</div>
+<svg id="plot" viewBox="0 0 700 300"></svg>
+<div class="legend">
+  <span class="l1"><i></i>相对内存（每维位宽 / 32）</span>
+  <span class="l2"><i></i>粗量化召回（示意，带拐点）</span>
+  <span class="l3"><i></i>经过寻址与重排后的净成本</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>形状示意</b>：横轴 64/32/16/8/4/1 位等距排布（不等比），三条线的数值经归一化，仅表达「内存随位宽线性降、召回随位宽过阈值掉头、成本在低召回端被补偿抬高」三者同源。不是 USearch 实测数字。
+</div>
+
+<script>
+// 横轴：每维位宽；三条线各相同长度
+var XS = [64, 32, 16, 8, 4, 1];
+
+// 相对每向量内存（f32=1）
+var MEM = [2.00, 1.00, 0.50, 0.25, 0.125, 0.03125];
+
+// 粗量化召回（示意：高精度贴着 1，低位快速下滑）
+var RECALL = [0.999, 0.998, 0.990, 0.950, 0.870, 0.640];
+
+// 净成本（示意：内存+算力的加权，低比特时被补偿算力抬高）
+var COST = [2.10, 1.00, 0.55, 0.42, 0.55, 0.95];
+
+var STEPS = [
+  { title: "① 位宽 32：f32，内存与召回都封顶", body: "f32 每维 32 位，行宽是基准 1×。召回最接近全精度，但内存也最高。若无内存压力，f32 是免补偿的简单方案。", sym: "bits=32 · memory=1.0 · recall≈1", mark: 1 },
+  { title: "② 位宽 16：bf16/f16，内存减半召回仍高", body: "每维缩到 16 位，每向量内存正好减半，而召回曲线在这一段几乎贴着最大值——代价是精度/范围取舍：bf16 保范围，f16 保尾数。", sym: "bits=16 · memory=0.5 · recall≈0.99", mark: 2 },
+  { title: "③ 位宽 8：i8/u8/FP8，内存四分之一，召回开始松动", body: "每维 8 位，每向量内存落到 0.25×，但召回曲线开始下弯：量化格变粗，邻近向量在整数量化距离里会并列或翻转——这正是重排补偿有收益的区间。", sym: "bits=8 · memory=0.25 · recall≈0.95", mark: 3 },
+  { title: "④ 位宽 1：u1x8，内存 1/32×，召回明显低，成本反被补偿抬高", body: "每维 1 位，内存只剩 3%。但召回掉到 0.64 附近，重排候选要放大很多倍、粗取游走更宽——净成本反而比 8 位高。三角取舍的底边不是一个点，而是一个由「内存权重、目标召回、重排预算」决定的权衡带。", sym: "bits=1 · memory≈0.03 · recall≈0.64 · cost↑", mark: 5 }
+];
+
+var svg = document.getElementById("plot");
+var NS = "http://www.w3.org/2000/svg";
+var cur = 0;
+var PAD = { l: 56, r: 22, t: 22, b: 44 };
+var W = 700, H = 300;
+
+function el(tag, attrs, text) {
+  var e = document.createElementNS(NS, tag);
+  for (var k in attrs) e.setAttribute(k, attrs[k]);
+  if (text != null) e.textContent = text;
+  return e;
+}
+function cx(i) { return PAD.l + i * (W - PAD.l - PAD.r) / (XS.length - 1); }
+// 统一映射：把三张曲线压到 0..~1 的公共纵轴
+function toY(v, maxv) { return PAD.t + (1 - Math.min(v, maxv) / maxv) * (H - PAD.t - PAD.b); }
+
+function render() {
+  while (svg.firstChild) svg.removeChild(svg.firstChild);
+  var s = STEPS[cur];
+
+  for (var g = 0; g <= 5; g++) {
+    var yy = PAD.t + g * (H - PAD.t - PAD.b) / 5;
+    svg.appendChild(el("line", { x1: PAD.l, y1: yy, x2: W - PAD.r, y2: yy, "class": "grid" }));
+  }
+  XS.forEach(function (x, i) {
+    svg.appendChild(el("text", { x: cx(i), y: H - PAD.b + 16, "class": "axis-lab", "text-anchor": "middle" }, x + " bit"));
+  });
+  svg.appendChild(el("line", { x1: PAD.l, y1: H - PAD.b, x2: W - PAD.r, y2: H - PAD.b, "class": "axis" }));
+  svg.appendChild(el("line", { x1: PAD.l, y1: PAD.t, x2: PAD.l, y2: H - PAD.b, "class": "axis" }));
+  svg.appendChild(el("text", { x: W / 2, y: H - 8, "class": "axis-lab", "text-anchor": "middle" }, "每维存储位宽（非线性刻度）"));
+  svg.appendChild(el("text", { x: 8, y: PAD.t + 8, "class": "axis-lab" }, "归一化"));
+  svg.appendChild(el("text", { x: 8, y: H - PAD.b + 4, "class": "axis-lab" }, "0.0"));
+
+  function path(vals, mapFn, cls) {
+    var d = vals.map(function (v, i) { return (i ? "L" : "M") + cx(i) + "," + mapFn(v); }).join(" ");
+    svg.appendChild(el("path", { d: d, "class": cls }));
+  }
+  // 三线同轴分为各自尺度：MEM 最大 2 → 最高；RECALL 0..1；COST 最大 ~2.1
+  path(MEM, function (v) { return toY(v, 2.2); }, "line1");
+  path(RECALL, function (v) { return toY(v, 1); }, "line2");
+  path(COST, function (v) { return toY(v, 2.2); }, "line3");
+
+  var mi = s.mark;
+  var mx = cx(mi), my = toY(RECALL[mi], 1);
+  svg.appendChild(el("line", { x1: mx, y1: PAD.t, x2: mx, y2: H - PAD.b, stroke: "#d0604f", "stroke-width": 1, "stroke-dasharray": "3 3" }));
+  svg.appendChild(el("circle", { cx: mx, cy: my, r: 5, "class": "marker" }));
+  svg.appendChild(el("text", { x: mx + 8, y: my - 6, "class": "marker-lab" }, XS[mi] + "b · 召回 " + (RECALL[mi] * 100).toFixed(0) + "%"));
+
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    '<div class="sym">' + s.sym + "</div>";
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+
+render();
+window.__viz = { xs: XS, mem: MEM, recall: RECALL, cost: COST, steps: STEPS, set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); }, get: function () { return cur; } };
+</script>
+</body>
+</html>

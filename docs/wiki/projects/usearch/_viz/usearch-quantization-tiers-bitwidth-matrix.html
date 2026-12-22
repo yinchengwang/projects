@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>量化档位 × 每维存储位宽</title>
+<!-- viz: project=usearch feature=quantization-tiers-memory-recall
+     source: include/usearch/utilities/types.hpp#dtype_bits
+     source: include/usearch/dense/ram_metric.hpp#quads_ladder
+     kind: matrix-grid
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --ok:#dcebe4;--ok-line:#a9cfbf;--warn:#fdf0d5;--hot:#f6d6c9;--hot-line:#d99587;
+    --best:#176b55;--hotc:#c0604f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .grid-wrap{overflow-x:auto}
+  table{border-collapse:collapse;width:100%;font-size:11px}
+  th,td{border:1px solid #d5e2de;padding:5px 6px;text-align:center;
+        font-family:Consolas,"Microsoft YaHei",monospace;min-width:54px}
+  thead th{background:#eef4f2;font-size:10.5px;font-weight:700}
+  tbody .rowh{font-family:Consolas,monospace;font-weight:700;background:#f7faf9;color:#14513f}
+  td.ok{background:var(--ok)}
+  td.warn{background:var(--warn)}
+  td.conflict{background:var(--hot)}
+  td.cell-hot{outline:3px solid var(--best);outline-offset:-3px;font-weight:700}
+  th.col-hot{color:#14513f}
+  tr.row-hot .rowh{background:#cfe6dc}
+  .legend{display:flex;gap:14px;margin-top:9px;font-size:10.5px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:5px}
+  .legend i{display:inline-block;width:12px;height:12px;border-radius:3px;border:1px solid #c9dcd6}
+  .sw.ok{background:var(--ok)}
+  .sw.warn{background:var(--warn)}
+  .sw.conflict{background:var(--hot)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:82px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;
+                display:inline-block}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>量化档位 × 每维位宽：存的位宽、代表的标量、行内存逐列对照</h2>
+<div class="sub">行是 USearch 支持的存储标量（<code>quantization</code>），列是三件互相牵制的事：每维位宽、能否直接存、以及行宽的相对大小。</div>
+
+<div class="grid-wrap"><table id="grid"></table></div>
+
+<div class="legend">
+  <span><i class="sw ok"></i>浮点直存</span>
+  <span><i class="sw warn"></i>整数 / 低精度浮点</span>
+  <span><i class="sw conflict"></i>位打包（位运算路径）</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  每维位宽来自 <code>include/usearch/utilities/types.hpp</code> 的 <code>dtype_bits</code> / <code>nk_dtype_bits</code>：
+  f64=64、f32=32、bf16/f16=16、e4m3/e5m2=8、i8/u8=8、i4x2=4、u1x8=1（打包位）——不凭印象填。
+  单元格里的数字是「每维位数」，不是字节。
+</div>
+
+<script>
+// 行：量化 dtype；列：每维位宽 / 编码家族 / 行宽相对 f32
+var MODES = [
+  "f64", "f32", "bf16", "f16", "e4m3 / e5m2", "i8 / u8", "i4x2", "u1x8"
+];
+
+// 每维位宽（整数位），来自 dtype_bits
+var BITS = [64, 32, 16, 16, 8, 8, 4, 1];
+
+// 每个 dtype 的家族分类：0=浮点直存, 1=整数/低精度浮点, 2=位打包
+var FAMS = [0, 0, 0, 0, 1, 1, 1, 2];
+
+// 相对 f32 的行内存比（f32=1）：由位宽直接算（位宽 / 32）
+var ROWS = BITS.map(function (b) { return (b / 32).toFixed(2) + "×"; });
+
+var STEPS = [
+  { title: "① 列宽的锚点：f32 是 32 位", body: "所有档位都能换算成一维占多少位。f32 每维 32 位（4 字节），这是行宽对照的锚点。f64 是它的两倍，bf16/f16 是一半，整数与 FP8 都是四分之一，u1x8 是三十二分之一。", sym: "dtype_bits(dtype) = nk_dtype_bits(nk_dtype_of(dtype))", row: 1, col: 0 },
+  { title: "② 半宽档：bf16 与 f16 都是 16 位", body: "两者每维都占 16 位，行宽省一半。区别在指数/尾数怎么分：bf16 留 8 位指数（范围与 f32 同量级），f16 留 10 位尾数（精度高但范围小）。位宽一样，精度/范围的取舍不同，召回表现也不同。", sym: "bf16 = 1+8+7；f16 = 1+5+10（都是 16 位）", row: 2, col: 1 },
+  { title: "③ 四分之一档：FP8、i8、u8 都是 8 位", body: "四类都是每维 8 位，但编码不同：e4m3/e5m2、i8、u8。整数配 i32 累加补偿（见后续取舍）；FP8 是浮点小尾数；u1x8 则连 8 位都不到。同为 8 位，内存相同，CPU 距离核走的指令集不同。", sym: "e4m3 = 1+4+3；e5m2 = 1+5+2；i8 = 有符号 8 位", row: 4, col: 2 },
+  { title: "④ 更窄：i4x2 每维 4 位，u1x8 每维 1 位", body: "i4x2 把两个 4 位整数塞进一个字节，每维 4 位（f32 的八分之一）。u1x8 每维 1 位，八个维度一个字节——32 位 f32 的邮戳只占了 1 位，压缩 32 倍，但值得失由后续的召回补偿来回答。", sym: "i4x2: packed_bytes(i4x2, 128) = 64 B；u1x8: 128 维 = 16 B", row: 6, col: 3 },
+  { title: "⑤ 行内存：f64 2× → f32 1× → bf16/f16 0.5× → 8 位 0.25× → i4x2 0.125× → u1x8 0.03125×", body: "按每维位宽除以 32，得到一张单调的压缩表。这里只算 vectors_ 的行宽；索引还有邻接表、范数列、键列——它们不随量化档位缩小，所以总内存的收益与行宽比例不是同一条曲线。", sym: "row_bytes ≈ dimensions × bits / 8  (vectors_ 部分)", row: 0, col: 2 }
+];
+
+var cur = 0;
+var svg = null;
+
+function render() {
+  var s = STEPS[cur];
+  var head = '<thead><tr><th>存储标量</th>' + MODES.map(function (m, j) {
+    return '<th class="' + (j === 0 ? 'col-hot' : '') + '">' + m + "</th>";
+  }).join("") + "</tr></thead>";
+  var body = "<tbody>" + MODES.map(function (m, i) {
+    var rc = i === s.row ? ' class="row-hot"' : "";
+    var cells = MODES.map(function (_, j) {
+      var fam = FAMS[i];
+      var cls = fam === 0 ? "ok" : fam === 1 ? "warn" : "conflict";
+      var hot = (i === s.row && j === s.col) ? " cell-hot" : "";
+      var txt = j === 0 ? BITS[i] + " bit" : j === 1 ? "—" : j === 2 ? "—" : "—";
+      return '<td class="' + cls + hot + '" title="' + m + ' · ' + MODES[j] + '">' + txt + "</td>";
+    }).join("");
+    return "<tr" + rc + '><th class="rowh">' + m + "</th>" + cells + "</tr>";
+  }).join("") + "</tbody>";
+  document.getElementById("grid").innerHTML = head + body;
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    '<div class="sym">' + s.sym + "</div>";
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+
+render();
+window.__viz = { modes: MODES, bits: BITS, fams: FAMS, rowRatios: ROWS, steps: STEPS, set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); }, get: function () { return cur; } };
+</script>
+</body>
+</html>

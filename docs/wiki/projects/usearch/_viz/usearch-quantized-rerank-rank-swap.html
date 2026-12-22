@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>重排前后候选名次的变化</title>
+<!-- viz: project=usearch feature=quantized-rerank-compensation
+     source: include/usearch/dense/ram_index.hpp#get
+     source: include/usearch/dense/ram_index.hpp#export_row
+     kind: collection-state
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --slot:#eef4f2;--slotline:#c9dcd6;--used:#c3e3d6;--best:#176b55;
+    --hot:#d0604f;--empty:#f8faf9;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);
+         padding:9px 11px;margin-bottom:8px}
+  .panel .hd{display:flex;align-items:baseline;gap:8px;margin-bottom:6px}
+  .panel .hd b{font-size:11.5px;color:#123f39}
+  .panel .hd span{font-size:10px;color:#8a9a98;font-family:Consolas,monospace}
+  .slots{display:flex;gap:5px;flex-wrap:wrap}
+  .slot{width:84px;height:46px;border:1px solid var(--slotline);border-radius:5px;
+        background:var(--slot);display:flex;flex-direction:column;
+        align-items:center;justify-content:center;font-size:9.5px;
+        font-family:Consolas,monospace;color:#3f5754;position:relative;line-height:1.35}
+  .slot .id{font-weight:700;font-size:11px}
+  .slot .d{font-size:9px;color:#6b8380}
+  .slot.hot{outline:2.5px solid var(--hot);outline-offset:-2px;background:#fdeeea}
+  .slot.best{background:var(--used);border-color:#7fbf9b}
+  .slot.empty{background:var(--empty);border-style:dashed;color:#9db7b1}
+  .slot .rank{position:absolute;top:1px;left:3px;font-size:8px;color:#8a9a98}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:80px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;
+                display:inline-block}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>重排前后候选名次：近似距离把两个相邻 key 写成了并列</h2>
+<div class="sub">上排是 <code>context.results</code> 的近似距离序（游走产出），下排是调用方用原始向量重排后的精确距离序。两排都是同一批 6 个候选，只看名次变化。</div>
+
+<div class="panel">
+  <div class="hd"><b>重排前 · 近似距离</b><span>由量化字节算，按升序</span></div>
+  <div class="slots" id="res"></div>
+</div>
+<div class="panel">
+  <div class="hd"><b>重排后 · 精确距离</b><span>由原始向量算，按升序</span></div>
+  <div class="slots" id="cand"></div>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>距离是示意值</b>（f32 精确、量化后保留两位）：关键不是数值而是<b>名次被交换</b>——
+  key=11 的近似分数与 key=07 非常接近，量化精度不够时它们会互换名次。
+</div>
+
+<script>
+// 每一步的两套集合：cand=精确序，res=近似序
+var STEPS = [
+  {
+    title: "① 粗取返回 6 个候选（ef=6，f32 精确距离是参考）",
+    cand: [{ id: 7, d: 0.812 }, { id: 11, d: 0.815 }, { id: 23, d: 0.941 }, { id: 5, d: 1.102 }, { id: 30, d: 1.204 }],
+    res:  [{ id: 7, d: 0.81 }, { id: 11, d: 0.82 }, { id: 23, d: 0.94 }, { id: 5, d: 1.10 }, { id: 30, d: 1.20 }],
+    candCap: 5, resCap: 5,
+    body: "候选进入游走时各自带一个近似距离。此时近似序与精确序几乎一致——7 与 11 只差 0.003，量化未必分得清。",
+    sym: "context.results: scored_node_t { node_id, distance }",
+    hot: { cand: [0], res: [0] }
+  },
+  {
+    title: "② 量化把 7 与 11 压成并列：近似序里 11 排到了 7 前面",
+    cand: [{ id: 7, d: 0.812 }, { id: 11, d: 0.815 }, { id: 23, d: 0.941 }, { id: 5, d: 1.102 }, { id: 30, d: 1.204 }],
+    res:  [{ id: 11, d: 0.815 }, { id: 7, d: 0.815 }, { id: 23, d: 0.941 }, { id: 5, d: 1.102 }, { id: 30, d: 1.204 }],
+    candCap: 5, resCap: 5,
+    body: "bf16 只有 8 位有效尾数，0.812 与 0.815 的差在 0.4% 附近，经点积衍射后落在同一个量化格。近似距离相等，排序按插入先后——11 先到，就排在 7 前面。",
+    sym: "quantized(dot_7) == quantized(dot_11);  order = arrival",
+    hot: { cand: [0], res: [0, 1] }
+  },
+  {
+    title: "③ 重排只看前 k=3：若不重排就返回 {11,7,23}",
+    cand: [{ id: 7, d: 0.812 }, { id: 11, d: 0.815 }, { id: 23, d: 0.941 }, { id: 5, d: 1.102 }, { id: 30, d: 1.204 }],
+    res:  [{ id: 11, d: 0.815 }, { id: 7, d: 0.815 }, { id: 23, d: 0.941 }, { id: 5, d: 1.102 }, { id: 30, d: 1.204 }],
+    candCap: 5, resCap: 5,
+    body: "如果只看前 3 的集合，{11,7,23} 成员是对的，只是第一名错了。召回看「真近邻是否在集合内」——于是召回数字会显示 100%；但首位准确率（precision@1）错了：7 的排名比 11 低。若 k=1，召回也受损。",
+    sym: "top-k set 正确 ≠ top-k 顺序正确",
+    hot: { cand: [0, 1, 2], res: [0, 1, 2] }
+  },
+  {
+    title: "④ 重排：get 原始向量后精确距离把 7 顶回第一位",
+    cand: [{ id: 7, d: 0.812 }, { id: 11, d: 0.815 }, { id: 23, d: 0.941 }, { id: 5, d: 1.102 }, { id: 30, d: 1.204 }],
+    res:  [{ id: 7, d: 0.812 }, { id: 11, d: 0.815 }, { id: 23, d: 0.941 }, { id: 5, d: 1.102 }, { id: 30, d: 1.204 }],
+    candCap: 5, resCap: 5,
+    body: "调用方用 get(key) 取原始 f32 向量，重新点积得精确距离：7 回到第一，11 第二。成员没变，名次修正了。这就是「量化负责进列表、精确负责排次」的双轨。",
+    sym: "rerank: 0.812 < 0.815  →  7, 11, 23",
+    hot: { cand: [0, 1], res: [0, 1] }
+  }
+];
+
+var cur = 0;
+
+function renderSlots(el, items, cap, hotSet) {
+  var html = "";
+  for (var i = 0; i < cap; i++) {
+    var it = items[i];
+    if (!it) {
+      html += '<div class="slot empty"><span class="rank">' + (i + 1) + '</span><span class="id">—</span></div>';
+      continue;
+    }
+    var cls = "slot" + (hotSet.indexOf(i) >= 0 ? " hot" : "") + (i === 0 ? " best" : "");
+    html += '<div class="' + cls + '"><span class="rank">' + (i + 1) + '</span>' +
+            '<span class="id">key ' + it.id + '</span><span class="d">' + it.d.toFixed(3) + '</span></div>';
+  }
+  el.innerHTML = html;
+}
+
+function render() {
+  var s = STEPS[cur];
+  renderSlots(document.getElementById("res"), s.res, s.resCap, s.hot.res);
+  renderSlots(document.getElementById("cand"), s.cand, s.candCap, s.hot.cand);
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    '<div class="sym">' + s.sym + "</div>";
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+
+render();
+window.__viz = { steps: STEPS, set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); }, get: function () { return cur; } };
+</script>
+</body>
+</html>

@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>候选不足时：放宽广度还是重排更多</title>
+<!-- viz: project=usearch feature=quantized-rerank-compensation
+     source: include/usearch/dense/ram_index.hpp#non_zero_expansion_factor
+     source: include/usearch/dense/types.hpp#default_expansion_factor
+     kind: flow-chart
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;
+    --yes:#3ba17f;--no:#c8705c;--accent:#176b55;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:var(--box-line);stroke-width:1.4;rx:6}
+  .n-box text{font-size:11.5px;fill:#173d37}
+  .n-dec rect{fill:var(--dec);stroke:var(--dec-line);stroke-width:1.4}
+  .n-dec text{font-size:11px;fill:#6b4f28}
+  .n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.4;rx:14}
+  .n-term text{font-size:11.5px;fill:#14513f;font-weight:600}
+  .n-cur rect{filter:drop-shadow(0 0 0 2px var(--hot));stroke:var(--hot);stroke-width:2.2}
+  .n-cur text{font-weight:700}
+  .edge{fill:none;stroke:#a8c4be;stroke-width:1.3}
+  .edge.hot{stroke:var(--hot);stroke-width:2.2}
+  .edge-lab{font-size:9.5px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .edge-lab.yes{fill:var(--yes)}
+  .edge-lab.no{fill:var(--no)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;
+                display:inline-block}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>重排候选数不够：放宽的是游走广度，不是图的连通度</h2>
+<div class="sub">粗取返回的候选少于需求时有两个旋钮：<code>expansion_factor</code>（本次游走广度）与 <code>connectivity</code>（构图固定）。本图让读者看清该拧哪一个。</div>
+<svg id="flow" viewBox="0 0 720 470"></svg>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  节点类型：<b>圆角</b>=进入/返回、<b>方框</b>=动作、<b>菱形</b>=判定。
+  判定节点的两条出边都标条件：一条是「候选够不用动」，一条是「不够就放宽」。
+</div>
+
+<script>
+// 节点：id / kind(box|dec|term) / x,y,w,h / text 主文字 / sub 副文字
+var NODES = [
+  { id: "start", kind: "term", x: 250, y: 10,  w: 220, h: 40, text: "拿到候选（< ef 条）" },
+  { id: "chk",   kind: "dec",  x: 250, y: 90,  w: 220, h: 62, text: "候选数 ≥ ef ？" },
+  { id: "ok",    kind: "term", x: 520, y: 102, w: 170, h: 40, text: "够用：直接重排" },
+  { id: "why",   kind: "box",  x: 40,  y: 190, w: 230, h: 46, text: "诊断：还是索引更小？", sub: "rows < ef 或 邻居已穷尽" },
+  { id: "turn",  kind: "box",  x: 250, y: 190, w: 220, h: 46, text: "调大 search_config.expansion_factor", sub: "本次游走宽度，不重建图" },
+  { id: "graph", kind: "box",  x: 40,  y: 268, w: 230, h: 46, text: "调大 connectivity / 加 refine", sub: "图的度数：要重建" },
+  { id: "rer",   kind: "box",  x: 250, y: 350, w: 220, h: 46, text: "重排候选 → 截前 k", sub: "expansion_factor 提供候选" }
+];
+
+// 边：from/to / label / kind(normal|yes|no) / curve
+var EDGES = [
+  { from: "start", to: "chk",  label: "",   kind: "normal" },
+  { from: "chk",   to: "ok",   label: "是",  kind: "yes", curve: 30 },
+  { from: "chk",   to: "turn", label: "否",  kind: "no",  curve: 30 },
+  { from: "turn",  to: "why",  label: "看规模", kind: "normal", curve: 20 },
+  { from: "why",   to: "graph", label: "图太稀", kind: "no", curve: 20 },
+  { from: "why",   to: "rer",  label: "仍小", kind: "normal", curve: -20 },
+  { from: "turn",  to: "rer",  label: "重跑", kind: "normal" },
+  { from: "graph", to: "rer",  label: "",   kind: "normal", curve: 30 }
+];
+
+// 每一步在哪个节点、说明什么
+var STEPS = [
+  { node: "chk",  title: "① 先判断：粗取是否返回足够的候选", body: "重排只在候选集上做，所以候选少于需求时不是「重排算法」的问题，而是粗取阶段的召回面。", sym: "count = context.results.size();  if (count < wanted_rerank)" },
+  { node: "ok",   title: "② 够了就别动", body: "当 expansion_factor 个候选已收满（或已到最近邻半径边界），直接按近似距离交给重排。此时再多给候选不会改变召回。", sym: "if (bound.size() >= wanted) -> rerank" },
+  { node: "turn", title: "③ 不够：第一反应只动本次游走宽度", body: "search_config.expansion_factor 是每次查询可调的；调大会让 frontier 更宽、半径更晚收紧，更多节点被评分，于是候选取到更多。图不改。零值默认按 connectivity × 2 推导。", sym: "non_zero_expansion_factor(config) = config.expansion_factor ?: 2 * connectivity" },
+  { node: "why",  title: "④ 如果调大仍不够：图本身太稀或索引太小", body: "当 rows < ef，再多候选也凑不够；当邻接表度数不足，游走可能困在连通分量里，需要调大 connectivity 或跑 refine。这两条都要重建/重写图，是更贵的动作。", sym: "if (rows < expansion_factor) capped;  else refine()" }
+];
+
+var svg = document.getElementById("flow");
+var NS = "http://www.w3.org/2000/svg";
+var cur = 0;
+
+function el(tag, attrs, text) {
+  var e = document.createElementNS(NS, tag);
+  for (var k in attrs) e.setAttribute(k, attrs[k]);
+  if (text != null) e.textContent = text;
+  return e;
+}
+
+function nodeById(id) {
+  for (var i = 0; i < NODES.length; i++) if (NODES[i].id === id) return NODES[i];
+  return null;
+}
+
+function anchor(n, side) {
+  if (side === "l") return { x: n.x, y: n.y + n.h / 2 };
+  if (side === "r") return { x: n.x + n.w, y: n.y + n.h / 2 };
+  if (side === "t") return { x: n.x + n.w / 2, y: n.y };
+  return { x: n.x + n.w / 2, y: n.y + n.h };
+}
+
+function edgeGeom(a, b, curve) {
+  var dx = (b.x + b.w / 2) - (a.x + a.w / 2);
+  var dy = (b.y + b.h / 2) - (a.y + a.h / 2);
+  var from, to;
+  if (Math.abs(dx) >= Math.abs(dy)) {
+    from = anchor(a, dx >= 0 ? "r" : "l");
+    to = anchor(b, dx >= 0 ? "l" : "r");
+  } else {
+    from = anchor(a, dy >= 0 ? "b" : "t");
+    to = anchor(b, dy >= 0 ? "t" : "b");
+  }
+  if (!curve) return { d: "M" + from.x + "," + from.y + " L" + to.x + "," + to.y,
+                       mid: { x: (from.x + to.x) / 2, y: (from.y + to.y) / 2 } };
+  var cx = (from.x + to.x) / 2 + curve;
+  var cy = (from.y + to.y) / 2;
+  return { d: "M" + from.x + "," + from.y + " Q" + cx + "," + cy + " " + to.x + "," + to.y,
+           mid: { x: (from.x + 2 * cx + to.x) / 4, y: (from.y + 2 * cy + to.y) / 4 } };
+}
+
+function render() {
+  while (svg.firstChild) svg.removeChild(svg.firstChild);
+  var curNode = STEPS[cur].node;
+
+  EDGES.forEach(function (e) {
+    var a = nodeById(e.from), b = nodeById(e.to);
+    if (!a || !b) return;
+    var hot = e.from === curNode || e.to === curNode;
+    var g = edgeGeom(a, b, e.curve || 0);
+    svg.appendChild(el("path", { d: g.d, "class": "edge" + (hot ? " hot" : "") }));
+    if (e.label) {
+      svg.appendChild(el("text", { x: g.mid.x, y: g.mid.y - 4, "text-anchor": "middle",
+                                    "class": "edge-lab" + (e.kind === "yes" ? " yes" : e.kind === "no" ? " no" : "") },
+                          e.label));
+    }
+  });
+
+  NODES.forEach(function (n) {
+    var g = el("g", { "class": "n-" + n.kind + (n.id === curNode ? " n-cur" : "") });
+    if (n.kind === "dec") {
+      g.appendChild(el("rect", { x: n.x + 16, y: n.y, width: n.w - 32, height: n.h, rx: 8 }));
+      g.appendChild(el("text", { x: n.x + n.w / 2, y: n.y + n.h / 2 + 4, "text-anchor": "middle" }, n.text));
+    } else {
+      g.appendChild(el("rect", { x: n.x, y: n.y, width: n.w, height: n.h, rx: n.kind === "term" ? 14 : 6 }));
+      var ty = n.y + (n.sub ? n.h / 2 - 4 : n.h / 2 + 4);
+      g.appendChild(el("text", { x: n.x + n.w / 2, y: ty, "text-anchor": "middle" }, n.text));
+      if (n.sub) {
+        g.appendChild(el("text", { x: n.x + n.w / 2, y: ty + 16, "text-anchor": "middle", "font-size": 9.5,
+                                   fill: "#5d716e", "font-family": "Consolas,monospace" }, n.sub));
+      }
+    }
+    svg.appendChild(g);
+  });
+
+  var s = STEPS[cur];
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    '<div class="sym">' + s.sym + "</div>";
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+
+render();
+window.__viz = { nodes: NODES, edges: EDGES, steps: STEPS, set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); }, get: function () { return cur; } };
+</script>
+</body>
+</html>

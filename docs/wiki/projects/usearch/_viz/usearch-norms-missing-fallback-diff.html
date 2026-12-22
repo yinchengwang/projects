@@ -1,0 +1,198 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>加载时找不到范数列的回落处理</title>
+<!-- viz: project=usearch feature=norms-column-inline
+     source: include/usearch/dense/ram_index.hpp#load_plan_t
+     source: include/usearch/dense/ram_index.hpp#norm_ref_for
+     kind: state-diff
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --same:#dcebe4;--chg:#f8d9a8;--add:#b9e4c9;--del:#f5c1b8;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .pair{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 11px}
+  .panel h3{font-size:11.5px;margin:0 0 2px;color:#123f39}
+  .when{font-size:10px;color:#8a9a98;font-family:Consolas,monospace;margin-bottom:6px}
+  .bytes{display:flex;gap:2px;flex-wrap:wrap;min-height:46px;align-content:flex-start}
+  .byte{position:relative;width:34px;height:40px;border-radius:5px;border:1px solid #c9dcd6;
+        background:var(--same);display:flex;flex-direction:column;align-items:center;
+        justify-content:center;font:10px Consolas,monospace;color:#234;padding-top:4px}
+  .byte .off{position:absolute;top:1px;left:3px;font-size:7.5px;color:#6b8380}
+  .byte.chg{background:var(--chg);border-color:#e0b56c}
+  .byte.add{background:var(--add);border-color:#7fbf9b}
+  .byte.del{background:var(--del);border-color:#d99587}
+  .byte.gap{flex:1 1 100%;width:auto;height:16px;border:none;background:transparent;color:#8a9a98;
+            font-size:10px;text-align:center;padding:0}
+  .legend{display:flex;gap:14px;margin-top:10px;font-size:11px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:5px}
+  .legend i{display:inline-block;width:12px;height:12px;border-radius:3px;border:1px solid #c9dcd6}
+  .legend .sw-same{background:var(--same)}
+  .legend .sw-chg{background:var(--chg);border-color:#e0b56c}
+  .legend .sw-add{background:var(--add);border-color:#7fbf9b}
+  .legend .sw-del{background:var(--del);border-color:#d99587}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:84px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .stat{margin-top:7px;font-size:10.5px;color:#4c6360;font-family:Consolas,monospace;
+                 background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;
+                 display:inline-block}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>加载时缺少 norms 列的回落：reachable 不走 norms，走重算</h2>
+<div class="sub">两列字节按同一偏移对读：左边是「文件里没有 norms 列」，右边是「目标 index 的 norms_ 块随后被补写」。用 4 行 2 字段、每字段 4 B 的节选示意。</div>
+
+<div class="pair">
+  <div class="panel">
+    <h3>加载到达时刻（load_plan_t::load 内）</h3>
+    <div class="when" id="beforeWhen"></div>
+    <div class="bytes" id="before"></div>
+  </div>
+  <div class="panel">
+    <h3>目标写入之后（norms_ 已就位）</h3>
+    <div class="when" id="afterWhen"></div>
+    <div class="bytes" id="after"></div>
+  </div>
+</div>
+
+<div class="legend">
+  <span><i class="sw-same"></i>原样拷贝</span>
+  <span><i class="sw-chg"></i>值被改写</span>
+  <span><i class="sw-add"></i>新增 / 重算写入</span>
+  <span><i class="sw-del"></i>失效</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  每格 = 一个 i32（4 B）；<code>sum</code> 与 <code>sumsq</code> 各占一格。偏移标签是该格在 32 B 节选里的首个字节。
+</div>
+
+<script>
+// 每一步给两套字节：before / after
+// v=列内值（十六进制示意），off=节选内偏移，cls: chg|add|del|""，gap=省略标记
+var S = { s: "3E 8A 1C 07", q: "A4 51 D9 33" };  // 行 0 的 sum 与 sumsq（示意）
+var STEPS = [
+  {
+    title: "① 检查加载列：columns.norms 为空",
+    before: [
+      { gap: "文件里的 norms 列：无" },
+      { v: "v0", off: 0, cls: "" }, { v: "n0", off: 4, cls: "" },
+      { v: "v1", off: 8, cls: "" }, { v: "n1", off: 12, cls: "" },
+      { v: "v2", off: 16, cls: "" }, { v: "n2", off: 20, cls: "" }
+    ],
+    after: [
+      { gap: "目标的 norms_ 块：尚未写" },
+      { v: "—", off: 0, cls: "" }, { v: "—", off: 4, cls: "" },
+      { v: "—", off: 8, cls: "" }, { v: "—", off: 12, cls: "" },
+      { v: "—", off: 16, cls: "" }, { v: "—", off: 20, cls: "" }
+    ],
+    body: "调用方把样本行交给 load_plan_t::load。它从 columns.vectors 拷向量行，从 columns.neighbors 拷邻接表，norms 列是可选的（columns.norms.empty() 为真）。",
+    stat: "stores_norms()=true 且 columns.norms.empty() → 走重算分支"
+  },
+  {
+    title: "② 先拷向量行 + 邻接，再决定 norms_",
+    before: [
+      { gap: "目标本次区块" },
+      { v: "v0", off: 0, cls: "add" }, { v: "v1", off: 8, cls: "add" }
+    ],
+    after: [
+      { gap: "目标本次区块" },
+      { v: "v0", off: 0, cls: "" }, { v: "v1", off: 8, cls: "" }
+    ],
+    body: "拷贝顺序在代码里固定：copy_entries(columns.vectors, …) 先落向量行，然后才轮到 norms。这个次序是重算能成立的先决条件——重算读的是已经躺在目标区块里的向量字节，而不是调用方再送一遍。",
+    stat: "copy_entries(vectors) → 之后 if (index_->stores_norms())"
+  },
+  {
+    title: "③ 每行：norm_ref_for(row) = norms(vector_for(row))",
+    before: [
+      { gap: "循环 offset_in_chunk = 0..count-1" },
+      { v: "v0", off: 0, cls: "" }, { v: "n0", off: 4, cls: "" },
+      { v: "v1", off: 8, cls: "" }, { v: "n1", off: 12, cls: "" }
+    ],
+    after: [
+      { gap: "norms_ 的同一 location" },
+      { v: S.s, off: 0, cls: "add" }, { v: S.q, off: 4, cls: "add" },
+      { v: S.s, off: 8, cls: "add" }, { v: S.q, off: 12, cls: "add" }
+    ],
+    body: "else 分支逐行做两件事：index_->norms(index_->vector_for(row)) 对已拷入的向量算一次 sum 与 sumsq，然后 norm_ref_for(row) 写回同一 location 的 norms_。一个循环覆盖 count 行，收尾后 norms_ 与 vectors_ 对于这批行一一对齐。",
+    stat: "for offset_in_chunk: norm_ref_for(row) = norms(vector_for(row));"
+  },
+  {
+    title: "④ settle_run_：行与 norms_ 一起进区块，之后才能 publish",
+    before: [
+      { gap: "尚未发布 → 读者看不见" },
+      { v: "v0", off: 0, cls: "" }, { v: "n0", off: 4, cls: "add" }
+    ],
+    after: [
+      { gap: "水印推过之后对所有读者可见" },
+      { v: "v0", off: 0, cls: "" }, { v: "n0", off: 4, cls: "" }
+    ],
+    body: "settle_run_ 只在这一批的向量、范数、邻居、key 全部落位之后调用。也就是说缺列时对齐靠的是「区块内写完再发布」：读者读到这一行时 norms_ 已经就位，范数与向量不会错配。",
+    stat: "load_plan_t::load 返回值后：ready_to_publish → publish_ 移动水印"
+  }
+];
+
+var cur = 0;
+
+function renderBytes(container, items) {
+  container.innerHTML = items.map(function (it) {
+    if (it.gap) {
+      return '<div class="byte gap" title="' + it.gap + '">' + it.gap + "</div>";
+    }
+    var cls = "byte" + (it.cls ? " " + it.cls : "");
+    return '<div class="' + cls + '" title="' + it.v + '"><span class="off">' + it.off + "</span>" + it.v + "</div>";
+  }).join("");
+}
+
+function render() {
+  var s = STEPS[cur];
+  renderBytes(document.getElementById("before"), s.before);
+  renderBytes(document.getElementById("after"), s.after);
+  document.getElementById("beforeWhen").textContent = "step " + (cur + 1) + " · before";
+  document.getElementById("afterWhen").textContent = "step " + (cur + 1) + " · after";
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    '<div class="stat">' + s.stat + "</div>";
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+
+render();
+window.__viz = { steps: STEPS, set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); }, get: function () { return cur; } };
+</script>
+</body>
+</html>

@@ -91,6 +91,12 @@ refs:
 
 - **v2 新增**：[`f27-bf16-f16-tradeoff.md`](f27-bf16-f16-tradeoff.md) —— bf16 与 f16：八位指数保范围与十位尾数保精度的取舍、往返溢出差异
 
+- **v2 新增**：[`f29-norms-column-inline.md`](f29-norms-column-inline.md) —— 范数列：和与平方和两字段同列，前者用于补偿型 kit 的 finalize 偏差修正，后者把角距与欧氏收尾压成常数次算术；缺列时加载期从向量重算
+
+- **v2 新增**：[`f30-quantized-rerank-compensation.md`](f30-quantized-rerank-compensation.md) —— 有损量化的召回补偿：量化索引按 expansion_factor 粗取，调用方 get 原始精度向量后重排截断；库内不重排、两次搜索间索引字节不动
+
+- **v2 新增**：[`f31-quantization-tiers-memory-recall.md`](f31-quantization-tiers-memory-recall.md) —— 量化档位、内存与召回的三角取舍：f64→f32→bf16/f16→i8→i4x2→u1x8 每维位宽逐档减半，行内存线性降、召回随格点变粗下降、补偿算力把低档位收益拉回
+
 ## 关键取舍
 
 **最重要的取舍是「模板矩阵替代单一实现」。** 模态 × 驻留层 × CPU/GPU 能力全部在编译期展开，热路径零虚调用；代价是代码量与编译时间巨大（`ram_index.hpp` 单文件 6849 行）。

@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>重排倍数与召回收敛</title>
+<!-- viz: project=usearch feature=quantized-rerank-compensation
+     source: include/usearch/dense/ram_index.hpp#non_zero_expansion_factor
+     source: include/usearch/dense/types.hpp#default_expansion_factor
+     kind: curve-plot
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --axis:#9db7b1;--grid:#e8efed;--acc1:#176b55;--acc2:#d0604f;--acc3:#4a7fa8;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .grid{stroke:var(--grid);stroke-width:1}
+  .axis{stroke:var(--axis);stroke-width:1.2}
+  .axis-lab{font:10px Consolas,monospace;fill:#7b8f8b}
+  .line1{fill:none;stroke:var(--acc1);stroke-width:2.4}
+  .line2{fill:none;stroke:var(--acc2);stroke-width:1.8;stroke-dasharray:5 3}
+  .line3{fill:none;stroke:var(--acc3);stroke-width:1.6}
+  .marker{fill:var(--acc1);stroke:#fff;stroke-width:1.5}
+  .marker-lab{font:10px Consolas,monospace;fill:#14513f;font-weight:700}
+  .legend{display:flex;gap:16px;margin-top:6px;font-size:10.5px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:5px}
+  .legend i{display:inline-block;width:18px;height:3px}
+  .legend .l1 i{background:var(--acc1)}
+  .legend .l2 i{background:var(--acc2)}
+  .legend .l3 i{background:var(--acc3)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:78px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;
+                display:inline-block}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>重排倍数 R = 候选数 / k：过了拐点召回不再涨，成本照涨</h2>
+<div class="sub">形状示意：R 是粗取与重排的倍率，∝ expansion_factor；三条线分别看召回、每条查询算的次数、内存。重点不是具体小数，而是<b>拐点在哪、拐点之后斜率变成多少</b>。</div>
+<svg id="plot" viewBox="0 0 700 300"></svg>
+<div class="legend">
+  <span class="l1"><i></i>召回 recall@10</span>
+  <span class="l2"><i></i>每查询距离次数（归一）</span>
+  <span class="l3"><i></i>索引内存（常数）</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>示意而非实测</b>：有效召回 S 形，2 倍与 4 倍之间是陡升段；过了 8 倍斜率小于 1/10，成本仍是线性。图上三线共轴只表达趋势，量纲经归一化，不代表 USearch 的实测数值。
+</div>
+
+<script>
+// 横轴：重排倍数 R；三条线的形状
+var XS = [1, 2, 4, 8, 16, 32, 64];
+var RECALL = [0.72, 0.86, 0.948, 0.981, 0.989, 0.991, 0.992];
+var NDIS   = [1, 2, 4, 8, 16, 32, 64];
+var MEM    = [1, 1, 1, 1, 1, 1, 1];
+
+var STEPS = [
+  { title: "① R=1：不重排，直接截 k", body: "召回等于量化索引自己的召回。若量化较粗（如 i8 或 1-bit），排序误差肉眼可见，数据紧密度越高越糟。",
+    sym: "wanted = k; expansion_factor = k;  // 等价于不补偿", mark: 0 },
+  { title: "② R=4：陡升段，用 4 倍候选换 20+ 个点", body: "粗取到 4k 再重排，召回拉回 0.94 附近——量化的「找错人」大多落在 k~4k 之间，被重排修回来。成本只涨到 4 倍，这是拐点。",
+    sym: "expansion_factor = 4 * k;  rerank(top 4k, exact)", mark: 2 },
+  { title: "③ R=16：拐点已过，涨幅不足 1 个点", body: "从 4→16，召回只从 0.948 到 0.989，成本涨 4 倍。继续加候选的边际收益已经很小，重排列表里多出来的条目几乎不再改变前 k 的成员。",
+    sym: "expansion_factor = 16 * k;  // 边际召回 < 1%", mark: 4 },
+  { title: "④ R=64：只涨成本不涨召回", body: "曲线几乎水平，而距离计算仍是线性：候选数与每次计算相乘。重排倍数应按目标召回率定，而不是「越大越保险」。",
+    sym: "expansion_factor = 64 * k;  // 成本 ↑, 召回 →", mark: 6 }
+];
+
+var svg = document.getElementById("plot");
+var NS = "http://www.w3.org/2000/svg";
+var cur = 0;
+var PAD = { l: 54, r: 22, t: 22, b: 44 };
+var W = 700, H = 300;
+
+function el(tag, attrs, text) {
+  var e = document.createElementNS(NS, tag);
+  for (var k in attrs) e.setAttribute(k, attrs[k]);
+  if (text != null) e.textContent = text;
+  return e;
+}
+
+function cx(i) { return PAD.l + i * (W - PAD.l - PAD.r) / (XS.length - 1); }
+function cyRecall(v) { return PAD.t + (1 - v) * (H - PAD.t - PAD.b); }
+function cyNdis(v) { return PAD.t + (1 - (v - 1) / 64) * (H - PAD.t - PAD.b); }
+
+function render() {
+  while (svg.firstChild) svg.removeChild(svg.firstChild);
+  var s = STEPS[cur];
+
+  for (var g = 0; g <= 5; g++) {
+    var yy = PAD.t + g * (H - PAD.t - PAD.b) / 5;
+    svg.appendChild(el("line", { x1: PAD.l, y1: yy, x2: W - PAD.r, y2: yy, "class": "grid" }));
+  }
+  XS.forEach(function (x, i) {
+    svg.appendChild(el("text", { x: cx(i), y: H - PAD.b + 16, "class": "axis-lab", "text-anchor": "middle" }, "R=" + x));
+  });
+  svg.appendChild(el("line", { x1: PAD.l, y1: H - PAD.b, x2: W - PAD.r, y2: H - PAD.b, "class": "axis" }));
+  svg.appendChild(el("line", { x1: PAD.l, y1: PAD.t, x2: PAD.l, y2: H - PAD.b, "class": "axis" }));
+  svg.appendChild(el("text", { x: W / 2, y: H - 8, "class": "axis-lab", "text-anchor": "middle" }, "重排倍数 R = 候选数 / k"));
+  svg.appendChild(el("text", { x: 8, y: PAD.t + 8, "class": "axis-lab" }, "1.0"));
+  svg.appendChild(el("text", { x: 8, y: H - PAD.b + 4, "class": "axis-lab" }, "0.0"));
+  svg.appendChild(el("text", { x: 8, y: PAD.t + 52, "class": "axis-lab" }, "召回 / 归一成本"));
+
+  function path(vals, mapFn, cls) {
+    var d = vals.map(function (v, i) { return (i ? "L" : "M") + cx(i) + "," + mapFn(v); }).join(" ");
+    svg.appendChild(el("path", { d: d, "class": cls }));
+  }
+  path(RECALL, cyRecall, "line1");
+  path(NDIS, cyNdis, "line2");
+  var memY = H - PAD.b - 12;
+  svg.appendChild(el("path", { d: "M" + cx(0) + "," + memY + " L" + cx(XS.length - 1) + "," + memY, "class": "line3" }));
+
+  var mi = s.mark;
+  var mx = cx(mi), my = cyRecall(RECALL[mi]);
+  svg.appendChild(el("circle", { cx: mx, cy: my, r: 5, "class": "marker" }));
+  svg.appendChild(el("text", { x: mx + 8, y: my - 6, "class": "marker-lab" },
+                     "R=" + XS[mi] + "  召回 " + (RECALL[mi] * 100).toFixed(1) + "%"));
+
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    '<div class="sym">' + s.sym + "</div>";
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+
+render();
+window.__viz = { xs: XS, recall: RECALL, ndis: NDIS, steps: STEPS, set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); }, get: function () { return cur; } };
+</script>
+</body>
+</html>
