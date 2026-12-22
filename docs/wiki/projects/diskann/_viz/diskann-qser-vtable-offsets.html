@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>同一张表的 vtable：旧数据与新增可选字段后的对比</title>
+<!-- viz: project=diskann feature=quantizer-serialization-schema
+     source: diskann-quantization/src/algorithms/transforms/mod.rs#try_unpack
+     kind: state-diff
+     steps: 4 -->
+<style>
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:#fff;color:#1b2f31;font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:15px;margin:0 0 4px}
+.sub{color:#5f7375;font-size:12px;margin-bottom:10px}
+button{font:inherit;font-size:12px;border:1px solid #c9d9de;border-radius:7px;padding:5px 11px;background:#fff;color:#214a57;cursor:pointer}
+button.primary{background:#176b6b;border-color:#176b6b;color:#fff}
+.ctr{display:flex;gap:6px;margin-top:10px;flex-wrap:wrap;align-items:center}
+.pos{margin-left:auto;color:#5f7375;font-size:12px}
+.exp{margin-top:10px;border:1px solid #d5e3e7;border-radius:8px;background:#f6fafb;padding:9px 12px;font-size:12px;min-height:48px}
+.note{margin-top:8px;font-size:11px;color:#5f7375}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.card{border:1px solid #cfe0da;border-radius:8px;padding:10px;background:#f7fbfa}
+.card h3{margin:0 0 6px;font-size:13px;color:#1d5f78}
+.vt{width:100%;border-collapse:collapse;font:12px Consolas,monospace}
+.vt th,.vt td{border:1px solid #cfe0da;padding:4px 6px;text-align:center;background:#fff}
+.vt th{background:#e3f3ee;color:#14513f;font-weight:600}
+.vt td.slot{background:#fdf4e3;border-color:#d9a441;font-weight:700}
+.vt td.new{background:#e2f2ee;border-color:#79b3a3}
+.vt td.zero{color:#9fb6b8}
+.ok{color:#176b6b;font-weight:700}
+.warn{color:#9b3b24;font-weight:700}
+.delta{margin-top:10px;border-left:3px solid #176b6b;background:#f3f8f7;padding:6px 10px;border-radius:0 6px 6px 0;font-size:12px}
+</style>
+</head>
+<body>
+<h2>同一张表的 vtable：旧数据与新增可选字段后的对比</h2>
+<div class="sub">FlatBuffers 表升级示意（以 Transforms.DoubleHadamard 为抓手：旧数据只有两个必填字段，新 schema 追加可选 <code>subsample</code>）</div>
+<div class="two">
+ <div class="card"><h3>旧数据（未写 subsample）</h3><table class="vt" id="old"><tr><th>槽</th><th>字段</th><th>值/偏移</th></tr></table></div>
+ <div class="card"><h3>新数据（写了 subsample）</h3><table class="vt" id="new"></table></div>
+</div>
+<div class="delta" id="delta"></div>
+<div class="ctr"><button id="prev">上一步</button><button id="next" class="primary">下一步</button><button id="reset">重来</button><span class="pos">第 <b id="cur">1</b> / 4 步</span></div>
+<div class="exp" id="exp"></div>
+<div class="note">旧读取器读新数据：多出来的槽不被使用。新读取器读旧数据：缺省槽为 0，访问器返回默认值 None。槽号（VT_*）不是字节偏移，真实偏移由各 vtable 自己给出。</div>
+<script>
+var base=[['0','vtable 长度',['14','16']],['1','表对象长度',['12','16']],['2','signs0 (VT=4)',['6','8']],['3','signs1 (VT=6)',['10','12']],['4','subsample (VT=8)',['—（无此槽）','14']]];
+var steps=[
+ {t:'旧数据：只有两个必填字段',b:'旧表 vtable 只有 signs0 与 signs1 两个槽，各存其在对象中的相对偏移。shift 由对象长度与对齐决定，此处为示意值。',cols:['old','new']},
+ {t:'新数据：追加可选 subsample',b:'新 schema 多了一个可选字段 subsample，vtable 多出第三槽。前两个槽的位置与含义不变，旧读取器仍能绕过它读 signs0/signs1。',cols:['old','new']},
+ {t:'读旧数据时：缺失槽取默认值',b:'新代码用 proto.subsample() 读旧数据，vtable 里没有该槽（偏移 0），返回 None。新代码不会报错，而是得到 Option<&[u32]> 的 None。',cols:['old']},
+ {t:'偏移整体后移，不能按固定偏移硬读',b:'可见同一字段在新数据里偏移不同（由对象布局决定）；任何解析都必须先读 vtable，再按槽偏移取字段。',cols:['old','new']}
+];
+function cell(c,k,i){
+ var v=c[k][2][i];var cl='';
+ if(k===4&&i===0)cl='zero';if(k===4&&i===1)cl='new';
+ if(k===2||k===3)cl=cl||'slot';
+ return '<td class="'+cl+'">'+v+'</td>';
+}
+function render(){
+ var st=steps[i];
+ ['old','new'].forEach(function(id,ix){
+  var t=document.getElementById(id);var h='<tr><th>槽</th><th>字段</th><th>值/偏移</th></tr>';
+  for(var k=0;k<base.length;k++){h+='<tr><td>'+base[k][0]+'</td><td>'+base[k][1]+'</td>'+cell(base,k,ix)+'</tr>';}
+  t.innerHTML=h;t.parentElement.style.opacity=(st.cols.indexOf(id)>=0?1:0.35);
+ });
+ document.getElementById('delta').textContent=st.t+'：'+ (i===2?'旧数据第三个槽不存在 → proto.subsample() 返回 None':(i===3?'signs0 偏移 6 → 8；signs1 偏移 10 → 12：整体后移（示意）':'vtable 槽数与各槽偏移是读取字段的唯一依据'));
+ document.getElementById('exp').innerHTML='<b>第 '+(i+1)+' 步 · '+st.t+'</b><br>'+st.b;
+ document.getElementById('cur').textContent=i+1;
+}
+document.getElementById('next').onclick=function(){if(i<steps.length-1){i++;render();}};
+document.getElementById('prev').onclick=function(){if(i>0){i--;render();}};
+document.getElementById('reset').onclick=function(){i=0;render();};
+render();
+</script>
+</body>
+</html>

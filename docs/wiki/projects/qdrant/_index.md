@@ -192,6 +192,8 @@ Qdrant 的价值在于**把一条向量查询从 API 入口到磁盘的全链路
 - **v2 新增**：[`f77-vacuum-optimizer-reclaim-deleted-rows.md`](f77-vacuum-optimizer-reclaim-deleted-rows.md) —— VacuumOptimizer 清删点：点级与索引级删除比选出重建段，活点迁出、旧行延后释放
 - **v2 新增**：[`f78-merge-optimizer-cap-segment-merge.md`](f78-merge-optimizer-cap-segment-merge.md) —— MergeOptimizer 合批：按有效体积和段数预算规划，重排点序并合并小段
 - **v2 新增**：[`f79-config-mismatch-segment-alignment.md`](f79-config-mismatch-segment-alignment.md) —— ConfigMismatchOptimizer 对齐：按生效段配置漂移提名单段重建，新段交付后采用现行目标
+- **v2 新增**：[`f80-optimizer-worker-signal-scheduling.md`](f80-optimizer-worker-signal-scheduling.md) —— 优化调度：写后通知与预算唤醒、规划去重、每分片任务上限和回收句柄的再检查
+- **v2 新增**：[`f81-segment-optimizer-shared-rebuild.md`](f81-segment-optimizer-shared-rebuild.md) —— SegmentOptimizer 公共骨架：优化器选段，共用临时建段、追平、刷盘换段与释放协议
 
 ## 关键取舍
 

@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>PQ 训练的各分段并行车道：每段独立完成初始化与 Lloyd，最后顺序拼装</title>
+<!-- viz: project=diskann feature=kmeans-plusplus-lloyds
+     source: diskann-quantization/src/product/train.rs#train
+     kind: timeline-gantt
+     steps: 4 -->
+<style>
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:#fff;color:#1b2f31;font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:15px;margin:0 0 4px}
+.sub{color:#5f7375;font-size:12px;margin-bottom:10px}
+button{font:inherit;font-size:12px;border:1px solid #c9d9de;border-radius:7px;padding:5px 11px;background:#fff;color:#214a57;cursor:pointer}
+button.primary{background:#176b6b;border-color:#176b6b;color:#fff}
+.ctr{display:flex;gap:8px;margin-top:10px;flex-wrap:wrap;align-items:center}
+.pos{margin-left:auto;color:#5f7375;font-size:12px}
+.exp{margin-top:10px;border:1px solid #d5e3e7;border-radius:8px;background:#f6fafb;padding:9px 12px;font-size:12px;min-height:48px}
+.note{margin-top:8px;font-size:11px;color:#5f7375}
+.lane{display:grid;grid-template-columns:118px 1fr;gap:8px;align-items:center;margin:6px 0}
+.lane .who{font:700 12px Consolas,monospace;color:#1d5f78}
+.track{position:relative;height:28px;background:#f1f6f6;border-radius:6px;border:1px solid #d5e3e7;overflow:hidden}
+.seg{position:absolute;top:0;bottom:0;display:flex;align-items:center;justify-content:center;font:11px Consolas,monospace;color:#14513f;border-right:1px solid #fff}
+.s0{background:#d7eee6}.s1{background:#c2e4d7}.s2{background:#f4e4bd}.s3{background:#e9d7c9}
+.hl{position:absolute;top:0;bottom:0;background:rgba(196,87,63,.16);border-left:2px solid #c4573f;border-right:2px solid #c4573f;pointer-events:none}
+.lab{display:grid;grid-template-columns:118px 1fr;gap:8px;font:11px Consolas,monospace;color:#5f7375}
+.ticks{display:flex;justify-content:space-between}
+</style>
+</head>
+<body>
+<h2>PQ 训练的各分段并行车道：每段独立完成初始化与 Lloyd，最后顺序拼装</h2>
+<div class="sub">示意：3 个 PQ 分段在 Rayon 并行下各自跑「k-means++ → Lloyd」，最后按分段顺序写进同一个码本矩阵</div>
+<div id="lanes"></div>
+<div class="lab"><span></span><div class="ticks"><span>开始</span><span>时间 →</span><span>拼装（顺序）</span></div></div>
+<div class="ctr"><button id="prev">上一步</button><button id="next" class="primary">下一步</button><button id="reset">重来</button><span class="pos">第 <b id="cur">1</b> / 4 步</span></div>
+<div class="exp" id="exp"></div>
+<div class="note">每个分段内部的 k-means++ 与 Lloyd 是单线程的（SIMD 并行的是通道，不是线程）；跨线程并行只发生在 train.rs 按分段调度 thunk 这一层。分段间不共享中心累加，也无部分和合并。</div>
+<script>
+var segs=[['打包 + k-means++', 'Lloyd × reps'],['打包 + k-means++', 'Lloyd × reps'],['打包 + k-means++', 'Lloyd × reps']];
+var steps=[
+ {t:'为每个分段准备 thunk',b:'schema.at(i) 取第 i 段列范围；Strided 视图 → BlockTransposed 打包；norms 预计算；centers 清零。分段 0 先做取消检查。',hl:[0,1]},
+ {t:'各分段各自独立训练',b:'每个分段在自己的任务里：kmeans_plusplus_into_inner 选出初始中心（按分段种子），再 lloyds_inner 跑固定 reps 轮。三段互不通信。',hl:[0,3]},
+ {t:'收集结果并顺序拼装',b:'(0..schema.len()).into_par_iter().map(thunk).collect() 到 Vec；随后顺序遍历 pivots，对每段 offsets 区间写列；BasicTable::new 包装。',hl:[3,3.6]},
+ {t:'无合并的并行 = 结果确定',b:'各分段读同一份只读 data 的不同列，写各自的 centers。没有「多线程累加同一个中心的部分和」这回事；线程数只影响 wall-clock，不影响各段的数学过程。',hl:[0,3.6]}
+];
+var i=0;
+function render(){
+ var st=steps[i];var h='';
+ for(var j=0;j<3;j++){h+='<div class="lane"><span class="who">chunk '+j+'</span><div class="track">'+
+  '<div class="seg s0" style="left:0%;width:24%">打包+k-means++</div>'+
+  '<div class="seg s1" style="left:24%;width:36%">Lloyd × reps</div>'+
+  '<div class="seg s2" style="left:'+(60+j*1)+'%;width:8%">中心</div>'+
+  '<div class="hl" style="left:'+(st.hl[0]/3.6*100)+'%;width:'+((st.hl[1]-st.hl[0])/3.6*100)+'%"></div></div></div>';}
+ h+='<div class="lane"><span class="who">顺序拼装</span><div class="track"><div class="seg s3" style="left:74%;width:26%">'+(st.hl[0]>=3?'写入 BasicTable':'等待各段完成')+'</div></div></div>';
+ document.getElementById('lanes').innerHTML=h;
+ document.getElementById('exp').innerHTML='<b>第 '+(i+1)+' 步 · '+st.t+'</b><br>'+st.b;
+ document.getElementById('cur').textContent=i+1;
+}
+document.getElementById('next').onclick=function(){if(i<steps.length-1){i++;render();}};
+document.getElementById('prev').onclick=function(){if(i>0){i--;render();}};
+document.getElementById('reset').onclick=function(){i=0;render();};
+render();
+</script>
+</body>
+</html>

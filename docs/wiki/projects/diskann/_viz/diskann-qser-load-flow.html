@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>加载分叉：标识、根解析、变换还原与语义校验</title>
+<!-- viz: project=diskann feature=quantizer-serialization-schema
+     source: diskann-quantization/src/minmax/quantizer.rs#try_deserialize
+     kind: flow-chart
+     steps: 6 -->
+<style>
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:#fff;color:#1b2f31;font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:15px;margin:0 0 4px}
+.sub{color:#5f7375;font-size:12px;margin-bottom:10px}
+button{font:inherit;font-size:12px;border:1px solid #c9d9de;border-radius:7px;padding:5px 11px;background:#fff;color:#214a57;cursor:pointer}
+button.primary{background:#176b6b;border-color:#176b6b;color:#fff}
+.ctr{display:flex;gap:6px;margin-top:10px;flex-wrap:wrap;align-items:center}
+.pos{margin-left:auto;color:#5f7375;font-size:12px}
+.exp{margin-top:10px;border:1px solid #d5e3e7;border-radius:8px;background:#f6fafb;padding:9px 12px;font-size:12px;min-height:48px}
+.note{margin-top:8px;font-size:11px;color:#5f7375}
+.flow{display:flex;flex-direction:column;gap:4px}
+.node{border:1px solid #cfe0da;border-radius:8px;padding:7px 10px;background:#f6fafb;max-width:540px}
+.node .who{font:700 12px Consolas,monospace;color:#1d5f78}
+.node .res{font-size:12px;color:#33484b;margin-top:2px}
+.node.on{border-color:#176b6b;background:#e3f3ee;box-shadow:0 0 0 2px #b9e0d4}
+.node.bad{background:#fbe9e5;border-color:#c4573f}
+.node.bad .who{color:#9b3b24}
+.node.ok{background:#e3f3ee;border-color:#1b7a62}
+.node.dim{opacity:.45}
+.arr{color:#7fa0a8;font-size:14px;line-height:1;padding-left:18px}
+.row{display:flex;gap:10px;align-items:stretch}
+.col{flex:1}
+.term{border:1px dashed #9fb6b8;border-radius:8px;padding:4px 10px;font:12px Consolas,monospace;color:#14513f;background:#fff}
+.term.bad{color:#9b3b24;border-color:#c4573f}
+</style>
+</head>
+<body>
+<h2>加载分叉：标识、根解析、变换还原与语义校验</h2>
+<div class="sub">MinMaxQuantizer::try_deserialize(data) 的失败路径分支（左：继续成功；右侧：错误变体）</div>
+<div class="flow" id="flow"></div>
+<div class="ctr"><button id="prev">上一步</button><button id="next" class="primary">下一步</button><button id="reset">重来</button><span class="pos">第 <b id="cur">1</b> / 6 步</span></div>
+<div class="exp" id="exp"></div>
+<div class="note">每一步失败都会返回对应错误变体，不产生半初始化对象；只有全部通过才构造新的 MinMaxQuantizer。</div>
+<script>
+var nodes=[
+ {id:'id',who:'① quantizer_buffer_has_identifier',res:'字节 4..8 等于 mq00？否 → Err(InvalidIdentifier)'},
+ {id:'root',who:'② root_as_quantizer(data)',res:'校验缓冲结构：太短/偏移越界/vtable 不一致 → Err(InvalidFlatBuffer)'},
+ {id:'unp',who:'③ Transform::try_unpack(GlobalAllocator, root.transform())',res:'按 union 类型标签分派四个变体之一；未知或无数据 → Err(TransformError)'},
+ {id:'sem',who:'④ Positive::new(root.grid_scale())',res:'grid_scale 为 0 / 负 / NaN → Err(GridScaleNotPositive)'},
+ {id:'done',who:'Ok(Self::new(transform, grid_scale))',res:'返回新的 MinMaxQuantizer，不借用输入缓冲'}
+];
+var steps=[
+ {t:'核对文件标识符',b:'先在字节偏移 4..8 比对 mq00。不符则立即返回 InvalidIdentifier，不进入 FlatBuffers 解析。',hi:'id'},
+ {t:'验证并读取根表',b:'root_as_quantizer(data)? 走安全验证路径：数据过短、vtable 或偏移越界都报 InvalidFlatBuffer。',hi:'root'},
+ {t:'还原嵌套变换 union',b:'按 transform_type 依次尝试 PaddingHadamard、RandomRotation(linalg)、DoubleHadamard、NullTransform。DoubleHadamard 还要过符号位与子采样单调性校验。',hi:'unp'},
+ {t:'检查网格缩放为正',b:'Positive::new 拒绝零、负与 NaN。语义不成立时返回 GridScaleNotPositive，而不是构造出一个会算出 NaN 的量化器。',hi:'sem'},
+ {t:'组装对象',b:'全部检查通过才 Self::new 返回。GlobalAllocator 为变换里的 Poly 重新分配，所以加载结果与 data 切片无生命周期绑定。',hi:'done'},
+ {t:'失败路径总览',b:'任一失败直接返回对应 Err：InvalidIdentifier / InvalidFlatBuffer / TransformError / GridScaleNotPositive。调用方可以按 matches! 分流。',hi:'allbad'}
+];
+function build(){
+ var h='';
+ for(var k=0;k<nodes.length;k++){var n=nodes[k];h+='<div class="node" data-id="'+n.id+'"><div class="who">'+n.who+'</div><div class="res">'+n.res+'</div></div>';if(k<nodes.length-1)h+='<div class="arr">↓ 通过</div>';}
+ document.getElementById('flow').innerHTML=h;
+}
+build();
+var i=0;
+function render(){
+ var st=steps[i];
+ document.querySelectorAll('.flow .node').forEach(function(el){el.classList.remove('on','ok','dim','bad');
+  if(st.hi==='allbad'){el.classList.add('bad');}else{
+   if(el.dataset.id===st.hi)el.classList.add('on');else el.classList.add('dim');
+  }});
+ document.getElementById('exp').innerHTML='<b>第 '+(i+1)+' 步 · '+st.t+'</b><br>'+st.b;
+ document.getElementById('cur').textContent=i+1;
+}
+document.getElementById('next').onclick=function(){if(i<steps.length-1){i++;render();}};
+document.getElementById('prev').onclick=function(){if(i>0){i--;render();}};
+document.getElementById('reset').onclick=function(){i=0;render();};
+render();
+</script>
+</body>
+</html>
