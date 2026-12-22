@@ -129,6 +129,8 @@ refs:
 - **v2 新增**：[`f44-ivf-hnsw-combinations.md`](f44-ivf-hnsw-combinations.md) —— HNSW 组合索引：分区内图导航与三种向量表示的叠加
 - **v2 新增**：[`f45-scalar-index-family.md`](f45-scalar-index-family.md) —— 标量索引家族：八种索引变体、谓词加速面与参数交接
 - **v2 新增**：[`f46-bloom-zonemap-skip-summary.md`](f46-bloom-zonemap-skip-summary.md) —— BloomFilter 与 ZoneMap：从构建参数到跳过不匹配组的证据
+- **v2 新增**：[`f47-create-index-pipeline-replacement.md`](f47-create-index-pipeline-replacement.md) —— 建索引流水：字段解析、命名守卫与一次重建的边界
+- **v2 新增**：[`f48-index-progress-and-waiter.md`](f48-index-progress-and-waiter.md) —— 索引构建进度与等待：作业句柄、名集轮询与超时边界
 
 ## 源码落点
 
