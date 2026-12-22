@@ -136,8 +136,6 @@ refs:
 
 再对比「单条 vs 并发」的耗时结构：单条 `await col.query(...)` 的墙钟时间是「准备 + 网络等待 + 转换」，约 8 + 47 + 5 = 60ms；三条用 `asyncio.gather` 并发时，准备段仍然依次占用事件循环（8 + 8 + 4 = 20ms），但三条网络等待重叠在 20–70ms 之间，转换在各自响应到达后插空执行，总墙钟约 74ms 而不是 60 × 3 = 180ms。如果后端响应都很慢（每条 200ms），并发收益更明显：串行 600ms，并发约 220ms。反之若准备段的嵌入很重（比如每条 100ms 的本地模型推理），并发几乎帮不上忙——因为准备段是同步的，会串行占满事件循环，此时应把嵌入移到 `asyncio.to_thread` 或改用批量 `query_embeddings` 一次嵌入。批量传入多个 `query_texts` 时，嵌入在准备阶段一次算完，`await` 只发一次 `_client._query`，既减少往返也避免同步准备反复占用事件循环。
 
-<figure class="wiki-viz" data-viz="chroma-async-collection-gantt" data-kind="timeline-gantt" data-title="AsyncCollection 的时间重叠"></figure>
-
 ## 关键取舍
 
 ### 取舍一：校验同步、后端异步，换逻辑复用与零漂移
