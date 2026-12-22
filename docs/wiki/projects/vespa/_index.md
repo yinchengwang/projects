@@ -46,6 +46,7 @@ Vespa 是大规模实时搜索与向量检索平台：把文档建模、查询�
 
 - **v2 新增**：[`f75-embed-expression.md`](f75-embed-expression.md) —— EmbedExpression 的张量形状、模型调用、上下文与动态批处理
 - **v2 新增**：[`f76-ngram-expression.md`](f76-ngram-expression.md) —— NGramExpression 的区间标注、简单/完整表示与语言学切分边界
+- **v2 新增**：[`f77-tokenize-expression.md`](f77-tokenize-expression.md) —— TokenizeExpression 的语言参数、词项标注、词干选择与错误边界
 - **v2 新增**：[`f01-schema.md`](f01-schema.md) —— Schema 持有的五张表与 .sd 的三端约束，以及 rank-profile 跨 schema 注册的两套键口径
 
 - **v2 新增**：[`f02-sd-document-type.md`](f02-sd-document-type.md) —— SDDocumentType 的字段表、结构展开与声明期/运行期分界
