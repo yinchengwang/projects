@@ -209,6 +209,7 @@ Qdrant 的价值在于**把一条向量查询从 API 入口到磁盘的全链路
 - **v2 新增**：[`f94-rest-grpc-dual-protocol.md`](f94-rest-grpc-dual-protocol.md) —— REST 与 gRPC 双协议：校验与转换边界、共用查询核心，以及批量、unary 与索引流的区别
 - **v2 新增**：[`f95-search-threshold-and-params.md`](f95-search-threshold-and-params.md) —— Search 参数面：按分数方向过阈，再分开选择候选宽度、精确直扫、量化与过滤策略
 - **v2 新增**：[`f96-collection-management-api.md`](f96-collection-management-api.md) —— 集合管理 API：建、改、删的元操作走共识或单机直应用，改配置先落盘再由优化器后台追平，快照另走一条路
+- **v2 新增**：[`f97-server-side-inference.md`](f97-server-side-inference.md) —— 服务端推理：文本在请求转换阶段由 InferenceService 算成向量，攒批去重、远端与本地 BM25 分流，失败在核心之前返回
 
 ## 关键取舍
 
