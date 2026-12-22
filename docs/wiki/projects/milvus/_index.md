@@ -254,3 +254,5 @@ Milvus 与主核（多模态数据库内核 `engine/db/`）在五个核心问题
 **而有一处主核明显更强：「全链路可观测性」。** 主核有 `pg_stat_activity.wait_event_type`、`pg_locks`、`EXPLAIN ANALYZE` 与 `pg_stat_progress_vacuum`，能把一次查询或维护任务解释到行与页；Milvus 的对应信息散落在各组件的日志与 OTel span 中，需要跨组件关联才有同等视图。
 
 对 agent 工程的五条启示：其一，把状态变更写成可重放消息，并在崩溃恢复路径里保留墓碑；其二，用逻辑映射函数统一物理路径，避免各模块自行拼接；其三，复用确定性归并和去重键，保证多源结果可复现；其四，用内存预算和上限保护高并发路径；其五，主动补齐跨阶段耗时、等待与过滤统计，让 agent 也能解释自己的每一步。
+
+- **v2 新增**：[`f81-proxy-metacache-consistency.md`](f81-proxy-metacache-consistency.md) —— MetaCache：网关元数据缓存与变更失效

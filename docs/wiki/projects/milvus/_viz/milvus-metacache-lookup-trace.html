@@ -1,0 +1,42 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>一次校验命中缓存：哪些往返被省掉了</title><!-- viz: project=milvus feature=proxy-metacache-consistency
+     source: internal/proxy/metacache/meta_cache.go#getCollection
+     kind: trace-path
+     steps: 6 --><style>
+*{box-sizing:border-box}body{margin:0;background:#f2f7fa;color:#142b3a;font:15px/1.55 'Segoe UI','Microsoft YaHei',sans-serif}
+main{max-width:960px;margin:auto;padding:20px}h1{font-size:22px;margin:0 0 4px}.tag{font-size:11px;letter-spacing:2px;color:#0b7a71;font-weight:700}
+.sub{color:#49697d;font-size:13px;margin-bottom:12px}.box{background:#fff;border:1px solid #bdd6e2;border-radius:11px;padding:12px;overflow:auto}
+svg{display:block;max-width:100%;height:auto;margin:auto}.bar{display:flex;gap:8px;margin-top:10px}button{font:inherit;padding:7px 17px;border:1px solid #8eb7cd;border-radius:8px;background:#fff;cursor:pointer}
+button:disabled{opacity:.4}.note{margin-top:10px;background:#e6f4f0;border-left:4px solid #168578;padding:10px 12px;border-radius:4px;font-size:14px;min-height:64px}
+.n{cursor:pointer}text{user-select:none}
+</style></head><body><main><div class="tag">MILVUS · PROXY METACACHE</div><h1>一次校验命中缓存：哪些往返被省掉了</h1>
+<div class="sub">步进查看一次名称解析的轨迹；橙色虚线只在未命中时出现。</div><div class="box" id="box"></div><div class="bar"><button id="prev">← 上一步</button><button id="next">下一步 →</button><button id="all">看全貌</button><span id="count" style="margin-left:auto;font-size:13px;color:#49697d"></span></div>
+<div class="note" id="note"></div></main><script>
+const $=id=>document.getElementById(id),box=$('box'),D=[["① 请求给出名称", "先查名称提示，再查别名提示；它们必须指向存活的编号，且名称与库匹配。读命中不拿 fillMu，只对主表加读锁。"], ["② 定位主条目", "提示本身不是事实来源。getCollection 用 ID 查 collections，并用该条目的 Schema 名称与 DBName 核对刚命中的提示。"], ["③ 返回 Schema 与编号", "GetCollectionSchema 直接返回已缓存的 Schema；GetCollectionID 返回编号，GetCollectionInfo 还会比对请求方可能给出的编号。"], ["④ 未命中：先 DescribeCollection", "只有未命中或身份不符时才进入补全。多请求共用同名单飞，补全全程持 fillMu 读锁，协调者答复提供编号、库、渠道与别名。"], ["⑤ 再取已发布模式", "带 BypassCache 取当前版本，过滤系统字段并建立读索引，之后才可写回主表与名称提示。"], ["⑥ 校验仍不止是缓存", "权限与配额依靠解析的元数据，但数据面仍可能拒绝已不存在的编号；同时，任务拿到 Schema 也不保证某次写入已经可见。"]];
+const boot=[()=>`<svg width="860" height="360" viewBox="0 0 860 360"><svg width="860" height="360" viewBox="0 0 860 360" role="img" aria-label="MetaCache 读路径">
+<defs><marker id="a" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0,0 L7,3.5 L0,7Z" fill="#e7a75d"/></marker><marker id="g" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0,0 L7,3.5 L0,7Z" fill="#6aa99c"/></marker></defs>
+<text x="20" y="24" fill="#49697d" font-size="13">一次已填充后的校验：实线为命中时走的路径，虚线仅未命中时追加</text>
+<rect x="18" y="50" width="132" height="58" rx="10" fill="#e7eef6" stroke="#a5bedb"/><text x="84" y="75" text-anchor="middle" font-weight="700">请求入口</text><text x="84" y="94" text-anchor="middle" font-size="12">GetCollectionSchema</text>
+<rect x="18" y="240" width="132" height="58" rx="10" fill="#e7eef6" stroke="#a5bedb"/><text x="84" y="265" text-anchor="middle" font-weight="700">校验与配额</text><text x="84" y="284" text-anchor="middle" font-size="12">用 Schema 与编号</text>
+<rect x="190" y="130" width="185" height="132" rx="12" fill="#ddf3eb" stroke="#4eaa98" stroke-width="1.6"/><text x="282" y="158" text-anchor="middle" font-weight="700">MetaCache（进程内）</text>
+<rect x="206" y="170" width="153" height="28" rx="5" fill="#fff" stroke="#8fc8ba"/><text x="282" y="189" text-anchor="middle" font-size="12">nameIdx / aliasInfo 提示</text>
+<rect x="206" y="206" width="153" height="36" rx="5" fill="#fff" stroke="#67b5a4"/><text x="282" y="220" text-anchor="middle" font-size="12">collections[ID]</text><text x="282" y="236" text-anchor="middle" font-size="11">核对名称与数据库</text>
+<rect x="430" y="50" width="180" height="58" rx="10" fill="#e5eef9" stroke="#8eb5d4"/><text x="520" y="75" text-anchor="middle" font-weight="700">mixCoord</text><text x="520" y="94" text-anchor="middle" font-size="12">DescribeCollection</text>
+<rect x="430" y="152" width="180" height="58" rx="10" fill="#e5eef9" stroke="#8eb5d4"/><text x="520" y="177" text-anchor="middle" font-weight="700">WAL SchemaClient</text><text x="520" y="196" text-anchor="middle" font-size="12">GetSchemaVersion</text>
+<rect x="652" y="50" width="180" height="58" rx="10" fill="#fff5e1" stroke="#d6b06c"/><text x="742" y="75" text-anchor="middle" font-weight="700">数据面任务</text><text x="742" y="94" text-anchor="middle" font-size="12">仍需后端校验</text>
+<path d="M84,108 V236" stroke="#6aa99c" stroke-width="4" fill="none" marker-end="url(#g)"/>
+<path d="M150,264 H166 V195 H202" stroke="#6aa99c" stroke-width="4" fill="none" marker-end="url(#g)"/>
+<path d="M362,196 H394 V80 H426" stroke="#e7a75d" stroke-width="4" fill="none" marker-end="url(#g)" stroke-dasharray="8 6"/>
+<path d="M430,182 H400 V240 H362" stroke="#e7a75d" stroke-width="3" fill="none"/>
+<path d="M282,130 V110 H198 V79 H150" stroke="#6aa99c" stroke-width="4" fill="none" marker-end="url(#g)"/>
+<path d="M150,275 H382 V320 H820 V112 H742 V108" stroke="#6aa99c" stroke-width="3" fill="none" marker-end="url(#g)"/>
+<text x="500" y="312" text-anchor="middle" font-size="12" fill="#0b6e61">命中返回 Schema；交给权限、配额与后续任务</text>
+<text x="390" y="132" text-anchor="middle" font-size="11" fill="#94621d" transform="rotate(-34 390 132)">未命中才取描述</text>
+<text x="500" y="232" text-anchor="middle" font-size="11" fill="#94621d">未命中才补模式</text>
+</svg></svg>`];
+let i=0;const snap=()=>boot.map((f,k)=>{const s=k===0?f:i===0?boot[0]:f(i===1);return `<g class="n" data-x="${k}">${s}</g>`}).join('');
+const frames=[i=>snap()];const go=n=>{i=Math.max(0,Math.min(D.length-1,n));render()};
+function render(){box.innerHTML=frames[0](i);note.innerHTML='<b>第 '+(i+1)+' / '+D.length+' 步</b>　'+D[i];$('count').textContent='步骤 '+(i+1)+' / '+D.length;$('prev').disabled=i===0;$('next').disabled=i===D.length-1;}
+function mount(extra){box.querySelectorAll('[data-x]').forEach(e=>e.onclick=()=>{const n=Number(e.dataset.x);if(n>=0&&n<D.length)go(n)});if(extra)extra();render();}
+mount();
+</script></body></html>
