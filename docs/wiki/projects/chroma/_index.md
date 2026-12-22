@@ -201,6 +201,7 @@ refs:
 - **v2 新增**：[`f83-version-graph-lineage-build.md`](f83-version-graph-lineage-build.md) —— VersionGraph 构建与 lineage 追溯：当前与邻接集合版本文件经 SysDB 批量定位后读入，用历史补 Alive、谱系补 Deleted 占位、加相邻边与分叉边并校验连通性，供版本保留及路径检查
 - **v2 新增**：[`f84-compute-unused-files-diff.md`](f84-compute-unused-files-diff.md) —— ComputeUnusedFiles 未用文件计算：校验版本历史与最小保留数，对相邻版本展开稀疏索引根的块并作差，旧 HNSW/USearch 和 Bloom filter 分类型归类到两个输出向量，不直接执行存储删除
 - **v2 新增**：[`f85-truncate-dirty-log-gc.md`](f85-truncate-dirty-log-gc.md) —— TruncateDirtyLog：仅按当前成员及游标做旧调度日志的 WAL3 三阶段回收，先持久更新清单再删段；区分跳过与部分失败
+- **v2 新增**：[`f86-storage-s3-object-backends.md`](f86-storage-s3-object-backends.md) —— Storage 与 S3Storage：枚举门面统一调用但不抹平后端条件写与流能力；Key、桶与分片边界，ObjectStorage 为 GCS 适配
 
 ## 源码落点
 
