@@ -35,7 +35,7 @@ refs:
 
 ### 它解决什么
 
-**第一，把「模型来自哪家」变成可替换的类。** `known_embedding_functions` 字典把 `"openai"`、`"cohere"`、`"jina"`、`"google_gemini"`、`"google_palm"`、`"voyageai"`、`"huggingface"`、`"huggingface_server"`、`"ollama"`、`"nomic"`、`"mistral"`、`"morph"`、`"together_ai"`、`"perplexity"`、`"amazon_bedrock"`、`"cloudflare_workers_ai"`、`"chroma-cloud-qwen"` 等名字映射到实现类。集合里存的是实例，配置 JSON 里存的是名字与配置字典，重建时由 `build_from_config` 恢复；业务代码只认 `EmbeddingFunction` 接口。
+**第一，把「模型来自哪家」变成可替换的类。** `known_embedding_functions` 字典把 `"openai"`、`"cohere"`、`"jina"`、`"google_gemini"`、`"google_palm"`、`"voyageai"`、`"huggingface"`、`"huggingface_server"`、`"ollama"`、`"nomic"`、`"mistral"`、`"morph"`、`"together_ai"`、`"perplexity"`、`"amazon_bedrock"`、`"cloudflare_workers_ai"`、`"chroma-cloud-qwen"` 等名字映射到实现类。集合里存的是实例，配置 JSON 里存的是名字与配置字典，重建时由 `build_from_config` 恢复；业务代码只认 `EmbeddingFunction` 接口。要注意：`known_embedding_functions` 里是模块导入时登记的内置厂商类，第三方自己搭的 HTTP 适配器不会仅因名字像厂商就自动出现——必须通过 `@register_embedding_function` 装饰或等价直接调用把它写进字典，再在配置的 `known` 分支里由 `name` 查到它。
 
 **第二，统一输入/输出形态。** 无论内部用 SDK 返回的 `response.data[i].embedding`、httpx 的 `response.json()["data"]`、还是 `texts=[...]` 关键字参数，`__call__` 最终返回 `list[ndarray]`（多为 `float32`）；基类 `__init_subclass__` 包在 `__call__` 外围的 `normalize_embeddings`/`validate_embeddings` 再做兜底。集合端因此不需要知道每家 SDK 的差异。
 

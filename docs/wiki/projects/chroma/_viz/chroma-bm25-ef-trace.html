@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>一次 BM25 __call__ 实际走过的路径</title>
+<!-- viz: project=chroma feature=bm25-sparse-embedding
+     source: chromadb/utils/embedding_functions/bm25_embedding_function.py#__call__
+     source: chromadb/utils/sparse_embedding_utils.py#normalize_sparse_vector
+     kind: trace-path
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#6b7f7f;--line:#d8e4e1;--bg:#fbfdfc;--accent:#176b55;--hot:#c4573f;--paper:#fff}
+  *{box-sizing:border-box}
+  body{margin:0;padding:20px 24px;background:var(--bg);color:var(--ink);font:13.5px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h1{font-size:17px;margin:0 0 2px}
+  .sub{color:var(--muted);font-size:12px;margin-bottom:12px}
+  .track{position:relative;display:flex;flex-direction:column;gap:0}
+  .node{display:flex;align-items:flex-start;gap:12px;position:relative;padding:7px 0}
+  .dot{flex:0 0 30px;height:30px;border-radius:50%;border:2px solid var(--line);background:var(--paper);
+       display:flex;align-items:center;justify-content:center;font:12px Consolas,monospace;color:var(--muted);transition:all .2s;z-index:1}
+  .node.on .dot{border-color:var(--accent);background:var(--accent);color:#fff}
+  .node.hot.on .dot{border-color:var(--hot);background:var(--hot)}
+  .node.skip .dot{border-style:dashed;background:#f2f6f5}
+  .card{flex:1;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:8px 12px;opacity:.5;transition:all .2s}
+  .node.on .card{opacity:1;border-color:#b7d5cc;box-shadow:0 1px 7px rgba(23,107,85,.10)}
+  .node.hot.on .card{border-color:#e5b7a8}
+  .node[hidden]{display:none}
+  .t{font-weight:700;font-size:13px}
+  .where{font:11.5px Consolas,monospace;color:var(--muted);margin-left:6px}
+  .d{font-size:12.5px;color:#33494a;margin-top:3px}
+  .code{font:11.5px Consolas,monospace;background:#eef5f3;border-radius:4px;padding:1px 5px}
+  .io{margin-top:5px;font:11.5px Consolas,monospace;color:#176b55}
+  .notebar{margin-top:14px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:9px 12px;min-height:56px}
+  .lab{font:11px Consolas,monospace;color:var(--muted);margin-right:6px}
+  .controls{display:flex;gap:8px;align-items:center;margin:12px 0 0;flex-wrap:wrap}
+  button{font:inherit;font-size:12px;border:1px solid var(--line);border-radius:7px;padding:5px 12px;background:#fff;color:#2f4a48;cursor:pointer}
+  button:hover{border-color:var(--accent);color:var(--accent)}
+  .step{font:12px Consolas,monospace;color:var(--muted)}
+</style>
+</head>
+<body>
+<h1>一次 <span style="font-family:Consolas,monospace">Bm25EmbeddingFunction.__call__</span> 实际走到的节点</h1>
+<div class="sub">虚线圆是「这条轨迹不经过」的路径：BM25 在 Python 侧只做透传与规整，稠密向量协议、tokenize、打分都不在这里。</div>
+<div class="controls">
+  <button id="prev">上一步</button><button id="next">下一步</button>
+  <span class="step" id="step">步骤 1 / 6</span>
+</div>
+<div class="track" id="track">
+  <div class="node" data-i="0"><div class="dot">1</div><div class="card"><span class="t">进入 __call__</span><span class="where">bm25_embedding_function.py</span>
+    <div class="d">先延迟导入 <span class="code">from fastembed.sparse.bm25 import Bm25</span>；若 ImportError 则 <span class="code">raise ValueError("The fastembed python package is not installed. ...")</span>。再 <span class="code">cast(Bm25, self._model)</span> 取回构造期建好的模型。</div>
+    <div class="io">输入：self._model、两个列表</div>
+  </div></div>
+  <div class="node" data-i="1"><div class="dot">2</div><div class="card"><span class="t">按 self.task 二选一</span><span class="where">__call__</span>
+    <div class="d"><span class="code">if self.task == "document"</span> → <span class="code">model.embed(list(input))</span>；<span class="code">elif self.task == "query"</span> → <span class="code">model.query_embed(list(input))</span>；其他值 <span class="code">raise ValueError(f"Invalid task: {self.task}")</span>。这里读的是构造参数，不是 query_config。</div>
+    <div class="io">输入：list(input)（batch）→ 输出：稀疏嵌入生成器</div>
+  </div></div>
+  <div class="node" data-i="2"><div class="dot">3</div><div class="card"><span class="t">逐项转成 Python 列表</span><span class="where">for vec in embeddings</span>
+    <div class="d">对每个 <span class="code">vec</span> 取 <span class="code">vec.indices.tolist()</span> 与 <span class="code">vec.values.tolist()</span>，交给 <span class="code">normalize_sparse_vector</span>；不让 numpy 数组进入 <span class="code">SparseVector</span>（__post_init__ 要求 list）。</div>
+    <div class="io">numpy ndarray → Python list</div>
+  </div></div>
+  <div class="node" data-i="3"><div class="dot">4</div><div class="card"><span class="t">排序并构造 SparseVector</span><span class="where">sparse_embedding_utils.py</span>
+    <div class="d">空 <span class="code">indices</span> 走捷径返回空向量；否则 <span class="code">sorted(zip(indices, values), key=lambda x: x[0])</span>，解包回列表后构造 <span class="code">SparseVector(indices=..., values=..., labels=None)</span>，由 <span class="code">__post_init__</span> 校验位置升序与类型。</div>
+    <div class="io">→ SparseVector(indices=[...], values=[...])</div>
+  </div></div>
+  <div class="node" data-i="4"><div class="dot">5</div><div class="card"><span class="t">协议包装收口</span><span class="where">api/types.py · __init_subclass__</span>
+    <div class="d">子类 <span class="code">__call__</span> 返回后，包装函数断言非 None，再 <span class="code">validate_sparse_vectors</span>：必须是 list、非空、每项是 <span class="code">SparseVector</span>。不通过则 <span class="code">ValueError</span>。</div>
+    <div class="io">→ SparseVectors（List[SparseVector]）</div>
+  </div></div>
+  <div class="node" data-i="5"><div class="dot">6</div><div class="card"><span class="t">回到集合层回填</span><span class="where">CollectionCommon._apply_sparse_embeddings_to_metadatas</span>
+    <div class="d">核对 <span class="code">len(sparse_embeddings) == len(positions)</span>，逐位写入 <span class="code">updated_metadatas[position][target_key] = embedding</span>，再 <span class="code">validate_metadatas</span>。这一步之后才轮到序列化与索引。</div>
+    <div class="io">→ metadatas[i][某个元数据键] = SparseVector</div>
+  </div></div>
+  <div class="node skip" data-i="6"><div class="dot">—</div><div class="card"><span class="t">不经过：SparseVectorIndex / 稠密 EmbeddingFunction 路径</span>
+    <div class="d">本文件不导入任何索引实现；函数返回后如何入稀疏索引由集合层与底层负责。<span class="code">validate_sparse_embedding_function</span> 只比对签名，不计算向量。</div>
+  </div></div>
+</div>
+<div class="notebar"><span class="lab" id="lab">当前节点</span><span id="note"></span></div>
+<script>
+(function(){
+  var nodes=[].slice.call(document.querySelectorAll('.node[data-i]'));
+  var main=nodes.filter(function(n){return !n.classList.contains('skip');});
+  var notes=[
+    "进入函数第一件事是确认 fastembed 存在并取回 self._model —— 模型在 __init__ 里就已建好，这里不再构造。",
+    "任务分支读 self.task（默认 document）。要查询走 query_embed，必须构造时 task=\"query\" 或在 __call__ 路径外调用 embed_query。",
+    "fastembed 的稀疏嵌入对象带 numpy 数组，必须 .tolist() 后才能通过 SparseVector.__post_init__ 的 list 类型检查。",
+    "normalize_sparse_vector 只排序与构造；真正拒绝重复/负索引的是 SparseVector.__post_init__。空文本会得到空 indices 与空 values。",
+    "包装层在每次调用时兜底：返回的不是非空 SparseVector 列表就以 ValueError 拒绝；这个检查对文档与查询路径都生效。",
+    "集合层回填后，SparseVector 成为该文档元数据里某个键的值；用户原始 metadatas 未被就地修改（集合层先复制字典）。"
+  ];
+  var i=0;
+  function show(n){
+    i=Math.max(0,Math.min(main.length-1,n));
+    main.forEach(function(el,k){el.classList.toggle('on',k===i);});
+    nodes.forEach(function(el){ if(el.classList.contains('skip')) el.hidden = (i<main.length-1); });
+    document.getElementById('step').textContent='步骤 '+(i+1)+' / '+main.length;
+    document.getElementById('note').textContent=notes[i];
+    document.getElementById('lab').textContent='节点 '+(i+1);
+  }
+  document.getElementById('next').onclick=function(){show(i<main.length-1?i+1:0);};
+  document.getElementById('prev').onclick=function(){show(i-1);};
+  show(0);
+})();
+</script>
+</body>
+</html>

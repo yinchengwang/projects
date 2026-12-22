@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>SparseVector 的平行分段：indices 与 values 对齐</title>
+<!-- viz: project=chroma feature=bm25-sparse-embedding
+     source: chromadb/base_types.py#SparseVector
+     source: chromadb/utils/sparse_embedding_utils.py#normalize_sparse_vector
+     kind: array-segments
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#6b7f7f;--line:#d8e4e1;--bg:#fbfdfc;--accent:#176b55;--hot:#c4573f;--paper:#fff}
+  *{box-sizing:border-box}
+  body{margin:0;padding:20px 24px;background:var(--bg);color:var(--ink);font:13.5px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h1{font-size:17px;margin:0 0 2px}
+  .sub{color:var(--muted);font-size:12px;margin-bottom:12px}
+  .arr{border:1px solid var(--line);border-radius:10px;background:var(--paper);padding:10px 12px;margin-bottom:10px}
+  .arr .lab{font:12px Consolas,monospace;color:var(--muted);margin-bottom:6px}
+  .cells{display:flex;gap:0;flex-wrap:nowrap;overflow-x:auto;border:1px solid var(--line);border-radius:6px}
+  .cell{flex:1;min-width:62px;text-align:center;padding:8px 4px;font:13px Consolas,monospace;border-right:1px solid var(--line);transition:all .2s;position:relative}
+  .cell:last-child{border-right:none}
+  .cell .pos{display:block;font-size:10.5px;color:var(--muted)}
+  .cell.hot{background:#fbe9e3;color:var(--hot);font-weight:700}
+  .cell.ok{background:#e3f1eb;color:var(--accent);font-weight:700}
+  .cell.err{background:#fbe0dc;color:#a1382a;font-weight:700}
+  .cell.pad{color:#b8c6c4;background:#f6f9f8}
+  .row2{margin-top:10px}
+  .io{margin-top:10px;font-size:12.5px;border-left:3px solid var(--accent);background:#eef6f3;border-radius:0 6px 6px 0;padding:7px 11px;min-height:42px}
+  .io code{font:11.5px Consolas,monospace;background:#fff;border-radius:4px;padding:1px 5px}
+  .controls{display:flex;gap:8px;align-items:center;margin:12px 0 0;flex-wrap:wrap}
+  button{font:inherit;font-size:12px;border:1px solid var(--line);border-radius:7px;padding:5px 12px;background:#fff;color:#2f4a48;cursor:pointer}
+  button:hover{border-color:var(--accent);color:var(--accent)}
+  .step{font:12px Consolas,monospace;color:var(--muted)}
+  .chips{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
+  .chip{border:1px solid var(--line);border-radius:999px;padding:2px 10px;font:11.5px Consolas,monospace;color:#3c5452;background:#fff}
+  .chip.bad{border-color:#e3a99c;color:#a1382a;background:#fdeeea}
+</style>
+</head>
+<body>
+<h1>SparseVector 的分段布局：<span style="font-family:Consolas,monospace">indices</span> 与 <span style="font-family:Consolas,monospace">values</span> 两个平行列表</h1>
+<div class="sub">下面是一枚示例稀疏向量（词项编号 2、7、15、40 的权重）。逐步看：排序、对齐、校验，以及什么算非法。</div>
+<div class="arr"><div class="lab">indices : List[int]   —— 严格升序，不能有重复（比如从模型来的原始顺序可能不是这样）</div>
+  <div class="cells" id="idx"></div></div>
+<div class="arr row2"><div class="lab">values : List[float]  —— 与 indices 等长；第 k 个权重只属于 indices[k]</div>
+  <div class="cells" id="val"></div></div>
+<div class="chips" id="chips"></div>
+<div class="io" id="io"></div>
+<div class="controls">
+  <button id="prev">上一步</button><button id="next">下一步</button>
+  <span class="step" id="step">步骤 1 / 5</span>
+</div>
+<script>
+(function(){
+  var rawIdx=[15,2,40,7], rawVal=[0.42,0.91,0.18,0.33];
+  var steps=[
+    {idx:rawIdx.slice(),val:rawVal.slice(),hot:[],err:[],io:"<code>__call__</code> 拿到 numpy 数组，先 <code>.tolist()</code>：此时 indices=[15,2,40,7] 无序，values 与之仍按位置对齐。直接构造会被 <code>__post_init__</code> 以「must be sorted in strictly ascending order」拒绝。",chips:["原始：未排序"]},
+    {idx:[2,7,15,40],val:[0.91,0.33,0.42,0.18],hot:[0,1,2,3],err:[],io:"<code>normalize_sparse_vector</code> 做 <code>sorted(zip(indices, values), key=lambda x: x[0])</code>，再把元组解包回两个列表。注意 values 跟着 index 一起移动，不是单独排序。",chips:["排序后：indices=[2,7,15,40]","values=[0.91,0.33,0.42,0.18]"]},
+    {idx:[2,7,15,40],val:[0.91,0.33,0.42,0.18],hot:[1],err:[],io:"构造 <code>SparseVector(indices=[2,7,15,40], values=[0.91,0.33,0.42,0.18], labels=None)</code>。<code>__post_init__</code> 逐条检查：都是 list；长度相等为 4；索引非负 int；后项严格大于前项。高亮这一列是说明——「词项 7 的权重是 0.33」由同一位置的两个列表共同表达。",chips:["len(indices)=4 = len(values)","labels=None"]},
+    {idx:[2,7,15,40],val:[0.91,0.33,0.42,0.18],hot:[],err:[],io:"集合层不使用这个排列做「字典查找」，而是把它作为 <code>SparseVector</code> 实例写入 <code>metadatas[i][target_key]</code>；底层稀疏索引按有序列号与权重做点积类打分。如果文本全由停用词组成，模型可能产出 <code>indices=[]</code> 与 <code>values=[]</code>，这是合法的空向量。",chips:["空向量合法：[] / []"]},
+    {idx:[7,7,15,40],val:[0.91,0.33,0.42,0.18],hot:[],err:[0,1],io:"反例：若原始索引含重复（这里是两个 7）或被加上负号（如 -1），<code>normalize_sparse_vector</code> 不会合并也不会做清洗，排序后原样交给构造器，<code>SparseVector.__post_init__</code> 在 <code>indices[i] &lt;= indices[i-1]</code>（重复）或 <code>idx &lt; 0</code>（负数）处抛 <code>ValueError</code>。",chips:["重复：[7,7,...]（违规）","负索引：idx &lt; 0（违规）"]}
+  ];
+  var idxEl=document.getElementById('idx'), valEl=document.getElementById('val');
+  var cells=4, i=0;
+  function render(){
+    var s=steps[i];
+    idxEl.innerHTML=''; valEl.innerHTML='';
+    for(var k=0;k<cells;k++){
+      var a=document.createElement('div'); a.className='cell'; a.innerHTML='<span class="pos">['+k+']</span>'+s.idx[k];
+      if(s.err.indexOf(k)>=0) a.classList.add('err'); else if(s.hot.indexOf(k)>=0) a.classList.add('hot');
+      idxEl.appendChild(a);
+      var b=document.createElement('div'); b.className='cell'; b.innerHTML='<span class="pos">['+k+']</span>'+s.val[k];
+      if(s.err.indexOf(k)>=0) b.classList.add('err'); else if(s.hot.indexOf(k)>=0) b.classList.add('ok');
+      valEl.appendChild(b);
+    }
+    document.getElementById('io').innerHTML=s.io;
+    var c=document.getElementById('chips'); c.innerHTML='';
+    s.chips.forEach(function(t,j){var d=document.createElement('span'); d.className='chip'+(s.err.length&&j===0?' bad':''); d.textContent=t; c.appendChild(d);});
+    document.getElementById('step').textContent='步骤 '+(i+1)+' / '+steps.length;
+  }
+  document.getElementById('next').onclick=function(){i=(i+1)%steps.length; render();};
+  document.getElementById('prev').onclick=function(){i=(i-1+steps.length)%steps.length; render();};
+  render();
+})();
+</script>
+</body>
+</html>
