@@ -101,6 +101,8 @@ refs:
 
 - **v2 新增**：[`f33-tiled-scan-batch-pack.md`](f33-tiled-scan-batch-pack.md) —— 16×16 tiled 扫描引擎：批量查询预打包、按配额流式扫描存储行、四路核完成度量换算
 
+- **v2 新增**：[`f34-scan-scorer-quads-tiles.md`](f34-scan-scorer-quads-tiles.md) —— 扫描评分器：quads 与 tiles 的二分，编译期选具体实现，统一四列度量收尾、任务限额与阈值回调
+
 
 ## 关键取舍
 

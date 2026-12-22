@@ -161,10 +161,11 @@ Vespa 是大规模实时搜索与向量检索平台：把文档建模、查询�
 - **v2 新增**：[`f59-map.md`](f59-map.md) —— Map 的逐格 applyAsDouble、类型只抬不换形与 MapSubspaces 分界
 
 - **v2 新增**：[`f60-rename.md`](f60-rename.md) —— Rename 的维度改名、丢维校验与零拷贝 withType 路径
-- **v2 新增**：[61-distance-calculator.md](f61-distance-calculator.md) —— DistanceCalculator 按属性度量绑定距离函数，逐候选求内部距离并换算 raw score
+- **v2 新增**：[`f61-distance-calculator.md`](f61-distance-calculator.md) —— DistanceCalculator 按属性度量绑定距离函数，逐候选求内部距离并换算 raw score
 - **v2 新增**：[ScriptParser：索引语言的解析入口与表达式树执行](f63-script-parser.md) —— 三类解析入口把脚本构为表达式树；发布校验、上下文中执行与更新适配路径
-- **v2 新增**：[62-tensor-expression-ranking.md](f62-tensor-expression-ranking.md) —— 排序表达式里的 join/reduce/map 嵌套：setup 类型推导与选路、解释器的指令与求值栈
+- **v2 新增**：[`f62-tensor-expression-ranking.md`](f62-tensor-expression-ranking.md) —— 排序表达式里的 join/reduce/map 嵌套：setup 类型推导与选路、解释器的指令与求值栈
 - **v2 新增**：[`f65-execution-context.md`](f65-execution-context.md) —— ExecutionContext 的当前值、命名变量表与 clear_state 边界，每文档一份；三个字段槽与类型表/值表的区分
+- **v2 新增**：[`f66-attribute-expression.md`](f66-attribute-expression.md) —— AttributeExpression 与 OutputExpression：写字段、类型硬约束与 SDField 的属性派生
 
 ## 关键取舍
 

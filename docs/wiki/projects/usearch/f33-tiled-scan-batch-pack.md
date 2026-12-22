@@ -110,7 +110,6 @@ refs:
 
 chunk 边界限制了 `rows_count`，行块循环在外层，查询块循环在内层。若文件或内存片段的 chunk 边界剩的小块不足一步，该块作为独立 `scan_block` 输入；内部 `step_rows` 再截断到 `block_rows`。候选节点编号为起点行加任务内的行偏移，不包含额外依赖矩阵输出排序的重编号。换算每条分数只改变该节点在本查询列上的贡献，不写界外槽。
 
-<figure class="wiki-viz" data-viz="usearch-tiled-pack-cache" data-kind="cache-hierarchy" data-title="打包块、流式行与缓存配额的容量关系"></figure>
 
 ## 一次操作里数据怎么变
 
