@@ -162,6 +162,7 @@ Vespa 是大规模实时搜索与向量检索平台：把文档建模、查询�
 
 - **v2 新增**：[`f60-rename.md`](f60-rename.md) —— Rename 的维度改名、丢维校验与零拷贝 withType 路径
 - **v2 新增**：[`f61-distance-calculator.md`](f61-distance-calculator.md) —— DistanceCalculator 按属性度量绑定距离函数，逐候选求内部距离并换算 raw score
+- **v2 新增**：[IndexManager：内存段与磁盘段的统一管理](f73-index-manager.md) —— 用源选择器隔离不同来源的同文档版本，刷盘、融合与预热各有提交边界
 - **v2 新增**：[DocumentDB：文档数据库与子数据库组织](f72-document-db.md) —— 固定三类子库角色、组合写入视图与刷盘入口，按配置差异替换内部组件
 - **v2 新增**：[SummaryExpression 与摘要读取：返回内容如何从独立文档路径取回](f71-summary-expression-storage.md)
 - **v2 新增**：[IndexExpression 与 AttributeExpression：三个输出算子在落点前的统一写入](f70-output-expression-destinations.md) —— 共用 `OutputExpression.doExecute` 写入；角色派生和物理存储不在叶子节点
