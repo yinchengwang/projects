@@ -41,7 +41,7 @@ refs:
 
 ### 两条被默认命令藏起来的路线：核验、假阳性、剪枝
 
-三族的讲法最容易混淆。`BTree` 的注释描述了排序副本、块头和单独可缓存的 B-tree；它的适用点在强选择、大量不同值的标量列。`Bitmap` 给每个不同值留位图，低基数是为什么选它，不是本仓证明过“低于 1000 才可用”的引擎硬门槛。Bool 在 Bloom 的拒绝示例里说明列类型不对；数值、布尔布尔和字符串不是可随意互换列。ZoneMap 的文档强调的是对范围的剪枝，不能从它读成精确的有序索引，也不能认为所有多点范围一定比 BTree 快。要判断某实际过滤计划走了哪一个，要求在相同数据、连接方式和表版本下查看计划并解释结果。
+三族值得对照：`BTree` 的注释描述的是排序副本、分块头和单独可缓存的主树，适用在强选择、大量不同值的标量列。`Bitmap` 给每个不同值留位图，低基数是选择理由，不是本仓证明过的引擎硬门槛；文档里一千的指引没有在构建器变成强制字段。布尔、数值、时间、字符串、二进制各有类型条件，不能因为都叫标量就毫无区别。ZoneMap 对范围的剪枝依赖能否从 min/max 排除块，不能把它当精确的有序索引，也不能认为所有数值范围一定比 BTree 快。要判断某实际过滤计划走了哪一个，要求在相同数据、连接方式和表版本下查看计划并解释结果。
 
 ## 数据结构长什么样
 
@@ -77,33 +77,33 @@ refs:
 
 <figure class="wiki-viz" data-viz="lancedb-scalar-rejection-route" data-kind="flow-chart" data-title="不同类型和参数问题，走列检查、插件或待训练时的分叉"></figure>
 
-### 两种带参数的建器在制造请求时就检查若
+### 两种带参数的构建器在制造请求时就检查
 
-`BloomFilterIndexBuilder::number_of_items` 在零值时立刻返回 `InvalidInput`，不把这个零塞进去等后端；`probability` 要求有限、严格位于 0 和 1 之间，NaN、无穷、零、一或越界均被反射。`RTreeIndexBuilder::page_size` 要求至少 2。`make_index_params` 序列化这两份结构再 `with_params` 交给 Lance，不会在本地补写环境变量或填入 8192、4096 这些文档默认值。测试 `test_create_builtin_scalar_index` 还从数据集统计中检查 Bloom 的 `number_of_items=2`、`probability=0.01` 被带过训练并在按索引名保存的统计上出现，证明适配并非只做形状序列化而消失。该数不是从行数推出来的最优值，也不是实际假阳性率测值。
+`BloomFilterIndexBuilder::number_of_items` 在零值时立刻返回 `InvalidInput`，不把这个零塞进去等后端；`probability` 要求有限、严格位于 0 和 1 之间，NaN、无穷、零、一或越界均返回错误。`RTreeIndexBuilder::page_size` 要求至少 2。`make_index_params` 序列化这两份结构再 `with_params` 交给 Lance，不会在本地补写环境变量或填入 8192、4096 这些文档默认值。测试 `test_create_builtin_scalar_index` 还从数据集统计中检查 Bloom 的 `number_of_items=2`、`probability=0.01` 被带过训练并在按索引名保存的统计上出现，证明适配并非只做形状序列化而消失。该数不是从行数推出来的最优值，也不是实际假阳性率测值。
 
-### 参数载体能保存，表也能并存多个索引
+### 参数载体与同一表的多个标量索引
 
-八个索引请求的结构并不共享一个统一的持久化字节布局。来源提供的是不同 builder、各自转成 Lance 参数，以及 `Index` 里一列标量可以并存互不替代的索引。此仓在不强制所有族出现在同一个表的前提下仍提供一致的多索引台账：在创建流程中先明确当前列，后创建可由独立名称指定，这个通用机制已在索引族页描述。此处能说的是八个入口向同一类发布流程提交请求，证据包括列表中不同类型的返回、FM 的统计、RTree 指定空间名称以及 LabelList 的单独统计。并不因此把八个族的时间复杂度或磁盘布局视成同一个结构。
+这些请求没有共享一个统一的持久化字节布局。不同 builder 各自转成 Lance 参数；同一表可保留用于不同列的索引，甚至在一列上并存互不替代的索引。创建做法与其他索引一致：在已有表上先给本次请求挑出目标列，新索引可以独立名称标识，公共的多索引机制在索引族页有专述。八个入口向同一类发布流程提交请求，证据包括列表中不同类型的返回、FM、RTree 和 LabelList 的统计与名称。这里展示的是构建请求与类型登记的层次，不是把八个族的查询代价、磁盘块和空间页视成同一结构。
 
 ### 不是所有索引都会让同一个谓词走 ScalarIndexQuery
 
-内置标量测试对同一个 Bloom 表，用 text 等于 abc、IS NULL 和等于空串分别查询，且只在 `text = 'abc'` 的谓词上断言执行计划含有 `ScalarIndexQuery`；三种查询的结果数量都认为应保留。这是过滤正确性、有无索引走某计划的两类观测。不能只看结果数量一致，便断言 IS NULL 由 Bloom 提供；也不能把某个例子看到 ScalarIndexQuery 当成另一族或另一谓词必然命中。空间测试中两类被列举的是相交和 IS NULL，包层只检查计划字面就能证明后者也是由 RTree 走出的路径吗？本仓的测试文字并不能把该相关性提升为类型定理。正因存在 planner 能选扫描、选专门索引、或依包层不同路径执行，应用要关心执行的是哪些节点以及是否覆盖，而不仅是创建返回无错。
+内置标量测试对同一个 Bloom 表，用 text 等于 abc、IS NULL 和等于空串分别查询，且只在 `text = 'abc'` 的谓词上断言执行计划含有 `ScalarIndexQuery`；三种查询的结果数量都认为应保留。这是过滤正确性、有无索引走某计划的两类观测。不能只看结果数量一致，便断言 IS NULL 由 Bloom 提供；也不能把某个例子看到 ScalarIndexQuery 当成另一族或另一谓词必然命中。空间例中相交和 IS NULL 两条查询都执行并取得正确行数，循环里对两个都断言计划出现 `ScalarIndexQuery`，因此该 RTree 样例不仅证明类型和统计，也展示一个空间条件与空值条件被列入的查询计划。能否推广到其他空值组合、其它数据分布和连接方式，仍需以实际计划验证；读取查询返回的行数与读取所用索引节点是两个不同观测。
 
 ## 一次操作里数据怎么变
 
-请求开始时，列表存有序候选，文本和空间字段还都是原始行。调用 `create_index(&["tags"], Index::LabelList(Default::default()))`，先构造带族的请求，此时只是选中标签列表而不是创建一条位图。`prepare_index` 确认为单个列并从 schema 解析字段，接着确定参数种类并对列表调用 `LabelListIndexPlugin` 支持判定；它是 LargeList 字符串的已知可通案例。回答为可训练后，另外产生 `ScalarIndexParams::for_builtin(BuiltinIndexType::LabelList)`。到此交接的仍然是训练器输入；标签的倒排值、位图或具体模型不在本仓内存预先制造。
+请求开始时，表中保留原来的行、标签和坐标，只是调用方选定一列要用标签列表索引。调用 `create_index(&["tags"], Index::LabelList(Default::default()))`，先构造带族的请求，此时只是选中标签列表而不是创建一条位图。`prepare_index` 确认为单个列并从 schema 解析字段，接着确定参数种类并对列表调用 `LabelListIndexPlugin` 支持判定；它是 LargeList 字符串的已知可通案例。回答为可训练后，另外产生 `ScalarIndexParams::for_builtin(BuiltinIndexType::LabelList)`。到此交接的仍然是训练器输入；标签的倒排值、位图或具体模型不在本仓内存预先制造。
 
 `build_index` 将 prepared 传入后端 `create_index_builder`，`.train(opts.train)` 决定训练调用，方法名与参数形式允许标量训练。对 Bloom，前面的相同流程还带上有 `number_of_items` 与 `probability` 的 JSON，训练成功后将类型和配置统计反馈出来；普通公共测试使用同一数据追加后再建索引，读回 `num_indexed_rows` 为 8 且未索引为 0。这里还观察到一个容易遗漏的变化：用 `train(false)` 创建一次确实存在空索引，后来再用同列（无 `replace(false)` 限制）创建时配置训练，改成完整的持有覆盖行统计。不能将一次空索引的统计当成数据已经训练，也不能说这个行为适用于已不兼容参数或不同列的覆盖。这些测试说明本仓对显式创建/替换选项的传递以及 Lance 构建结果，不是八个族共用的新写入语义。
 
-实际筛选时，位置、标签、缓存、文本或空间的行 ID 由依赖的组织方式提供，然后包装采行、应用对应的剩余条件。以 FM 为例，仅在字符串数据建好后通过 `only_if` 查找包含固定子串的 world，读回一条，并看到 FM 的索引统计。这一步证明例子执行和命中的统计，原列没有变成只说“包含 world”的摘要；变 schema、删索引、写新行后，还要按具体操作看覆盖与可读状态。查询计划使用哪一路和准确精度、是否有假阳性二次验证，都应在观测中判断。页面不提传闻中的 ZoneMap 实际多少使用率，不把 Bloom 的缺页率当测量。
+实际筛选时，位置、标签、缓存、文本或空间的行 ID 由依赖的组织方式提供，包装再采出对应行并执行必要验证，再据此输出结果。以 FM 为例，仅在字符串数据建好后通过 `only_if` 查找包含固定子串的 world，读回一条，并看到 FM 的索引统计。这一步说明该例能够执行且索引统计和匹配结果可见，原列没有变成只保存“包含 world”的摘要；变更数据、删索引或写新行后，要按具体操作核实覆盖与可读状态。索引能否使用、距离或逻辑比较的语义和假阳性检验，都应在这次读取结果与计划中判断；不能拿未经测量的命中率、压缩率或可能的使用率当实测报告。
 
 ## 关键取舍
 
-先按条件选索引，再看带来什么成本。BTree 的文档说适合强选择性、多数不同的值，因为排序铺开能较快定位；Bitmap 为每个值配位图，更容易服务低基数条件，但不同值多时，固定内容和查找面可能变得不经济。对`价格 > 10` 与“标签包含 blue”两种语义，选择节点、读取布局和可省略的行不同；标签列表还要考虑数组形状和谓词是任一项还是全体项。条件变化时，最好让计划说明与统计一起参与决定，而非用一张低端硬性的阈值表。
+先按条件选索引，再看成本。BTree 的文档说适合强选择性、多数不同的值，因为排序铺开能较快定位；Bitmap 为每个值配位图，更容易服务低基数条件，但不同值多时，位图内容和查值开销可能加大。对数值列的价格范围条件与“标签包含 blue”，读取的块、位图和可选行不同；标签列表还要考虑数组形状和谓词是任一项还是全体项。条件变化时，最好让计划说明与统计一起参与决定，而非用一张固定的阈值表。
 
-Bloom 以空间换速度，但文档明确有望存在假阳性；候选后还有验证意味着不能把过滤器只输出的组直接当最终行。假阳性建得少不一定意味着整个查询更快，期望条目数设得过小或概率选得过低也会增加构造/检查压力；文档的环境覆盖也意味着要运行前后环境一致，否则默认值和占用比较可能不同。ZoneMap 的 min/max 很适于排除范围较偏的块，但分布接近、范围较宽或常被扫描的块收益不同；也不否认一个低选择性等值可以先被范围摘要略过部分块，这要在实际计划中证实。BTree 的论文级成本估算、Bloom 的期望条目与空间估计、NGram 的角标数都只作为设计量，不能作为本仓的实测结果或把派生为写入约束。
+Bloom 以空间换速度，但文档明确提及假阳性；候选后还有验证意味着不能把过滤器只输出的组直接当最终行。假阳性少不一定意味着整个查询更快，期望条目数设得过小或概率选得过低也会增加构造、检查压力；文档的环境覆盖意味着要确认运行前后环境一致，否则默认值和占用比较可能不同。ZoneMap 的 min/max 很适于排除范围较偏的块，但分布接近、范围较宽或常被扫描的块收益不同；也不否认低选择性等值可以先被摘要略过部分块，这要在实际计划中证实。各类过滤器的空间代价、分区和构建设置都应以具体实现的数据为准，不由这里的概览或概念例推导实测；期望概率也不能代替写入容量约束。
 
-FM 与 NGram 一个以原始字节为搜索面、一个以字符串的短模式为搜索面，不要因它们都说 substring 就默认可替换。简单说，FM 不解释 Unicode 字符边界，NGram 对不同模式和 pattern 有具体支持面，FTS 又对词语编排、打分有独立参数和反转匹配语义。引擎依赖或版本也会影响哪些块可裁，远端需要它所支持的功能；仓库注释里 RTree 写明需要功能标记和远端服务能力，不能用改动客户端 enum 绕过。
+FM 与 NGram 一个以原始字节为搜索面、一个以字符串的短模式为搜索面，不要因它们都说 substring 就默认可替换。文档把 FM 放在原始字节上，NGram 则把默认 trigram 作为参数背景，FTS 又对词语编排、打分有独立参数和匹配语义。引擎依赖或版本也会影响哪些块可裁，远端还需支持相应功能；RTree 注释强调本地功能标记和远端服务能力，不能仅凭客户端有枚举就绕过这些条件。
 
 ## 边界与常见误解
 
@@ -119,11 +119,11 @@ FM 与 NGram 一个以原始字节为搜索面、一个以字符串的短模式�
 - [八种标量构建器与局部参数校验](https://github.com/lancedb/lancedb/blob/main/rust/lancedb/src/index/scalar.rs)：`BTreeIndexBuilder`、`BitmapIndexBuilder`、`LabelListIndexBuilder`、`FmIndexBuilder`、`ZoneMapIndexBuilder`、`NGramIndexBuilder`、`BloomFilterIndexBuilder`、`RTreeIndexBuilder`、`PluginIndexBuilder`、`scalar_index_parameters`。
 - [索引枚举与适用面说明](https://github.com/lancedb/lancedb/blob/main/rust/lancedb/src/index.rs)：`Index`、`IndexType`。
 - [类型检查、参数组装与集成例](https://github.com/lancedb/lancedb/blob/main/rust/lancedb/src/table/create_index.rs)：`make_index_params`、`scalar_index_params`、`validate_index_type`、`get_index_type_for_field`、`test_create_builtin_scalar_index`、`test_create_label_list_index`。
-- [面对象检查与 ST 支持测试](https://github.com/lancedb/lancedb/blob/main/rust/lancedb/src/utils/mod.rs)：`supports_scalar_index`、`supports_btree_field`、`supports_zonemap_field`、`supported_fm_data_type`。
+- [字段支持检查与 FM 入口](https://github.com/lancedb/lancedb/blob/main/rust/lancedb/src/utils/mod.rs)：`supports_scalar_index`、`supports_btree_field`、`supports_zonemap_field`、`supported_fm_data_type`。
 
 ## 参考
 
-- [LanceDB 源码仓库](https://github.com/lancedb/lancedb)，本页核心为工作区 Rust 构建器、适配层、类型支持与集成例；未开 `geo` 时空间分支受 feature 约束。
+- [LanceDB 源码仓库](https://github.com/lancedb/lancedb)，这些事实来自工作区 Rust 构建器、适配层、类型支持与集成例；`geo` feature 未开启时空间分支不能当成 native 能力使用。
 - [Lance 源码仓库](https://github.com/lance-format/lance)：标量索引训练、块结构、位图和空间索引实现不在仓内，适用环境变量和默认值主要依源码文档。
 - [Index 请求枚举与 IndexType](f41-index-enum-family.md)：通用枚举与插件路径的更大上下文，本页只讲标量八族。
 

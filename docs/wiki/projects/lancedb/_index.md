@@ -127,6 +127,7 @@ refs:
 - **v2 新增**：[`f42-ivf-builder-parameters.md`](f42-ivf-builder-parameters.md) —— IVF 构建器参数面：距离、分区、采样、迭代与目标大小的交接
 - **v2 新增**：[`f43-pq-subvector-defaults.md`](f43-pq-subvector-defaults.md) —— PQ 参数与子向量数建议：缺省段数、位宽与构建请求的交接
 - **v2 新增**：[`f44-ivf-hnsw-combinations.md`](f44-ivf-hnsw-combinations.md) —— HNSW 组合索引：分区内图导航与三种向量表示的叠加
+- **v2 新增**：[`f45-scalar-index-family.md`](f45-scalar-index-family.md) —— 标量索引家族：八种索引变体、谓词加速面与参数交接
 
 ## 源码落点
 
