@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>一批对象如何聚成一次请求体</title>
+<!-- viz: project=weaviate feature=replica-transport-batch-clients
+     source: adapters/clients/replication.go#OverwriteObjects
+     kind: collection-state
+     steps: 4 -->
+<style>
+*{box-sizing:border-box}body{margin:0;padding:16px;background:#fff;color:#1b2f31;font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:15px;margin:0 0 3px}.sub{color:#5f7375;font-size:12px;margin-bottom:10px}
+.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
+.card{border:1px solid #d5e3e7;border-radius:9px;padding:10px 12px;background:#f6fafb;min-height:92px}
+.card .h{font:700 12px Consolas,monospace;color:#1d5f78}.card .v{font-size:12px;color:#33484b;margin-top:4px}
+.card.hot{background:#e8f4f7;border-color:#3a8aa3}.card.warn{background:#fdf4e3;border-color:#d9a441}
+.card.dim{opacity:.45}.ctr{display:flex;gap:8px;margin-top:12px;align-items:center}
+button{font:inherit;font-size:12px;border:1px solid #c9d9de;border-radius:7px;padding:5px 11px;background:#fff;color:#1a4d66;cursor:pointer}
+button.primary{background:#1a6a80;border-color:#1a6a80;color:#fff}.pos{margin-left:auto;color:#5f7375;font-size:12px}
+.exp{margin-top:10px;border:1px solid #d5e3e7;border-radius:8px;background:#f6fafb;padding:9px 12px;font-size:12px;min-height:56px}
+.note{margin-top:8px;font-size:11px;color:#5f7375}
+</style>
+</head>
+<body>
+<h2>一批对象如何聚成一次请求体</h2>
+<div class="sub">同一批差异在源端先聚成 VObject 列表，再序列化、压缩、一次发走；服务端按对象逐条回执。</div>
+<div id="viz" class="grid"></div>
+<div class="ctr"><button id="prev">上一步</button><button id="next" class="primary">下一步</button><button id="reset">重来</button><span class="pos">第 <b id="cur">1</b> / <span id="tot">4</span> 步</span></div>
+<div class="exp" id="exp"></div>
+<div class="note">集合里装的是已筛好的差异对象；每个对象带自己的 StaleUpdateTime，传输层只负责成批搬运。</div>
+<script>
+var ITEMS=[
+ {h:"待传集合",v:"objectsToPropagate：UUID + 源端 UpdateTime + 目标端 StaleUpdateTime",cls:"hot"},
+ {h:"VObject 列表",v:"buildPropagationBatch 把原始字节包成 VObject{RawBytes, StaleUpdateTime}",cls:""},
+ {h:"编码正文",v:"VersionedObjectList.MarshalRaw 或 MarshalV2 产出整批字节",cls:""},
+ {h:"压缩请求体",v:"zstdEncoder.EncodeAll 得到 bodyCompressed，设 X-Request-Compression: zstd",cls:""},
+ {h:"一次 HTTP PUT",v:"newHttpReplicaRequest 指向 _overwrite；不逐对象发请求",cls:"hot"},
+ {h:"逐对象回执",v:"[]RepairResponse：ID / UpdateTime / Deleted / Err",cls:"warn"}
+];
+var STEPS=[
+ {title:"源端先筛出差异子集",body:"objectsToPropagateWithinRange 用 CompareDigests 只保留目标缺失或源端更新的对象，于是待传集合已经不含相同版本的对象。"},
+ {title:"包装成 VObject 列表",body:"buildPropagationBatch 对每个 UUID 取原始字节，填 RawBytes 与目标端旧时间 StaleUpdateTime，组成同质的一批。"},
+ {title:"编码后压缩成单个 body",body:"REST 侧 OverwriteObjects 走 MarshalRaw 或 MarshalV2，再 zstd 压缩；gRPC 侧把同一批字节塞进 OverwriteObjectsRequest.VobjectsData。"},
+ {title:"一次往返拿回逐对象回执",body:"服务端返回切片级结果，失败对象可逐条带 Err；调用方按回执决定是否本地删除或标记未解决。"}
+];
+var TILES=[
+ {h:"待传集合",v:"已筛出的差异：缺失或更旧的对象",cls:"hot"},
+ {h:"VObject{RawBytes}",v:"原始字节 + StaleUpdateTime",cls:""},
+ {h:"编码正文",v:"MarshalRaw / MarshalV2",cls:""},
+ {h:"zstd 压缩",v:"EncodeAll → bodyCompressed",cls:""},
+ {h:"单请求：PUT _overwrite",v:"一轮只发一个请求体",cls:"hot"},
+ {h:"[]RepairResponse",v:"逐对象回执，可带 Err",cls:"warn"}
+];
+var i=0,box=document.getElementById("viz");
+function show(){
+  box.innerHTML="";
+  TILES.forEach(function(t,k){
+    var d=document.createElement("div");d.className="card "+(t.cls||"")+" "+(k<=i?"":"dim");
+    d.innerHTML="<div class='h'>"+t.h+"</div><div class='v'>"+t.v+"</div>";box.appendChild(d);
+  });
+  document.getElementById("exp").innerHTML="<b>第 "+(i+1)+" 步 · "+STEPS[i].title+"</b><br>"+STEPS[i].body;
+  document.getElementById("cur").textContent=i+1;document.getElementById("tot").textContent=STEPS.length;
+}
+document.getElementById("prev").onclick=function(){if(i>0){i--;show();}};
+document.getElementById("next").onclick=function(){if(i<STEPS.length-1){i++;show();}};
+document.getElementById("reset").onclick=function(){i=0;show();};
+show();
+</script>
+</body>
+</html>

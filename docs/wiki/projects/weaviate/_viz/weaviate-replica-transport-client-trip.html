@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>一次副本 OverwriteObjects 的客户端到服务端事务路径</title>
+<!-- viz: project=weaviate feature=replica-transport-batch-clients
+     source: adapters/clients/replication.go#OverwriteObjects
+     kind: sequence-diagram
+     steps: 5 -->
+<style>
+*{box-sizing:border-box}body{margin:0;padding:16px;background:#fff;color:#1b2f31;font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:15px;margin:0 0 3px}.sub{color:#5f7375;font-size:12px;margin-bottom:10px}
+svg{display:block;width:100%;height:auto}.life{stroke:#c9dcd6;stroke-width:1.2;stroke-dasharray:4 4;fill:none}
+.actor rect{fill:#eef4f2;stroke:#b8ccc6;stroke-width:1.3;rx:5}.actor text{font-size:11px;fill:#173d37;font-weight:600}
+.msg{stroke:#8aa8a2;stroke-width:1.4;fill:none;marker-end:url(#arrow)}.msg.back{stroke:#d0604f;stroke-dasharray:5 3;marker-end:url(#arrow-back)}
+.msg.hot{stroke:#176b55;stroke-width:2.6}.msg-lab{font-size:10.5px;fill:#456863}.msg-lab.back{fill:#a14434}
+.focus-band{fill:rgba(23,107,85,.06)}.num-bg{fill:#7b8f8b}.num-bg.hot{fill:#176b55}.num{font-size:9px;fill:#fff}
+.controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid #dbe7e4;border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+.controls button:disabled{opacity:.4;cursor:default}.stepno{margin-left:auto;font-size:11.5px;color:#5f7375}
+.explain{margin-top:12px;border:1px solid #e0e9e7;border-radius:9px;background:#f7faf9;padding:11px 13px;min-height:72px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+.note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>一次副本 OverwriteObjects 的客户端到服务端事务路径</h2>
+<div class="sub">异步复制一轮 hashBeat 里，源端把一批 VObject 编成单个请求体发往目标端，回执逐对象返回。</div>
+<svg id="seq" viewBox="0 0 760 420">
+  <defs>
+    <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#8aa8a2"/></marker>
+    <marker id="arrow-back" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#d0604f"/></marker>
+  </defs>
+</svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">实线向右是请求，虚线向左是回执。没有版本清单流，也没有分块流：差异在调用前由 CompareDigests 筛好。</div>
+<script>
+var ACTORS=[{id:"src",label:"源 shard A"},{id:"rc",label:"replicationClient"},{id:"svc",label:"目标 REST / gRPC"},{id:"dst",label:"目标分片 B"}];
+var MSGS=[
+ {from:"src",to:"rc",label:"一批 VObject{RawBytes, StaleUpdateTime}",kind:"fwd",step:0},
+ {from:"rc",to:"rc",label:"MarshalRaw → zstd 压缩",kind:"self",step:1},
+ {from:"rc",to:"svc",label:"PUT _overwrite（单请求体）",kind:"fwd",step:2},
+ {from:"svc",to:"dst",label:"putOverwriteObjects → 条件覆写",kind:"fwd",step:3},
+ {from:"svc",to:"rc",label:"[]RepairResponse（逐对象回执）",kind:"back",step:4},
+ {from:"rc",to:"src",label:"resolveObjectConflict 按删除策略收敛",kind:"back",step:4}
+];
+var STEPS=[
+ {title:"源端备好一批 VObject",body:"collectObjectsToPropagate 先筛出需要推送的对象；buildPropagationBatch 把原始字节包成 VObject，并填上目标端的 StaleUpdateTime。"},
+ {title:"编码与压缩",body:"replicationClient.OverwriteObjects 判定 raw 批量后 MarshalRaw，再 zstd 压缩成一个请求体，带 X-Request-Encoding 头。"},
+ {title:"一次 PUT 到 _overwrite",body:"newHttpReplicaRequest 指向目标分片的 _overwrite；它不做逐 RPC 重试，失败由异步调度器下一轮整周期重试。gRPC 路径同理是一元调用。"},
+ {title:"目标侧逐条校验落盘",body:"putOverwriteObjects 解码后交给 OverwriteObjects：每条比较 StaleUpdateTime 与当前版本，再写对象或墓碑，产出 []RepairResponse。"},
+ {title:"回执回到源端",body:"回执经 resolveObjectConflict 按 DeleteOnConflict / TimeBasedResolution / NoAutomatedResolution 决定本地是否删除或标记未解决。"}
+];
+var X0=95,DX=190,TOP=14,ACTOR_H=32,Y0=72,DY=44;
+var svg=document.getElementById("seq"),NS="http://www.w3.org/2000/svg",cur=0;
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e;}
+function render(){
+  var defs=svg.querySelector("defs");
+  while(svg.lastChild&&svg.lastChild!==defs)svg.removeChild(svg.lastChild);
+  var H=Y0+MSGS.length*DY+40;svg.setAttribute("viewBox","0 0 760 "+H);
+  MSGS.forEach(function(m,i){if(m.step===cur)svg.appendChild(el("rect",{x:24,y:Y0+i*DY-20,width:712,height:38,"class":"focus-band"}));});
+  ACTORS.forEach(function(a,i){var x=X0+i*DX;svg.appendChild(el("line",{x1:x,y1:TOP+ACTOR_H,x2:x,y2:H-18,"class":"life"}));});
+  ACTORS.forEach(function(a,i){var x=X0+i*DX,w=150;var g=el("g",{"class":"actor"});g.appendChild(el("rect",{x:x-w/2,y:TOP,width:w,height:ACTOR_H}));g.appendChild(el("text",{x:x,y:TOP+21,"text-anchor":"middle"},a.label));svg.appendChild(g);});
+  MSGS.forEach(function(m,i){
+    var y=Y0+i*DY,ia=ACTORS.findIndex(function(a){return a.id===m.from}),ib=ACTORS.findIndex(function(a){return a.id===m.to}),hot=m.step===cur;
+    if(m.kind==="self"){
+      var x=X0+ia*DX;svg.appendChild(el("path",{d:"M"+x+","+(y-12)+" h46 v22 h-46","class":"msg"+(hot?" hot":"")}));
+      svg.appendChild(el("text",{x:x+54,y:y+2,"class":"msg-lab"},m.label));
+    }else{
+      var xa=X0+ia*DX,xb=X0+ib*DX,back=m.kind==="back";
+      svg.appendChild(el("line",{x1:xa,y1:y,x2:xb,y2:y,"class":"msg"+(back?" back":"")+(hot?" hot":"")}));
+      svg.appendChild(el("text",{x:(xa+xb)/2,y:y-6,"text-anchor":"middle","class":"msg-lab"+(back?" back":"")},m.label));
+    }
+    var dx=(m.kind==="back"?X0+ib*DX:X0+ia*DX)+26,g=el("g",{});
+    g.appendChild(el("circle",{cx:dx,cy:y,r:8,"class":"num-bg"+(hot?" hot":"")}));
+    g.appendChild(el("text",{x:dx,y:y+3.5,"text-anchor":"middle","class":"num"},String(i+1)));
+    svg.appendChild(g);
+  });
+  var s=STEPS[cur];document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div>';
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render();}};
+document.getElementById("reset").onclick=function(){cur=0;render();};
+render();
+</script>
+</body>
+</html>
