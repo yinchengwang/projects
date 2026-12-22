@@ -124,6 +124,7 @@ refs:
 - **v2 新增**：[`f39-take-offsets-row-ids.md`](f39-take-offsets-row-ids.md) —— take_offsets 与 take_row_ids：从唯一行查表到出现次数恢复
 - **v2 新增**：[`f40-order-by-scan-in-order.md`](f40-order-by-scan-in-order.md) —— order_by 与 scan_in_order：存储顺序和结果排序是两套契约
 - **v2 新增**：[`f41-index-enum-family.md`](f41-index-enum-family.md) —— Index 请求枚举与 IndexType 描述枚举：共用入口下的索引家族
+- **v2 新增**：[`f42-ivf-builder-parameters.md`](f42-ivf-builder-parameters.md) —— IVF 构建器参数面：距离、分区、采样、迭代与目标大小的交接
 
 ## 源码落点
 
