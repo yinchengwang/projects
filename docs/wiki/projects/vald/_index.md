@@ -116,6 +116,8 @@ refs:
 
 - **v2 新增**：[`f33-rotation-job-operator.md`](f33-rotation-job-operator.md) —— 轮转作业协调器：按注解发现缺口，去重、限额再创建 Job
 
+- **v2 新增**：[`f34-ngt-start-auto-index.md`](f34-ngt-start-auto-index.md) —— NGT 服务启动：随机延迟后的四路 ticker 与自动索引水位
+
 ## 源码落点
 
 | 路径 | 符号 | 作用 |
