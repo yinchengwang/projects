@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>谁持有脏日志，谁有权更新清单</title>
+<!-- viz: project=chroma feature=truncate-dirty-log-gc
+source: rust/garbage_collector/src/operators/truncate_dirty_log.rs#collect_dirty_logs
+source: rust/garbage_collector/src/operators/truncate_dirty_log.rs#collect_member
+source: rust/log/src/grpc_log.rs#dirty_log_members
+source: rust/log/src/grpc_log.rs#garbage_collect_phase2_for_dirty_log
+source: rust/log-service/src/lib.rs#MarkDirty
+kind: graph-relate
+steps: 4 -->
+<style>
+*{box-sizing:border-box}body{margin:0;padding:24px;color:#163541;background:#fff;font:15px/1.55 "Segoe UI","Microsoft YaHei",sans-serif}main{max-width:1100px;margin:auto}h1{font-size:26px;margin:0 0 5px}p{color:#506876;margin:4px 0 13px}button{font:inherit;color:#173a49;background:#edf6fa;border:1px solid #a4bdca;padding:6px 11px;border-radius:6px;margin:2px 5px 2px 0;cursor:pointer}button[aria-pressed=true]{color:#fff;background:#08706c}svg{width:100%;height:auto;border:1px solid #b7cedb;border-radius:10px;background:#f1f7fb}.legend{margin:12px 0;color:#506a7b}.legend span{margin-right:14px}aside{background:#e9f4f2;border-left:4px solid #08706c;padding:12px 16px}footer{color:#536b78;font-size:13px;margin-top:12px}
+</style></head><body><main><h1>跨进程回收：操作者、owner 与持久化清单</h1><p>点击选择 GC 时的成员快照，观察谁是调用方，谁才有权执行第二阶段。虚线是控制引用，不是 S3 网络连接。</p><div id="choices"></div><svg id="graph" role="img" aria-label="GC、当前成员、调度台、脏日志文件和清单之间的控制引用"></svg><div class="legend"><span>实线：当前阶段主动操作或发请求</span><span>虚线：此前建立的身份引用、待匹配对象或持久化归属</span></div><aside id="info" aria-live="polite"></aside><footer>图中成员名用短例；真实节点 ID 与 dirty- 前缀是格式化字符串，不是逐秒轮询的活动记录。每次只画一轮 GC 的控制关系。</footer></main><script>
+const sc=[['退役17留在盘上','成员 0、16','0','16',false],['16 已离线','成员 0、16','0','16',true],['全部健康','成员 0、16','0、16','16',false],['没有活动成员','空列表','—','16',false]];
+function render(n){const [heading,now,owner,bad,down]=sc[n];let s='';
+const box=(x,y,w,h,title,sub,tone,active)=>{s+=`<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="10" fill="${tone}" stroke="${active?'#08706c':'#9cb7c9'}" stroke-width="${active?3:1.5}"/><text x="${x+w/2}" y="${y+31}" text-anchor="middle" font-size="17" font-weight="700">${title}</text><text x="${x+w/2}" y="${y+56}" text-anchor="middle" font-size="13">${sub}</text>`};
+box(32,24,340,94,'GarbageCollector · TruncateDirtyLogOperator','storage: Storage + logs: Log','#d6eef0',true);
+box(698,24,382,94,'脏日志前缀 dirty-16','独立 WAL3 日志，按成员命名','#edf3f7',false);
+box(757,165,264,93,'LogService 成员 16','owner 才可修改 dirty-16','#e6f3e2',!down);
+box(738,305,308,104,'manifest 持久化清单','可能仍引用旧段；无自动过期','#edf0fa',false);
+box(32,165,359,92,'logs.dirty_log_members()','当前 members：'+now,'#edf5fa',!down);
+box(28,315,393,94,'garbage_collect_phase1_compute_garbage','S3 工厂打开具体脏日志，生成 GARBAGE 计划','#fcf0d8',false);
+const line=(x1,y1,x2,y2,dash='',c='#08706c',w=2)=>{s+=`<path d="M${x1} ${y1} L${x2} ${y2}" fill="none" stroke="${c}" stroke-width="${w}"${dash?' stroke-dasharray="'+dash+'"':''}/>`;};
+const tx=(x,y,t,c='#126166')=>{s+=`<text x="${x}" y="${y}" text-anchor="middle" font-size="13" fill="${c}">${t}</text>`};
+line(375,70,690,70);tx(533,56,n===3?'空列表：不构造成员任务':'遍历快照里的 owner');
+if(n!==3){line(209,266,209,314,'',down?'#a78286':'#08706c');tx(226,297,down?'成员 16 尝试失败，仍继续别项':'成员 16 没有脏日志游标 → Skipped','#596977');}
+line(431,190,730,190,'',down?'#a78286':'#08706c');tx(580,180,down?'建立连接失败，归入 failed':'请求携带 DirtyLog(16)');line(887,119,887,162,'','#a47e3d');tx(886,136,'盘上可能残留');line(690,69,383,69);
+line(794,258,747,305,'','#627b9f');tx(702,272,'成功后返回 to GC','#50658c');
+line(425,343,602,343,'','#a78286');line(602,343,602,123,'','#a78286');line(258,405,213,425,'4 4','#a78286');line(260,429,256,427,'4 4','#a78286');tx(284,439,'phase3 删除', '#925653');tx(716,136,'phase 3 读盘复核', '#925653');
+if(n===0||n===2){tx(618,360,'两份成员授权成功：第三阶段按原 Gen 删除清单以外对象', '#116b60');}else if(n===1){tx(576,391,'失败 1 / 2 → PartialFailure；只重试失败成员，盘上对象不等于可删队列','#925653');}else{tx(589,397,'直接 Ok：什么也不访问，也不删退役 17 的盘上遗留。','#925653');}
+s+=`<text x="27" y="443" font-size="13">仅示意控制关系：${heading}。同一 snapshot 中不同成员不是同一日志；不把对象位置或旧成员数当作当前活动成员表。</text>`;
+document.getElementById('graph').innerHTML=s;document.querySelectorAll('[data-n]').forEach(b=>b.setAttribute('aria-pressed',String(+b.dataset.n===n)));
+const remarks=[['只有成员 16 被访问。盘上早已退役的 17 不在列表里，GC 不根据 storage 能否列出它的对象来补全 owner。','参与成员各自有独立任务。清单没有到期日，不能假装没人消费就会自动消失。'],['成员 0 健康、16 连不上，不能因为 0 成功就删 16 的旧物。错误收束成 PartialFailure { failed: 1, total: 2 }。','主循环等齐这些独立任务；失败不能替另一个成员取消已经进行的回收。'],['keys=0、16，即使数字有空隙也不是对 1 到 16 做循环；实际调用方是快照里的两个字符串。','成功的取出结果是 Collected；其余含义不同的 Skipped 不计为失败。'],['Log::InMemory 与 Log::Sqlite 的风格成员查询返回空列表，是本地模式尚未执行此清理路径的边界，不是对象存储皆为空池的证明。']];
+document.getElementById('info').innerHTML='<strong>'+heading+'</strong><br>'+remark(0)+'<br>'+remark(1);
+function remark(b){return remarks[n][b]}
+}
+document.getElementById('choices').innerHTML=sc.map((x,n)=>`<button data-n="${n}">${x[0]}</button>`).join('');document.getElementById('choices').onclick=e=>{if(e.target.dataset.n!==undefined)render(+e.target.dataset.n)};render(0);
+</script></body></html>

@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>脏日志清理：三类落盘状态的前后对照</title>
+<!-- viz: project=chroma feature=truncate-dirty-log-gc
+source: rust/garbage_collector/src/operators/truncate_dirty_log.rs#TruncateDirtyLogOperator
+source: rust/wal3/src/writer.rs#garbage_collect_phase2_update_manifest
+source: rust/wal3/src/writer.rs#garbage_collect_phase3_delete_garbage
+source: rust/wal3/src/interfaces/s3/manifest_manager.rs#garbage_is_applied
+kind: state-diff
+steps: 5 -->
+<style>
+*{box-sizing:border-box}body{margin:0;padding:24px;color:#193440;background:#fff;font:15px/1.55 "Segoe UI","Microsoft YaHei",sans-serif}main{max-width:1050px;margin:auto}h1{font-size:26px;margin:0 0 5px}p{color:#506a79;margin:4px 0 12px}nav{margin:14px 0}button{font:inherit;margin:2px 5px 2px 0;padding:6px 12px;border:1px solid #a1bfcc;border-radius:6px;background:#edf5f9;color:#193440;cursor:pointer}button[aria-pressed=true]{background:#08706c;color:#fff}svg{width:100%;height:auto;border:1px solid #b7cfdb;border-radius:10px;background:#f1f7fb}.legend{display:flex;gap:19px;flex-wrap:wrap;margin:10px 0}aside{background:#e8f3ef;border-left:4px solid #08706c;padding:12px 16px}small{color:#4e6a79}
+</style></head><body><main><h1>一次清理改什么，故障停在哪一步</h1><p>五个观察点使用同一份 3 段、截止位置 8 的示例。表内是对象和清单引用，不把「删了字节前缀」写成底层动作。</p><div id="choices" role="group" aria-label="状态观察点"></div><svg id="table" role="img" aria-label="五种状态下三段日志对象、GARBAGE 与 MANIFEST 的对照表"></svg><div class="legend"><span>橙：已选中回收范围</span><span>红：故障或阻止删除的残留</span><span>灰：仍由清单保留</span><span>蓝：已写入且可核对的清单/GC 动作</span></div><aside id="info" aria-live="polite"></aside><p><small>段起止按 (0,4]、(4,8]、(8,12] 计数；对阈值 8，前两段完整命中，第三段保留。不是实际对象名、字节范围或 S3 的存储统计。</small></p></main><script>
+const marks=['清理前','owner 暂不可达','清单已脱离旧引用','最后删除前仍有残留','该成员本轮回执成功'];
+function render(n){const rows=['段 ≤4 / 4≤位置≤8','段 (8,12]','清单引用','GarbageCollectionState','清理结果'];let s='';
+s+='<text x="27" y="34" font-size="15" font-weight="700">观察状态：'+marks[n]+'</text>';
+rows.forEach((r,i)=>{const y=56+i*61;s+=`<rect x="18" y="${y}" width="228" height="50" rx="6" fill="#e6eff5" stroke="#bbd0dd"/><text x="132" y="${y+31}" text-anchor="middle" font-size="13">${r}</text>`;});
+const cell=(x,y,title,sub,c,w=264,o='#45616d')=>`<rect x="${x}" y="${y}" width="${w}" height="50" rx="6" fill="${c}" stroke="#a3bbc9"/><text x="${x+w/2}" y="${y+21}" text-anchor="middle" font-size="13" font-weight="700">${title}</text><text x="${x+w/2}" y="${y+40}" text-anchor="middle" font-size="11" fill="#4d6372">${sub}</text>`;
+if(n===0){s+=cell(435,56,'旧段 0 与旧段 1 在','S3 上仍有对象','#f2dfc7')+cell(720,56,'保留段 2 在','本不命中回收范围','#e0e7eb')+cell(435,117,'两个旧段都被引用','reads 尚未缩小','#e0e7eb',550)+cell(435,178,'只生成清理计划','无删除授权','#f2dfc7',550)+cell(435,239,'还无 GARBAGE','是回收开始时，不是崩溃后','#e0e7eb',550)+cell(435,300,'尚未执行 phase 3','没有因这一页发生删除','#e0e7eb',550);}
+if(n===1){s+=cell(435,56,'S3 上两个旧段还在','保留段 2 也在','#f2dfc7')+cell(720,56,'对象未动',''+'对象不因调用失败消失','#e0e7eb')+cell(435,117,'MANIFEST 仍指向两者','有 GARBAGE，但未确认摘引用','#e0e7eb',550)+cell(435,178,'计划有 generation','记录 (Garbage, ETag)','#d7e9e0',550)+cell(435,239,'gc/GARBAGE 存在','phase 1 将计划存入对象存储','#e0e7eb',550)+cell(435,300,'phase 2 没有成功','本次不可达时，旧对象照常保留','#e0e7eb',550);}
+if(n===2){s+=cell(435,56,'旧段仍在对象存储','更新清单不物理改写段','#f7d5cd')+cell(720,56,'保留段 2 在','继续被引用','#e0e7eb')+cell(435,117,'新清单取消两条直接引用','oldest_timestamp 与保护根均需核对','#cfe9e0',550)+cell(435,178,'仍保存同一计划','统计成功响应不等于证明已应用','#d7e9e0',550)+cell(435,239,'持久化结果供复核','检查当前旧引用与 newest root','#e0e7eb',550)+cell(435,300,'Phase 3 还要读盘验证','只看 RPC 返回 Ok 不足以删','#e0e7eb',550);}
+if(n===3){s+=cell(435,56,'清单无根或不可达部件残留','检查 NotRoot 与孤儿保留期','#ead2d8',550)+cell(435,117,'已无旧段直接引用','验证 oldest_timestamp >= threshold','#cfe9e0',550)+cell(435,178,'ETag 与原计划一致','并发替换计划 → 重跑第一步','#d7e9e0',550)+cell(435,239,'未验证或仍有受引用部件','返回错误而不是盲删','#f0e3dc',550)+cell(435,300,'写入失败可能仍留下部分已删路径','失败后可恢复，不宣称回滚','#f7d5cd',550);}
+if(n===4){s+=cell(435,56,'旧段可被删','不再被清单引用','#cfe9e0')+cell(720,56,'保留段 2 在','继续支持该日志','#e0e7eb')+cell(435,117,'直接引用与受保护内容已分离','只在验证通过后进入删除批','#cfe9e0',550)+cell(435,178,'Rail 成功后用于下一轮','已成功删除的路径不追回','#cfe9e0',550)+cell(435,239,'已按批次清理','响应不能证明所有外部对象已删完','#cfe9e0',550)+cell(435,300,'Operator 返回 Collected','与 Skip、PartialFailure 不同','#cfe9e0',550);}
+document.getElementById('table').innerHTML=s;document.querySelectorAll('[data-n]').forEach(b=>b.setAttribute('aria-pressed',String(+b.dataset.n===n)));
+const notes=[['第一、二段已全员落在 threshold 以内，但还没有法定的删除。','保留当前受影响根或分段快照'],['owner 不可达时必须保留旧对象','途中存在并发计划时，stage 与 durable metadata 需要重新验证；不是一次孤立 named file 的 string delete。'],['清单已经不再枚举这两段，不代表 disk 的引用计数是零。','回收流程仍以保护的最老位置与历史快照为门槛，而非在本地重写段内容。'],['Manifest 验证取得对象列表，也可能读快照；保持所有真实依赖。','孤儿和分页对象有各自规则，具体路径集合不等于段表的所有条目。'],['采集结果进入本成员任务，操作层按 Collected 汇总。','操作层的 Collected 小于全部删除成功']];
+document.getElementById('info').innerHTML='<strong>'+marks[n]+'</strong><br>'+notes[n][0]+'<br>'+notes[n][1];
+document.getElementById('choices').innerHTML=marks.map((t,i)=>`<button data-n="${i}">${i+1}. ${t}</button>`).join('');document.querySelector('nav')?.remove();document.getElementById('choices').onclick=e=>{if(e.target.dataset.n!==undefined)render(+e.target.dataset.n)};render(0);
+</script></body></html>
