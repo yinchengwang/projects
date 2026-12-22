@@ -83,6 +83,14 @@ class 级设置经 `entities/replication/async_config_validation.go` 的 `Valida
 
 `asyncSchedulerEntry` 记录每个分片的下次运行时间与序号，调度器用最小堆 `asyncSchedulerHeap` 挑出到期的条目；`asyncSchedulerResult` 携带 `propagated bool`、`err error`、`cfg AsyncReplicationConfig`，`nextInterval` 只看这几个。`workerWatcher` 每 30 秒轮询一次 `maxWorkers` 配置并调用 `adjustWorkers`，使 `AsyncReplicationSchedulerWorkers` 的变化无需重启即可生效。
 
+### 三份形态之间的转换约定
+
+模型层的指针字段集中在 `entities/models/replication_async_config.go` 这个生成文件里，每个字段的注释同时给出了单位：频率与延迟类字段以毫秒计，超时与日志间隔以秒计，批量与并发类字段是整数计数。内部结构 `AsyncReplicationConfig` 把这些单位统一成 `time.Duration` 或 `int`，转换在 `asyncReplicationConfigFromModel` 里一次做完：`Frequency` 毫秒数乘 `time.Millisecond`，`DiffPerNodeTimeout` 秒数乘 `time.Second`，`HashtreeHeight` 用 `int(*cfg.HashtreeHeight)`。运行时结构 `GlobalConfig` 的字段类型本身就是 `time.Duration` 或 `int`，所以 `Effective` 合并时不需要再换单位，只需按区间钳位、按正值判断。三份形态共用同一套区间常量，测试专门印证了"模型、全局、内部"三层看到的是同一组上下限。
+
+### 单位与语义的对应
+
+读这些字段时要记住它们各自管什么。`hashtreeHeight` 决定每个分片哈希树的层数，层数越高冲突越少但内存越大；`diffBatchSize` 是每批向目标端询问的摘要条数，批越大单次比较越省往返但请求体越大；`frequency` 是「距上一轮完成到下一轮开始」的等待，`frequencyWhilePropagating` 是「上一轮有推送」时的更快再查间隔；`propagationDelay` 是「只传播更新于多久之前的对象」，用来让刚写完正在被后续操作改动的对象稍后再比；`propagationLimit` 是一轮内最多收多少对象，`propagationBatchSize` 是其中每批送多少对象，`propagationConcurrency` 是并行批次数；`loggingFrequency` 只影响日志节流，不影响调度。`prePropagationTimeout` 与 `propagationTimeout` 分别限定「收集要传播对象」与「推送这批对象」两段的时长。这些值都只来自 `Effective` 的快照，`hashBeat` 内部不再另读环境变量。
+
 ## 怎么实现的
 
 ### 解析阶段：模型到内部值
@@ -119,6 +127,10 @@ class 级输入走 `ValidateAsyncConfig`，非法值被拒绝并返回带字段�
 
 之后若本轮推送了对象，`runHashbeatCycle` 记下每个目标节点的 `hashBeatHostStats`，其中 `localObjectsPropagationCount > 0` 让 `propagated` 为真；调度器 `nextInterval` 读到 `propagated = true` 就安排 5 秒后再跑（`defaultFrequencyWhilePropagating`）。`getAsyncReplicationStats` 读到的 `AsyncReplicationStatus` 里，`ObjectsPropagated` 是 `localObjectsPropagationCount - objectsNotResolved`，`StartDiffTimeUnixMillis` 是 `hashtreeDiffStartTime` 的毫秒值，`TargetNode` 是目标节点名——这就是对外能看到的全部"异步复制状态"。若运维随后把全局 `propagationDelay` 设为 5000，下一轮 `Effective` 会把它钳在正值上并覆盖 class 的 10s，回到 5s 的传播延迟窗口，无需改 schema。
 
+再把视角放在节点状态上：`nodes.go` 组装每个分片的 `NodeShardStatus` 时，除了 `ObjectCount`、`VectorIndexingStatus`、`VectorQueueLength`，还会调用 `shard.getAsyncReplicationStats(ctx)` 填 `AsyncReplicationStatus`。对某分片查一次节点信息，得到的是每个目标节点一条状态：`TargetNode` 指出对应主机，`ObjectsPropagated` 是上一轮经 `Overwrite` 成功推进出去的对象数（减去未解决的删除冲突），`StartDiffTimeUnixMillis` 是那一轮哈希树差异开始的时刻。这里没有任何"延迟"或"积压量"字段，也没有阈值比较；运维若想知道复制是否健康，只能看这个对象是否持续更新、数值是否长期为 0，以及调度器的 `async_replication_iteration_failure_count` 等 Prometheus 指标。换言之，健康信息在这套实现里是以"最近一轮的结果 + 专项度量"呈现的，而不是一个延迟告警回路。
+
+轮到一次配置校验时，情形正好相反：某运维给 class 的 `propagationConcurrency` 填了 0，`ValidateAsyncConfig` 会用 `fieldChecks` 里对应的闭包检查 `validateIntRange(int(v), MinPropagationConcurrency, MaxPropagationConcurrency)`，返回 `propagationConcurrency: value 0 out of range: min 1, max 20` 并拒绝这次 schema 提案；如果他只是想把该字段清掉，可以调 `SanitizeAsyncConfig`，得到 `PropagationConcurrency` 被置空、其余合法字段原样保留的副本，同时拿到错误列表。两种结果都产出一份干净的 `ReplicationAsyncConfig`，区别只是"整份拒绝"还是"逐字段丢弃"。而对全局运行时配置，`Effective` 不做拒绝，`applyInt` 把越界值压到区间端点、`applyDurMinFrequency` 把过小的频率抬到下限，最终快照总是可用的。
+
 ## 关键取舍
 
 - **默认 + class + 全局三层**：灵活，但优先级来自"全局 > 0 压过一切"的隐式规则，读代码前容易误以为 class 优先。
@@ -131,7 +143,9 @@ class 级输入走 `ValidateAsyncConfig`，非法值被拒绝并返回带字段�
 - **源码里没有"复制延迟/积压量超阈值就报警"的健康判定。** `AsyncReplicationStatus` 只有三个字段，`ObjectsPropagated` 是最近一轮的计数，`StartDiffTimeUnixMillis` 是最近一轮起点时间；没有延迟阈值配置项，也没有对应的拒绝写分支。真正判断"是否再快点"的是本轮是否推送过对象。
 - **`ValidateAsyncConfig` 的模型自带 `Validate` 方法对异步配置是空操作。** 生成的 `ReplicationAsyncConfig.Validate` 直接返回 `nil`，而校验逻辑在 `entities/replication` 中另行提供。
 - **低于下限的频率不是被拒绝的。** 校验注释写明接受并在 db 层钳位；只有负数、溢出这类才是错误。
-- **全局配置的优先级高，且作用于集群范围。** 运维改一个全局值会影响所有分片的下一轮`Effective`，排查时要先确认全局是否为非零。
+- **全局配置的优先级高，且作用于集群范围。** 运维改一个全局值会影响所有分片的下一轮 `Effective`，排查时要先确认全局是否为非零。
+- **`ObjectsPropagated` 不是累计计数器，也不是复制延迟。** 它是最近一次迭代里成功推进的对象数，未解决的删除冲突被扣掉；用两次采样之差去估算吞吐时，必须考虑中间可能经历多轮调度且失败轮不会刷新该值。
+- **低于最小频次的全局配置不会被拒绝。** 频率类的全局覆盖值会被抬到 `minFrequency`（5 秒）或 `minFrequencyWhilePropagating`（1 秒），而不是报错；其他整数字段越界则被钳到区间端点。这是宽容口径，不代表那些值一定适合生产。
 
 ## 源码落点
 

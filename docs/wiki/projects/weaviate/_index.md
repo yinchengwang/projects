@@ -202,3 +202,4 @@ Weaviate 与多模态数据库内核 `engine/db/`（PostgreSQL 风格：catalog 
 - [f61 副本 Finder：一致性级别如何决定读写等待](f61-replica-finder-consistency.md)
 - [f62 副本 Repairer：摘要比对、读修复与条件覆写](f62-replica-repairer-convergence.md)
 - [f63 副本客户端传输：Client/WClient/RClient 双协议与批量请求](f63-replica-transport-batch-clients.md)
+- [f64 异步复制配置：三层优先级、Effective 快照与最近一次状态](f64-async-replication-config-effective.md)
