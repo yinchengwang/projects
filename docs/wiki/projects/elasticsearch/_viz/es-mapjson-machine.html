@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>映射 JSON 成为字段定义树的步骤</title>
+<!-- viz: project=elasticsearch feature=mapping-json-to-field-tree
+     source: server/src/main/java/org/elasticsearch/index/mapper/MappingParser.java#parseToBuilder
+     kind: step-machine
+     steps: 6 -->
+<style>
+:root{--teal:#176655;--ink:#163a35;--line:#d3e1dc;--pale:#f0f7f4;--sand:#fff1d9;--orange:#9c5c31}*{box-sizing:border-box}body{margin:0;padding:16px;background:#fff;color:var(--ink);font:13px/1.55 "Segoe UI","Microsoft YaHei",sans-serif}h2{margin:0 0 4px;font-size:15px}.sub{margin-bottom:9px;color:#627c74;font-size:11.5px}svg{display:block;width:100%;height:auto}.card rect{fill:#eef6f2;stroke:#b3cfc4;stroke-width:1.4}.card.now rect{fill:#c2e7d7;stroke:#166855;stroke-width:2.4}.card.past rect{fill:#dcefe7;stroke:#82baa7}.card text{fill:#143c35;font-size:11px}.card .minor{font-size:9.5px;fill:#5c7c70;font-family:Consolas,monospace}.pathway{fill:none;stroke:#b4cbc1;stroke-width:1.7}.pathway.on{stroke:#1d6957;stroke-width:2.4}.dif{fill:#f7fbf9;stroke:#cbe0d6;stroke-radius:6}.exp{display:grid;grid-template-columns:1.1fr 1.45fr;gap:12px;margin-top:9px;min-height:99px}.info,.diff{border:1px solid var(--line);border-radius:8px;background:#f7fbf9;padding:10px 12px;font-size:12px}.info strong,.diff strong{display:block;margin-bottom:3px}.info code{display:block;color:#5b796e;font:10px Consolas,monospace;margin-top:4px}.diff{background:var(--sand);border-color:#edd5b0;color:#5d432c}.tabbar,.ctl{display:flex;gap:7px;flex-wrap:wrap;margin:8px 0}.tabbar button,.ctl button{font:inherit;border:1px solid var(--line);border-radius:6px;background:#fff;padding:5px 10px;color:var(--ink);font-size:11.5px;cursor:pointer}.tabbar button.on,.ctl button.primary{background:var(--teal);color:white;border-color:var(--teal)}.ctl button:disabled{opacity:.4;cursor:default}.stepno{margin-left:auto;align-self:center;font-size:11px;color:#647d71}
+</style></head><body><h2>一处映射，分成构造与使用两条链</h2><div class="sub">点击“映射构建”看配置定义如何可发布；点击“文档处理”看定义如何成为实际解析器。两行共享快照，不是同一条调用堆栈。</div>
+<svg id="svg" viewBox="0 0 760 246" role="img" aria-label="字段定义树构建与文档处理步骤"></svg>
+<div class="ctl"><button id="prev">上一步</button><button id="next" class="primary">下一步</button><button id="swap">切到另一条链</button><span class="stepno">配置链：<b id="cur">1</b> / <b>6</b></span></div>
+<div class="tabbar" id="rows"></div><div class="exp"><div class="info" id="info"></div><div class="diff" id="diff"></div></div>
+<script>
+var MAP=[
+ ['读取', '映射压缩源码', 'convertToMap / parseToBuilder', '识别根，准备原因与环境', '将来源转换为可解析的键值结构，取得 MAPPING_UPDATE / INDEX_TEMPLATE 等原因和模式对应的上下文。失效的根或非法结构不能在这里降格为未知属性。'],
+ ['回调', 'Root.TypeParser', 'dynamic / detect / templates', '根上不同类型的配置各有解析入口', '根先消费控制策略、日期与数字探测、模板等；不是把这些表达值全部塞进 properties 或直接生成字段。'],
+ ['递归', 'Root / Object.Builder', 'properties + typeParser', '先认子对象、再找类型构建器', '递归处理 properties 中每个键；选择 mapper 类型，检查深度、子对象规则、参数消费与实际字段名，保留对象边界和组合字段信息。'],
+ ['合并', 'MappingBuilder', 'mergeWith / build', '用当前定义形成一次可检视组合', '明确读入的文档值不在配置树内。当前映射与新来源在 builder 层合并，根、元数据与 _meta 各按原因处理，冲突和预算不得越过。'],
+ ['装配', 'DocumentMapper', 'Mapping + documentParser', '新快照带出查找表和序列化来源', 'newDocumentMapper 将最终映射构建成可用者，MappingLookup.fromMapping 出 field / object / runtime 等路径查找，再完成映射校验；不是原位修改旧读取快照。'],
+ ['可得', '已发布的索引定义', 'mappingSource / 文档分派', '这份定义可用于以后的文档入口', '当前映射能供新请求取得字段类型；已经有旧 reader 的查询维持自己的读取上下文。一个 PREFLIGHT 或未被接受的动态候选不能算这一格。']
+];
+var DOC=[
+ ['输入', 'DocumentParser', 'parseDocument(source)', '每份文档开始新的值解析上下文', '先确认文档非空、输入位于起始并检查尾部。解析材料是源文档与 MappingLookup，不把配置 JSON 再解释成业务文档。'],
+ ['期望', 'MappingLookup', 'getMapper / getFieldType', '按当前已知路径决定由谁处理', '路径分派优先给确认的字段 mapper；运行时字段可由搜索计算。动态字段仍待上报，不能把一个模板的假设永久当成已发布定义。'],
+ ['判别', '源字段 → 映射器', 'parseValue / parseObjectDynamic', '已知路径与各种未知策略分别处理', '已确认的具体字段交给自己的值规则；未知字段按祖先 dynamic 与模板处理。严格模式、拒绝、运行时候选以及 sink 捕获不合成同一种输出。'],
+ ['收集', 'DocumentParserContext', 'addDynamicMapper / addDynamicRuntimeField', '构建候选尚未成为索引表内容', '一个值可能生成待上报的映射器或运行时定义，路径与父对象边界参与构造。只有当前请求准备的上下文记录它们，不等价于所有节点已采用。'],
+ ['生产', 'FieldMapper.parse', 'ParseResult / LuceneDocument', '物理字段值与源材料区分输出', '字段规则按类型写入存储字段、索引字段或列式字段，多字段可共用原始值。解析结果与动态增量是不同产物。'],
+ ['续算', '以后写入与搜索', 'createDynamicUpdate / 协商', '定义更新与值处理通过不同接口继续', '动态增量可被识别为无新定义、组合成一次更新，或被拒绝。这一点与当前字段已经可以用于查询不矛盾：字段本身有定义，后续候选是否有效是另一个阶段。']
+];
+var cur=0,row=0,lab=MAP;
+function el(t,o,v){var e=document.createElementNS('http://www.w3.org/2000/svg',t);for(var k in o)e.setAttribute(k,o[k]);if(v!=null)e.textContent=v;return e}
+function draw(){var svg=document.getElementById('svg');while(svg.firstChild)svg.removeChild(svg.firstChild);lab=row===0?MAP:DOC;
+ for(var lane=0;lane<2;lane++){var yy=lane===0?37:164;svg.appendChild(el('rect',{x:15,y:yy-12,width:730,height:29,rx:5,fill:lane===row?'#eef7f2':'#f5f7f6'}));svg.appendChild(el('text',{x:24,y:yy+6,'font-size':11,fill:row===lane?'#195a49':'#74877a'},lane===0?'配置构建':'文档处理'));
+ var series=lane===0?MAP:DOC;
+ for(var i=0;i<series.length;i++){var xx=115+i*104,xt=xx+82,mid=yy+9;if(i>0){var prev=xx-23,on=lane===row&&i<=cur;svg.appendChild(el('path',{d:'M'+prev+' '+mid+' L'+xx+' '+mid,class:'pathway'+(on?' on':''),'marker-end':'url(#arrow)'}))}
+ var active=lane===row;var g=el('g',{class:'card'+(active&&i===cur?' now':active&&i<cur?' past':'')});g.appendChild(el('rect',{x:xx,y:yy-10,width:85,height:45,rx:6}));
+ g.appendChild(el('text',{x:xx+42,y:yy+6,'text-anchor':'middle'},series[i][1]));g.appendChild(el('text',{x:xx+42,y:yy+21,'text-anchor':'middle',class:'minor'},'stage '+(i+1)));
+ if(active){g.style.cursor='pointer';g.onclick=function(k){return function(){cur=k;draw()}}(i)}svg.appendChild(g)}
+ }
+ var defs=el('defs');var mk=el('marker',{id:'arrow',viewBox:'0 0 10 10',refX:8,refY:5,markerWidth:5,markerHeight:5,orient:'auto'});mk.appendChild(el('path',{d:'M0 1 L8 5 L0 9',fill:'#83ac9d',stroke:'none'}));defs.appendChild(mk);svg.appendChild(defs);
+ var s=lab[cur];document.getElementById('info').innerHTML='<strong>'+s[0]+' · '+s[1]+'</strong>'+s[3]+'<code>'+s[2]+'</code>';document.getElementById('diff').innerHTML='<strong>此步改变什么</strong>'+s[4];document.getElementById('cur').textContent=cur+1;document.getElementById('prev').disabled=cur===0;document.getElementById('next').disabled=cur===5;document.getElementById('swap').textContent='切到'+(row===0?'文档处理':'映射构建')+'链';var buttons=document.querySelectorAll('#rows button');for(var b=0;b<buttons.length;b++)buttons[b].className=b===row?'on':''}
+['映射构建','文档处理'].forEach(function(t,i){var b=document.createElement('button');b.textContent=t;b.onclick=function(){row=i;cur=0;draw()};document.getElementById('rows').appendChild(b)});
+document.getElementById('prev').onclick=function(){if(cur>0){cur--;draw()}};document.getElementById('next').onclick=function(){if(cur<5){cur++;draw()}};document.getElementById('swap').onclick=function(){row=1-row;cur=0;draw()};window.__viz={steps:MAP,documentSteps:DOC,set:function(i){cur=Math.max(0,Math.min(5,i));draw()},lane:function(i){row=i;cur=0;draw()},get:function(){return cur}};draw();
+</script></body></html>

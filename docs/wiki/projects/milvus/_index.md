@@ -196,6 +196,7 @@ Milvus 是分布式向量数据库：协调层管 DDL、段元数据与加载调
 - **v2 新增**：[- **v2 新增**：[`f73-rootcoord-ddl-scheduler.md`](f73-rootcoord-ddl-scheduler.md) —— DDL 任务调度：建删改的串行任务队列
 - **v2 新增**：[`f74-rootcoord-timetick-sync.md`](f74-rootcoord-timetick-sync.md) —— 时间戳同步 TimetickSync 与水位推进
 - **v2 新增**：[`f75-coordinated-segment-dispatch.md`](f75-coordinated-segment-dispatch.md) —— DataCoord：段、封存与压缩的全局调度
+- **v2 新增**：[`f76-query-target-distribution.md`](f76-query-target-distribution.md) —— QueryCoord：目标段与副本分布
 
 ## 关键取舍
 

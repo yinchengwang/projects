@@ -194,6 +194,7 @@ Qdrant 的价值在于**把一条向量查询从 API 入口到磁盘的全链路
 - **v2 新增**：[`f79-config-mismatch-segment-alignment.md`](f79-config-mismatch-segment-alignment.md) —— ConfigMismatchOptimizer 对齐：按生效段配置漂移提名单段重建，新段交付后采用现行目标
 - **v2 新增**：[`f80-optimizer-worker-signal-scheduling.md`](f80-optimizer-worker-signal-scheduling.md) —— 优化调度：写后通知与预算唤醒、规划去重、每分片任务上限和回收句柄的再检查
 - **v2 新增**：[`f81-segment-optimizer-shared-rebuild.md`](f81-segment-optimizer-shared-rebuild.md) —— SegmentOptimizer 公共骨架：优化器选段，共用临时建段、追平、刷盘换段与释放协议
+- **v2 新增**：[`f82-wal-write-order-and-record-format.md`](f82-wal-write-order-and-record-format.md) —— WAL 写前日志与单条记录的 8 字节对齐布局：写、刷、应用、回收的边界
 
 ## 关键取舍
 

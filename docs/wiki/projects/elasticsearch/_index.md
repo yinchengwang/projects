@@ -199,3 +199,5 @@ Elasticsearch 把 Lucene 的段式倒排索引包装成一个可水平扩展的�
 - **v2 新增**：[`f39-merge-crash-recovery.md`](f39-merge-crash-recovery.md) —— Merge 恢复：提交点、未提交段与重启后的文件清扫
 
 - **v2 新增**：[`f40-merge-metrics-accounting.md`](f40-merge-metrics-accounting.md) —— Merge 统计指标：任务账本、遥测计数与统计快照
+
+- **v2 新增**：[`f41-mapping-json-to-field-tree.md`](f41-mapping-json-to-field-tree.md) —— Mapping 解析：配置定义树、查找表与文档值处理
