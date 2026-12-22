@@ -25,11 +25,11 @@ refs:
 
 图搜索可以算出几十个候选，但调用方只需保留其中几个。它们可能要把邻居编号与距离作为复合结果交给 C++ 或数据库层，也可能只需要编号；另一些场景还期望一次取得编号、距离与关联数据。若每个后处理步骤都自建一个 Vec、把结果重组后返回，既要在所有实现里重复做截断，也很难把“已经写满”这一事实传给上一层。
 
-这里的输出缓冲不是一个新结果池，而是写入结果的接口。它从上游收到 `Neighbor`，写入调用者已提供的空格，或写入自己会增长的向量；新增量以返回的计数和状态表示。下面比较固定切片与增长容器，以及把一对邻接字段拆成平行数组的三种形态。关键问题是容量何时能拿到，满了以后是否还有空间，以及一次搜索实际写入了哪些字段。
+这里的输出缓冲不是一个新结果池，而是写入结果的接口。它从上游收到 `Neighbor`，写入调用者已提供的空格，或写入自己会增长的向量；新增量以返回的计数和状态表示。下面比较固定切片与增长容器，以及把一条结果的编号与距离拆成平行数组的形态。关键问题是容量何时能拿到，满了以后是否还有空间，以及一次搜索实际写入了哪些字段。
 
 <figure class="wiki-viz" data-viz="diskann-output-layout" data-kind="struct-layout" data-title="三种输出写入位置：同形条目、编号距离两列与可增长向量的逻辑布局"></figure>
 
-<iframe class="wiki-viz-frame" src="_viz/diskann-output-layout.html" title="三种输出写入位置：同形条目、编号距离两列与可增长向量的逻辑布局" loading="lazy" style="width:100%;min-height:680px;border:1px solid #d5e3e7;border-radius:8px"></iframe>></figure>
+<iframe class="wiki-viz-frame" src="_viz/diskann-output-layout.html" title="三种输出写入位置：同形条目、编号距离两列与可增长向量的逻辑布局" loading="lazy" style="width:100%;min-height:680px;border:1px solid #d5e3e7;border-radius:8px"></iframe>
 
 ## 一句话职责
 
@@ -39,7 +39,7 @@ refs:
 
 后处理用 `SearchPostProcess::post_process` 把候选迭代器写到 `output`。`Knn::search` 先运行图搜索，随后把 `scratch.best.iter()` 交给这个阶段；内核搜索窗口的大小 `l` 与调用者实际希望的结果数不由输出缓冲决定。调用者若传容量小的数组，`CopyIds` 这类实现会写入可放的部分并停止，返回的是写入数量。容量不足一般不是图检索错误，搜索仍返回已填的结果和统计；存储、距离或后处理步骤本身的系统错误另有错误类型。
 
-`BufferState` 是提交结果的状态，不是消费者读取总览。枚举有 `Available`、`Full`。按 trait 的文档，`push` 也要预见未来是否还能接收；添加最后一项时实现即可返回 `Full`，无需等下一次溢出尝试。`extend` 从迭代器最多填剩余槽，返回本次实际写入的数量。`size_hint` 从结构实时估计剩余位置；普通增长向量不能给出固定上界，返回 `None`。因此，`Some(0)` 与 `None` 含义不同：前者能确认已无可写位置，后者只是不承诺上限。
+`BufferState` 是提交结果的状态，不是消费者读取总览。枚举有 `Available`、`Full`。按 trait 的文档，`push` 也预示未来是否还能接收；添加最后一项时实现即可返回 `Full`，无需等下一次溢出尝试。这一状态不固定由所有 writer 的同一分支计算，它先是接口规约，各实现要一致遵守。`extend` 从迭代器最多填剩余槽，返回本次实际写入的数量。`size_hint` 从结构实时估计剩余位置；普通增长向量不能给出固定上界，返回 `None`。因此，`Some(0)` 与 `None` 含义不同：前者能确认已无可写位置，后者只是不承诺上限。
 
 ## 数据结构长什么样
 
@@ -67,7 +67,7 @@ associated_data: &'a mut [A]; position: usize;
 
 <figure class="wiki-viz" data-viz="diskann-output-capacity" data-kind="flow-chart" data-title="固定写入器：未满追加、填到最后一格即报告 Full 与满载后再推的区别"></figure>
 
-<iframe class="wiki-viz-frame" src="_viz/diskann-output-capacity.html" title="固定写入器：未满追加、填到最后一格即报告 Full 与满载后再推的区别" loading="lazy" style="width:100%;min-height:680px;border:1px solid #d5e3e7;border-radius:8px"></iframe>></figure>
+<iframe class="wiki-viz-frame" src="_viz/diskann-output-capacity.html" title="固定写入器：未满追加、填到最后一格即报告 Full 与满载后再推的区别" loading="lazy" style="width:100%;min-height:680px;border:1px solid #d5e3e7;border-radius:8px"></iframe>
 
 ## 怎么实现的
 
@@ -113,7 +113,7 @@ associated_data: &'a mut [A]; position: usize;
 
 <figure class="wiki-viz" data-viz="diskann-output-diff" data-kind="state-diff" data-title="相同候选写完三种容器：连续条目与两列镜像保存相同业务内容"></figure>
 
-<iframe class="wiki-viz-frame" src="_viz/diskann-output-diff.html" title="相同候选写完三种容器：连续条目与两列镜像保存相同业务内容" loading="lazy" style="width:100%;min-height:680px;border:1px solid #d5e3e7;border-radius:8px"></iframe>></figure>
+<iframe class="wiki-viz-frame" src="_viz/diskann-output-diff.html" title="相同候选写完三种容器：连续条目与两列镜像保存相同业务内容" loading="lazy" style="width:100%;min-height:680px;border:1px solid #d5e3e7;border-radius:8px"></iframe>
 
 ## 一次操作里数据怎么变
 
