@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>内联过滤：导航与命中的分岔</title>
+<!--
+viz: project=diskann
+feature: inline-filter-adaptive-l
+kind: flow-chart
+source: diskann/src/graph/search/inline_filter_search.rs#inline_filter_search_internal
+steps: 5
+-->
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f3f6fb;color:#1b293d;font:14px/1.55 "Segoe UI","Microsoft YaHei",sans-serif}
+.wrap{max-width:1060px;margin:0 auto;padding:18px 16px 22px}
+h1{font-size:19px;margin:0 0 4px}
+.sub{color:#4e6077;font-size:13px;margin:0 0 14px}
+.flow{display:grid;grid-template-columns:repeat(5,1fr);gap:14px}
+.step{background:#fff;border:1px solid #cfdae8;border-radius:12px;padding:11px 10px;min-height:146px;cursor:pointer;text-align:left;font:inherit;color:inherit;transition:.15s;position:relative}
+.step:hover{border-color:#2a6fb8}
+.step .n{display:inline-flex;width:22px;height:22px;border-radius:50%;background:#dce8f6;color:#1d4d80;align-items:center;justify-content:center;font-weight:700;font-size:12px;margin-bottom:6px}
+.step b{display:block;font-size:13.5px;margin-bottom:4px}
+.step small{display:block;color:#4d5f74;font-size:12px;line-height:1.45}
+.step.on{background:#10517f;color:#fff;border-color:#10517f;box-shadow:0 6px 16px rgba(16,81,127,.28)}
+.step.on .n{background:#ffd166;color:#513700}
+.step.on small{color:#d9e9f6}
+.panel{margin-top:14px;background:#fff;border:1px solid #cfdae8;border-radius:12px;padding:14px 16px;min-height:230px}
+pre{margin:8px 0;white-space:pre-wrap;font:13px/1.5 Consolas,"Cascadia Mono",monospace;background:#f1f5f9;border-radius:8px;padding:10px}
+.ctrl{display:flex;gap:8px;align-items:center;margin-top:12px;flex-wrap:wrap}
+button.bt{border:1px solid #1d5b90;background:#fff;color:#1d5b90;border-radius:8px;padding:5px 14px;cursor:pointer;font:inherit}
+button.bt:hover{background:#e6f0fa}
+.hint{color:#5b6c80;font-size:12.5px;margin-left:auto}
+.tag{display:inline-block;padding:2px 8px;border-radius:20px;font-size:12px;font-weight:600}
+.t-m{background:#dcf3e6;color:#175a36}
+.t-r{background:#fde8dc;color:#8a3a12}
+.t-s{background:#e1e9f4;color:#26456b}
+</style>
+</head>
+<body>
+<div class="wrap">
+<h1>一个邻居，被问两次，去两条路</h1>
+<p class="sub">内联过滤的五步。点击卡片查看每一步的数据状态（教学示例：l=8，已看 10 个，命中 1 个）。</p>
+<div class="flow" id="flow"></div>
+<div class="panel" id="panel"></div>
+<div class="ctrl">
+ <button class="bt" id="prev">上一步</button>
+ <button class="bt" id="next">下一步</button>
+ <span class="hint" id="hint"></span>
+</div>
+</div>
+<script>
+const steps=[
+ {t:"起点：先入导航再判断",d:"start_point_distances 给每个起点算距、登记 visited、插入 best；仅 Accept 额外进 matched_results。",
+  body:()=>`<span class="tag t-s">起点 3 个</span><pre>visited  = {s0, s1, s2}
+best     = [s0:0.2, s2:0.5, s1:0.9]   （导航队列，容量 L）
+matched  = [s0:0.2]                  （结果桶，只有 Accept）
+sample_visited = 3   sample_matched = 1   next_sample = Some(10)</pre>被拒的 s1、s2 照样留在前沿里带路。`},
+ {t:"取束",d:"从 best 中取最近未访问的节点填满 beam_nodes（beam_width 个）。",
+  body:()=>`<span class="tag t-s">beam_nodes（4 个）</span><pre>[s0, s2, s1, a7]</pre>每个取出的节点先记入 search_record，再从 best 消耗未访问状态。`},
+ {t:"展开并判资格",d:"expand_beam_filtered 过滤 visited，对每个新邻居算距，并返回 (Decision, 距离)。",
+  body:()=>`<span class="tag t-s">one_hop_neighbors（7 个）</span><pre>(Accept, d2) (Accept, d3) (Reject, d4) (Reject, d5)
+(Reject, d6) (Reject, d7) (Reject, d8)</pre>7 个邻居都已登记在 visited 中，各算了一次距。`},
+ {t:"两处写入",d:"Accept 先入结果桶再入导航队列；Reject 只入导航队列。样本计数同时更新。",
+  body:()=>`<span class="tag t-m">Accept ×2</span> → matched_results 追加 [x, y]<br><span class="tag t-r">Reject ×5</span> → 只进 best<br><pre>sample_visited = 3 + 7 = 10   sample_matched = 1 + 2 = 3
+cmps += 7   hops += 4</pre>导航队列与命中记录互不阻塞。`},
+ {t:"阈值到达就估算",d:"next_sample=Some(10) 且 sample_visited=10 ≥ 10：调用 compute_adaptive_l。",
+  body:()=>`<span class="tag t-m">命中率 30%</span><pre>specificity = 3 / 10 = 0.30 → 0.1 ≤ s &lt; 0.5 → 倍数 2×
+new_l = 8 × 2 = 16 &gt; 8 → scratch.resize(16)
+sample_matched = 3 ≠ 0 → next_sample = None（以后不再评估）</pre>`}
+];
+let cur=0;
+const flow=document.getElementById('flow');
+steps.forEach((s,i)=>{const b=document.createElement('button');b.className='step';b.innerHTML=`<span class="n">${i+1}</span><b>${s.t}</b><small>${s.d}</small>`;b.onclick=()=>show(i);flow.appendChild(b);});
+function show(i){cur=Math.max(0,Math.min(steps.length-1,i));document.querySelectorAll('.step').forEach((e,j)=>e.classList.toggle('on',j===cur));document.getElementById('panel').innerHTML=`<b>第 ${cur+1} 步 / ${steps.length}：${steps[cur].t}</b>`+steps[cur].body();document.getElementById('hint').textContent=`${cur+1} / ${steps.length}`;}
+document.getElementById('prev').onclick=()=>show(cur-1);
+document.getElementById('next').onclick=()=>show(cur+1);
+show(0);
+</script>
+</body>
+</html>

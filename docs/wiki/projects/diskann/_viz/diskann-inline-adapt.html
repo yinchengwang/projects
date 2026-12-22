@@ -1,0 +1,83 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>采样阈值与窗口放大：一个查询的推进</title>
+<!--
+viz: project=diskann
+feature: inline-filter-adaptive-l
+kind: step-machine
+source: diskann/src/graph/search/inline_filter_search.rs#next_adaptive_l_sample_threshold
+steps: 7
+-->
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f6f3ee;color:#2a2318;font:14px/1.55 "Segoe UI","Microsoft YaHei",sans-serif}
+.wrap{max-width:1060px;margin:0 auto;padding:18px 16px 22px}
+h1{font-size:19px;margin:0 0 4px}
+.sub{color:#66594a;font-size:13px;margin:0 0 14px}
+.cols{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+.card{background:#fff;border:1px solid #e0d6c6;border-radius:12px;padding:13px 14px;min-height:250px}
+.card h2{font-size:14px;margin:0 0 10px;color:#7a5416}
+.grid{display:grid;grid-template-columns:repeat(10,1fr);gap:5px}
+.cell{height:26px;border-radius:5px;background:#e8e2d6;display:flex;align-items:center;justify-content:center;font-size:11px;color:#7a6d58}
+.cell.m{background:#2f8f5b;color:#fff;font-weight:700}
+.cell.s{outline:2px solid #c58a1c;background:#f4e3b8;color:#6b4a10;font-weight:700}
+.cell .c{height:26px}
+.big{font-family:Consolas,monospace;font-size:15px;margin:8px 0}
+.note{margin-top:12px;background:#fffaf0;border:1px solid #ecd9b5;border-radius:10px;padding:10px 12px;font-size:13.5px;min-height:76px}
+.ctrl{display:flex;gap:8px;align-items:center;margin-top:12px;flex-wrap:wrap}
+button.bt{border:1px solid #8a6327;background:#fff;color:#7a5416;border-radius:8px;padding:5px 14px;cursor:pointer;font:inherit}
+button.bt:hover{background:#fbf0dc}
+button.bt.primary{background:#8a6327;color:#fff}
+.hint{color:#6d6050;font-size:12.5px;margin-left:auto}
+</style>
+</head>
+<body>
+<div class="wrap">
+<h1>没有找到匹配之前，样本阈值每次翻倍</h1>
+<p class="sub">设定：base_l = 8，scale_factor = 16，sample_count = 10，假定起点与早期邻居均未命中。小格依次代表累计已访问样本，绿格 = 命中。</p>
+<div class="cols">
+ <div class="card"><h2>已访问样本（每格 10 个）</h2><div class="grid" id="grid"></div><div class="big" id="line"></div></div>
+ <div class="card"><h2>当前参数</h2><div class="big" id="param"></div></div>
+</div>
+<div class="note" id="note"></div>
+<div class="ctrl"><button class="bt" id="prev">上一步</button><button class="bt primary" id="next">下一个样本阈值</button><button class="bt" id="reset">重来</button><span class="hint" id="hint"></span></div>
+</div>
+<script>
+// 阶段：累计样本数、命中数（在第6步出现1个命中）、窗口
+const st=[
+ {v:10,m:0,l:16,next:20,note:"到第 10 个样本：specificity = 1/10 = 0.10，落在 [0.1,0.5)，倍数 2 → new_l = 8×2 = 16，大于当前 8，resize。样本命中为 0 → 阈值翻倍到 20。"},
+ {v:20,m:0,l:19,next:40,note:"到第 20 个样本（期间无命中）：specificity = 1/20 = 0.05，2^(−log10 0.05) ≈ 2.46 → new_l ≈ 19，大于 16，resize。仍无命中 → 阈值 40。"},
+ {v:40,m:0,l:24,next:80,note:"到第 40 个样本：specificity = 1/40 = 0.025，2^1.60 ≈ 3.04 → new_l = ⌊8×3.04⌋ = 24，仍大于当前 19，resize。仍无命中 → 阈值 80。"},
+ {v:80,m:0,l:29,next:160,note:"到第 80 个样本：1/80 = 0.0125，2^1.90 ≈ 3.74 → new_l = ⌊8×3.74⌋ = 29，resize。仍无命中 → 阈值 160。"},
+ {v:160,m:0,l:36,next:null,note:"到第 160 个样本：1/160 = 0.00625 → 倍数约 4.61，new_l = 36，resize。此时仍无命中，代码把阈值再翻倍到 320（这里只演示到 160）；若一直零命中，倍数和窗口继续上升，直到被 clamp 在 scale_factor=16、窗口 128。"},
+ {v:160,m:1,l:29,next:null,note:"对照：若在第 80 个样本处已经出现第一个匹配，sample_matched 非零 → next_adaptive_l_sample_threshold 返回 None，此后不再评估，窗口保持在 29 直到搜索结束。"},
+ {v:160,m:1,l:16,next:null,note:"再对照：若第 10 个样本处就有匹配，窗口停在 16。因此采样阈值是否翻倍取决于累计命中是否为零，而命中率公式本身挂在累计 visited 与 matched 上。"}
+];
+// 这里只演示到 4 步，后两格作为状态附录
+let i=0;
+function render(){
+ const s=st[i];
+ let cells='';
+ for(let k=0;k<160;k++){
+  // 命中位置：仅当 m=1 时第 151 格（0-based 150）标绿
+  const hit=s.m>0&&k===150;
+  cells+=`<div class="c">${k<s.v?'<div class="cell '+(hit?'m':'')+'">'+(hit?'✓':'')+'</div>':''}</div>`;
+ }
+ document.getElementById('grid').innerHTML=cells;
+ document.getElementById('line').textContent=`已访问 ${s.v}　命中 ${s.m}　sample_matched = ${s.m}`;
+ document.getElementById('param').innerHTML=`<pre style="margin:0;white-space:pre-wrap">original_l_search = 8
+scratch.best.search_l() = ${s.l}
+next_adaptive_l_sample = ${s.next===null?'None':s.next}</pre>`;
+ document.getElementById('note').textContent=s.note;
+ document.getElementById('hint').textContent=`状态 ${i+1} / ${st.length}`;
+}
+document.getElementById('next').onclick=()=>{i=Math.min(st.length-1,i+1);render();};
+document.getElementById('prev').onclick=()=>{i=Math.max(0,i-1);render();};
+document.getElementById('reset').onclick=()=>{i=0;render();};
+render();
+</script>
+</body>
+</html>
