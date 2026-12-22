@@ -162,6 +162,7 @@ Vespa 是大规模实时搜索与向量检索平台：把文档建模、查询�
 
 - **v2 新增**：[`f60-rename.md`](f60-rename.md) —— Rename 的维度改名、丢维校验与零拷贝 withType 路径
 - **v2 新增**：[`f61-distance-calculator.md`](f61-distance-calculator.md) —— DistanceCalculator 按属性度量绑定距离函数，逐候选求内部距离并换算 raw score
+- **v2 新增**：[JoinExpression：遍历数组并以分隔符拼成一个字符串](f68-join-expression.md) —— 先追加、后有继才写分隔符；声明类型与运行时对象和输出字段的分工
 - **v2 新增**：[ToTensorExpression：用数组下标追加张量维度](f67-to-tensor-expression.md) —— 张量或数值数组增维，映射与索引、值类型和空数组边界
 - **v2 新增**：[ScriptParser：索引语言的解析入口与表达式树执行](f63-script-parser.md) —— 三类解析入口把脚本构为表达式树；发布校验、上下文中执行与更新适配路径
 - **v2 新增**：[`f62-tensor-expression-ranking.md`](f62-tensor-expression-ranking.md) —— 排序表达式里的 join/reduce/map 嵌套：setup 类型推导与选路、解释器的指令与求值栈
