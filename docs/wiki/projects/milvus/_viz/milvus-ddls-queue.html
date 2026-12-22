@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>队列里的待执行与执行中的任务集合</title>
+<!-- viz: project=milvus feature=rootcoord-ddl-scheduler
+     source: internal/rootcoord/scheduler.go#AddTask
+     kind: collection-state
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#5f7476;--line:#dce7e5;--paper:#f6faf9;--ok:#176b55;--accent:#2c6f8a;--warm:#b4543f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:linear-gradient(180deg,#eef6f3,#f6f4ec);color:var(--ink);font:13px/1.65 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:15px;margin:0 0 4px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+  .box{border:1px solid var(--line);border-radius:10px;background:var(--paper);padding:10px;min-height:120px}
+  .box h3{margin:0 0 6px;font-size:12.5px}
+  .box .hint{font-size:10.5px;color:var(--muted);margin-bottom:6px}
+  .item{border:1px solid #b9d2cb;border-radius:7px;background:#fff;padding:5px 8px;margin-bottom:5px;font-size:12px;transition:all .2s;display:flex;justify-content:space-between}
+  .item b{font-weight:600}
+  .item small{color:var(--muted);font-family:Consolas,monospace}
+  .item.on{border-color:var(--ok);box-shadow:0 0 0 2px rgba(23,107,85,.18)}
+  .item.run{border-left:4px solid var(--accent)}
+  .item.wait{border-left:4px solid #c8a23c}
+  .empty{font-size:11px;color:#9aa8a6;padding:6px 0}
+  .keys{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0 0}
+  .key{border:1px solid var(--line);border-radius:8px;background:#fff;padding:5px 9px;font-size:11.5px}
+  .key b{font-family:Consolas,monospace}
+  .key.busy{border-color:#c8a23c;background:#fdf7e8}
+  .ctl{display:flex;gap:8px;align-items:center;margin-top:11px;flex-wrap:wrap}
+  .ctl button{font:inherit;font-size:12px;border:1px solid var(--line);border-radius:7px;padding:6px 12px;background:#fff;color:#34514f;cursor:pointer}
+  .ctl button.primary{background:var(--ok);border-color:var(--ok);color:#fff}
+  .cnt{margin-left:auto;color:var(--muted);font-size:11.5px}
+  .desc{margin-top:9px;border:1px solid var(--line);border-radius:9px;background:#fff;padding:9px 12px;font-size:12px;min-height:52px}
+</style>
+</head>
+<body>
+<h2>同一集合的写任务排队：串行粒度在集合，不在全局</h2>
+<div class="sub">演示 <code>executeTaskWithLock</code> 的锁模型：T1、T2 是 CollectionLock 写锁，T3 是另一集合的写锁，T4 是对 T1 的读锁（RLock）。</div>
+<div class="grid">
+  <div class="box"><h3>run 中</h3><div class="hint">当前持有集合锁的唯一写者（读锁可并行）</div><div id="run"></div></div>
+  <div class="box"><h3>等待锁</h3><div class="hint">同集合写锁互斥，后到的阻塞</div><div id="wait"></div></div>
+</div>
+<div class="keys" id="keys"></div>
+<div class="ctl">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <span class="cnt" id="cnt"></span>
+</div>
+<div class="desc" id="desc"></div>
+<script>
+(function(){
+  var tasks = [
+    {id:"T1", coll:"coll-A", mode:"W", name:"AddCollectionField"},
+    {id:"T2", coll:"coll-A", mode:"W", name:"AlterCollectionField"},
+    {id:"T3", coll:"coll-B", mode:"W", name:"DropPartition(另一集合)"},
+    {id:"T4", coll:"coll-A", mode:"R", name:"DescribeCollection(A) 读锁"}
+  ];
+  var steps = [
+    {run:["T1"], wait:[], desc:"第 1 步：T1 对 coll-A 取写锁执行；其余未入或未拿到锁。"},
+    {run:["T1"], wait:["T2"], desc:"第 2 步：T2 也要 coll-A 写锁——同集合已持有，排队等待；等待中的 T2 不占用 CPU。"},
+    {run:["T1","T3"], wait:["T2"], desc:"第 3 步：T3 是 coll-B 的写锁，与 coll-A 无关，立刻并行执行。串行不是全局的。"},
+    {run:["T1"], wait:["T2","T4"], desc:"第 4 步：T4 对 coll-A 只求读锁，但写锁 T1 未释放，读也被阻塞（RWMutex 的写优先语义）。"},
+    {run:[], wait:[], desc:"第 5 步：T1 结束释放锁；T2、T3、T4 各自完成。可以看到集合锁的粒度使不同集合的任务互不阻塞。"}
+  ];
+  var cur = 0;
+  function el(id){ return document.getElementById(id); }
+  function card(t, cls){
+    return '<div class="item ' + cls + '"><b>' + t.id + ' · ' + t.name + '</b><small>' + t.coll + ' · ' + (t.mode==="W"?"Lock":"RLock") + '</small></div>';
+  }
+  function render(){
+    var s = steps[cur];
+    var byId = {}; tasks.forEach(function(t){ byId[t.id] = t; });
+    el("run").innerHTML = s.run.length ? s.run.map(function(id){ return card(byId[id], "run"); }).join("") : '<div class="empty">（空）</div>';
+    el("wait").innerHTML = s.wait.length ? s.wait.map(function(id){ return card(byId[id], "wait"); }).join("") : '<div class="empty">（空）</div>';
+    var keys = { "coll-A": s.run.indexOf("T1")>=0 || s.run.indexOf("T4")>=0, "coll-B": s.run.indexOf("T3")>=0 };
+    el("keys").innerHTML = Object.keys(keys).map(function(k){
+      return '<div class="key' + (keys[k]?" busy":"") + '">集合锁 <b>' + k + '</b>：' + (keys[k]?"被持有":"空闲") + '</div>';
+    }).join("");
+    el("desc").textContent = s.desc;
+    el("cnt").textContent = "第 " + (cur+1) + " / " + steps.length + " 步";
+    el("prev").disabled = cur === 0; el("next").disabled = cur === steps.length - 1;
+  }
+  el("prev").onclick = function(){ if(cur>0){cur--;render();} };
+  el("next").onclick = function(){ if(cur<steps.length-1){cur++;render();} };
+  render();
+})();
+</script>
+</body>
+</html>

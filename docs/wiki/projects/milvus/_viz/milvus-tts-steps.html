@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>水位逐轮推进的步骤</title>
+<!-- viz: project=milvus feature=rootcoord-timetick-sync
+     source: internal/rootcoord/timeticksync.go#startWatch
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#5f7476;--line:#dce7e5;--paper:#f6faf9;--ok:#176b55;--accent:#8a5a2c}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:linear-gradient(180deg,#eef6f3,#f6f4ec);color:var(--ink);font:13px/1.65 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:15px;margin:0 0 4px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .flow{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+  .box{border:1px solid var(--line);border-radius:9px;background:#fff;padding:7px 9px;font-size:12px;transition:all .2s;min-width:112px}
+  .box small{display:block;color:var(--muted);font-size:10px;font-family:Consolas,monospace}
+  .box.on{background:var(--ok);color:#fff;border-color:var(--ok);box-shadow:0 3px 10px rgba(23,107,85,.25)}
+  .box.on small{color:#d8efe7}
+  .box.past{border-color:#9fc4b9;background:#eaf5f0}
+  .arrow{color:#9db5ae;font-size:14px}
+  .code{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:10px 12px;font-size:12px;line-height:1.7;min-height:96px}
+  .code .sym{font-family:Consolas,monospace;font-size:11.5px;color:#274a44;background:#fff;border:1px solid var(--line);border-radius:6px;padding:1px 6px;display:inline-block;margin-bottom:4px}
+  .ctl{display:flex;gap:8px;align-items:center;margin-top:11px;flex-wrap:wrap}
+  .ctl button{font:inherit;font-size:12px;border:1px solid var(--line);border-radius:7px;padding:6px 12px;background:#fff;color:#34514f;cursor:pointer}
+  .ctl button.primary{background:var(--ok);border-color:var(--ok);color:#fff}
+  .cnt{margin-left:auto;color:var(--muted);font-size:11.5px}
+</style>
+</head>
+<body>
+<h2>从上报到广播：六个环节</h2>
+<div class="sub">沿 <code>updateTimeTick → sendToChannel → sendChan → startWatch → sendTimeTickToChannel</code> 走一遍。</div>
+<div class="flow" id="flow"></div>
+<div class="code" id="code"></div>
+<div class="ctl">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="reset">重来</button>
+  <span class="cnt" id="cnt"></span>
+</div>
+<script>
+(function(){
+  var steps = [
+    {n:"收到上报", s:"updateTimeTick", sym:"c.chanTimeTick.updateTimeTick(in, reason)", t:"上游（proxy 的 gRPC 回调或 RootCoord 的 sendTimeTick 循环）送来 ChannelTimeTickMsg。加 t.lock 后校验：长度为 0 且 DefaultTimestamp 也为 0 就忽略；Timestamps 与 ChannelNames 长度不等则报内部错误；Base.SourceID 不在 sess2ChanTsMap 就业务码 Internal 错误。"},
+    {n:"记入会话表", s:"sess2ChanTsMap[src]", sym:"sess2ChanTsMap[in.Base.SourceID] = newChanTsMsg(in, cnt)", t:"prev 为 nil 时新计数为 1，否则 prev.cnt+1；同源重复上报会覆盖该会话上一轮的 map。DDL 源（-1）还检查 DefaultTimestamp 不回退，回退则 Warn 并丢弃。"},
+    {n:"旁路预览", s:"sendToChannel 判定", sym:"for id, v := range t.sess2ChanTsMap { if v == nil { idleSessionList = append(...) } }", t:"扫描所有会话：任何会话 nil 视为「这一轮还没交」；只要 idleSessionList 非空立即 return false，本轮整体不发布。"},
+    {n:"快照与清空", s:"sendChan", sym:"ptt := map[...]...; t.sess2ChanTsMap[k] = nil; select { case t.sendChan <- ptt: default: }", t:"在持锁下把当前会话表克隆成 ptt，同时把每个会话置回 nil（开新窗口）。sendChan 容量只有 1：没人消费时非阻塞丢弃——旧值过期不可惜，因为消费者只关心最新。"},
+    {n:"逐渠道取最小", s:"startWatch 消费者", sym:"mints := ts; for _, tt := range sessTimetick { if currTs := tt.getTimetick(chanName); currTs < mints { mints = currTs } }", t:"对 DDL 源（local.chanTsMap）里每个渠道名，取所有会话中该渠道 TS 的最小值；缺该渠道的会话用 chanTsMap 查不到时回退 defaultTs。"},
+    {n:"广播与记账", s:"sendTimeTickToChannel", sym:"func() { ...metrics... }(); msgPack := msgstream.MsgPack{}; timeTickMsg := ...; t.dmlChannels.broadcast(chanNames, &msgPack)", t:"把 TimeTickMsg{Base.MsgType_TimeTick, TimeStamp: mints, SourceID: t.sourceID} 广播到各 DML 渠道；成功时 syncedTtHistogram.update(chanName, mints)。指标用 tsoutil.SubByNow(mints) 观测落后量。"}
+  ];
+  var cur = 0, flow = document.getElementById("flow");
+  steps.forEach(function(s, i){
+    if(i){ var a = document.createElement("div"); a.className = "arrow"; a.textContent = "→"; flow.appendChild(a); }
+    var d = document.createElement("div"); d.className = "box";
+    d.innerHTML = "<b>" + s.n + "</b><small>" + s.s + "</small>"; flow.appendChild(d);
+  });
+  function boxes(){ return flow.querySelectorAll(".box"); }
+  function render(){
+    var bs = boxes();
+    for(var i=0;i<bs.length;i++){ bs[i].classList.toggle("on", i===cur); bs[i].classList.toggle("past", i<cur); }
+    var s = steps[cur];
+    document.getElementById("code").innerHTML = "<span class='sym'>" + s.sym + "</span><br>" + s.t;
+    document.getElementById("cnt").textContent = "第 " + (cur+1) + " / " + steps.length + " 步";
+    document.getElementById("prev").disabled = cur===0; document.getElementById("next").disabled = cur===steps.length-1;
+  }
+  document.getElementById("prev").onclick = function(){ if(cur>0){cur--;render();} };
+  document.getElementById("next").onclick = function(){ if(cur<steps.length-1){cur++;render();} };
+  document.getElementById("reset").onclick = function(){ cur=0; render(); };
+  render();
+})();
+</script>
+</body>
+</html>

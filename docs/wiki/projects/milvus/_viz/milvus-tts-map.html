@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>各节点上报时间戳的当前集合</title>
+<!-- viz: project=milvus feature=rootcoord-timetick-sync
+     source: internal/rootcoord/timeticksync.go#sendToChannel
+     kind: collection-state
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#5f7476;--line:#dce7e5;--paper:#f6faf9;--ok:#176b55;--accent:#2c6f8a;--lag:#b4543f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:linear-gradient(180deg,#eef6f3,#f6f4ec);color:var(--ink);font:13px/1.65 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:15px;margin:0 0 4px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .map{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
+  .cell{border:1px solid var(--line);border-radius:9px;background:#fff;padding:8px;text-align:center;transition:all .2s}
+  .cell b{display:block;font-family:Consolas,monospace;font-size:12px}
+  .cell small{display:block;color:var(--muted);font-size:10px}
+  .cell .v{font-size:12px;font-family:Consolas,monospace;margin-top:3px}
+  .cell.min{border-color:var(--ok);box-shadow:0 0 0 2px rgba(23,107,85,.2)}
+  .cell.min .v{color:var(--ok);font-weight:700}
+  .cell.stale{background:#fdf3ee;border-color:#e2b6a8}
+  .cell.stale .v{color:var(--lag)}
+  .cell.nil .v{color:#9aa8a6}
+  .out{display:flex;gap:8px;margin-top:10px}
+  .out .box{flex:1;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:8px 10px;font-size:12px}
+  .out .box b{font-family:Consolas,monospace}
+  .out .box.hot{border-color:var(--ok);background:#eaf5f0}
+  .desc{margin-top:10px;border:1px solid var(--line);border-radius:9px;background:#fff;padding:9px 12px;font-size:12px;min-height:52px}
+  .ctl{display:flex;gap:8px;align-items:center;margin-top:10px;flex-wrap:wrap}
+  .ctl button{font:inherit;font-size:12px;border:1px solid var(--line);border-radius:7px;padding:6px 12px;background:#fff;color:#34514f;cursor:pointer}
+  .ctl button.primary{background:var(--ok);border-color:var(--ok);color:#fff}
+  .cnt{margin-left:auto;color:var(--muted);font-size:11.5px}
+</style>
+</head>
+<body>
+<h2>水位的分子：谁在场、谁最小</h2>
+<div class="sub">假设三个 Proxy 会话（101/102/103）外加 DDL 源（-1），看一轮上报里每个会话的 <code>chanTsMap[chan-1]</code>。</div>
+<div class="map" id="map"></div>
+<div class="out">
+  <div class="box" id="minbox">本轮最小值：<b>—</b></div>
+  <div class="box" id="histbox">syncedTtHistogram：<b>—</b></div>
+</div>
+<div class="desc" id="desc"></div>
+<div class="ctl">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <span class="cnt" id="cnt"></span>
+</div>
+<script>
+(function(){
+  var ids = ["ddl", "101", "102", "103"];
+  var steps = [
+    {v:{"ddl":100,"101":100,"102":100,"103":100}, min:100, hist:100, nil:false, d:"第 1 步：一轮里四个源都报了 100。最大与最小一致，sendToChannel 把这一轮快照送进 sendChan；startWatch 取最小值 100 广播，histogram 记 100。"},
+    {v:{"ddl":140,"101":150,"102":120,"103":160}, min:120, hist:120, nil:false, d:"第 2 步：DDL 源与 3 个 Proxy 都上报了新一轮。DDL 140 最小，但 Proxy 102 只报到 120——最小的其实是 102。水位被最慢的那个会话拖在 120。"},
+    {v:{"ddl":200,"101":200,"102":200,"103":160}, min:160, hist:160, nil:false, d:"第 3 步：102 追到 200，103 仍是 160。水位=160，虽然其余三源都领先，得等 103 的下一轮上报才能前进。"},
+    {v:{"ddl":260,"101":260,"102":260,"103":null}, min:null, hist:160, nil:true, d:"第 4 步：103 这一轮没交（值为 nil），sendToChannel 发现 idleSessionList 非空，直接 return false——整轮都不发。其余源的新值堆在 sess2ChanTsMap 里，水位纹丝不动。"},
+    {v:{"ddl":300,"101":300,"102":300,"103":300}, min:300, hist:300, nil:false, d:"第 5 步：103 迟到但终于交了，min 跳到 300；histogram 虽有一次大跨步，但从不回退，符合「单调不回退」的约束。"}
+  ];
+  var cur = 0, map = document.getElementById("map");
+  ids.forEach(function(id){
+    var d = document.createElement("div"); d.className = "cell"; d.dataset.id = id;
+    d.innerHTML = "<b>" + (id==="ddl" ? "ddl(-1)" : "Proxy " + id) + "</b><small>" + (id==="ddl" ? "DDL 源" : "proxy session") + "</small><div class='v'>—</div>";
+    map.appendChild(d);
+  });
+  function render(){
+    var s = steps[cur], cells = map.children;
+    for(var i=0;i<cells.length;i++){
+      var id = cells[i].dataset.id, val = s.v[id];
+      cells[i].classList.toggle("nil", val === null);
+      cells[i].classList.toggle("min", val !== null && val === s.min);
+      cells[i].classList.toggle("stale", val !== null && val > s.min);
+      cells[i].querySelector(".v").textContent = val === null ? "未交（nil）" : val;
+    }
+    document.getElementById("minbox").innerHTML = "本轮最小值：<b>" + (s.min===null ? "不发（等齐）" : s.min) + "</b>";
+    document.getElementById("histbox").innerHTML = "syncedTtHistogram：<b>" + s.hist + "</b>";
+    document.getElementById("minbox").classList.toggle("hot", s.min!==null);
+    document.getElementById("desc").textContent = s.d;
+    document.getElementById("cnt").textContent = "第 " + (cur+1) + " / " + steps.length + " 步";
+    document.getElementById("prev").disabled = cur===0; document.getElementById("next").disabled = cur===steps.length-1;
+  }
+  document.getElementById("prev").onclick = function(){ if(cur>0){cur--;render();} };
+  document.getElementById("next").onclick = function(){ if(cur<steps.length-1){cur++;render();} };
+  render();
+})();
+</script>
+</body>
+</html>

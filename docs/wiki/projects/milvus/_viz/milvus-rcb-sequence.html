@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>请求经 Broker 到目标组件的往返</title>
+<!-- viz: project=milvus feature=rootcoord-broker-proxy
+     source: internal/rootcoord/broker.go#ServerBroker
+     kind: sequence-diagram
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#5f7476;--line:#dce7e5;--paper:#f6faf9;--ok:#176b55;--warn:#b4543f;--accent:#2c6f8a}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:linear-gradient(180deg,#eef6f3,#f6f4ec);color:var(--ink);font:13px/1.65 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:15px;margin:0 0 4px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .lane{display:grid;grid-template-columns:130px 1fr;border:1px solid var(--line);border-radius:10px;background:var(--paper);padding:10px 6px}
+  .who{display:flex;flex-direction:column;gap:6px}
+  .who .box{border:1px solid #b9d2cb;border-radius:8px;background:#fff;padding:8px 9px;font-weight:600;font-size:12px;text-align:center;transition:background .2s,color .2s}
+  .who .box small{display:block;font-weight:400;color:var(--muted);font-size:10px}
+  .who .box.on{background:var(--ok);color:#fff;border-color:var(--ok)}
+  .who .box.on small{color:#d8efe7}
+  .msgs{position:relative;min-height:270px;padding:4px 10px}
+  .msg{border:1px solid var(--line);border-left:4px solid #b9d2cb;border-radius:8px;background:#fff;padding:8px 11px;margin-bottom:8px;opacity:.28;transition:opacity .25s,border-color .25s,transform .25s}
+  .msg.on{opacity:1;border-left-color:var(--ok);transform:translateX(2px)}
+  .msg.done{opacity:.85}
+  .msg b{font-size:12px}
+  .msg .dir{color:var(--accent);font-size:11px;font-family:Consolas,monospace}
+  .msg .code{font-family:Consolas,monospace;font-size:11px;color:#3a5357;background:#f1f6f5;border-radius:5px;padding:1px 5px}
+  .msg.err{border-left-color:var(--warn)}
+  .ctl{display:flex;gap:8px;align-items:center;margin-top:12px;flex-wrap:wrap}
+  .ctl button{font:inherit;font-size:12px;border:1px solid var(--line);border-radius:7px;padding:6px 12px;background:#fff;color:#34514f;cursor:pointer}
+  .ctl button.primary{background:var(--ok);border-color:var(--ok);color:#fff}
+  .cnt{margin-left:auto;color:var(--muted);font-size:11.5px}
+  .legend{display:flex;gap:14px;margin-top:9px;font-size:11px;color:var(--muted)}
+  .sw{display:inline-block;width:10px;height:10px;border-radius:3px;vertical-align:middle;margin-right:4px}
+</style>
+</head>
+<body>
+<h2>一次调用的往返：Broker 只是中转站</h2>
+<div class="sub">点击「下一步」逐步推进。每步高亮当前发言者（左列）和当前消息（右侧列表）。</div>
+<div class="lane">
+  <div class="who" id="who"></div>
+  <div class="msgs" id="msgs"></div>
+</div>
+<div class="ctl">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="reset">重来</button>
+  <span class="cnt" id="cnt"></span>
+</div>
+<div class="legend"><span><span class="sw" style="background:#b9d2cb"></span>待推进</span><span><span class="sw" style="background:#176b55"></span>当前步骤</span><span><span class="sw" style="background:#b4543f"></span>失败分支</span></div>
+<script>
+(function(){
+  var actors = [
+    {key:"caller", t:"RootCoord 调用方", s:"validateResourceGroups 等"},
+    {key:"broker", t:"ServerBroker", s:"持 *Core，无状态"},
+    {key:"mix", t:"mixCoord 客户端", s:"types.MixCoord 接口"},
+    {key:"peer", t:"子协调服务", s:"queryCoordServer / datacoordServer"}
+  ];
+  var steps = [
+    {from:"caller", to:"broker", title:"① 调用方发出 Go 方法调用", sym:"c.broker.ShowResourceGroups(ctx)", text:"RootCoord 业务代码只认 Broker 接口，不直接持有 queryCoord 客户端。调用方把 ctx 传进去，代理拿到的是 Go 函数参数而不是序列化消息。", ui:"broker"},
+    {from:"broker", to:"mix", title:"② 代理构造 protobuf 请求", sym:"ListResourceGroupsRequest{Base: MsgBase(MsgType_ListResourceGroups, SourceID)}", text:"ServerBroker 用 commonpbutil.NewMsgBase 拼出 MsgBase：MsgType 标明请求种类，SourceID 取自宿主会话的 ServerID。", ui:"mix"},
+    {from:"mix", to:"peer", title:"③ mixCoord 转发到子协调服务", sym:"mixCoordImpl.ListResourceGroups → queryCoordServer.ListResourceGroups", text:"mixCoordImpl 同时内嵌三个协调服务，这里只做一次进程内转发；真正查有哪些资源组的是 QueryCoord 的实现。", ui:"peer"},
+    {from:"peer", to:"mix", title:"④ 响应沿原路回到 mixCoord", sym:"*milvuspb.ListResourceGroupsResponse{Status, ResourceGroups}", text:"响应总是带着 Status：Status.ErrorCode 是应用层成败，和 Go 的 err 是两条不同的失败通道。", ui:"mix"},
+    {from:"mix", to:"broker", title:"⑤ 代理统一判错", sym:"merr.CheckRPCCall(resp, err)", text:"传输层 err 非空就直接返回；否则看 Status 里的 ErrorCode，非 Success 时用 merr.Error 折成 Go error。两种失败在这一个点被合成一条。", ui:"broker"},
+    {from:"broker", to:"caller", title:"⑥ 只把结果交回调用方", sym:"return resp.GetResourceGroups(), nil", text:"成功时调用方拿到 []string；失败时拿到包装后的 error。GcConfirm 这类返回 bool 的方法则把错误吞成 false，可见性更窄。", ui:"caller"}
+  ];
+  var cur = 0;
+  var whoEl = document.getElementById("who"), msgsEl = document.getElementById("msgs"), cntEl = document.getElementById("cnt");
+  steps.forEach(function(st){
+    var m = document.createElement("div"); m.className = "msg";
+    m.innerHTML = '<div class="dir">' + st.from.toUpperCase() + " → " + st.to.toUpperCase() + '</div><b>' + st.title + '</b><div class="code">' + st.sym + '</div><div>' + st.text + '</div>';
+    msgsEl.appendChild(m);
+  });
+  actors.forEach(function(a){
+    var d = document.createElement("div"); d.className = "box"; d.dataset.key = a.key;
+    d.innerHTML = a.t + "<small>" + a.s + "</small>"; whoEl.appendChild(d);
+  });
+  function render(){
+    var boxes = whoEl.querySelectorAll(".box"), ms = msgsEl.children;
+    for(var i=0;i<boxes.length;i++) boxes[i].classList.toggle("on", boxes[i].dataset.key === steps[cur].ui);
+    for(var j=0;j<ms.length;j++){ ms[j].classList.toggle("on", j===cur); ms[j].classList.toggle("done", j<cur); }
+    cntEl.textContent = "第 " + (cur+1) + " / " + steps.length + " 步";
+    document.getElementById("prev").disabled = cur===0;
+    document.getElementById("next").disabled = cur===steps.length-1;
+  }
+  document.getElementById("prev").onclick = function(){ if(cur>0){cur--;render();} };
+  document.getElementById("next").onclick = function(){ if(cur<steps.length-1){cur++;render();} };
+  document.getElementById("reset").onclick = function(){ cur=0; render(); };
+  render();
+})();
+</script>
+</body>
+</html>

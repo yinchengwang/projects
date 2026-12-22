@@ -1,0 +1,106 @@
+[
+ {
+  "name": "vespa-distance-calculator-dist",
+  "src": "searchlib/src/vespa/searchlib/tensor/distance_calculator.h#calc_raw_score",
+  "sub": "内部距离都是越小越近；to_rawscore 把它们统一换成越大越好的 raw score。点选一个度量看两者。",
+  "html": "<div class='tabs' id='tabs'></div><div class='grid g3' id='cells' style='margin-top:9px'></div><div class='code' id='formula' style='margin-top:8px'></div>",
+  "after": "var M={euclidean:{n:'欧氏 Euclidean',d:'平方欧氏距离',f:'sqrt(d) 后 1/(1+d)',w:'缺值得 0.0',raw:'1/(1+d), d=0 时最大 1',dir:'小→大'},angular:{n:'角度 Angular',d:'1 − cos',f:'acos(1−d) 后 1/(1+angle)',w:'缺值得 0.0',raw:'1/(1+angle), angle∈[0,π]',dir:'小→大'},prenormalized:{n:'预归一角度',d:'‖q‖² − q·x（假设 x 归一）',f:'1/(1+cosine_distance)',w:'缺值得 0.0',raw:'cosine_distance∈[0,2]',dir:'小→大'},innerproduct:{n:'内积 InnerProduct',d:'同 PrenormalizedAngular 工厂',f:'1/(1+cosine_distance)',w:'缺值得 0.0',raw:'与预归一角度相同',dir:'小→大'},dotproduct:{n:'点积 Dotproduct',d:'−q·x',f:'to_rawscore = −distance',w:'缺值得 lowest()',raw:'raw score 就是 q·x，可负',dir:'−d = q·x，越大越近'},hamming:{n:'汉明 Hamming',d:'不等分量个数',f:'1/(1+d)',w:'缺值得 0.0',raw:'1/(1+count)',dir:'小→大'},geodegrees:{n:'地理 GeoDegrees',d:'haversine 半正矢值',f:'2·asin(√hav)·R 后 1/(1+km)',w:'缺值得 0.0',raw:'R=6371.0088 km，1/(1+km)',dir:'小→大'}};var keys=Object.keys(M),sel=0;var tabs=document.getElementById('tabs');keys.forEach(function(k,idx){var b=document.createElement('button');b.textContent=M[k].n;b.onclick=function(){sel=idx;paint();};tabs.appendChild(b);});function paint(){document.querySelectorAll('#tabs button').forEach(function(b,j){b.className=j===sel?'on':'';});var k=keys[sel],m=M[k];var c=document.getElementById('cells');c.innerHTML='<div class='cell hot'><div class='h'>内部距离</div><div class='v'>'+m.d+'</div></div><div class='cell'><div class='h'>to_rawscore</div><div class='v'>'+m.f+'</div></div><div class='cell warn'><div class='h'>缺值返回 min_rawscore()</div><div class='v'>'+m.w+'</div></div><div class='cell'><div class='h'>raw score</div><div class='v'>'+m.raw+'</div></div><div class='cell'><div class='h'>方向</div><div class='v'>'+m.dir+'</div></div><div class='cell bad'><div class='h'>calc 返回</div><div class='v'>越小越近（可比较内部距离）</div></div>';document.getElementById('formula').innerHTML='实现：'+k+' · 内部距离 → raw score 单调换算 → max(min_rawscore, 结果)';}paint();",
+  "note": "八种枚举值对应七类行为：InnerProduct 与 PrenormalizedAngular 共用一个工厂。除 Dotproduct 外 min_rawscore 默认 0。",
+  "steps": [
+   {
+    "title": "欧氏",
+    "body": "<tt>calc</tt> 返回平方欧氏距离，<tt>to_rawscore</tt> 开方后取 <tt>1/(1+d)</tt>，距离为 0 得 1.0。缺值返回 <tt>min_rawscore()</tt> 即 0。"
+   },
+   {
+    "title": "角度",
+    "body": "<tt>calc</tt> 返回 <tt>1−cos</tt>（0..2），<tt>to_rawscore</tt> 取 <tt>acos</tt> 夹角再 <tt>1/(1+angle)</tt>。余弦先夹到 [−1,1] 防止舍入误差。"
+   },
+   {
+    "title": "点积",
+    "body": "<tt>MipsDistanceFunction</tt> 的 <tt>calc</tt> 返回 <tt>−q·x</tt>，<tt>to_rawscore</tt> 再取负回到点积；<tt>min_rawscore</tt> 重写为 <tt>lowest()</tt>，缺值排最末。"
+   },
+   {
+    "title": "汉明与地理",
+    "body": "汉明内部距离是不同分量个数，raw score <tt>1/(1+count)</tt>。地理距离先算 haversine 半正矢值，再换成千米并 <tt>1/(1+km)</tt>。"
+   },
+   {
+    "title": "同一方向",
+    "body": "所有 raw score 都是越大越好：<tt>calc_raw_score</tt> 用 <tt>max</tt> 与 <tt>min_rawscore</tt> 夹下限，多子空间取各空间 raw score 的最大值。"
+   },
+   {
+    "title": "量化限制",
+    "body": "带量化参数时工厂只造 Angular、Euclidean、PrenormalizedAngular、Mips 的量化版本；GeoDegrees 与 Hamming 落到 <tt>abort()</tt>。"
+   }
+  ],
+  "title": "距离度量与 raw score 方向对照矩阵",
+  "kind": "matrix-grid"
+ },
+ {
+  "name": "vespa-distance-calculator-calc",
+  "src": "searchlib/src/vespa/searchlib/tensor/distance_calculator.h#calc_raw_score",
+  "sub": "构造时绑定一次查询；之后每个候选文档号走取向量 → 判缺值 → 计算 → 换算 → 夹下限五步。",
+  "html": "<div class='flow'><div class='node' data-step='0'><div class='who'>构造 DistanceCalculator(attr, query)</div><div class='res'>_attr_tensor(attr), _query_tensor(&amp;query), _distances_computed(0)</div></div><div class='arr'>▼</div><div class='node' data-step='1'><div class='who'>nns_index ? nns_index→distance_function_factory() : attr.distance_function_factory()</div><div class='res'>_dist_fun = dff.for_query_vector(query.cells()) · CHECK(_dist_fun)</div></div><div class='arr'>▼</div><div class='node' data-step='2,3,4,5'><div class='who'>calc_raw_score(docid)</div><div class='res'>单子空间 get_vector(docid, 0) ；多子空间 get_vectors(docid) → VectorBundle</div></div><div class='arr'>▼</div><div class='row' style='display:flex;gap:10px'><div class='node' data-step='3' style='flex:1;border-color:#d9a441;background:#fdf4e3'><div class='who'>非缺值</div><div class='res'>++_distances_computed → _dist_fun→calc(cells)</div></div><div class='node' data-step='3,4' style='flex:1;border-color:#c4573f;background:#fbe9e5'><div class='who'>non_existing_attribute_value()</div><div class='res'>直接返回 _dist_fun→min_rawscore()，计数不增</div></div></div><div class='arr'>▼</div><div class='node' data-step='4,5'><div class='who'>to_rawscore(calc(cells)) 然后 std::max(min_rawscore, …)</div><div class='res'>多子空间：对每个 vectors.cells(i) 做完取最大 raw score；_distances_computed += vectors.subspaces()</div></div></div>",
+  "after": "",
+  "note": "缺值候选直接返回最差分、计数不增；单子空间有值 +1；多子空间一次 +subspaces()。",
+  "steps": [
+   {
+    "title": "构造 DistanceCalculator",
+    "body": "<tt>_attr_tensor</tt> 引用属性，<tt>_query_tensor</tt> 指向查询张量，<tt>_distances_computed</tt> 初始化为 0；<tt>_dist_fun</tt> 稍后由工厂赋上。"
+   },
+   {
+    "title": "选工厂",
+    "body": "若属性有 <tt>nearest_neighbor_index()</tt> 用它的 <tt>distance_function_factory()</tt>，否则用属性自己的工厂；<tt>for_query_vector(query.cells())</tt> 生成绑定查询的距离函数。"
+   },
+   {
+    "title": "按 docid 取向量",
+    "body": "单子空间走 <tt>get_vector(docid, 0)</tt>；多子空间走 <tt>get_vectors(docid)</tt> 得 <tt>VectorBundle</tt>。稠密属性里由 entry ref 从 store 取 TypedCells。"
+   },
+   {
+    "title": "判断缺值",
+    "body": "单子空间若 <tt>non_existing_attribute_value()</tt> 为真，立即返回 <tt>min_rawscore()</tt>，计数器不动。点积时这是 <tt>lowest()</tt> 而非 0。"
+   },
+   {
+    "title": "算内部距离",
+    "body": "有值则 <tt>++_distances_computed</tt>，调用 <tt>_dist_fun->calc(cells)</tt>：角度、欧氏、预归一角度、Mips、汉明、地理各自的绑定类给出可比较内部距离。"
+   },
+   {
+    "title": "换算 raw score 并夹下限",
+    "body": "<tt>_dist_fun->to_rawscore(dist)</tt> 后与 <tt>min_rawscore</tt> 取 <tt>max</tt> 返回。多子空间对每条子空间重复并取最大 raw score，计数加上子空间数。"
+   }
+  ],
+  "title": "距离计算器的状态字段与求值推进",
+  "kind": "collection-state"
+ },
+ {
+  "name": "vespa-distance-calculator-paths",
+  "src": "searchlib/src/vespa/searchlib/tensor/distance_calculator.cpp#make_with_validation",
+  "sub": "外层是调用方与特征层；中层是 DistanceCalculator 的三个求值入口；底层是属性取数与绑定函数。",
+  "html": "<div class='flow'><div class='node' data-step='0'><div class='who'>distancefeature.cpp / closest_feature.cpp / closest</div><div class='res'>DistanceCalculatorBundle::prepare_shared_state → make_distance_calculator → DistanceCalculator::make_with_validation(attr, query)</div></div><div class='arr'>▼</div><div class='row' style='display:flex;gap:10px'><div class='node' data-step='1,2,3' style='flex:1'><div class='who'>calc_raw_score&lt;true&gt;(docid)</div><div class='res'>单子空间：get_vector(docid,0)，缺值→min_rawscore()；否则 to_rawscore(calc)，取 max</div></div><div class='node' data-step='1,2,4' style='flex:1'><div class='who'>calc_raw_score&lt;false&gt;(docid)</div><div class='res'>多子空间：get_vectors(docid) → 各 cells(i) 算分取 max，计数 +subspaces()</div></div><div class='node' data-step='1,3,4' style='flex:1'><div class='who'>calc_with_limit / calc_closest_subspace</div><div class='res'>返回距离下限（缺值 +inf，取 min）或最近子空间号</div></div></div><div class='arr'>▼</div><div class='row' style='display:flex;gap:10px'><div class='node' data-step='4' style='flex:1'><div class='who'>ITensorAttribute</div><div class='res'>DenseTensorAttribute::get_vector / get_vectors → _denseTensorStore.get_typed_cells(ref)</div></div><div class='node' data-step='4' style='flex:1'><div class='who'>BoundDistanceFunction</div><div class='res'>for_query_vector 绑定 LHS；calc / calc_with_limit / to_rawscore / min_rawscore</div></div></div></div>",
+  "after": "",
+  "note": "计算器把“我的距离函数怎么算”交给属性与索引；“哪些文档要算”交给特征执行器。",
+  "steps": [
+   {
+    "title": "特征层准备共享状态",
+    "body": "<tt>distancefeature.cpp</tt> 里执行器把计算器放进 <tt>DistanceCalculatorBundle</tt>，同一查询的所有文档执行器共享同一个实例。"
+   },
+   {
+    "title": "三条求值入口",
+    "body": "<tt>calc_raw_score&lt;false&gt;</tt> 用于 <tt>distance</tt> 特征（执行器实际传入 false 模板参数）；<tt>calc_with_limit</tt> 返回带阈值的距离；<tt>calc_closest_subspace</tt> 返回最接近的子空间号。"
+   },
+   {
+    "title": "单子空间",
+    "body": "<tt>get_vector(docid, 0)</tt> 一个文档一条向量，一次 <tt>calc</tt>、一次 <tt>to_rawscore</tt>，计数加一。"
+   },
+   {
+    "title": "多子空间与缺值",
+    "body": "混合张量用 <tt>get_vectors</tt> 得各子空间；缺值在 <tt>calc_raw_score</tt> 里短路返回最差分，在 <tt>calc_with_limit</tt> 里返回正无穷。"
+   },
+   {
+    "title": "底层取数与绑定",
+    "body": "属性负责 entry ref 到 <tt>TypedCells</tt>；绑定函数负责 <tt>calc</tt>、<tt>calc_with_limit</tt>、<tt>to_rawscore</tt>、<tt>min_rawscore</tt>。工厂由度量与 cell 类型决定，量化时换量化工厂。"
+   }
+  ],
+  "title": "距离计算器的三条调用路径分层",
+  "kind": "layer-graph"
+ }
+]

@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>删集合请求从广播到墓碑确认的全程轨迹</title>
+<!-- viz: project=milvus feature=rootcoord-ddl-scheduler
+     source: internal/rootcoord/ddl_callbacks_drop_collection.go#dropCollectionV1AckCallback
+     kind: trace-path
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#5f7476;--line:#dce7e5;--paper:#f6faf9;--ok:#176b55;--warm:#b4543f;--accent:#2c6f8a}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:linear-gradient(180deg,#eef6f3,#f6f4ec);color:var(--ink);font:13px/1.65 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:15px;margin:0 0 4px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .track{display:flex;gap:6px;align-items:stretch}
+  .node{flex:1 1 0;min-width:92px;border:1px solid var(--line);border-radius:9px;background:#fff;padding:8px 7px;font-size:11.5px;text-align:center;transition:all .2s;position:relative}
+  .node small{display:block;color:var(--muted);font-size:10px;margin-top:3px}
+  .node.on{background:var(--ok);color:#fff;border-color:var(--ok);box-shadow:0 3px 10px rgba(23,107,85,.25)}
+  .node.on small{color:#d8efe7}
+  .node.past{border-color:#9fc4b9;background:#eaf5f0}
+  .desc{margin-top:10px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:10px 12px;font-size:12px;min-height:78px}
+  .desc b{color:#123f39}
+  .code{font-family:Consolas,monospace;font-size:11.5px;background:#fff;border:1px solid var(--line);border-radius:6px;padding:1px 6px}
+  .ctl{display:flex;gap:8px;align-items:center;margin-top:11px;flex-wrap:wrap}
+  .ctl button{font:inherit;font-size:12px;border:1px solid var(--line);border-radius:7px;padding:6px 12px;background:#fff;color:#34514f;cursor:pointer}
+  .ctl button.primary{background:var(--ok);border-color:var(--ok);color:#fff}
+  .cnt{margin-left:auto;color:var(--muted);font-size:11.5px}
+</style>
+</head>
+<body>
+<h2>删一个集合，数据到底经过哪些站</h2>
+<div class="sub">注意：删集不走 <code>scheduler.AddTask</code>，而是广播 WAL + ack 回调；图中标出它与 scheduler 水位的关系。</div>
+<div class="track" id="track"></div>
+<div class="desc" id="desc"></div>
+<div class="ctl">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <span class="cnt" id="cnt"></span>
+</div>
+<script>
+(function(){
+  var nodes = ["rpc","lock","bcast","ack","tomb"];
+  var steps = [
+    {on:"rpc", t:"① 收到 DropCollection RPC", d:"<code>Core.DropCollection</code> 先 <code>merr.CheckHealthy</code>，再调 <code>broadcastDropCollectionV1</code>。它不经 scheduler 队列，直接进入广播路径。"},
+    {on:"lock", t:"② 取得集合锁并校验", d:"<code>startBroadcastWithCollectionLock</code> 拿到该集合的广播锁（互斥同一集合的并发变更）；<code>dropCollectionTask.Prepare</code> 校验存在性、组装 header/body 与 vchannels。"},
+    {on:"bcast", t:"③ 广播 DropCollection 消息到 WAL", d:"<code>Broadcaster.Broadcast</code> 把 DropCollectionMessage 写到各 vchannel 与控制通道；等 ack。控制通道 ack 后才做释放加载配置、删索引、删快照。"},
+    {on:"ack", t:"④ 控制通道 ack 后清理与落墓碑", d:"<code>dropCollectionV1AckCallback</code> 依次：释放 QueryCoord 加载配置 → 删集合索引 → 删快照 → <code>meta.DropCollection</code> 持久化 → <code>DropCollectionDataView</code> → DropVirtualChannel → 各 vchannel 墓碑 → 刷新 proxy 缓存。"},
+    {on:"tomb", t:"⑤ 注册墓碑等待 GC 确认", d:"<code>tombstoneSweeper.AddTombstone(newCollectionTombstone(...))</code>；清扫器回调 <code>broker.GcConfirm</code> 确认后才 <code>RemoveCollection</code>。这是与 scheduler 水位无关的一条独立异步路径。"}
+  ];
+  var cur = 0, track = document.getElementById("track");
+  steps.forEach(function(s){
+    var d = document.createElement("div"); d.className = "node"; d.dataset.k = s.on;
+    d.innerHTML = "<b>" + s.t + "</b><small>" + s.on + "</small>"; track.appendChild(d);
+  });
+  function render(){
+    var s = steps[cur], ns = track.children;
+    for(var i=0;i<ns.length;i++){ ns[i].classList.toggle("on", ns[i].dataset.k===s.on); ns[i].classList.toggle("past", i<cur); }
+    document.getElementById("desc").innerHTML = "<b>" + s.t + "</b><br>" + s.d;
+    document.getElementById("cnt").textContent = "第 " + (cur+1) + " / " + steps.length + " 步";
+    document.getElementById("prev").disabled = cur===0;
+    document.getElementById("next").disabled = cur===steps.length-1;
+  }
+  document.getElementById("prev").onclick = function(){ if(cur>0){cur--;render();} };
+  document.getElementById("next").onclick = function(){ if(cur<steps.length-1){cur++;render();} };
+  render();
+})();
+</script>
+</body>
+</html>

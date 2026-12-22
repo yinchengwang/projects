@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>一个 DDL 任务从入队到回调通知的推进步骤</title>
+<!-- viz: project=milvus feature=rootcoord-ddl-scheduler
+     source: internal/rootcoord/scheduler.go#scheduler
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#5f7476;--line:#dce7e5;--paper:#f6faf9;--ok:#176b55;--accent:#8a5a2c}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:linear-gradient(180deg,#eef6f3,#f6f4ec);color:var(--ink);font:13px/1.65 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:15px;margin:0 0 4px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .row{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:12px}
+  .st{flex:1 1 0;min-width:104px;border:1px solid var(--line);border-radius:9px;background:#fff;padding:8px 9px;font-size:12px;transition:all .2s}
+  .st small{display:block;color:var(--muted);font-size:10.5px}
+  .st.on{background:var(--ok);color:#fff;border-color:var(--ok);box-shadow:0 3px 10px rgba(23,107,85,.25)}
+  .st.on small{color:#d8efe7}
+  .st.done{border-color:#9fc4b9;background:#eaf5f0}
+  .lane{display:grid;grid-template-columns:150px 1fr;gap:10px;border:1px solid var(--line);border-radius:10px;background:var(--paper);padding:10px}
+  .lane .k{font-weight:700;font-size:12px;color:#33504c}
+  .lane .v{font-size:12px;line-height:1.8}
+  .code{font-family:Consolas,monospace;font-size:11.5px;color:#274a44;background:#fff;border:1px solid var(--line);border-radius:6px;padding:2px 6px;display:inline-block;margin:2px 0}
+  .ctl{display:flex;gap:8px;align-items:center;margin-top:12px;flex-wrap:wrap}
+  .ctl button{font:inherit;font-size:12px;border:1px solid var(--line);border-radius:7px;padding:6px 12px;background:#fff;color:#34514f;cursor:pointer}
+  .ctl button.primary{background:var(--ok);border-color:var(--ok);color:#fff}
+  .cnt{margin-left:auto;color:var(--muted);font-size:11.5px}
+</style>
+</head>
+<body>
+<h2>一个任务在 scheduler 里的六步</h2>
+<div class="sub">默认 UseLockScheduler=true 且任务没有 LockerKey：直接 execute。按「下一步」看每一步动到哪些字段。</div>
+<div class="row" id="row"></div>
+<div class="lane"><div class="k" id="k"></div><div class="v" id="v"></div></div>
+<div class="ctl">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="reset">重来</button>
+  <span class="cnt" id="cnt"></span>
+</div>
+<script>
+(function(){
+  var steps = [
+    {name:"入队", sub:"AddTask", k:"AddTask(task)", v:"检查 <span class='code'>rootCoord.useLockScheduler</span>；任务 <span class='code'>GetLockerKey()</span> 为 nil → 进入 <span class='code'>executeTaskWithLock(task, nil)</span> 的 nil 分支。"},
+    {name:"取号", sub:"setID/setTs", k:"AllocOne + GenerateTSO(1)", v:"<span class='code'>idAllocator.AllocOne()</span> 得任务 ID；<span class='code'>s.lock</span> 内 <span class='code'>tsoAllocator.GenerateTSO(1)</span> 得时间戳，并 <span class='code'>taskHeap.Push(task)</span>。"},
+    {name:"Prepare", sub:"可失败", k:"Prepare(ctx)", v:"记录排队耗时 <span class='code'>SetInQueueDuration()</span>；校验不通过就 <span class='code'>NotifyDone(err)</span> 后返回。失败任务也会被标完成。"},
+    {name:"Execute", sub:"核心逻辑", k:"Execute(ctx)", v:"查 meta、填响应或做变更；返回 <span class='code'>err</span>。无论结果，紧接着都 <span class='code'>NotifyDone(err)</span>。"},
+    {name:"通知", sub:"done 通道", k:"NotifyDone(err)", v:"向容量 1 的 <span class='code'>done chan error</span> 写值并置 <span class='code'>isFinished=true</span>；等待方 <span class='code'>WaitToFinish()</span> 被唤醒。"},
+    {name:"推水位", sub:"defer", k:"setMinDdlTs()", v:"<span class='code'>defer</span> 排在最后：在 <span class='code'>s.lock</span> 下不断弹出堆顶已完成任务，把其 Ts 写入 <span class='code'>minDdlTs</span>，直到堆顶未完成。"}
+  ];
+  var cur = 0, row = document.getElementById("row"), cnt = document.getElementById("cnt");
+  steps.forEach(function(s){
+    var d = document.createElement("div"); d.className = "st";
+    d.innerHTML = "<b>" + s.name + "</b><small>" + s.sub + "</small>"; row.appendChild(d);
+  });
+  function render(){
+    var sts = row.children;
+    for(var i=0;i<sts.length;i++){ sts[i].classList.toggle("on", i===cur); sts[i].classList.toggle("done", i<cur); }
+    document.getElementById("k").textContent = steps[cur].k;
+    document.getElementById("v").innerHTML = steps[cur].v;
+    cnt.textContent = "第 " + (cur+1) + " / " + steps.length + " 步";
+    document.getElementById("prev").disabled = cur===0;
+    document.getElementById("next").disabled = cur===steps.length-1;
+  }
+  document.getElementById("prev").onclick = function(){ if(cur>0){cur--;render();} };
+  document.getElementById("next").onclick = function(){ if(cur<steps.length-1){cur++;render();} };
+  document.getElementById("reset").onclick = function(){ cur=0; render(); };
+  render();
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>上报间隔与水位滞后的关系</title>
+<!-- viz: project=milvus feature=rootcoord-timetick-sync
+     source: internal/rootcoord/timeticksync.go#updateTimeTick
+     kind: curve-plot
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#5f7476;--line:#dce7e5;--paper:#f6faf9;--ok:#176b55;--accent:#2c6f8a;--lag:#b4543f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:linear-gradient(180deg,#eef6f3,#f6f4ec);color:var(--ink);font:13px/1.65 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:15px;margin:0 0 4px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{width:100%;height:300px;border:1px solid var(--line);border-radius:10px;background:#fff}
+  .legend{display:flex;gap:14px;font-size:11px;color:var(--muted);margin-top:7px}
+  .sw{display:inline-block;width:12px;height:4px;border-radius:2px;vertical-align:middle;margin-right:4px}
+  .desc{margin-top:9px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:9px 12px;font-size:12px;min-height:52px}
+  .ctl{display:flex;gap:8px;align-items:center;margin-top:10px;flex-wrap:wrap}
+  .ctl button{font:inherit;font-size:12px;border:1px solid var(--line);border-radius:7px;padding:6px 12px;background:#fff;color:#34514f;cursor:pointer}
+  .ctl button.primary{background:var(--ok);border-color:var(--ok);color:#fff}
+  .cnt{margin-left:auto;color:var(--muted);font-size:11.5px}
+</style>
+</head>
+<body>
+<h2>最慢的那个决定水位：滞后不是平均值</h2>
+<div class="sub">横轴是轮次（每轮 200ms）。三条彩色线是三个 Proxy 各自上报的时间戳 TSO；绿线是水位（各源取最小）。</div>
+<svg id="plot" viewBox="0 0 900 300" preserveAspectRatio="none"></svg>
+<div class="legend">
+  <span><span class="sw" style="background:#2c6f8a"></span>Proxy A（稳定）</span>
+  <span><span class="sw" style="background:#8a5a2c"></span>Proxy B（稳定）</span>
+  <span><span class="sw" style="background:#b4543f"></span>Proxy C（第 3 步前一直落后，此后追赶）</span>
+  <span><span class="sw" style="background:#176b55"></span>水位 = 三源最小值</span>
+</div>
+<div class="desc" id="desc"></div>
+<div class="ctl">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <span class="cnt" id="cnt"></span>
+</div>
+<script>
+(function(){
+  var rounds = [1,2,3,4,5,6,7,8,9,10];
+  var A = [100,150,200,250,300,350,400,450,500,550];
+  var B = [95,145,195,245,295,345,395,445,495,545];
+  var C = [100,100,100,100,200,300,400,500,550,600];
+  var steps = [
+    {upTo:2, d:"第 1 步（前 2 轮）：三个 Proxy 都能及时上报，各自的时间戳接近，水位紧跟最快者。"},
+    {upTo:4, d:"第 2 步（第 3–4 轮）：Proxy C 停止推进，卡在 100。即便 A、B 已到 250，水位仍等于 C 的 100——加节点不会把水位拉高，因为最小值由最慢者决定。"},
+    {upTo:6, d:"第 3 步（第 5–6 轮）：C 恢复追赶，从 200 到 300；水位随之跳升，但仍被它拖住，滞后于 A/B 约 2 轮。"},
+    {upTo:8, d:"第 4 步（第 7–8 轮）：C 追上大部队，三条线重新接近，水位滞后收窄。之前压住水位的那一位才是瓶颈。"},
+    {upTo:10, d:"第 5 步（第 9–10 轮）：全部同步推进。结论：水位由最慢源决定，想提速水位要让慢的那一个变快，而不是增加源的数据量。"}
+  ];
+  var cur = 0, svg = document.getElementById("plot");
+  var W = 900, H = 300, L = 56, R = 24, T = 22, Bm = 40;
+  function x(i){ return L + (W - L - R) * i / (rounds.length - 1); }
+  function y(v){ return H - Bm - (H - T - Bm) * (v - 80) / (620 - 80); }
+  function poly(arr, upTo){
+    var pts = [];
+    for(var i=0;i<upTo;i++){ pts.push(x(i).toFixed(1) + "," + y(arr[i]).toFixed(1)); }
+    return pts.join(" ");
+  }
+  function minArr(upTo){ var out=[]; for(var i=0;i<upTo;i++){ out.push(Math.min(A[i],B[i],C[i])); } return out; }
+  function render(){
+    var s = steps[cur], up = s.upTo, parts = [];
+    // axes
+    parts.push('<line x1="'+L+'" y1="'+T+'" x2="'+L+'" y2="'+(H-Bm)+'" stroke="#b9cfc8"/>');
+    parts.push('<line x1="'+L+'" y1="'+(H-Bm)+'" x2="'+(W-R)+'" y2="'+(H-Bm)+'" stroke="#b9cfc8"/>');
+    for(var v=100; v<=600; v+=100){ parts.push('<line x1="'+L+'" y1="'+y(v)+'" x2="'+(W-R)+'" y2="'+y(v)+'" stroke="#eef3f1"/><text x="'+(L-8)+'" y="'+(y(v)+4)+'" font-size="11" text-anchor="end" fill="#7d918c">'+v+'</text>'); }
+    for(var i=0;i<up;i++){ parts.push('<text x="'+x(i)+'" y="'+(H-Bm+18)+'" font-size="11" text-anchor="middle" fill="#7d918c">'+rounds[i]+'</text>'); }
+    parts.push('<text x="'+(W/2)+'" y="'+(H-8)+'" font-size="11" text-anchor="middle" fill="#7d918c">轮次（每轮 200ms）</text>');
+    // lines
+    parts.push('<polyline fill="none" stroke="#2c6f8a" stroke-width="2" points="'+poly(A,up)+'"/>');
+    parts.push('<polyline fill="none" stroke="#8a5a2c" stroke-width="2" points="'+poly(B,up)+'"/>');
+    parts.push('<polyline fill="none" stroke="#b4543f" stroke-width="2.5" points="'+poly(C,up)+'"/>');
+    parts.push('<polyline fill="none" stroke="#176b55" stroke-width="3.5" points="'+poly(minArr(up),up)+'"/>');
+    // markers at last shown round
+    var last = up - 1; var m = Math.min(A[last],B[last],C[last]);
+    [["A",A[last],"#2c6f8a"],["B",B[last],"#8a5a2c"],["C",C[last],"#b4543f"],["min",m,"#176b55"]].forEach(function(t){
+      parts.push('<circle cx="'+x(last)+'" cy="'+y(t[1])+'" r="4" fill="'+t[2]+'"/><text x="'+(x(last)+8)+'" y="'+(y(t[1])-4)+'" font-size="11" fill="'+t[2]+'">'+t[0]+'='+t[1]+'</text>');
+    });
+    svg.innerHTML = parts.join("");
+    document.getElementById("desc").textContent = s.d;
+    document.getElementById("cnt").textContent = "第 " + (cur+1) + " / " + steps.length + " 步";
+    document.getElementById("prev").disabled = cur===0; document.getElementById("next").disabled = cur===steps.length-1;
+  }
+  document.getElementById("prev").onclick = function(){ if(cur>0){cur--;render();} };
+  document.getElementById("next").onclick = function(){ if(cur<steps.length-1){cur++;render();} };
+  render();
+})();
+</script>
+</body>
+</html>

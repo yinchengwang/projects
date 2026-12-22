@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>直连与经 Broker 的失败可见性差异</title>
+<!-- viz: project=milvus feature=rootcoord-broker-proxy
+     source: internal/rootcoord/broker.go#GcConfirm
+     kind: state-diff
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#5f7476;--line:#dce7e5;--paper:#f6faf9;--ok:#176b55;--warn:#b4543f;--cold:#8a9a98;--accent:#2c6f8a}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:linear-gradient(180deg,#eef6f3,#f6f4ec);color:var(--ink);font:13px/1.65 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:15px;margin:0 0 4px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .cols{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+  .col{border:1px solid var(--line);border-radius:10px;background:var(--paper);padding:12px}
+  .col h3{font-size:13px;margin:0 0 3px}
+  .col .hint{color:var(--muted);font-size:11px;margin-bottom:9px}
+  .row{display:flex;align-items:flex-start;gap:8px;border:1px solid var(--line);border-radius:8px;background:#fff;padding:7px 9px;margin-bottom:6px;font-size:12px;transition:border-color .2s,opacity .2s}
+  .row .dot{flex:0 0 10px;height:10px;border-radius:50%;margin-top:5px;background:#b3c9c3}
+  .row.hot{border-color:var(--warn);box-shadow:0 0 0 2px rgba(180,84,63,.15)}
+  .row.hot .dot{background:var(--warn)}
+  .row.good{border-color:#9fc4b9}
+  .row.good .dot{background:var(--ok)}
+  .row.dim{opacity:.45}
+  .row code{font-family:Consolas,monospace;font-size:11px;color:#33504c}
+  .bar{height:30px;border:1px dashed #b7cbc5;border-radius:8px;margin-top:8px;display:flex;align-items:center;justify-content:center;font-size:11px;color:var(--cold);transition:all .2s}
+  .bar.on{border-style:solid;border-color:var(--ok);background:#eaf5f0;color:var(--ok);font-weight:600}
+  .bar.on.bad{border-color:var(--warn);background:#fbefe9;color:var(--warn)}
+  .ctl{display:flex;gap:8px;align-items:center;margin-top:12px;flex-wrap:wrap}
+  .ctl button{font:inherit;font-size:12px;border:1px solid var(--line);border-radius:7px;padding:6px 12px;background:#fff;color:#34514f;cursor:pointer}
+  .ctl button.primary{background:var(--ok);border-color:var(--ok);color:#fff}
+  .cnt{margin-left:auto;color:var(--muted);font-size:11.5px}
+  .desc{margin-top:10px;border:1px solid var(--line);border-radius:9px;background:#fff;padding:10px 12px;font-size:12px;min-height:54px}
+</style>
+</head>
+<body>
+<h2>失败时你能看到什么？</h2>
+<div class="sub">左：调用方直连各组件，各自上报；右：统一经 ServerBroker 中转再上报。逐步看一条失败消息的去向。</div>
+<div class="cols">
+  <div class="col" id="left">
+    <h3>直连（无统一代理）</h3>
+    <div class="hint">每个调用点自己发、自己判</div>
+    <div class="row" id="l1"><div class="dot"></div><div><b>调用点 A → QueryCoord</b><br><code>err: connection refused</code></div></div>
+    <div class="row" id="l2"><div class="dot"></div><div><b>调用点 B → DataCoord</b><br><code>Status{ErrorCode: 1}</code></div></div>
+    <div class="row" id="l3"><div class="dot"></div><div><b>调用点 C → Index</b><br><code>nil（忘了判状态码）</code></div></div>
+    <div class="bar" id="lb">错误口径：三处各说各话</div>
+  </div>
+  <div class="col" id="right">
+    <h3>经 ServerBroker</h3>
+    <div class="hint">一个入口、一种错误类型</div>
+    <div class="row" id="r1"><div class="dot"></div><div><b>同一个 Broker 方法</b><br><code>if err != nil { return err }</code></div></div>
+    <div class="row" id="r2"><div class="dot"></div><div><b>状态码转 error</b><br><code>merr.Error(resp)</code></div></div>
+    <div class="row" id="r3"><div class="dot"></div><div><b>返回 error 或 bool</b><br><code>GcConfirm → false</code></div></div>
+    <div class="bar" id="rb">错误口径：统一成 Go error</div>
+  </div>
+</div>
+<div class="ctl">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <span class="cnt" id="cnt"></span>
+</div>
+<div class="desc" id="desc"></div>
+<script>
+(function(){
+  var steps = [
+    {l:["l1"], r:["r1"], lb:"三处分散上报", rb:"统一入口：只写一次 if err != nil", d:"第 1 步：一次网络失败。直连版里，每个调用点都要自己处理传输层 err；经 Broker 时只有 ServerBroker 负责构造并发出调用。"},
+    {l:["l2"], r:["r2"], lb:"状态码也各自判", rb:"统一转写：merr.Error(resp)", d:"第 2 步：对端回了非 Success。经 Broker 时，Status 里的 ErrorCode 在代理内被翻译成 Go error 一并返回。"},
+    {l:["l3"], r:["r3"], lb:"漏判状态码，错误被吞", rb:"bool 口径：GcConfirm 失败返回 false", d:"第 3 步：错误可见性最低的形态。GcConfirm 把任意失败都折成 false 只打 Warn 日志；直连版里若忘记判 Status 则更糟，调用方以为成功。"},
+    {l:["l1","l2","l3"], r:["r1","r2","r3"], lb:"错误口径：三处各说各话", rb:"错误口径：统一成 Go error，但仍会丢上下文", d:"第 4 步：合起来看。中介把「两种失败通道」合成一条，代价是 GetSegmentIndexState 等方法的细节被丢弃、GcConfirm 只剩 true/false。"}
+  ];
+  var cur = 0;
+  var ids = ["l1","l2","l3","r1","r2","r3","lb","rb","desc","cnt"];
+  function el(id){ return document.getElementById(id); }
+  function render(){
+    var s = steps[cur];
+    for(var i=0;i<ids.length;i++){ el(ids[i]).classList.remove("hot","dim","good","on","bad"); }
+    s.l.forEach(function(id){ el(id).classList.add(id==="lb"?"on":"hot"); });
+    s.r.forEach(function(id){ el(id).classList.add(id==="rb"?"on":"good"); });
+    ["l1","l2","l3","r1","r2","r3"].forEach(function(id){
+      if((id[0]==="l" && s.l.indexOf(id)<0) || (id[0]==="r" && s.r.indexOf(id)<0)) el(id).classList.add("dim");
+    });
+    el("lb").textContent = s.lb; el("rb").textContent = s.rb;
+    if(s.l.length>1){ el("lb").classList.add("bad"); }
+    if(s.r.length>1){ el("rb").classList.add("bad"); }
+    el("desc").textContent = s.d;
+    el("cnt").textContent = "第 " + (cur+1) + " / " + steps.length + " 步";
+    el("prev").disabled = cur === 0; el("next").disabled = cur === steps.length - 1;
+  }
+  el("prev").onclick = function(){ if(cur>0){cur--;render();} };
+  el("next").onclick = function(){ if(cur<steps.length-1){cur++;render();} };
+  render();
+})();
+</script>
+</body>
+</html>

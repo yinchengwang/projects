@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Broker 与数据组件的连线图</title>
+<!-- viz: project=milvus feature=rootcoord-broker-proxy
+     source: internal/rootcoord/broker.go#Broker
+     kind: graph-relate
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#5f7476;--line:#dce7e5;--paper:#f6faf9;--ok:#176b55;--accent:#2c6f8a;--hl:#e8f4ef}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:linear-gradient(180deg,#eef6f3,#f6f4ec);color:var(--ink);font:13px/1.65 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:15px;margin:0 0 4px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .canvas{position:relative;height:330px;border:1px solid var(--line);border-radius:10px;background:var(--paper);overflow:hidden}
+  .node{position:absolute;border:1.5px solid #9fc4b9;border-radius:10px;background:#fff;padding:7px 10px;font-size:12px;text-align:center;transition:all .25s;min-width:118px}
+  .node b{display:block;font-size:12.5px}
+  .node small{color:var(--muted);font-size:10px;display:block}
+  .node.on{background:var(--ok);color:#fff;border-color:var(--ok);box-shadow:0 4px 14px rgba(23,107,85,.25)}
+  .node.on small{color:#d8efe7}
+  .edge{position:absolute;height:2px;background:#b3c9c3;transform-origin:0 50%;transition:background .25s,opacity .25s;opacity:.55}
+  .edge.on{background:var(--ok);opacity:1;height:3px}
+  .edge span{position:absolute;top:-23px;left:38%;font-size:10px;color:#466;white-space:nowrap;font-family:Consolas,monospace}
+  .edge.on span{color:var(--ok);font-weight:700}
+  .ctl{display:flex;gap:8px;align-items:center;margin-top:11px;flex-wrap:wrap}
+  .ctl button{font:inherit;font-size:12px;border:1px solid var(--line);border-radius:7px;padding:6px 12px;background:#fff;color:#34514f;cursor:pointer}
+  .ctl button.primary{background:var(--ok);border-color:var(--ok);color:#fff}
+  .cnt{margin-left:auto;color:var(--muted);font-size:11.5px}
+  .desc{margin-top:10px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:10px 12px;min-height:58px;font-size:12px}
+</style>
+</head>
+<body>
+<h2>一个中介、三个目标：连线都经过 Broker</h2>
+<div class="sub">四个节点按调用层级排布。亮起的边表示当前步骤里被激活的那条调用关系。</div>
+<div class="canvas" id="canvas"></div>
+<div class="ctl">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <span class="cnt" id="cnt"></span>
+</div>
+<div class="desc" id="desc"></div>
+<script>
+(function(){
+  var nodes = {
+    core:  {x:150, y:210, t:"RootCoord 业务", s:"validateResourceGroups / tombstone"},
+    broker:{x:150, y:95,  t:"ServerBroker", s:"一个接口，全部转发"},
+    q:     {x:30,  y:12,  t:"QueryCoord 侧", s:"ReleaseCollection 等"},
+    d:     {x:270, y:12,  t:"DataCoord 侧", s:"GcConfirm / DropIndex"},
+    p:     {x:500, y:95,  t:"Proxy 等", s:"不直连，只走回包"}
+  };
+  var edges = [
+    {id:"core-broker", a:"core", b:"broker", label:"c.broker.X()"},
+    {id:"broker-q", a:"broker", b:"q", label:"Release* / ShowResourceGroups"},
+    {id:"broker-d", a:"broker", b:"d", label:"GcConfirm / DropIndex"},
+    {id:"broker-p", a:"broker", b:"p", label:"无直连（Go 调用返回）"}
+  ];
+  var steps = [
+    {on:["core"], ed:["core-broker"], t:"① 宿主调用 Broker：Core 持有 broker 字段与 mixCoord 客户端。ServerBroker 只存 *Core 指针，依赖晚绑定注入。"},
+    {on:["broker","q"], ed:["broker-q"], t:"② 发往 QueryCoord 一侧：ReleaseCollection、ReleasePartitions、ShowResourceGroups 走 mixCoordImpl 里转发给 queryCoordServer 的那批方法。"},
+    {on:["broker","d"], ed:["broker-d"], t:"③ 发往 DataCoord 一侧：GcConfirm、WatchChannels、GetSegmentStates、DropIndex、GetSegmentIndexState 走转发给 datacoordServer 的方法。"},
+    {on:["broker","q","d"], ed:["core-broker","broker-q","broker-d"], t:"④ 无状态、不缓存：目标组件的响应经同一 mixCoord 句柄同步返回。图中 Proxy 节点不参与调用，说明代理只有出边、没有入边。"}
+  ];
+  var W = 660, H = 330;
+  var canvas = document.getElementById("canvas"), desc = document.getElementById("desc"), cnt = document.getElementById("cnt");
+  var cur = 0;
+  var nEls = {}, eEls = {};
+  Object.keys(nodes).forEach(function(k){
+    var n = nodes[k], el = document.createElement("div");
+    el.className = "node"; el.style.left = n.x + "px"; el.style.top = n.y + "px";
+    el.innerHTML = "<b>" + n.t + "</b><small>" + n.s + "</small>";
+    canvas.appendChild(el); nEls[k] = el;
+  });
+  edges.forEach(function(e){
+    var A = nodes[e.a], B = nodes[e.b];
+    var x1 = A.x + 55, y1 = A.y + 22, x2 = B.x + 55, y2 = B.y + 22;
+    var dx = x2 - x1, dy = y2 - y1, len = Math.sqrt(dx*dx + dy*dy), ang = Math.atan2(dy, dx) * 180 / Math.PI;
+    var d = document.createElement("div"); d.className = "edge";
+    d.style.left = x1 + "px"; d.style.top = y1 + "px"; d.style.width = len + "px"; d.style.transform = "rotate(" + ang + "deg)";
+    d.innerHTML = "<span>" + e.label + "</span>";
+    canvas.appendChild(d); eEls[e.id] = d;
+  });
+  function render(){
+    var s = steps[cur];
+    Object.keys(nEls).forEach(function(k){ nEls[k].classList.toggle("on", s.on.indexOf(k) >= 0); });
+    Object.keys(eEls).forEach(function(k){ eEls[k].classList.toggle("on", s.ed.indexOf(k) >= 0); });
+    desc.textContent = s.t;
+    cnt.textContent = "第 " + (cur+1) + " / " + steps.length + " 步";
+    document.getElementById("prev").disabled = cur === 0;
+    document.getElementById("next").disabled = cur === steps.length - 1;
+  }
+  document.getElementById("prev").onclick = function(){ if(cur>0){cur--;render();} };
+  document.getElementById("next").onclick = function(){ if(cur<steps.length-1){cur++;render();} };
+  render();
+})();
+</script>
+</body>
+</html>
