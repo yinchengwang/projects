@@ -99,6 +99,8 @@ refs:
 - **v2 新增**：[
 - **v2 新增**：[`f32-quad-lane-distance-reuse.md`](f32-quad-lane-distance-reuse.md) —— 1-to-4 距离核：一次加载四次复用，查询片段与四个候选共享乘加，范数列完成距离换算
 
+- **v2 新增**：[`f33-tiled-scan-batch-pack.md`](f33-tiled-scan-batch-pack.md) —— 16×16 tiled 扫描引擎：批量查询预打包、按配额流式扫描存储行、四路核完成度量换算
+
 
 ## 关键取舍
 
