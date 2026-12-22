@@ -261,3 +261,4 @@ Milvus 与主核（多模态数据库内核 `engine/db/`）在五个核心问题
 - **v2 新增**：[84-msgstream-batch-transfer-dispatch.md](f84-msgstream-batch-transfer-dispatch.md) —— MsgStream：批量收发、分桶与确认边界
 - **v2 新增**：[`f85-dml-wire-dispatch-and-delete-visibility.md`](f85-dml-wire-dispatch-and-delete-visibility.md) —— 插入、删除与 Upsert：线格式、分派和那条删除轨迹
 - **v2 新增**：[`f86-timetick-ack-boundary-visibility.md`](f86-timetick-ack-boundary-visibility.md) —— TimeTick、已确认边界与查询可见性
+- **v2 新增**：[`f87-flush-message-growing-segment.md`](f87-flush-message-growing-segment.md) —— Flush 消息触发的段封存刷盘
