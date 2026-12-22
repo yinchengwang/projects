@@ -182,3 +182,5 @@ LanceDB 与主核（多模态数据库内核 `engine/db/`）在五个核心问�
 **对 AI 工程，十个机制直接可用。** 其一，**句柄级一致性**：不同任务各持策略。其二，**版本快照**：长任务钉住版本。其三，**组合索引**：按内存/精度/延迟点选 builder。其四，**两路融合**：RRF 抗量纲。其五，**显式旋钮**：把取舍交给调用方。其六，**外部元数据不可信**：先探查再授权。其七，**模糊写不重放**：用幂等键。其八，**写后索引维护**：optimize 显式安排。其九，**下推协商**：不假设服务方能力。其十，**状态可观测**：没有可观测性就没有自诊断。**
 
 - **v2 新增**：[`f58-wal-pk-fusion-rte-primary-key-fallback.md`](f58-wal-pk-fusion-rte-primary-key-fallback.md) —— WAL-PK-FUSION：RTE 表混合检索的主键兜底
+
+- **v2 新增**：[`f59-hybrid-query-shape-validation.md`](f59-hybrid-query-shape-validation.md) —— 混合检索的限制与查询形态校验

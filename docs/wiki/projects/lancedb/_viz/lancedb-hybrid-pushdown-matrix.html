@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>查询形态、路由与提交期的可下推性</title>
+<!-- viz: project=lancedb feature=hybrid-query-shape-validation
+     source: rust/lancedb/src/table/query.rs#requires_local_namespace_execution
+     kind: matrix-grid
+     steps: 5 -->
+<style>*{box-sizing:border-box}body{margin:0;background:#eef3f5;color:#183044;font:15px/1.65 "Microsoft YaHei",sans-serif}
+main{max-width:1120px;margin:auto;padding:18px}.kick{font-size:11px;letter-spacing:2px;font-weight:700;color:#1c5f8a}
+h1{font-size:23px;margin:3px 0 6px}.sub{color:#4b647a;font-size:13px;margin:0 0 12px}
+.board{background:#fff;border:1px solid #c3d2dd;border-radius:12px;overflow:hidden;width:100%}
+svg{display:block;width:100%;height:auto}nav{display:flex;gap:7px;flex-wrap:wrap;margin:12px 0}
+button{padding:6px 11px;border:1px solid #7fa5c0;border-radius:6px;background:#fff;color:#14476b;cursor:pointer;font-size:13px}
+button[aria-pressed=true]{background:#1b668f;color:#fff}aside{padding:11px 15px;background:#e0eef6;border-left:4px solid #1b6c98;min-height:62px;font-size:14px}
+.legend{display:flex;gap:16px;flex-wrap:wrap;font-size:12px;color:#45617a;margin-top:8px}.sw{display:inline-block;width:11px;height:11px;border-radius:3px;margin-right:4px;vertical-align:-1px}</style></head>
+<body><main><div class="kick">LANCEDB · HYBRID-QUERY-SHAPE-VALIDATION</div><h1>查询形态、路由与提交期的可下推性</h1><p class="sub">矩阵的列是不同问题：过滤下推、非空排序、以及查询如何走本地计划；不能混读成一个三位开关。</p><div class="board" id="board"></div><nav aria-label="步骤"></nav><aside id="note"></aside><div class="legend"><span>蓝：当前步骤聚焦　琥珀：拒绝 / 记忆分叉　红：不支持</span></div></main>
+<script>
+
+function T(x,y,t,sz,fill,anchor,bold){return '<text x="'+x+'" y="'+y+'" font-size="'+sz+'" fill="'+fill+'" text-anchor="'+(anchor||'start')+'"'+(bold?' font-weight="700"':'')+'>'+t+'</text>';}
+function R(x,y,w,h,fill,stroke,rx){return '<rect x="'+x+'" y="'+y+'" width="'+w+'" height="'+h+'" rx="'+(rx===undefined?9:rx)+'" fill="'+fill+'" stroke="'+(stroke||'none')+'" stroke-width="1.4"/>';}
+function S(){return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 500" role="img"><defs><marker id="ar" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L8 4L0 8Z" fill="#2c678e"/></marker></defs><rect width="1080" height="500" fill="#f8fbfd"/>';}
+function A(x1,y1,x2,y2,col,dash){return '<line x1="'+x1+'" y1="'+y1+'" x2="'+x2+'" y2="'+y2+'" stroke="'+(col||'#2c678e')+'" stroke-width="2.2" '+(dash?'stroke-dasharray="6 5"':'')+' marker-end="url(#ar)"/>';}
+function P(d,col,dash){return '<path d="'+d+'" fill="none" stroke="'+(col||'#2c678e')+'" stroke-width="2.2" '+(dash?'stroke-dasharray="6 5"':'')+' marker-end="url(#ar)"/>';}
+function F(x,y,t,sz,col,anchor,bold){return T(x,y,t,sz||13,col||'#2b4863',anchor||'middle',bold);}
+const LEG='<span class="sw" style="background:#1b668f"></span>蓝：当前步骤聚焦　<span class="sw" style="background:#d39a3b"></span>琥珀：拒绝 / MUTED分支　<span class="sw" style="background:#c96d6d"></span>红：不支持';
+
+const ROWS=['namespace 下推','远端 query 序列化','LSM 的 with_row_id','Python Hybrid.order_by'];
+const COLS=['仅普通过滤','带非空 order_by','前置排序后 plan'];
+function draw(k){
+ let s=S();
+ s+=F(540,31,'排序 / 下推三条观测：可表达与不可表达不能混成一个能力位',14,'#1c5f8a',null,true);
+ s+=F(30,355,'没有全局查询解析器',14,'#1c5f8a','start',true);
+ s+=F(30,394,'查询的可执行性，往往是“表后端 × 入口 × 列布局”的局部判断。',14,'#416078','start');
+ s+=F(30,436,'读这个矩阵应关注：查询在什么地方被处理，以及结果语义有没有变化。',13,'#416078','start');
+ COLS.forEach((c,n)=>{s+=R(214+n*273,55,258,54,n===0?'#216485':n===1?'#367c9a':'#5697b0','none',8);s+=F(214+n*273+129,89,c,14,'#fff',null,true);});
+ const dat=[
+ [['过滤受支持时可下推','SQL 子查询或 RTE 则强制本地','以 can_execute_namespace_query 为准'],['回退普通扫描','保留 order_by 语义在本地下推','避免丢排序后取错 top-K'],['可下推 / 本地二选','取决于表与请求选项','namespace 不是可忽略选项']],
+ [['远端请求保留 filter','转换成查询体字符串或表达式','结构性筛选仍随请求'],['序列化仍保留字段','另外一条查询体组装路径','排序变为请求体中的列表'],['不判断服务支持度','native table 的请求序列化','不等于自动否决全部 hybrid']],
+ [['走入 RTE 检查前的拒绝','with_row_id 与混合各有报错','过滤本身并不能放行'],['按请求形状和探测分层','含版本校验与行标识分支','服务端实际行为另作验证'],['此处不探讨下推','稳定 _rowid 为由的拒绝','专用主键兜底另看条件']],
+ [['继承通用过滤参数','不是专门的混合自筛矩阵','过滤与排序的组合亦不同'],['非空 order_by 当场报错','NotImplementedError 为异常种类','空可继续默认融合'],['不是过滤下推开关','Python 构建端口拒绝','不能推言所有后端都拒绝']]
+ ];
+ dat.forEach((row,r)=>{const y=116+r*52;s+=R(22,y,174,47,'#e4eff6','#a6c0d2',6);s+=F(109,y+29,ROWS[r],12,'#21475f',null,true);row.forEach((cell,c)=>{const hot=(k===r)||(k===4&&cell[0].includes('拒'));s+=R(202+c*273,y,256,47,hot?'#d6eef9':(c===2?'#fff5e7':'#f4f8fa'),c===2?'#d3ae6f':(hot?'#5ca2bf':'#c6d5df'),6);s+=F(330+c*273,y+19,cell[0],12,'#213c50',null,true);s+=F(330+c*273,y+37,cell[1],10.5,'#566b7e').replace('font-size','font-size');});});
+ s+=F(545,476,'颜色：蓝是当前行的入口说明，琥珀是列上语义重点；只表示分类，非“好 / 坏”。',11,'#536f86');
+ s+='</svg>';return s;}
+
+const steps=[['namespace 下推', '带排序将以本地路径执行，不暗示所有远端都不支持排序。'], ['远端查询体', '此处看请求体结构；Schema 兼容、索引能力与执行后端不在这一步判断。'], ['RTE 拒绝策略', '是否返回稳定行标识和真实新鲜数据，不能为了下沉而静默改变。'], ['Python 构建器', '不提供混合后排序接口，要求重排完成后自行处理最终结果。'], ['语义守恒', '过滤下传、非空排序和必要参数各有分支，不同矩阵项不能混读成同一开关。']];
+const nav=document.querySelector("nav");let i=0;function paint(){board.innerHTML=draw(i);note.textContent=steps[i][1];document.querySelectorAll("button").forEach((b,k)=>b.setAttribute("aria-pressed",k===i));}
+steps.forEach((s,k)=>{const b=document.createElement("button");b.textContent=(k+1)+" "+s[0];b.onclick=()=>{i=k;paint();};nav.appendChild(b);});paint();
+</script></body></html>
