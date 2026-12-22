@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>本地元数据主表与提示：删除、重建与别名</title>
+<!-- viz: project=milvus feature=proxy-gateway-routing
+     source: internal/proxy/metacache/meta_cache.go#evictCollectionEntryLocked
+     kind: collection-state
+     steps: 5 -->
+<style>
+:root{--ink:#153342;--muted:#526e7b;--line:#cfdde7;--blue:#286b99;--teal:#0d816b;--red:#ac4b50;--bg:#f7fafc}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.56 "Segoe UI","Microsoft YaHei",sans-serif}main{max-width:1080px;margin:auto;padding:25px}h1{font-size:25px;margin:5px 0 13px}.eyebrow{font-size:12px;color:#27658a;letter-spacing:2px;font-weight:700}.map{display:grid;grid-template-columns:1.4fr .95fr .85fr .65fr;gap:10px}.col{background:white;border:1px solid var(--line);border-radius:10px;padding:12px;min-width:0}.col>h2{font-size:15px;margin:0 0 10px}.col>small{font-size:11px;color:var(--muted);display:block;min-height:30px}.box{padding:8px 10px;border:1.8px solid #a6c6d8;border-radius:7px;margin:9px 0;font-family:"Cascadia Code",Consolas,monospace;font-size:13px;background:#eff7fc;overflow-wrap:anywhere}.box.hit{border-color:var(--teal);background:#e1f4ea}.box.pop{border-color:#d78389;background:#fff0f1;color:#8b3741}.box.gone{background:#eef2f5;border:1px dashed #c3d0d9;color:#718593;text-decoration:line-through}.box em{display:block;font-family:"Segoe UI","Microsoft YaHei",sans-serif;font-style:normal;font-size:11px;color:var(--muted);text-decoration:none}.box .closed{font-weight:700}.branch{display:grid;grid-template-columns:3fr 1fr 1fr;gap:9px;margin-top:12px}.branch>div{border-radius:8px;border:1px solid #bed5df;padding:9px 12px;background:white;font-size:13px}.branch b{display:block;font-size:15px}.branch .active{border-color:#0c8b76;background:#e3f5ed}.branch .miss{border:1px dashed #b7c9d2;color:#627e89}.caption{border-left:4px solid #167e76;padding:9px 13px;background:#e7f5f0;margin-top:12px;font-size:14px}.note{font-size:12px;color:var(--muted);margin-top:9px}footer{margin-top:15px;display:flex;align-items:center;gap:9px}button{padding:8px 18px;border:1px solid #a8c2d2;border-radius:8px;font:inherit;font-weight:600;background:#fff;color:var(--ink);cursor:pointer}button:hover{background:#e9f5f0}button:disabled{opacity:.4;cursor:default}.score{margin-left:auto;color:var(--muted);font-size:13px}@media(max-width:720px){.map{grid-template-columns:1fr 1fr}.branch{grid-template-columns:1fr}main{padding:15px}}
+</style></head><body><main><div class="eyebrow">MILVUS · PROXY / CACHE LIFECYCLES</div><h1>同一个名字，不一定指向同一个集合</h1><p id="caption"></p>
+<div class="map">
+ <div class="col"><h2>collections · 主存储</h2><small>以集合 ID 为键；存在即可达它自己的 Schema 与声明。</small><div id="main"></div></div>
+ <div class="col"><h2>nameIdx · 名字提示</h2><small>db / 名称 → 唯一 ID；使用前核对主项身份。</small><div id="names"></div></div>
+ <div class="col"><h2>aliasInfo · 别名提示</h2><small>db / alias → 真名 → 名字提示 → ID。</small><div id="aliases"></div></div>
+ <div class="col"><h2>partitionCache</h2><small>集合 ID → 完整分区清单。</small><div id="parts"></div></div>
+</div>
+<div class="branch"><div id="b1"></div><div id="b2"></div><div id="b3"></div></div>
+<div class="caption" id="desc"></div><div class="note">图中箭头先看提示所指，再看目标是否活着且真名、库名一致；旧提示不自动构成路由。</div>
+<footer><button id="prev" disabled>← 上一步</button><button id="next">下一步 →</button><span class="score" id="score"></span></footer>
+</main><script>
+const S=[
+ {c:'热集合 A 已入缓存：主键是 101。真名 a 与别名 hot 通过同一主项验证，分区 21/22 同属它。',m:101,n:'a → 101',a:'hot → a',p:'101 → [21, 22]',q:'a',ok:true,why:'主项可验证'},
+ {c:'DropCollection 通知已确认：集合、声明与分区同批清除；别名不靠“背景回收”慢慢消失。',m:0,n:'',a:'',p:'',q:'a',ok:false,why:'没有主项'],
+ {c:'调用者以已删除别名 hot 访问：提示链到不了主项，只能触发新查询，不能复用旧分区。',m:0,n:'',a:'',p:'',q:'hot',ok:false,why:'别名找不到原项'},
+ {c:'同名集合重新创建，ID 换成 202：新主项与新分区由新一次填充建立，不会复活旧别名。',m:202,n:'a → 202',a:'',p:'202 → [31, 32, 33]',q:'a',ok:true,why:'核对到新 ID'},
+ {c:'另一个别名 hot 被合法声明给 202 时，名字与别名提示就重新指向新的主项，旧 101 不回来。',m:202,n:'a → 202',a:'hot → a',p:'202 → [31, 32, 33]',q:'hot',ok:true,why:'现在属于 202'}
+];let i=0;const $=x=>document.getElementById(x);
+function paint(){let s=S[i];$('caption').textContent=s.c;$('desc').textContent='按所给名字访问 '+s.q+'：'+(s.ok?'命中当前 '+'ID '+s.m+'，'+s.why:'未命中，'+s.why)+'。';
+$('main').innerHTML=s.m?'<div class="box '+(s.ok?'hit':'')+'">ID '+s.m+' · 当前主项<em>'+(s.m===101?'name A · partition 21/22':'name A · 新 Schema、新分区')+'</em></div>':'<div class="box gone">ID 101 · 已驱逐<em>没有可被名字指向的主项</em></div>';
+function entry(str,gone){if(!str)return '<div class="box gone">（无）</div>';return '<div class="box '+(s.ok?'hit':gone?'pop':'')+'">'+str+'<em>'+(gone?'表面残留的提示也需要校验':'当前可达条目')+'</em></div>';}
+$('names').innerHTML=entry(s.n,i===1);$('aliases').innerHTML=entry(s.a,i===1);$('parts').innerHTML=entry(s.p,i===1);$('b1').innerHTML='<b>名字 a</b>'+(s.n?'名字提示指向主项':'当前无有效名字映射');$('b2').innerHTML='<b>别名 hot</b>'+(s.a?'别名声明属于这一主项':i===1?'删除时：旧目标也已清净':'当前未声明');$('b3').innerHTML='<b>旧 ID 101 的新列表</b>'+(i>=3?'不接手，保留新 202 的范围':'不能当新集合的分区');$('b1').className=s.ok&&s.q==='a'?'active':s.q==='a'?'miss':'';$('b2').className=s.ok&&s.q==='hot'?'active':s.q==='hot'?'miss':'';$('b3').className=i===4?'active':'miss';$('score').textContent='步骤 '+(i+1)+' / 5';$('prev').disabled=i===0;$('next').disabled=i===4;}
+$('next').onclick=()=>{if(i<4){i++;paint()}};$('prev').onclick=()=>{if(i>0){i--;paint()}};paint();
+</script></body></html>

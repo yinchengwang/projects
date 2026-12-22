@@ -199,6 +199,8 @@ Milvus 是分布式向量数据库：协调层管 DDL、段元数据与加载调
 - **v2 新增**：[`f76-query-target-distribution.md`](f76-query-target-distribution.md) —— QueryCoord：目标段与副本分布
 - **v2 新增**：[`f77-replica-load-balancing.md`](f77-replica-load-balancing.md) —— ReplicaManager：副本、资源组与节点负载
 - **v2 新增**：[`f78-distmanager-node-views.md`](f78-distmanager-node-views.md) —— DistManager：节点视图、渠道与段分布
+- **v2 新增**：[`f79-resource-group-isolation.md`](f79-resource-group-isolation.md) —— ResourceGroup：节点池、请求下限与转移关系
+- **v2 新增**：[`f80-proxy-gateway-routing.md`](f80-proxy-gateway-routing.md) —— Proxy 网关：准入、元数据缓存与后端路由
 
 ## 关键取舍
 

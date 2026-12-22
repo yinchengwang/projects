@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>请求与回执：准入、元数据、后端计算和归并</title>
+<!-- viz: project=milvus feature=proxy-gateway-routing
+     source: internal/distributed/proxy/service.go#getMetaCache
+     kind: sequence-diagram
+     steps: 5 -->
+<style>
+:root{--ink:#173142;--muted:#526c7e;--line:#bdd6e1;--blue:#276c94;--teal:#0c806f;--bg:#f4f8fb}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.55 "Segoe UI","Microsoft YaHei",sans-serif}main{max-width:1080px;margin:auto;padding:22px}.eyebrow{font-size:12px;font-weight:700;letter-spacing:2px;color:var(--blue)}h1{margin:3px 0 12px;font-size:26px}.board{border:1px solid var(--line);background:#fff;border-radius:13px;overflow:hidden}.lanes,.rows{display:grid;grid-template-columns:repeat(5,minmax(0,1fr))}.lane{border-right:1px dashed #c7dbe4;text-align:center;font-size:13px;font-weight:700;padding:15px 6px;color:#234766;background:#ecf5fa}.lane:last-child{border-right:0}.rows{border-top:1px solid var(--line)}.row{display:grid;grid-column:1 / -1;grid-template-columns:subgrid;align-items:stretch;min-height:41px;border-bottom:1px solid #e6eef3}.row:last-child{border-bottom:0}.step{border-right:1px dashed #dae5ec;display:flex;align-items:center;justify-content:center;font-size:12px;color:var(--muted);gap:5px;min-height:41px;padding:6px 2px;text-align:center}.demo{border-right:1px dashed #dae5ec;min-height:41px;transition:background .25s}.row.start span{display:inline-block;background:#d9eff0;color:#075d5d;border-radius:7px;padding:3px 9px;font-size:12px;font-weight:700}.row.return span{display:inline-block;background:#dbf1e6;color:#0b5c49;border-radius:7px;padding:3px 9px;font-size:12px;font-weight:700;text-align:center}.row.dim{opacity:.42}.row.on .step{background:#def6eb;color:#055d4e;font-weight:700}.row.on .demo{background:#edf9f5}.side{display:grid;grid-template-columns:1.1fr .9fr;gap:12px;margin-top:12px}.callout{border:1px solid var(--line);border-radius:9px;background:white;padding:11px 14px}.callout b{font-size:14px}.callout p{margin:4px 0 0;font-size:13px;color:var(--muted)}.legend{font-size:12px;color:var(--muted);padding:9px 4px}footer{display:flex;align-items:center;gap:9px;margin-top:11px}button{font:inherit;font-weight:600;color:var(--ink);border:1px solid #9ebfd1;border-radius:8px;padding:8px 19px;background:#fff;cursor:pointer}button:hover{background:#e9f5f5}button:disabled{opacity:.4;cursor:default}.score{margin-left:auto;font-size:13px;color:var(--muted);font-variant-numeric:tabular-nums}@media(max-width:600px){main{padding:13px}.lane{font-size:11px}.step{font-size:10px}.side{grid-template-columns:1fr}}
+</style></head><body><main><div class="eyebrow">MILVUS · PROXY / 一次可接受查询的主路径</div><h1>一道请求，几次往返</h1><p id="intro"></p>
+<div class="board"><div class="lanes"><div class="lane">① 客户端</div><div class="lane">② Proxy 入口</div><div class="lane">③ MetaCache</div><div class="lane">④ 协调者</div><div class="lane">⑤ 查询后端</div></div><div class="rows" id="rows"></div></div>
+<div class="legend">读取箭头从发出到接收；动作序号含元数据返回等过程，并不是箭头个数。主机缓存未命中与视图已就绪是本图前提，不表示固定耗时。</div>
+<div class="side"><div class="callout"><b id="title"></b><p id="desc"></p></div><div class="callout"><b id="key"></b><p id="sub"></p></div></div>
+<footer><button id="prev" disabled>← 上一步</button><button id="next">下一步 →</button><span class="score" id="count"></span></footer>
+</main><script>
+const moves=[
+{a:0,b:1,t:'Search(A) 到达',d:'传入认证上下文并流过元数据、限流等入口层；权限或配额拒绝的支路见第二幅图。',s:0,e:1,k:'入口检查之后仍排一次队',p:'DqQueue 还有空间才成为可执行搜索任务。'},
+{a:1,b:2,t:'GetCollectionID(A)',d:'若缓存未命中，代理借单飞机制取集合元数据；以下是首次填充的协调者往返。',s:1,e:2,k:'名称是入口，身份是路径',p:'先让集合解析为 ID，随后才能把默认库、Schema 与分区连起来。'},
+{a:2,b:3,t:'DescribeCollection',d:'名字到当前集合记录。真正收到响应后才形成缓存候选，并与并发失效保持顺序。',s:2,e:3,k:'不是把名字直接当位置',p:'MetaCache 还有别名提示；名字索引最终要按当前主身份校验。'},
+{a:3,b:2,t:'Schema、处理时间与渠道',d:'同一个响应构造集合信息，主存储按 ID 放置，名称提示和声明别名同步建立。',s:3,e:2,k:'返回响应不等于后端执行完成',p:'现在得到的是理解这次读请求的材料，还没有查询后端计算。'},
+{a:2,b:1,t:'命中信息交还入口',d:'随后的分区解析也可命中或另取；初次命中有更高的缓存命中指标。',s:4,e:1,k:'任务带有数据水位与 Schema',p:'执行时还要判断数据是否可读，视图就绪与装载会通过单独路径推进。'},
+{a:1,b:4,t:'按分片或视图执行',d:'Proxy 调用查询后端并接收候选、响应流或聚合后结果。当前源码有视图客户端和传统分片路由分支。',s:5,e:4,k:'由查询端归并并形成回执',p:'后端按执行路径返回片段或归并结果，代理再核对流、大小、关系和取消。'},
+{a:4,b:1,t:'后端结果或结果流',d:'任务将已经汇总的数据交给代理；流式执行时追进缓冲，记录开销与相关执行元信息。',s:6,e:1,k:'最终回到同一个客户端',p:'结果状态、已开始输出等会影响能否重试；并非每次重试都是重新送一份客户端输入。'},
+{a:1,b:0,t:'SearchResults 返回调用者',d:'完成登记与状态核对后送回响应；错误会按该 API 的壳层与状态返回。',s:7,e:0,k:'慢或失败不只是网关问题',p:'这里可追到名称、元数据、队列和后端返回，分别定位下一步。'}
+];
+let i=0;const el=id=>document.getElementById(id);
+function paint(){el('intro').textContent=moves[i].t;el('title').textContent='步骤 '+(i+1)+'：'+moves[i].t;el('desc').textContent=moves[i].d;el('key').textContent=moves[i].k;el('sub').textContent=moves[i].p;el('rows').innerHTML=moves.map((m,j)=>{let cells='';for(let n=0;n<5;n++){let isStart=n===m.s,isEnd=n===m.e;let cls=isStart?'start':isEnd?'return':'demo';cells+='<span class="'+cls+'">'+(isStart?'发出 ─→':isEnd?'←─ 接收':'')+'</span>';}return '<div class="row '+(j===i?'on':j<i?'dim':'')+'">'+cells+'<div class="step">'+(j<i?'已完成':j===i?'当前':String(j+1).padStart(2,'0'))+'</div></div>'}).join('');el('count').textContent=(i+1)+' / '+moves.length;el('prev').disabled=i===0;el('next').disabled=i===moves.length-1;}
+el('next').onclick=()=>{if(i<moves.length-1){i++;paint()}};el('prev').onclick=()=>{if(i>0){i--;paint()}};paint();
+</script></body></html>
