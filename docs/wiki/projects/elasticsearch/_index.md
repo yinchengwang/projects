@@ -195,3 +195,5 @@ Elasticsearch 把 Lucene 的段式倒排索引包装成一个可水平扩展的�
 **但有一处成熟度差距值得 agent 特别警惕：「事实要能自查、决策要能解释、错误要能撤销」。** 主核这三件分别有 catalog 系统表、`EXPLAIN` 与 WAL 前像；Es 这十篇机制里，`explainShardAllocation` 与 `CanEarlyTerminate` 是少有的「能解释自己」的地方，而撤销完全缺失。
 
 **对 AI 工程，这十条机制直接可用。** 其一，**判定分档，便宜的先做**（`mappingVersion` → 压缩字节 → 解析）。其二，**格式与映射都要带版本维度**（`shouldUseShardCountModRouting`）。其三，**可见与耐久分开**（refresh vs flush）。其四，**续页锚点取最后一条**（`lastEmittedDoc`）。其五，**降级产物与正常产物同构**（`finalizeAsTimedOutResult`）。其六，**资源保护用声明下界而非加锁**（`RetentionLease`）。其七，**诊断读旧状态不抢主锁**（`getClusterFormationState`）。
+
+- **v2 新增**：[`f39-merge-crash-recovery.md`](f39-merge-crash-recovery.md) —— Merge 恢复：提交点、未提交段与重启后的文件清扫

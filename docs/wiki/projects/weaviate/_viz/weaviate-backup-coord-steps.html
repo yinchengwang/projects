@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>备份协调状态机：全局 SUCCESS 在发令之前不可能出现</title>
+<!-- viz: project=weaviate feature=distributed-backup-coordinator
+source: usecases/backup/coordinator.go#Backup
+kind: step-machine
+steps: 7 -->
+<style>
+body{margin:0;padding:22px;color:#193446;background:#f2f6f8;font:16px/1.55 "Microsoft YaHei","Segoe UI",sans-serif}main{max-width:1110px;margin:auto}h1{margin:0 0 6px;font-size:26px}.lead{color:#4c687a}.switch{display:flex;flex-wrap:wrap;gap:7px;margin:12px 0}button{font:inherit;font-size:14px;cursor:pointer;padding:6px 14px;border:1px solid #85a4b2;border-radius:7px;background:#fff}button[aria-pressed=true]{color:white;background:#125a73;border-color:#125a73}.steps{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:6px;margin-bottom:12px}.stage{border:1px solid #b5d0dc;border-radius:10px;background:white;min-height:83px;padding:8px;transition:.25s}.stage b{font:700 14px Consolas,"Microsoft YaHei",monospace;display:block;margin-bottom:6px}.stage small{display:block;font-size:12px;line-height:1.4;color:#506c7a}.stage.now{border:2px solid #118574;background:#e1f6ef}.stage.dim{opacity:.43}.route{background:#143e53;color:#f0fcff;padding:15px 20px;border-radius:11px;min-height:82px}.route h2{font-size:18px;margin:0 0 7px}.route p{margin:5px 0}.route small{font-size:13px;color:#c9e7e9}.clause{margin-top:12px;border:1px solid #bfd3de;border-radius:10px;background:#fff;padding:12px 16px}.clause b{color:#1a5963}.browse{display:flex;gap:8px;align-items:center;margin-top:11px;flex-wrap:wrap}output{font-size:14px;color:#526e80}.badge{display:inline-block;background:#fff0d5;border:1px solid #c6a15b;border-radius:5px;padding:2px 7px;font:12px Consolas,monospace}.foot{color:#506f81;font-size:13px;margin-top:12px}
+@media(max-width:700px){.steps{grid-template-columns:repeat(4,1fr)}}
+</style></head><body><main><h1>全局状态不是一张只有开始、成功、失败的直线</h1><p class="lead">普通备份与一个失败分支的示意。终态时间点重点看 → `Transferring` → 回执等待 → 汇总 → 已持久化状态；不必把恢复使用的 <code>FINALIZING</code> 混成备份步骤。</p><div class="switch"><button id="normal" aria-pressed="true">正常路径</button><button id="early" aria-pressed="false">没有完整回执也可失败</button><button id="cancel" aria-pressed="false">早期取消与预约到期</button></div><div class="steps" id="steps"></div><section class="route" aria-live="polite"><h2 id="h"></h2><p id="desc"></p><small id="code"></small></section><div class="clause"><b>结果发布与物理材料不是同一个箭头</b><p id="clause"></p></div><div class="browse"><button id="prev">上一步</button><button id="next">下一步</button><output id="counter"></output></div><p class="foot">这是制作协调路径，状态是源码常量；步骤与提示文字用于说明方向。全局 Success 前还有逐节点收齐、检查与持久描述的先后，节点失败后不保证回收已经发出的对象。失败在更早入口也可能发生在槽内部，而不仅表现为对象存储上改变一条状态。</p><p class="badge">coordinator.go · Backup / commit / publishStatus</p></main>
+<script>
+'use strict';
+const $=id=>document.getElementById(id);let mode='normal',i=0;
+const track=[['接单/排槽','renew、选择与规划，检查后端和压缩方式。'],['预约','CanCommit 向各节点确认；最短期限必须足够。'],['发出与等待','Commit 激活节点，queryAll 轮询个别分片及类的完成。'],['节点收据','每个类须有全体 shard 报告，节点 PutMeta 成功。'],['全局判定','有节点未报成功就失败或取消；否则规划并汇总。'],['终态落稳','先 PutMeta 总描述（含 SUCCESS 或 FAILED），再 publishStatus。'],['查询/后续','Slot 匹配读内存，否则读全局文件；重启清理可能把不明确的记录改为 Cancelled。']];
+const paths={
+ normal:[
+ ['① 尚未给节点发令','请求先取得槽，后做校验与规划。组好节点与类的分配时，节点只是名单，不要先贴一个 SUCCESS。','内存当前槽 Started；初始对象存储 Meta 未完成前可能还没有。'],
+ ['② 每个节点是否可以执行','canCommit 收集 Timeout，过所有应答且最短 Booking 尚未逼近才可派发。某些节点未响应时不继续把预计时间当成资格。','仍是 STARTED，节点端已有等待任务或报告拒绝。'],
+ ['③ 发出后的传输','Coordinator 发出 Commit，Participant 终端状态逐个可被查询。轮询并非数据进度条，只查状态并移除已报完成者。','当前槽可被 Transferring 推进；规范字段 Status 与 node return 状态是两层。'],
+ ['④ 收齐哪些类、哪个节点','全部预期类已有描述，同时节点报告可被查收，全局才进入允许成功汇总的条件。某个类的上传完成后不应掩盖其它还在忙碌的节点。','Participants 和 nodeMetas 在汇总使用；完成者已经从待查集合去掉。'],
+ ['⑤ 形成总体结果','普通备份若无失败才准备 SUCCESS；若副本去重，核查指定归档 shard 的覆盖。随后先写全局描述并发布；写失败且不能落为 Failed 时不能提前宣称终态。','成功需要持久发布顺序；失败原因在记录里保存，内存终态有成功、失败、取消三种。'],
+ ['⑥ 内存槽更新后仍读哪里','OnStatus 匹配当前槽再读它；进程重启后的槽不在，则读对象存储。Scheduler.CleanupUnfinishedBackups 发现未完成或失联的条目，会写 CANCELED 的清理结论。','一个后端里全局文件可能是 SUCCESS；不得推断合并恢复成功或所有客户端进度均增长。']
+ ]};
+let stepsList=[];
+function render(){const steps=stepsList;$('steps').innerHTML=track.map((t,k)=>{let cls=k===i?'now':k<i?'dim':'';return '<div class="stage '+cls+'"><b>'+(k+1)+' '+track[k][0]+'</b><small>'+t[1].split('；')[0]+'</small></div>'}).join('');
+ const st=steps[i];$('h').textContent=st[0];$('desc').textContent=st[1];$('code').textContent='分层状态 / 读者： '+st[2];$('clause').textContent=['本图是阶段推演；将失败和取消推迟到对应判定点才不会混写它们。','预约是时间承诺；它对节点的业务材料与对协调器名单产生影响并非同一步。','成功文件名可以有几份分表：协调对象存储、节点对象存储与本地 stage，清理顺序不能看成同时同事务提交。','对象存储描述已持久影响外部可见结果时，节点相关资源可能已早于缓慢上传被释放；需要沿用各自释放与重试规则。','收到所有最终回执不自动意味着 Status 已是 SUCCESS，必须先检查覆盖和失败规则。','Slot 是内存，全局描述是对象存储记录，而重启 cleanup 会单独改写某些未完成账目；它们不是一处读值。','结果之前的状态名不同，对照每个转换的前置条件。'][i];
+ $('prev').disabled=i===0;$('next').disabled=i===steps.length-1;$('counter').textContent='第 '+(i+1)+' / '+steps.length+' 步';}
+function select(m){mode=m;i=0;const samples=paths.normal;if(m==='normal'){stepsList=samples;}else if(m==='early'){stepsList=[samples[0],samples[1],['派发后，某节点未形成完整回执','commitAll 或轮询查询可知某节点出错或取消。单次 RPC 失败不等于整局立刻停，但 nFailures 使制作分支停止轮询，并使用 Abort 通知还相关的节点。','失败不总意味着所有对象被删除，也不保证其它已被 archive 的资料回滚。'],['取消通知与已知原因','Abort 是给正在做的工作传信号；迟到或被拒绝的那个节点可能没有收到。协同进程要处理尝试号、回收和重试，而非只靠状态名。','Failed / Cancelled 等后缀仍通过总体描述写清原因，再把聚合结果发布。'],['写失败时的可见状态','调度端可能暂时无法把完整结果写到对象存储；内存 rememberedFailure 能解释特定同进程失败，进程重启后不保存。','因此读槽和读全局文件结果可能不同，不能把已有槽存在当作一定对齐。']];}else{stepsList=[samples[0],['中途取消而非给所有人重新挂起','取消先记录请求；下一次应处理之前往往还有预约、准备或轮询中的延迟。节点仅认对应 ID 和尝试的指令。','排队的资格也可能到期，由节点自行等待超时结束并记录失败。'],['明确取消与过早预约的选择','若在联系参与者前取消，可直接写 CANCELED 状态并不启动节点；已派发则不保证瞬时全部停。','已成功者已写出的 chunk 不是统一回滚对象。'],['只有持久的总体结果才算跨节点读面','写入 description 后发布终态；如果已取消的尝试遇到晚到的 Commit，由尝试号屏蔽，不能换槽重做。','取消终态在槽中不应被后续普通 set 覆盖；与之相关的清理另处理。']];}
+ document.querySelectorAll('.switch button').forEach(b=>b.setAttribute('aria-pressed',String(b.id===m)));render();}
+$('normal').onclick=()=>select('normal');$('early').onclick=()=>select('early');$('cancel').onclick=()=>select('cancel');$('prev').onclick=()=>{if(i>0){i--;render()}};$('next').onclick=()=>{if(i<stepsList.length-1){i++;render()}};select(mode);
+</script></body></html>

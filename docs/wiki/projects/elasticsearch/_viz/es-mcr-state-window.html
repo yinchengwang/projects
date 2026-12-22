@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>断电前后提交点与磁盘文件的关系</title>
+<!-- viz: project=elasticsearch feature=merge-crash-recovery
+     source: server/src/main/java/org/elasticsearch/index/engine/InternalEngine.java#readLastCommittedSegmentsInfo
+     kind: state-diff
+     steps: 5 -->
+<style>
+:root{--ink:#173b39;--teal:#246b58;--pale:#eef6f2;--line:#ccdfda;--warm:#9b4c32;--w:#fff2e8;--new:#166471;--n:#e9f4fa}*{box-sizing:border-box}body{margin:0;padding:17px;color:var(--ink);background:#fff;font:13px/1.55 "Segoe UI","Microsoft YaHei",sans-serif}h2{font-size:15px;margin:0 0 4px}.sub{font-size:11.5px;color:#627c76;margin-bottom:10px}.tabs{display:flex;gap:7px;margin:9px 0}.tabs button,.ctl button{font:inherit;font-size:12px;border:1px solid var(--line);border-radius:6px;padding:5px 12px;background:#fff;color:var(--ink);cursor:pointer}.tabs button.on,.ctl button.primary{background:var(--teal);color:#fff;border-color:var(--teal)}.tabs button:disabled,.ctl button:disabled{opacity:.4;cursor:default}.board{display:grid;grid-template-columns:1fr 1fr;gap:13px}.card{background:var(--pale);border:1px solid var(--line);border-radius:9px;padding:11px 13px}.card h3{margin:0 0 7px;font-size:12px;letter-spacing:.2px}.card .row{display:flex;justify-content:space-between;gap:8px;font-size:12px;border-top:1px solid #dcebe5;padding:7px 2px}.row b{font-family:Consolas,monospace;white-space:nowrap;font-weight:600}.row.changed{color:var(--warm);font-weight:700}.row.safe{color:var(--teal)}.legend{font-size:11px;color:#637b75;margin:9px 0}.ctl{display:flex;gap:8px;align-items:center;margin-top:11px}.no{margin-left:auto;color:#698178;font-size:11px}.note{border:1px solid var(--line);border-radius:7px;background:#f9fcfb;padding:9px 12px;margin-top:10px;min-height:65px;font-size:12px}.note strong{display:block;margin-bottom:3px}.note code{font:11px Consolas,monospace;color:#4e6f67}
+</style></head><body>
+<h2>一次合并被断电截断：三个视图分开看</h2><div class="sub">示例快照：旧提交保留三个输入段，新段 s4 正在写出。切换故障时刻，再点击“切换视角”。</div>
+<div class="tabs" id="states"></div>
+<div class="board"><section class="card"><h3 id="lt"></h3><div id="left"></div></section><section class="card"><h3 id="rt"></h3><div id="right"></div></section></div>
+<div class="legend">示例不是磁盘格式规格；实际文件名、提交保留数随引擎配置而变。橙色是此步状态变化，绿色是可用于重建的关系。</div>
+<div class="ctl"><button id="prev">上一时刻</button><button id="next" class="primary">下一时刻</button><button id="flip">切换视角</button><span class="no"><b id="cur">1</b> / 5</span></div><div class="note" id="note"></div>
+<script>
+var S=[
+ {name:'写入前',old:'3 段：s1 / s2 / s3',now:'与持久提交相同',disk:'s1…；s2…；s3…',newfile:'三个 reader 正在读旧段',title:'只有可查询的旧代',body:'合并尚未开始。提交引用依然是最初三个输入段，搜索 reader 对它们的可见性有效。'},
+ {name:'写出中',old:'仍是 s1 / s2 / s3',now:'s4 已写到临时或常规文件',disk:'旧段文件保持不变，可能已有 s4 的部分文件',newfile:'s4 不可作为已提交恢复依据',title:'写文件的线程仍在运行，提交未推进',body:'内存中已出现新段的调度图，不等于已经 durable 的段集合。磁盘可能已有很多字节，但文件尚未获得提交引用。'},
+ {name:'掉电点',old:'最后可恢复提交未改',now:'线程、队列、abort 标记全部消失',disk:'s1、s2、s3 的完整文件 + 可能的未完成残留',newfile:'是否清理由重新打开后的机制处理',title:'遗留文件，而非遗留任务',body:'断电不执行 finally。需要从提交里识别旧输入段；未提交的新输出不能直接拿来做下一轮合并的输入。'},
+ {name:'重新打开',old:'读取有效提交，构造 writer / reader',now:'旧段重新进入内存视图；新会话尚未提交',disk:'旧文件可用；孤立文件是否删除未确定',newfile:'未提交的新段不进入恢复视图',title:'失败点不等同于清扫完成',body:'有效 reader 与有效提取得以重建。新会话可能会回收未引用文件，但不能据此断言掉电刚结束就全部删除，或有标记的损坏可被忽略。'},
+ {name:'已提交换代',old:'新提交改引 s4',now:'新 s4 进入下一代的提交和 reader',disk:'旧输入文件可能仍留存',newfile:'活跃 reader 或旧安全提交延后旧文件回收',title:'新段可用，旧段未必已删除',body:'这是另一个明确提交之后的视角。新段的归属过去以后，旧段还得等待引用退出；两个问题不要与“s4 没写完的那次故障”混在一起。'}
+];
+var MODES=['提交与进程','磁盘与可见性'];var state=2,mode=0;
+function view(){return mode===0?[['最后有效提交',S[state].old,state===4?'safe':state>0?'changed':'safe'],['本次写入器 / reader',S[state].now,state===2?'changed':''],['重启后的任务',state<2?'原任务可能在跑':state===2?'不重放一次 merge':'由打开流程重建',state===2?'changed':'']]:[['磁盘：旧段',state<2?'s1 / s2 / s3 保持旧内容':'仍可能留存，直至引用退出','safe'],['磁盘：新段',S[state].disk,state>2?'safe':'changed'],['搜索可见性',S[state].newfile,state>2?'safe':'']]}
+function draw(){for(var i=0;i<S.length;i++){var b=document.getElementById('tab'+i);b.className=i===state?'on':''}
+ var l=view(),a=l.slice(0,2),b=l.slice(2);document.getElementById('lt').textContent=MODES[mode]+' · 左栏';document.getElementById('rt').textContent=MODES[mode]+' · 右栏';
+ [['left',a],['right',b]].forEach(function(p){document.getElementById(p[0]).innerHTML=p[1].map(function(q){return '<div class="row '+q[2]+'"><span>'+q[0]+'</span><b>'+q[1]+'</b></div>'}).join('')});
+ document.getElementById('note').innerHTML='<strong>'+S[state].title+'</strong>'+S[state].body+'<br><code>readLastCommittedSegmentsInfo() / rollback() / deleteUnusedFiles()</code>';document.getElementById('cur').textContent=(state+1);document.getElementById('prev').disabled=state===0;document.getElementById('next').disabled=state===S.length-1;document.getElementById('flip').textContent='切换视角：'+MODES[1-mode]}
+S.forEach(function(s,i){var b=document.createElement('button');b.id='tab'+i;b.textContent=(i+1)+' '+s.name;b.onclick=function(){state=i;draw()};document.getElementById('states').appendChild(b)});
+document.getElementById('prev').onclick=function(){if(state>0){state--;draw()}};document.getElementById('next').onclick=function(){if(state<S.length-1){state++;draw()}};document.getElementById('flip').onclick=function(){mode=1-mode;draw()};
+window.__viz={steps:S,set:function(i){state=Math.max(0,Math.min(4,i));draw()},get:function(){return state}};draw();
+</script></body></html>

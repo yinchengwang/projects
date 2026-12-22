@@ -206,3 +206,4 @@ Weaviate 与多模态数据库内核 `engine/db/`（PostgreSQL 风格：catalog 
 - [f65 分片磁盘队列：chunk 任务日志、重启恢复与队列长度观测](f65-disk-queue-chunk-recovery.md)
 - [f66 队列调度器 Scheduler：键分区、同型组批与跨类并行](f66-queue-scheduler-partitioning.md)
 - [f67 检查点与日志回收：LSMKV 删旧 WAL、HNSW 合并提交日志的持久化门槛](f67-checkpoint-log-reclamation.md)
+- [f68 分布式备份 Coordinator：预约、冻结副本与各节点的完成回执](f68-distributed-backup-coordinator.md)

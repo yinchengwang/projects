@@ -119,6 +119,7 @@ refs:
 - **v2 新增**：[`f25-kmeans-plusplus-lloyds.md`](f25-kmeans-plusplus-lloyds.md) —— k-means 与 k-means++ 初始化：D² 加权播种、交替分配/更新，以及为什么仓库里没有「收敛阈值」
 - **v2 新增**：[`f26-knn-greedy-beam-convergence.md`](f26-knn-greedy-beam-convergence.md) —— Knn 贪心束搜索：候选窗口、异步展开与可复核的搜索轨迹
 - **v2 新增**：[`f27-knn-beam-width-expansion.md`](f27-knn-beam-width-expansion.md) —— 搜索束宽：同一轮多个前沿、后端并行与存储无关的代价边界
+- **v2 新增**：[`f28-priority-queue-bounded-insertion.md`](f28-priority-queue-bounded-insertion.md) —— 邻居优先队列：定长修剪、分离存储与可增长的插入路径
 
 ## 关键取舍
 
