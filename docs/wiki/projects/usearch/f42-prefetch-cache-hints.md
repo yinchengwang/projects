@@ -110,7 +110,7 @@ if constexpr (prefetcher_type_::prefetches_k) {
 
 两个细节：`line_starts` 判断 `value_offset`（标量下标）在行内的偏移是否对齐到 `default_alignment_k`，只有块恰好落在整行起点才发，避免对同一行重复发提示；`lane != fan_out_` 让 1-to-1 时只预取 lane 0。`default_alignment_k` 在这里是矩阵补齐宽，与 `prefetcher.line_bytes` 可能相等于同、但职责不同：前者是发提示的间隔，后者是行内切分。
 
-四路 `distances_via_quads` 走另一条路——它内部构 `quad` 再调 `dense::distances`，本页的预取不进入它；它的“下一四路”由调用点决定。`scores` 的 5 参数重载把 `prefetcher_` 传进 `invoke_scores_`（[ram_index.hpp L5015](<D:/opensource-repos/vector/usearch/include/usearch/dense/ram_index.hpp#L5015>)），1 到 4 打分里预取的是传进来的那一组。
+如果实例化时不传 `next_candidates` 对应的重载，`scores` 走的是四参数版本，内部用 `object_prefetcher<dummy_cache_hints_t>{}`：即对原位查询打分时不做下一路的预取。`scores` 的 5 参数重载把 `prefetcher_` 传进 `invoke_scores_`（[ram_index.hpp L5015](<D:/opensource-repos/vector/usearch/include/usearch/dense/ram_index.hpp#L5015>)），1 到 4 打分里预取的是传进来的那一组。
 
 ### 走图：先整行邻居，再整行向量
 

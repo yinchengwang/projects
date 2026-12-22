@@ -47,7 +47,7 @@ refs:
 
 ### chunk 的方向是“旧在前、新在后”
 
-`runs_` 的类型是 `std::array<run_t, max_chunks_k>`，`max_chunks_k` 取 `std::numeric_limits<std::size_t>::digits`。注释说明牌位是“最旧在前，`chunks_ - 1` 是最新、承接下一次 bump 的那块，其余为空”。每个后来的 chunk 要求至少是前一个的两倍宽（`max_of(min_of(last_width * 2u, limit_ - capacity()), bytes + alignment)`），于是同时存活的 chunk 数目被比特位数封顶：64 位平台上最多 64 块。`where` 之外不必有位置记录，因为 `capacity()` 就是这 `chunks_` 块的容量之和。
+`runs_` 的类型是 `std::array<run_t, max_chunks_k>`，`max_chunks_k` 取 `std::numeric_limits<std::size_t>::digits`。注释说明每个槽位的约定是“最旧在前，`chunks_ - 1` 是最新、承接下一次 bump 的那块，其余为空”。每个后来的 chunk 要求尽量达到前一个的两倍宽（`max_of(min_of(last_width * 2u, limit_ - capacity()), bytes + alignment)`，其中第二项把它压到上限以内），于是同时存活的 chunk 数目被比特位数封顶：64 位平台上最多 64 块。无需在 `runs_` 之外记录各块位置，因为 `capacity()` 就是这 `chunks_` 块的容量之和。
 
 ### 倒回与释放是两个动作
 
@@ -55,7 +55,13 @@ refs:
 
 ### 拿到 arena 分配器的是谁
 
-`arena_allocator<value_type_, upstream_allocator_, alignment_>` 只存一个 `arena_t* arena`（为空即“拒绝一切请求”）。它的 `allocate` 把 `count * sizeof(value_type_)` 与 `alignment_k` 交给 `arena->allocate`，再把返回的原始字节 `reinterpret_cast` 成 `value_type_*`；`deallocate` 什么也不做。`operator==` 比较的是 arena 指针，所以同一个 `upstream_t` 的不同 arena 上的分配器不相等，`is_always_equal` 是 `false`，而 `propagate_on_container_swap` 与 `propagate_on_container_move_assignment` 是 `true`——容器带着切片搬家时，它到的新地方必须换用那块内存所属的 arena 的分配器。代码里还有一条 `rebind`：因为 `alignment_` 是非类型模板参数，`std::allocator_traits` 的默认重绑定不适用，必须手写“上游与对齐跟着走”。
+`arena_allocator<value_type_, upstream_allocator_, alignment_>` 只存一个 `arena_t* arena`（为空即“拒绝一切请求”），复制交给别的容器时也只是复制这个指针、共用同一张 arena。它的 `allocate` 把 `count * sizeof(value_type_)` 与 `alignment_k` 交给 `arena->allocate`，再把返回的原始字节 `reinterpret_cast` 成 `value_type_*`；`deallocate` 什么也不做。`operator==` 比较的是 arena 指针，所以同一个 `upstream_t` 的不同 arena 上的分配器不相等，`is_always_equal` 是 `false`，而 `propagate_on_container_swap` 与 `propagate_on_container_move_assignment` 是 `true`——容器带着切片搬家时，它到的新地方必须换用那块内存所属的 arena 的分配器。代码里还有一条 `rebind`：因为 `alignment_` 是非类型模板参数，`std::allocator_traits` 的默认重绑定不适用，必须手写“上游与对齐跟着走”。
+
+分配器的宽度与 arena 的字节无关：同一张 arena 还能同时服务不同 `value_type_` 的容器，只要各容器把自己的元素类型通过 `rebind` 挂上去，每次 `allocate` 都把 `count * sizeof(value_type_)` 换算成字节，再以各自的 `alignment_k` 对齐。`arena_allocator<byte_t>` 的 `reserved_bytes` 与 `arena_allocator<traversal_context_t>` 的 `reserved_bytes` 对齐的是同一类边界，但所用的步长不同。`ram_indexes` 里的 `carved_traversals_t` 就是一个例子：它的元素是 `traversal_context_t`，却仍绑定 `arena 0`，申请到的是元素数组，而每个上下文内部自持的 `arena_allocator<byte_t>` 从同一张 arena 切字节。
+
+### `caller_span_allocator`：不作为的第三种来源
+
+头文件里还有第三种分配器，它不像前两者那样会向系统要内存：`caller_span_allocator` 拿着调用方给的 `std::span<value_type_> caller_memory`，`allocate(count)` 只在 `count == caller_memory.size()` 时返回该 span 的首地址，否则返回 `nullptr`；`deallocate` 同样为空。它要求“恰好一次性分配整块 span”，把所有权明确交还给调用方。一个 `growing_arena` 以它为上游、被 `reserve_exactly` 以整个 span 作为唯一 chunk 播种后，任何后续 growth 要求的宽度都不会等于那个 span 的长度（它至少翻倍），所以这块内存永远不会被交出去两次。源码把它定义成仅用于“一块 span、一个容器”的窄场景，而不是通用分配器。
 
 ## 数据结构长什么样
 
