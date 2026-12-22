@@ -114,6 +114,8 @@ refs:
 
 - **v2 新增**：[`f32-readreplica-rotate.md`](f32-readreplica-rotate.md) —— readreplica 轮转：从快照派生新 PVC，重写 Deployment，再清理旧卷
 
+- **v2 新增**：[`f33-rotation-job-operator.md`](f33-rotation-job-operator.md) —— 轮转作业协调器：按注解发现缺口，去重、限额再创建 Job
+
 ## 源码落点
 
 | 路径 | 符号 | 作用 |
