@@ -91,6 +91,16 @@ allocator_t allocator_;  // 字节分配器；回收时需要原槽数
 
 定位函数在 `slots` 与 `capacity - 1` 上做一次与，将哈希限制到实际使用的低位；随后逐槽比较是否等于待插项或全一空位，空隙时把索引步进 1 再与掩码结合。插入在得到的位上检查是否已有，若有就返回，有空间则写值并 `++count_`。找位与写入不被中间分配打断，也不会把一个半写入的节点压到另一张未完成构建的表里。因为探查在第一个空值即停，不能把任意一处对应值相同当成“已经到达终点”；源码使用统一的 `locate_slot` 路径让放置与搜索一致。连续插入多个节点并发有额外要求；源码没有把该方法当作跨线程自由更新的无锁集合。
 
+<figure class="wiki-viz" data-viz="usearch-f39-visited-access-timeline" data-kind="timeline-gantt" data-title="每个线程自己的开放表，以及错开进入或同时写入的对照"></figure>
+
+### 组扫描：同一张容量表也能换内核查槽
+
+<figure class="wiki-viz" data-viz="usearch-f39-visit-kit-matrix" data-kind="matrix-grid" data-title="默认、受限能力掩码与宽档小表三类调用对应的探查方式"></figure>
+
+稠密模板默认 `visits_kit_type_ = serial_visits_hash_set_kit_t`；`ram_index` 内先将 `visits_kit_t` 定义为该模板参数，再以它实例化 `traversal_context_t`。生产用的多档分发在 [dense_kits.hpp](<D:/opensource-repos/vector/usearch/src/dense_kits.hpp>)：`quads_kit_of`、`tiles_kit_of`、`elementwise_kit_of` 和 `visits_kit_of` 分别从不同阶梯选内核，不会因为距离核是 AVX-512，访问集合就自动获得宽扫描。`visits_hash_set_ladder<numkong_capabilities_of(cpu_class_)>` 用 `highest_kit` 在列表中挑满足能力且已编译的那档，默认串行在首位，具体 Skylake 组扫描只当相应条件成立才可入选。只拥有 AVX2、或其他非 AVX-512 能力位的 CPU 类没有这个档位，仍退回可移植逐槽。
+
+宽档 `locate_slot` 在 `u32_t` 槽中把容量小于十六的情形交给串行实现，避免一整个 512 位加载越出小数组；容量达到十六以上，则首槽从哈希位置掩码后对齐到十六格边界开始。每轮把十六个槽加载进向量，用 `_mm512_cmpeq_epi32_mask` 分别产生相等位与空槽位，有相等则先选相等位，没有则以空位结束；两者都无时步进一个组回绕。这个路径有自己指定的目标域，按 `NUMKONG_TARGET_SKYLAKE` 编译；未编译时同名的备用结构只有能力标记，不会成为可调用 kernel。此宽档的名字明说其扫描面向 `u32_t` 槽，不能把本文通用模板参数直接外推成支持任意位宽的向量比较。
+
 ## 一次操作里数据怎么变
 
 以下只考虑表内有足够的预留、其余上下文缓冲区都成功，以及使用串行档，以便把注意力放在槽数组本身。数组的形状、容量的变化与成员数必须一起看：数组是承载 ID 的位置，容量决定探测越过哪一格后需要回绕，计数只报告实际填了几格。每个槽没有自己的锁、年龄计时或版本号，也没有额外的链表头结构。接着把寄存的上下文放回它的调用处，才能知道一次“失败”是走图预留失败，还是仅仅重复看见一枚已访问的节点。
@@ -126,14 +136,6 @@ allocator_t allocator_;  // 字节分配器；回收时需要原槽数
 
 - [USearch 源码](https://github.com/unum-cloud/usearch)：`utilities/ram_tables.hpp` 的 `growing_hash_set` 契约与行内注释，`dense/ram_index.hpp` 中 `search_around` 的调用是性能路径的第一手依据。
 - [HNSW 论文](https://arxiv.org/abs/1603.09320)：关于图遍历及候选集合的论文背景，不把论文中的位图计算方法当作本容器的实现。
-
-<figure class="wiki-viz" data-viz="usearch-f39-visited-access-timeline" data-kind="timeline-gantt" data-title="每个线程自己的开放表，以及错开进入或同时写入的对照"></figure>
-
-### 组扫描：同一张容量表也能换内核查槽
-
-<figure class="wiki-viz" data-viz="usearch-f39-visit-kit-matrix" data-kind="matrix-grid" data-title="默认、受限能力掩码与宽档小表三类调用对应的探查方式"></figure> `visits_kit_type_ = serial_visits_hash_set_kit_t`；`ram_index` 内先将 `visits_kit_t` 定义为该模板参数，再以它实例化 `traversal_context_t`。生产用的多档分发在 [dense_kits.hpp](<D:/opensource-repos/vector/usearch/src/dense_kits.hpp>)：`quads_kit_of`、`tiles_kit_of`、`elementwise_kit_of` 和 `visits_kit_of` 分别从不同阶梯选内核，不会因为距离核是 AVX-512，访问集合就自动获得宽扫描。`visits_hash_set_ladder<numkong_capabilities_of(cpu_class_)>` 用 `highest_kit` 在列表中挑满足能力且已编译的那档，默认串行在首位，具体 Skylake 组扫描只当相应条件成立才可入选。只拥有 AVX2、或其他非 AVX-512 能力位的 CPU 类没有这个档位，仍退回可移植逐槽。
-
-宽档 `locate_slot` 在 `u32_t` 槽中把容量小于十六的情形交给串行实现，避免一整个 512 位加载越出小数组；容量达到十六以上，则首槽从哈希位置掩码后对齐到十六格边界开始。每轮把十六个槽加载进向量，用 `_mm512_cmpeq_epi32_mask` 分别产生相等位与空槽位，有相等则先选相等位，没有则以空位结束；两者都无时步进一个组回绕。这个路径有自己指定的目标域，按 `NUMKONG_TARGET_SKYLAKE` 编译；未编译时同名的备用结构只有能力标记，不会成为可调用 kernel。此宽档的名字明说其扫描面向 `u32_t` 槽，不能把本文通用模板参数直接外推成支持任意位宽的向量比较。
 
 ## 与主核 / AI 的关系
 

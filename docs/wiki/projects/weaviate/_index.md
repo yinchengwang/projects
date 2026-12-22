@@ -212,3 +212,4 @@ Weaviate 与多模态数据库内核 `engine/db/`（PostgreSQL 风格：catalog 
 - [f71 对象 TTL 过期：类级规则、查询过滤与分批墓碑删除](f71-object-ttl-expiration.md)
 - [f72 查询准入与背压：节点预算、等待队列与过量回拒](f72-query-admission-backpressure.md)
 - [f73 GraphQL Get：类构建器、字段投影与查询计划](f73-graphql-get-field-selection.md)
+- [f74 GraphQL Aggregate：入口校验、度量树与跨分片小计](f74-graphql-aggregate-entry.md)

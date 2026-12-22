@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>Aggregate 入口校验的分叉</title>
+<!-- viz: project=weaviate feature=graphql-aggregate-entry
+     source: adapters/handlers/graphql/local/aggregate/resolver.go#resolveAggregate
+     kind: flow-chart
+     steps: 5 -->
+<meta name="viewport" content="width=device-width,initial-scale=1"><style>
+*{box-sizing:border-box}body{margin:0;padding:10px;background:#eee9f1;color:#312e43;font:15px/1.5 "Segoe UI","Microsoft YaHei",sans-serif}main{max-width:1060px;margin:8px auto;padding:21px;border:2px solid #bcb1ce;border-radius:13px;background:#fffaff;box-shadow:8px 8px 0 #d8cfe3}h1{font-size:25px;margin:0 0 5px;color:#554072}.sub{margin:0;font-size:13px;color:#655778}.treelayout{display:grid;grid-template-columns:1fr 1.35fr;gap:14px;margin-top:14px}.col,.neg{border:2px solid #b8cac2;border-radius:9px;padding:11px;background:#f0faf5}.neg{border-color:#d5a6aa;background:#fff1f0}.col h2{font-size:17px;margin:0 0 9px;color:#2e6258}.neg h2{font-size:17px;margin:0 0 9px;color:#8e444b}.node{padding:8px 10px;border:1px solid #b2c9c0;border-radius:6px;margin:7px 0;background:#fff;font-size:13px}.node.hot{border-color:#288982;box-shadow:0 0 0 2px #28898240;background:#dcf3eb}.bad{padding:7px 10px;border:1px solid #d4adb0;border-radius:6px;margin:7px 0;background:white;font-size:13px}.bad.hot{border-color:#ae5262;box-shadow:0 0 0 2px #ae52622a;background:#ffe6e7}.node code,.bad code{font:12px Consolas,monospace;color:#194f63}.bad code{color:#7b3f50}.arrow{text-align:center;color:#7e8ca1;line-height:12px}.result{margin-top:11px;border:1px solid #b6b6d5;border-radius:7px;background:#efeffc;padding:10px 13px;min-height:100px}.result strong{display:block;color:#4c4a7b}.controls{display:flex;gap:8px;margin-top:11px;align-items:center}button{padding:4px 14px;border-radius:5px;border:1px solid #aca6c2;background:white;color:#50416e;cursor:pointer}button:disabled{opacity:.35}.controls span{margin-left:auto;font:12px Consolas,monospace;color:#6e6587}.note{font-size:12px;color:#655f7c;margin-top:9px}@media(max-width:600px){.treelayout{grid-template-columns:1fr}}
+</style></head><body><main><h1>能早返的错，先省掉调用；不能提前证明的，留给执行层</h1><p class="sub">逐步追踪同一个分组统计请求在 GraphQL resolver 内的校验路径；箭头右侧是失败出口，不是一定已经发过跨节点请求。</p><div class="treelayout"><div class="col" id="good"></div><div><section class="neg" id="neg"></section></div></div><div class="result" role="status" id="result"></div><div class="controls"><button id="prev">上一步</button><button id="next">下一步</button><button id="reset">重来</button><span id="status"></span></div><p class="note">入口看到度量叶名和类型存在，仍不等于已经验证路径解析、权限、属性可聚合性与执行能力。不能提前证明的部分留到后续阶段。</p></main><script>
+const good=['认证 principal，取得可用 Resolver，tenant 先准备',
+'检查类 READ 权限及 ShardsData(Class, tenant)',
+'抽取属性、groupBy、limit、objectLimit 与度量叶名',
+'where 非空才验过滤权限；取 near / hybrid / module 模型',
+'构造 aggregation.Params，检查 objectLimit 是否配置了允许的检索来源',
+'交 Traverser 补校验及向量，再 resolver.Aggregate(params)'];
+const bad=['源不是 map 或缺可用 Resolver',
+'权限拒绝，返授权错误',
+'非法 groupBy 形状或路径、无法识别度量名',
+'负或零 objectLimit、过滤提取错误',
+'objectLimit 搭配没有近邻/混合的列表形状',
+'仍须 await Traverser / 索引的后续检查与执行'];
+const notes=['这里先拿到 principal 和当前类的 resolver。所有错误通过外层 makeResolveClass 以用户错误包装呈现，不是无信息的空结果。','权限检查看类与该 tenant 的 shards 数据范围；再有过滤树中的引用时，随后还要检查过滤所用的权限。','extractProperties 将 groupedBy、meta、__typename 与真正计算的属性区分开；ParseAggregatorProp 对无法识别的叶名返错。合法叶名与 schema 对该数据类型可用字段并非同层检查。','objectLimit 是数值域错时可在解析器返回；许可的使用场景有独立 validateObjectLimitUsage。Traverser 也做 nearObject 和过滤的补充授权。','代码允许的是 NearVector、NearObject、ModuleParams 或 Hybrid。此步通过不代表分片度量一定成功，更不等于聚合终于返回了数值。','这是往仓储调用的接力点。可能之后才遇到不支持的分片配置、向量参数不满足、执行层故障或准入拒绝。错误并非全都出自同一个入口，也未必已触发跨节点请求。'];let i=0;const $=id=>document.getElementById(id);function draw(){$('good').innerHTML='<h2>继续装配的路径</h2>'+good.map((x,j)=>'<div class="node '+(j===i?'hot':'')+'">'+x+'</div>'+(j<good.length-1?'<div class="arrow">↓</div>':'')).join('');$('neg').innerHTML='<h2>可见的拒绝 / 报错出口</h2>'+bad.map((x,j)=>'<div class="bad '+(j===i?'hot':'')+'">'+x+'</div>').join('');$('result').innerHTML='<strong>当前路径 · 第 '+(i+1)+' / 6 步</strong>'+notes[i];$('status').textContent='可早返并不会抵达分片';$('prev').disabled=i===0;$('next').disabled=i===5;}$('prev').onclick=()=>{if(i>0){i--;draw();}};$('next').onclick=()=>{if(i<5){i++;draw();}};$('reset').onclick=()=>{i=0;draw();};draw();</script></body></html>
