@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>growing_arena 的块扩张与 growing_buffer 的搬迁对照</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;padding:14px;background:#fff;color:#17343a;font:13px/1.55 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{margin:0 0 3px;font-size:16px}
+.sub{margin-bottom:10px;color:#526c72;font-size:12px}
+svg{display:block;width:100%;height:auto;max-height:340px}
+svg text{font-family:"Segoe UI","Microsoft YaHei",sans-serif}
+.ctrl{display:flex;align-items:center;gap:7px;flex-wrap:wrap;margin-top:11px}
+button{font:inherit;font-size:12px;background:#fff;color:#204a55;border:1px solid #bfd3d8;border-radius:6px;padding:5px 12px;cursor:pointer}
+button:hover,button.on{background:#e0f2ec;border-color:#27846f;color:#125747}
+button:disabled{opacity:.4;cursor:default}
+button.primary{background:#176e5e;color:#fff;border-color:#176e5e}
+.stepno{margin-left:auto;color:#526c72;font-size:12px}
+.box{margin-top:10px;padding:10px 12px;min-height:64px;border:1px solid #d7e4e4;border-radius:8px;background:#f6fafa}
+.box b{color:#125c50}
+.note{margin-top:8px;color:#6a7c80;font-size:11px}
+</style>
+</head>
+<body>
+<!-- viz: project=usearch feature=arena-growing-run-buffers
+     source: include/usearch/utilities/ram_buffers.hpp#grow_
+     kind: state-diff
+     steps: 5 -->
+<h2>申不到空间时的两条分叉：arena 开新块，buffer 搬元素</h2>
+<div class="sub">左：growing_arena::allocate 的余额不足分叉；右：growing_buffer::reserve_exactly 的搬迁。两边都“换了新内存”，但旧地址的去向相反。</div>
+<svg viewBox="0 0 740 300" xmlns="http://www.w3.org/2000/svg">
+  <defs><marker id="a2" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0,0L7,3.5L0,7" fill="#83a6ad"/></marker></defs>
+  <g data-step="1,2,3,4">
+    <rect x="14" y="12" width="350" height="130" rx="8" fill="#f4fbf7" stroke="#a9d3bd"/>
+    <text x="26" y="32" font-size="12" fill="#125c50">growing_arena::allocate(bytes, alignment)</text>
+    <rect x="26" y="44" width="292" height="30" rx="4" fill="#dff3e6" stroke="#2c8a6c"/><text x="34" y="63" font-size="10.5">slice_(runs_[chunks_-1], bytes, alignment)</text>
+    <rect x="26" y="86" width="160" height="28" rx="4" fill="#fff3d8" stroke="#b58337"/><text x="34" y="104" font-size="10.5">返回 slice：不碰任何旧块</text>
+    <rect x="200" y="86" width="140" height="28" rx="4" fill="#fbe9e7" stroke="#c0604f"/><text x="208" y="104" font-size="10.5">返回 null：走增长</text>
+    <line x1="120" y1="74" x2="100" y2="84" stroke="#83a6ad" marker-end="url(#a2)"/>
+    <line x1="230" y1="74" x2="262" y2="84" stroke="#83a6ad" marker-end="url(#a2)"/>
+  </g>
+  <g data-step="2,3,4">
+    <rect x="14" y="152" width="350" height="136" rx="8" fill="#f7fbfb" stroke="#c7d9dc"/>
+    <text x="26" y="172" font-size="12" fill="#125c50">grow_(width)：先预留空槽位，成功才 ++chunks_</text>
+    <rect x="26" y="184" width="318" height="26" rx="4" fill="#e9f4f6" stroke="#8eb2be"/><text x="34" y="201" font-size="10">width = max(min(last_width*2, limit_-capacity()), bytes+alignment)</text>
+    <rect x="26" y="218" width="318" height="26" rx="4" fill="#e9f4f6" stroke="#8eb2be"/><text x="34" y="235" font-size="10">runs_[chunks_].reserve_exactly(width) → 申请新块</text>
+    <rect x="26" y="252" width="150" height="26" rx="4" fill="#fff3d8" stroke="#b58337"/><text x="34" y="269" font-size="10">失败：越限/满 → nullptr</text>
+    <rect x="190" y="252" width="154" height="26" rx="4" fill="#dff3e6" stroke="#2c8a6c"/><text x="198" y="269" font-size="10">成功：++chunks_，旧块保留</text>
+  </g>
+  <g data-step="4">
+    <rect x="380" y="12" width="346" height="276" rx="8" fill="#fbf7f4" stroke="#d8c3b0"/>
+    <text x="392" y="32" font-size="12" fill="#8a4b2a">对照：growing_buffer::reserve_exactly</text>
+    <rect x="392" y="46" width="138" height="30" rx="4" fill="#fbe9e7" stroke="#c0604f"/><text x="400" y="65" font-size="10.5">旧块 elements_</text>
+    <rect x="560" y="46" width="154" height="30" rx="4" fill="#e6f6ec" stroke="#86bfa0"/><text x="568" y="65" font-size="10.5">新块 allocate(new_capacity)</text>
+    <line x1="530" y1="61" x2="558" y2="61" stroke="#c0604f" marker-end="url(#a2)"/>
+    <text x="392" y="95" font-size="10.5" fill="#17343a">for position &lt; size_: 新块 placement-new 移动构造，</text>
+    <text x="392" y="110" font-size="10.5" fill="#17343a">                   旧块 elements_[position].~element_t()</text>
+    <text x="392" y="129" font-size="10.5" fill="#17343a">旧块 deallocate(elements_, capacity_)</text>
+    <text x="392" y="148" font-size="10.5" fill="#17343a">elements_ = new_elements; capacity_ = new_capacity</text>
+    <text x="392" y="176" font-size="11" fill="#8a4b2a">旧元素地址全部失效 → 指向它们的指针悬空</text>
+    <text x="392" y="200" font-size="11" fill="#125c50">而 arena 侧：旧切片仍在 runs_[k] 里，地址不变</text>
+    <text x="392" y="226" font-size="10.5" fill="#5b757c">“整块换新”适用于 buffer 自己；</text>
+    <text x="392" y="242" font-size="10.5" fill="#5b757c">arena 是“留下旧块、在旁边开新块”，</text>
+    <text x="392" y="258" font-size="10.5" fill="#5b757c">所以别把更大的容器切片</text>
+    <text x="392" y="274" font-size="10.5" fill="#5b757c">当成指针永久有效。</text>
+  </g>
+</svg>
+<div class="ctrl"><button id="prev">上一步</button><button id="next" class="primary">下一步</button><button id="reset">重来</button>
+<span class="stepno">第 <b id="cur">1</b> / <b>5</b> 步</span></div>
+<div class="box" id="explain"></div>
+<div class="note">右侧搬迁循环的每一步都对应 ram_buffers.hpp 的 reserve_exactly；左侧宽度算式取自 allocate 与 grow_。数值不是常量，是调用时算出来的。</div>
+<script>
+var STEPS = [
+  {title: "起点：先问最新块装不装得下", body: "allocate 先让 slice_ 在最新块 runs_[chunks_-1] 上按地址对齐试切。够了就直接返回，这一步是快路径；返回空指针才说明 padding+bytes 超过余量。"},
+  {title: "开新块的宽度怎么算", body: "last_width 是最新块容量，chunks_ 为 0 时是 0。新宽度取两处较大者：翻倍后的宽度（被 limit_-capacity() 截住）与 bytes+alignment。上限挡在翻倍之前时，新块不一定到两倍。"},
+  {title: "先向空槽位要内存", body: "grow_ 对 runs_[chunks_]（当前为空的那格）调 reserve_exactly(width)。此格此刻没有任何切片指向它，所以就算要搬也只是搬这一格自己。chunks_ == max_chunks_k 时直接 out_of_memory_k。"},
+  {title: "三道门的顺序决定失败后的状态", body: "先判位数上限，再判 width > limit_-capacity()（越限时带消息返回），最后才是分配。任一门未过都不执行 ++chunks_，于是 capacity() 不变、旧块不变、可见的块数不变。"},
+  {title: "成功：旧块原位留下，地址不失效", body: "预留成功后 ++chunks_，最新块换成刚开的这一块，旧块全部留在 runs_ 的前面几格。所以此前 allocate 返回的每个标准字节指针仍指向原地址——“不失效”是因为旧块从没被搬动或释放。"},
+];
+var i = 0;
+function render() {
+  var s = STEPS[i];
+  document.getElementById("explain").innerHTML = "<b>第 " + (i + 1) + " 步 · " + s.title + "</b><br>" + s.body;
+  document.getElementById("cur").textContent = i + 1;
+  document.getElementById("prev").disabled = i === 0;
+  document.getElementById("next").disabled = i === STEPS.length - 1;
+  document.querySelectorAll("[data-step]").forEach(function (e) {
+    var on = (e.getAttribute("data-step") || "").split(",").indexOf(String(i)) >= 0;
+    e.style.opacity = on ? "1" : "0.22";
+  });
+}
+document.getElementById("prev").onclick = function () { if (i > 0) { i--; render(); } };
+document.getElementById("next").onclick = function () { if (i < STEPS.length - 1) { i++; render(); } };
+document.getElementById("reset").onclick = function () { i = 0; render(); };
+window.__viz = {steps: STEPS, set: function (n) { i = Math.max(0, Math.min(STEPS.length - 1, n)); render(); }, get: function () { return i; }};
+render();
+</script>
+</body>
+</html>

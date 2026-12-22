@@ -107,6 +107,7 @@ refs:
 - **v2 新增**：[`f38-neighbor-table-slot-zero.md`](f38-neighbor-table-slot-zero.md) —— 邻居表布局：首槽用哨兵、首边与释放写承担锁协议，正文读和重选写交错不承诺整行一致快照
 - **v2 新增**：[`f39-visited-open-address-set.md`](f39-visited-open-address-set.md) —— 已访问集合：每线程上下文自持开放寻址哈希集，全一哨兵、标记前预留与能力分档
 - **v2 新增**：[`f40-allocation-free-ram-sorts.md`](f40-allocation-free-ram-sorts.md) —— 无分配排序：固定四路网络、按键字节原地分组与堆选择，负载仍在上层预备
+- **v2 新增**：[`f41-arena-growing-run-buffers.md`](f41-arena-growing-run-buffers.md) —— arena 与 growing_buffer：每线程一张 bump arena 按地址对齐切片，块只增不搬、倒回只留最宽块；growing_buffer 扩容则搬元素换地址
 
 ## 关键取舍
 
