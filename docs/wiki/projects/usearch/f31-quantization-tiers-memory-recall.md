@@ -70,6 +70,12 @@ USearch 的量化档位是 `dtype_t` 到 NumKong dtype 的映射加 `dtype_bits`
 
 这个差异解释了为什么源码里「选哪个量化档」同时决定了三件事：一遍的存储位宽，一遍的点积公式，一遍的每步处理的维度数。
 
+### 档位在哪一次被冻结：构造索引的那一刻
+
+`quantization` 不是插入每个向量时可以重选的参数。它是构造索引时传进去的 `Scalar`（Python 侧 `DenseIndex.init_ram(dimensions, metric, quantization, …)`），一旦实例化就定住了这个索引的存储标量与核。后续 `reserve()`、`insert()` 都在这个档位下分配与评分——要换档位只能按同一份原始向量另建一个索引重灌。下图把「选档 → 梯子定 kit → 不能再改」这条链画出来，也是后面讲「为什么内存与召回是绑在一起动的」的前提。
+
+<figure class="wiki-viz" data-viz="usearch-quantization-tiers-init-frozen-flow" data-kind="flow-chart" data-title="创建量化索引时档位被冻结的流程"></figure>
+
 ### 对于实现、线性算术的每维成本
 
 读一行 `vectors_` 的位宽决定加载多少数据：f32 每维 4 B、bf16 每维 2 B、i8 1 B、u1x8 1/8 B。一次点积核的每步维度数 `step_dimensions`：bf16/f16 步 8（128 位寄存器 8 个 16 位元素），i8/u8 步 16（128 位寄存器 16 个 8 位元素），u1x8 步 128（位运算一次处理 128 维）。所以**位宽还会反过来改变需要多少步**：128 维的查询，bf16 是 16 步，i8 是 8 步，u1x8 是 1 步。内存越省，单次点积的循环越少——但每步的算术更复杂（量化解码、补偿等），收益不是自动的。
