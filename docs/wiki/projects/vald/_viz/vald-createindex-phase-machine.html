@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>CreateIndex 删除相、ctx 中断点与插入相</title>
+<!-- viz: project=vald feature=create-index-two-phases
+     source: pkg/agent/core/ngt/service/ngt.go#createIndexLocked
+     kind: step-machine
+     steps: 9 -->
+<style>
+:root{--ink:#193143;--muted:#537180;--line:#c7dae3;--teal:#0d6f68}*{box-sizing:border-box}
+body{margin:0;padding:18px;background:#f6fafc;color:var(--ink);font:14px/1.55 "Microsoft YaHei",sans-serif}h2{margin:0 0 7px;font-size:19px}.sub{font-size:12px;color:var(--muted)}.bar{display:flex;align-items:center;gap:8px;margin:12px 0}button{border:1px solid #8fb9be;border-radius:5px;padding:4px 12px;background:#fff;cursor:pointer}button:active{transform:translateY(1px)}button[aria-pressed=true]{background:#d7f1eb;border-color:#138169}#at{margin-left:auto;font-weight:bold;color:var(--teal)}
+.graph{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}.node{border:1px solid var(--line);border-bottom:4px solid #9fb9c7;border-radius:9px;background:#fff;padding:11px;min-height:83px;transition:all .12s}.node b{font-size:14px}.node small{display:block;color:var(--muted);margin-top:5px}.node.now{outline:3px solid #279d90;background:#e2f6ef}.node.ghost{border-style:dashed;border-top:3px solid #dd945d;background:#fff4e5;outline:2px dashed #d99a65}.edge{grid-column:1/4;padding:3px 20px;color:#416c7c;font-size:12px}.dead{grid-column:1/4;border:1px dashed #caa67c;border-radius:7px;padding:8px 12px;background:#fff4e8;color:#87511a;font-size:12px}
+.replay{border-top:2px solid #9bc9ce;background:#ecf6f7;padding:10px 13px;margin-top:11px;min-height:72px}.result{display:flex;gap:18px;border:1px solid #d1dce8;border-radius:6px;background:#fff;margin-top:10px;padding:8px 12px;font:12px Consolas,monospace}.result span{margin-right:6px}
+</style></head><body>
+<h2>何时能越过插入相的闸门</h2><div class="sub">样例 u1：既有 dts=10 删除任务，也有 its=11 插入任务，同一 now。固定写法示意，不表示两张队项必然同时进入两相。</div>
+<div class="bar"><button id="prev">上一步</button><button id="next">下一步</button><span class="sub">改走中断路线：</span><button data-mode="interrupted" aria-pressed="false">中途取消</button><button data-mode="dead" aria-pressed="true">开始前已取消</button><span id="at"></span></div>
+<div class="graph"><div class="node" id="n0"><b>开始前：ctx.Err()</b><small>取消早到，尚未处理任何队项</small></div><div class="node" id="n1"><b>删除相：RangePopDelete</b><small>先删 kvs 映射，再 core.Remove；处理完队列后才再查 ctx</small></div><div class="node" id="n2"><b>gc 与 ctx 断点</b><small>返回已删计数；skipped=ctx.Err()</small></div><div class="edge">断点前已取消：vqProcessedCnt==0 就早退；断点后只有删除被应用才继续下一行。</div>
+<div class="node" id="n3"><b>插入相：RangePopInsert</b><small>ctx 未取消才进入，逐项 Insert / Set</small></div><div class="dead" id="x1">替换退路（x1）：断点发现 canceled，删除计数 1，走建图而跳过插入。</div><div class="dead" id="x2">早退（x2）：开始时 ctx 已取消，返回 (false,err)，不替换 vq、不建图。</div>
+<div class="node" id="n4"><b>core.CreateIndex</b><small>两相结束后 core.CreateIndex；成功才 created=true</small></div><div class="node" id="n5"><b>计数与返回</b><small>created=true 先加 nocie、nopvq；skipped!=nil 仍返回错误</small></div></div>
+<div class="replay" id="replay"></div><div class="result"><span>skipped →</span><b id="sk"></b><span>created →</span><b id="cr"></b><span>vqProcessedCnt →</span><b id="ct"></b></div>
+<script>
+const $=id=>document.getElementById(id);let mode='dead',block=0;
+const tracks={dead:[['开始前检查已取消：返回 (false,err)，先后两相都不开始。',0,0,false],['删除相未进入：旧队列保留，后续由另一轮处理。',1,0,false],['无应用删除且 skipped!=nil，直接返回 (false,err)。',2,0,false],['不进入插入相，也不调用核心建图。',3,0,false],['返回后不改 nocie/nopvq；defer 仍清的旧索引状态。',4,0,false]],interrupted:[['删除回调应用 u1 的删除：先 kvs.Delete，再 core.Remove。',1,1,false],['删除相结束，进入 gc，记录此时 ctx.Err()。队列回调可能因取消或处理完停止；样例记已应用 1。',1,1,false],['断点得到 canceled，且 vqProcessedCnt!=0：skipped!=nil，先禁止插入相。',2,1,false],['设置 icnt=0，记跳过告警；不调用 RangePopInsert。',3,1,false],['插入队列保留 its=11；仍调用 core.CreateIndex(poolSize=0)。',4,1,false],['核心成功则 created=true，nocie+1，nopvq 增 1；因 skipped!=nil 仍返回 canceled。',5,1,true]]};
+function draw(){const t=tracks[mode],s=t[block];$('replay').textContent=s[0];$('sk').textContent=mode==='dead'?'context.Canceled':'context.Canceled';$('cr').textContent=String(s[3]);$('ct').textContent=mode==='dead'?'0（未进入）':'1';
+for(let i=0;i<6;i++){const n=$('n'+i);n.classList.remove('now','ghost');if(mode==='dead'){if(i<=s[1])n.classList.add(i===s[1]&&block<3?'now':'ghost')}else{if(i<s[1]&&i<=3)n.classList.add('ghost');if(i<5)n.classList.add(i===s[1]||(block<=1&&[0,1].includes(i))?'now':i===2&&block===2?'now':i===4&&block===3?'now':'');}}
+$('x1').style.display=mode==='dead'?'none':'block';$('x2').style.display=mode==='dead'?'block':'none';$('at').textContent='分镜 '+(block+1)+' / '+(mode==='dead'?5:6);$('prev').disabled=block===0;$('next').disabled=block===t.length-1;
+document.querySelectorAll('[data-mode]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.mode===mode)));}
+$('prev').onclick=()=>{block--;draw()};$('next').onclick=()=>{block++;draw()};document.querySelectorAll('[data-mode]').forEach(b=>b.onclick=()=>{mode=b.dataset.mode;block=0;draw()});draw();
+</script></body></html>

@@ -123,6 +123,11 @@ refs:
 - **v2 新增**：[`f36-newest-wins-timestamp.md`](f36-newest-wins-timestamp.md) —— newest-wins 时间戳判定：同一 uuid 的插入与删除谁新谁赢
 
 - **v2 新增**：[`f37-bidi-sharded-mapping.md`](f37-bidi-sharded-mapping.md) —— bidi 双向映射：512 分片的 uuid↔oid 两张表，单把分片锁与时间戳更新
+- **v2 新增**：[`f38-memstore-composite-view.md`](f38-memstore-composite-view.md) —— memstore 组合视图：把 kvs、插入队列与删除队列读成一份可见性判断
+
+- **v2 新增**：[`f39-create-index-two-phases.md`](f39-create-index-two-phases.md) —— CreateIndex 的删除相与插入相：先消费墓碑，再插入，取消时保留可继续的边界
+
+- **v2 新增**：[`f40-save-index-parallel-persistence.md`](f40-save-index-parallel-persistence.md) —— saveIndex 多路并发落盘：三路数据写完再提交元数据，按代次去重并在失败时回滚记录
 
 ## 源码落点
 

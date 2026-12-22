@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>memstore 组合视图的三条分叉</title>
+<!-- viz: project=vald feature=memstore-composite-view
+     source: pkg/agent/core/ngt/service/ngt.go#GetObject
+     kind: flow-chart
+     steps: 7 -->
+<style>
+:root{--ink:#162d3b;--teal:#116b63;--amber:#a65210;--line:#c7d9e3;--bg:#f6fafc}
+*{box-sizing:border-box}body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:14px/1.55 "Microsoft YaHei",sans-serif}
+h2{font-size:18px;margin:0 0 8px}.sub{color:#4e6574;font-size:12px}.toolbar{display:flex;gap:7px;align-items:center;margin:12px 0}
+button{border:1px solid #8bb9bd;border-radius:5px;background:white;color:#174f56;padding:4px 12px;cursor:pointer}button:disabled{opacity:.4}
+#counter{margin-left:auto;color:var(--teal);font-weight:bold}.flow{display:grid;grid-template-columns:1fr 1fr 1.2fr 1fr;gap:12px}
+.node{border:1px solid var(--line);border-bottom:4px solid #b7c9d1;border-radius:8px;background:white;padding:12px;min-height:93px;transition:all .15s}
+.node.active{border-color:#087e7b;border-bottom-color:#087e63;background:#e1f5ed;box-shadow:0 0 0 2px #b3dfd6}.node small{display:block;color:#5f7580;font-size:11px}
+.gate{grid-column:2/4;border:1px dashed #a9bdcc;border-radius:8px;padding:10px;color:#365765;background:#fff}
+.output{grid-column:1/5;display:grid;grid-template-columns:1fr 1fr;gap:12px}.call{border-left:4px solid #e79f4d;padding:10px 14px;background:#fff5e6}
+.note{margin-top:13px;padding:10px 14px;border-top:2px solid #b6d3dc;background:#eef6fa;min-height:55px}.read{outline:2px solid #84bdb3}.tag{font-size:12px;font-weight:normal;color:#747b82}
+.legend{display:flex;gap:15px;margin:8px 0;font-size:12px}.dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:4px}.v{font-family:Consolas,monospace;font-weight:bold}</style></head><body>
+<h2>一次查询，三个候选来源</h2><div class="sub">GetObject 读取插入队列、kvs 与删除队列；每一行先读固定版本，再看是否命中当下展示的决策。</div>
+<div class="toolbar"><button id="prev">上一步</button><button id="next">下一步</button><button id="reset">重放</button><span id="counter"></span></div>
+<div class="legend"><span><i class="dot" style="background:#d6a23f"></i>插入队列的向量与 its</span><span><i class="dot" style="background:#248da1"></i>kvs 的 oid 与 kts</span><span><i class="dot" style="background:#a469c4"></i>删除队列的 dts</span></div>
+<div class="flow"><div class="node" id="vq"><small>第一步：vq.GetVectorWithTimestamp(uuid)</small><b>插入队列</b><div class="v" id="vqval"></div></div>
+<div class="node" id="kvs"><small>第二步：kv.Get(uuid)</small><b>已索引的 kvs</b><div class="v" id="kvsval"></div></div>
+<div class="node" id="del"><small>第三步：dts 从 vq 一起读出</small><b>删除队列</b><div class="v" id="delval"></div></div>
+<div class="node" id="core"><small>仅走 kvs 分支，且 getVectorFn 非 nil</small><b>图内向量</b><div id="vec"></div></div>
+<div class="gate" id="rule"></div><div class="output"><div class="call"><b>返回值</b><div id="result"></div></div><div class="call" id="side"><b>读后状态</b><div id="state"></div></div></div></div>
+<div class="note" id="note"></div>
+<div class="toolbar"><button id="case">下一组样例</button><span class="sub" id="casename"></span></div>
+<script>
+const CASES=[
+ {name:'A · 插入相获胜',vq:'its=20，vec=[1,0]',k:'oid=7，kts=10',d:'显式 dts=0',ve:'未调用',on:['vq'],rule:'队列有可用向量：exists=true，立即返回；不在函数内再比较 dts。',r:'vec=[1,0]，timestamp=20，err=nil',st:'kv.Get 尚未执行',n:'vqueue 的 getVector 已判断插入严格新于删除；GetObject 信这个视图。',active:['vq']},
+ {name:'B · 未提交向量被删除盖过',vq:'exists=false，its=30',k:'oid=7，kts=10',d:'dts=30',ve:'未调用',on:['vq','del'],rule:'队列没有可返回的向量：会读 kvs，但 dts > its 直接拒绝。',r:'nil, 0, objectIDNotFoundError(uuid)',st:'kvs 与队列都未修改',n:'先看队列不等于忽略队列里的墓碑；its 即使保存在队列里，exists=false 也会回落。',active:['vq','kvs','del']},
+ {name:'C · 队列没命中，kvs 也没有',vq:'exists=false，its=0',k:'ok=false',d:'dts=0',ve:'未调用',on:['vq','kvs'],rule:'只有 kvs 命中才继续比较 dts > its；这里 kv.Get 已返回 !ok。',r:'nil, 0, objectIDNotFoundError(uuid)',st:'无副作用',n:'键出现于 kvs 不等于读取成功：图里的向量读取失败时，错误会经 ErrObjectNotFound 包装返回。',active:['vq','kvs','del']},
+ {name:'D · 队列没有，kvs 有效',vq:'exists=false，its=0',k:'oid=7，kts=10',d:'dts=0',ve:'getVectorFn(7) → []float32{...}',on:['vq','kvs','del','core'],rule:'dts > its 为假；getVectorFn 非 nil，用 oid 取图内向量。',r:'vec=图内向量，timestamp=10，err=nil',st:'成功路径不调用 PopInsert / PopDelete',n:'返回的是图内对象的 kts，不是删除时间戳。取向量之外，本函数不做提交、更新或清理。',active:['vq','kvs','del','core']},
+ {name:'E · 只要时间戳或存在检查',vq:'exists=false，its=0',k:'oid=7，kts=10',d:'dts=0',ve:'getVectorFn == nil，不取向量',on:['vq','kvs','del'],rule:'getVectorFn == nil 时返回 nil, kts, nil；Exists 则直接返回 oid, true，不调用 kv.Get。',r:'GetObject → nil, 10, nil',st:'Exists 的 kvs 命中路径：返回 (7, true)',n:'只看时间戳不意味着无视队列：前面的检查已通过。这里返回 nil 向量并不等于对象不存在。',active:['vq','kvs','del']}
+];
+let ci=0,step=0;const $=id=>document.getElementById(id);
+function draw(){const c=CASES[ci];$('casename').textContent=c.name;$('vqval').textContent=c.vq;$('kvsval').textContent=c.k;$('delval').textContent=c.d;$('vec').textContent=c.ve;$('rule').textContent=c.rule;$('result').textContent=c.r;$('state').textContent=c.st;$('note').textContent=c.n;
+ for(const id of ['vq','kvs','del','core']){const on=c.on.slice(0,step+1).includes(id);$(id).classList.toggle('active',on);$(id).classList.toggle('read',on&&step>=(id==='vq'?0:id==='kvs'?1:id==='del'?2:3));}
+ $('counter').textContent=(step+1)+' / '+c.on.length+' 个已展示的操作';$('prev').disabled=step===0;$('next').disabled=step>=c.on.length-1;}
+$('prev').onclick=()=>{step--;draw()};$('next').onclick=()=>{step++;draw()};$('reset').onclick=()=>{step=0;draw()};$('case').onclick=()=>{ci=(ci+1)%CASES.length;step=0;draw()};draw();
+</script></body></html>

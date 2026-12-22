@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>NGT 落盘目录里的数据文件与提交标记</title>
+<!-- viz: project=vald feature=save-index-parallel-persistence
+     source: pkg/agent/core/ngt/service/ngt.go#kvsFileName
+     kind: struct-layout
+     steps: 4 -->
+<style>
+:root{--ink:#1c3241;--teal:#0e736d;--blue:#167087;--line:#bfd4e0}*{box-sizing:border-box}body{margin:0;padding:18px;background:#f5f9fb;color:var(--ink);font:14px/1.55 "Microsoft YaHei",sans-serif}h2{margin:0 0 6px;font-size:19px}.sub{color:#567188;font-size:12px}.bar{display:flex;gap:8px;align-items:center;margin:10px 0}button{border:1px solid #91b8bf;border-radius:5px;background:#fff;padding:4px 12px;cursor:pointer}button:disabled{opacity:.4}#no{margin-left:auto;font-weight:bold;color:var(--teal)}
+.map{display:grid;grid-template-columns:1fr 1fr 1.15fr 1fr;gap:10px}.slot{padding:12px;border-radius:8px;border:1px solid var(--line);background:#fff;min-height:175px;transition:all .15s}.slot.active{border-color:#0d8a83;box-shadow:0 0 0 2px #abdcd5;background:#e5f6ef}.slot.ready{border-color:#76bcaa;background:#f2fbf8}.slot.small{min-height:59px;font-size:12px;padding:10px;margin-top:10px}.slot b{display:block;font-size:13px}.slot code{display:block;font-size:11px;overflow-wrap:anywhere;color:#285670}.pill{font:11px Consolas,monospace;background:#e9f2f7;padding:2px 6px;border-radius:5px;display:inline-block;margin-top:8px}.note{background:#edf7f7;padding:10px 12px;border-left:4px solid #0c8c80;margin-top:12px;min-height:66px}.legend{font-size:12px;color:#5a7584;margin-top:9px}
+</style></head><body><h2>单次落盘示意图：逻辑都放到新目录</h2><div class="sub">四个主要逻辑文件与失败映射；图中是 CoW 的 tmp 暂存区，最后的整个目录才换成 origin。核心索引内部文件由 NGT 的 SaveIndexWithPath 生成。</div>
+<div class="bar"><button id="prev">上一步</button><button id="next">下一步</button><button id="reset">重放</button><span id="no"></span></div>
+<div class="map"><div class="slot" id="a"><b>kvs 正表</b><code>ngt-meta.kvsdb</code><span class="pill">gob·map[string]uint32</span></div><div class="slot" id="b"><b>kvs 时间戳</b><code>ngt-timestamp.kvsdb</code><span class="pill">gob·map[string]int64</span></div><div class="slot" id="c"><b>索引本体</b><code>NGT SaveIndexWithPath</code><span class="pill">由 core 写入该路径</span></div><div class="slot" id="d"><b>提交元数据</b><code>metadata.json</code><span class="pill">json·NGT.IndexCount</span></div></div>
+<div class="grid" style="display:grid;grid-template-columns:1fr 1fr;gap:12px"><div class="slot small" id="e"><b>可选失败映射</b><code>invalid-ngt-meta.kvsdb</code>　非空 fmap 才写</div><div class="slot small" id="f"><b>同目录临时名</b><code>metadata.json.tmp</code>　Store 的写中文件</div></div>
+<div class="note" id="nt"></div><div class="legend" id="lg"></div>
+<script>
+const $=id=>document.getElementById(id),S=[
+ {active:['a','b','c','e'],ready:['a','b','c','e'],txt:'kvs 快照先把两个 map 准备好；本目录同路径文件的 kvs、时间戳、fmap、核心索引并行写。已有旧文件时，这些文件打开带 O_TRUNC，所以单就一个新目录而言还没发最终提交符号。Fmap 为空不写这个文件。',lg:'没有 metadata.json.tmp 在这一阶段。'},
+ {active:['d'],ready:['a','b','c','e'],txt:'三路都成功，eg.Wait 返回 nil；metadata.Store 才有资格进入。它先在 metadata.json.tmp 写 JSON、Sync、Close，再 rename 成 metadata.json；该标记对应新 kvs 快照的 kvsLen。',lg:'metadata JSON 含 is_invalid=false 和新 NGT.IndexCount，不是 inode/哈希清单。'},
+ {active:['a','b','c','d'],ready:['a','b','c','d','e'],txt:'eg.Wait 完成后，目录中四类主数据已齐。移到活动目录是在 metadata.Store 之后；活动路径是 base/origin，备份命名 backup。最后写临时文件、rename 成 metadata.json，并同步目录 fsync 尝试；成功由 metadata.Store 返回。此处 json 不含 hashes，不能凭它校验文件完整性。',lg:'CoW 模式先移旧活动目录到备份，再把 tmp 换到 origin；失败尝试移回备份。'},
+ {active:[],ready:['a','b','c','d'],txt:'已完成保存的目录：metadata.Store 额外同步父目录，失败仅记告警；syncDir 绝非所有索引本体文件的 fsync 同步保证。完整核心文件的可靠落盘由 core 自己的 SaveIndexWithPath 负责；本图未展开其内部文件。',lg:'CoW 关闭时路径是原活动目录，moveAndSwitchSavedData 直接返回，没有临时目录可切换。'}
+];let i=0;
+function draw(){let s=S[i];for(const k of ['a','b','c','d','e']){let n=$(k);n.classList.remove('active','ready');if(s.active.includes(k))n.classList.add('active');else if(s.ready.includes(k))n.classList.add('ready');}$('f').style.display=i===1?'block':'none';$('nt').textContent=s.txt;$('lg').textContent=s.lg;$('no').textContent=(i+1)+' / 4';$('prev').disabled=i===0;$('next').disabled=i===3}
+$('prev').onclick=()=>{i--;draw()};$('next').onclick=()=>{i++;draw()};$('reset').onclick=()=>{i=0;draw()};draw();
+</script></body></html>

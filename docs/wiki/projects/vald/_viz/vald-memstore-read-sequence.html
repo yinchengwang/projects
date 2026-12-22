@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>GetObject 从队列到图内向量</title>
+<!-- viz: project=vald feature=memstore-composite-view
+     source: pkg/agent/internal/vqueue/queue.go#GetVectorWithTimestamp
+     kind: sequence-diagram
+     steps: 8 -->
+<style>
+:root{--ink:#1c3141;--line:#c7d9e3;--teal:#0d6b68;--amber:#b66b17}*{box-sizing:border-box}
+body{margin:0;padding:18px;background:#f6fafc;color:var(--ink);font:14px/1.55 "Microsoft YaHei",sans-serif}h2{font-size:18px;margin:0 0 7px}.sub{font-size:12px;color:#537084}
+.bar{display:flex;gap:8px;align-items:center;margin:11px 0}button{border:1px solid #8fbcc1;border-radius:5px;background:#fff;padding:4px 12px;color:#124e55;cursor:pointer}button:disabled{opacity:.4}#pc{margin-left:auto;color:var(--teal);font-weight:bold}
+.lanes{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}.lane{border:1px solid var(--line);border-radius:8px;background:#fff;padding:11px;min-height:79px}.lane.active{border-color:var(--teal);background:#def4ef;box-shadow:0 0 0 2px #b3ded5}.lane small{display:block;color:#66808c}
+svg{display:block;width:100%;height:205px;margin:7px 0}.flowline{fill:none;stroke:#9cb7c8;stroke-width:2;stroke-linejoin:round}.arrow{fill:#60879c}.act{fill:none;stroke:#138577;stroke-width:4}.dn{fill:#b9782b}.msg{font:11px Consolas,monospace;fill:#37556b}
+.note{border-left:4px solid var(--teal);background:#edf7f6;padding:10px 14px;min-height:63px}.legend{font-size:12px;color:#567080;margin-top:6px}
+</style></head><body>
+<h2>队列命中就止步，图内读取只在后备支路</h2><div class="sub">参与者是函数调用层次，不是子进程。数字代表函数内先后次序，不规定 wall-clock 时间。</div>
+<div class="bar"><button id="prev">上一步</button><button id="next">下一步</button><button id="reset">重放</button><span id="pc"></span></div>
+<div class="lanes"><div class="lane" id="l0"><b>ngt.GetObject</b><small>agent 的服务入口</small></div><div class="lane" id="l1"><b>memstore.GetObject</b><small>组合视图决策</small></div><div class="lane" id="l2"><b>vqueue / kvs</b><small>队列与双向映射</small></div><div class="lane" id="l3"><b>core.GetVector</b><small>为 oid 取已索引向量</small></div></div>
+<svg viewBox="0 0 940 205" aria-label="查询调用时序"><path class="flowline" d="M117 25V188M352 25V188M587 25V188M822 25V188"/><path class="arrow" d="M111 182l6 10 6-10zM346 182l6 10 6-10zM581 182l6 10 6-10zM816 182l6 10 6-10z"/><path id="a1" class="act" d=""/><path id="a2" class="act" d=""/><path id="a3" class="act" d=""/><path id="a4" class="act" d=""/>
+<g id="g0"><path class="flowline" d="M117 57H340"/><path class="arrow" d="M351 57l-11-5v10z"/><text class="msg" x="150" y="49">① GetObject(uuid, fn)</text></g>
+<g id="g1"><path class="flowline" d="M352 87H575"/><path class="arrow" d="M587 87l-11-5v10z"/><text class="msg" x="385" y="78">② GetVectorWithTimestamp</text></g>
+<g id="g2"><path class="flowline" d="M587 117H364"/><path class="arrow" d="M351 117l11-5v10z"/><text class="msg" x="385" y="109">③ vec, its, dts, exists</text></g>
+<g id="g3"><path class="flowline" d="M352 144H129"/><path class="arrow" d="M117 144l11-5v10z"/><text class="msg" x="149" y="136">④ exists=true 直接回向量</text></g>
+<g id="g4"><path class="dn" d="M352 170H575"/><path class="arrow" d="M587 170l-11-5v10z"/><text class="msg" x="395" y="162">⑤ 后备：kv.Get → oid,kts</text></g>
+<g id="g5"><path class="dn" d="M117 195H810"/><path class="arrow" d="M822 195l-11-5v10z"/><text class="msg" x="250" y="189">⑥ getVectorFn(oid) → 只读已索引向量</text></g>
+<g id="g6"><path class="flowline" d="M822 195H117" stroke="#658894" stroke-dasharray="3 4"/></g><g id="g7"/></svg>
+<div class="note" id="note"></div><div class="legend" id="legend"></div>
+<script>
+const $=id=>document.getElementById(id);
+const S=[
+ ['ngt.GetObject 先检查 IsFlushing；不在刷新就带取向量回调调用组合读。','绿色动作条显示正在进行的调用。每次读分别取队列或 kvs 的快照；不是跨三处加锁的全局快照。',[0],[]],
+ ['GetObject 首先调用 vq.GetVectorWithTimestamp(uuid)，没有先查 kvs。','vqueue 的 getVector 会看插入和删除队项并作 newest-wins 判定；返回 exists 而非单看键是否存在。',[0,1],[],[['g0'],['a1']]],
+ ['vqueue 回传 vec, its, dts, exists。exists=true 时 GetObject 信任队列，直接返回 vec 和 its。','这里可见图内 GetVector 未调用；显式删除时间戳甚至无需在调用者重检，队列返回的向量已是可见版本。',[0,1,2],[['g1','g2'],[['g0','g1','g2'],[]]],[['g3']]],
+ ['在 exists=false 时，kvs.Get 给出 oid,kts，缺项就报对象 ID 找不到；有项但 dts>its 也走同一错误形态。','这是后备支路的入口，不是队列 miss 就自动回图：先逐层判定；不是先用 kvs 维护结果为真。',[1,2],[] ,[['g0','g1','g2','g3','g4']]],
+ ['kvs 命中且未被删除盖过，getVectorFn!=nil，才通过 oid 去 n.core.GetVector(uint(oid)) 取数。','图内返回 []float32 或错误；若错误则包装为 ErrObjectNotFound(err,uuid)，成功则带 kvs 的 kts 返回。',[1,3],[],[['g0','g1','g2','g3','g4','g5','g6']]],
+ ['完整后备支路结束：图内读到的向量与 kts 一起由组合读返回给 agent 入口。','向量来源只有两种：队列里的向量直接返回；或 kvs 提供 oid，索引核心按 oid 提供向量。GetTimestamp 会传 nil 回调，省去这一步。',[0,1,3],[],[]]
+];let i=0;
+function draw(){let s=S[i];$('pc').textContent=(i+1)+' / '+S.length;$('note').textContent=s[0];$('legend').textContent=s[1];
+for(let j=0;j<4;j++){const on=s[2].includes(j);$('l'+j).classList.toggle('active',on);const y=40+10*j;$('a'+(j+1)).setAttribute('d',on?'M'+(117+235*j)+' '+y+'V'+(193-7*j):'');}
+for(let j=0;j<8;j++){$('g'+j).style.opacity=(j<=4?i===3:(i===2&&j===4?0:i>=3?1:i===1&&j===5?0:0));}
+$('g0').style.opacity=(i===0||i===1||i===5)?1:0;$('g1').style.opacity=(i===1)?1:0;$('g2').style.opacity=(i===1)?1:0;$('g3').style.opacity=(i===2||i===0)?1:0;$('g4').style.opacity=(i===3)?1:0;$('g5').style.opacity=(i===4)?1:0;$('g6').style.opacity=(i===4)?1:0;
+$('prev').disabled=i===0;$('next').disabled=i===S.length-1}
+$('prev').onclick=()=>{i--;draw()};$('next').onclick=()=>{i++;draw()};$('reset').onclick=()=>{i=0;draw()};draw();
+</script></body></html>

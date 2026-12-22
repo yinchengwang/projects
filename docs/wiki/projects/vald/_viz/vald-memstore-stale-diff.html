@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>陈旧队项和 kvs 时间戳更新</title>
+<!-- viz: project=vald feature=memstore-composite-view
+     source: pkg/agent/internal/memstore/data_manager.go#dropStaleQueued
+     kind: state-diff
+     steps: 7 -->
+<style>
+:root{--ink:#172d3b;--teal:#096b66;--amber:#a85b11;--line:#cbdbe4;--bg:#f7fafb}*{box-sizing:border-box}
+body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:14px/1.6 "Microsoft YaHei",sans-serif}h2{font-size:18px;margin:0 0 6px}.sub{color:#496273;font-size:12px}
+.bar{display:flex;gap:8px;align-items:center;margin:11px 0}button{border:1px solid #9bbcc1;border-radius:5px;background:#fff;padding:4px 12px;color:#08574f;cursor:pointer}button:disabled{opacity:.4}#no{margin-left:auto;color:var(--teal);font-weight:bold}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:14px}.col{border:1px solid var(--line);border-radius:9px;background:white;padding:13px}.col h3{font-size:14px;margin:0 0 9px;color:#0a5662}
+.row{margin:6px 0;border:1px solid #c5d9e0;border-radius:5px;padding:7px 10px;font-family:Consolas,monospace;background:#f1f8fb;font-size:12px}.row b{font-family:"Microsoft YaHei",sans-serif}
+.row.gone{border-color:#d4a27c;background:#ffeddb;color:#965015}.row.move{border-color:#aac79c;background:#e8f7df;color:#35693a}.row.hold{border-color:#b2a8d4;background:#f0ebfd;color:#55417b}
+.row.empty{opacity:.45;border-style:dashed;background:#fff}.note{border-top:2px solid #a9ced6;background:#edf7fa;padding:11px 14px;margin-top:12px;min-height:67px}.legend{font-size:12px;color:#456674}.gap{display:block;margin-top:10px}
+</style></head><body>
+<h2>不是把队项“标记删除”，而是重排快照与摘除</h2><div class="sub">固定场景：kts=200、its=100、dts=150、新 ts=300，force=false。插入队列 u1@100=[1,2]，删除队列 u1@150，旧映射 u1↔oid 7。</div>
+<div class="bar"><button id="prev">上一步</button><button id="next">下一步</button><button id="reset">重来</button><span id="no"></span></div>
+<div class="grid"><section class="col"><h3>左：UpdateTimestamp 的快照</h3><div id="l"></div></section><section class="col"><h3>右：队列真实状态与操作</h3><div id="r"></div></section></div><div class="note" id="note"></div>
+<div class="legend" id="legend"></div>
+<script>
+const $=id=>document.getElementById(id);
+const S=[
+ {kind:'start',l:['快照：kvs(u1:7,kts200)','快照：il(u1@100,[1,2])','快照：dl(u1@150)'],r:['kvs：u1→7，kts=200','il：u1@100，[1,2]','dl：u1@150'],n:'UpdateTimestamp 读到 vqok=true，kvok=true，its=100，kts=200，dts=150。检查点：its≤kts 且 kts<ts，走更新已索引对象的分支。'},
+ {kind:'move',l:['快照：kvs(u1:7,kts200)','快照：il(u1@100,[1,2])','快照：dl(u1@150)'],r:['kvs：u1→7，kts=300','il：u1@100，[1,2]','dl：u1@150'],n:'先 SetTimestamp(uuid, oid, 300)。kvs 的 oid 不变，只提高时间戳；若 SetTimestamp 返回 false，重新调用 UpdateTimestamp。'},
+ {kind:'move',l:['快照：kvs(u1:7,kts200)','快照：il(u1@100,[1,2])','快照：dl(u1@150)'],r:['kvs：u1→7，kts=300','il：u1@100，[1,2]','dl：u1@150'],n:'调用 dropStaleQueued(vq,u1,its=100,dts=150)：先 PopInsert，取到 [1,2] 和 pits=100。'},
+ {kind:'gone',l:['快照：kvs(u1:7,kts200)','快照：il(u1@100,[1,2])','快照：dl(u1@150)'],r:['kvs：u1→7，kts=300','il：空（u1@100 已取走）','dl：u1@150'],n:'pits==its，不需要放回插入。注意 vq.PopInsert 本身是 LoadAndDelete：这里没有按旧快照 CAS，发现冲突要靠之后的 PushInsert。“空”只表示这本例的 u1。'},
+ {kind:'gone',l:['快照：kvs(u1:7,kts200)','快照：il(u1@100,[1,2])','快照：dl(u1@150)'],r:['kvs：u1→7，kts=300','il：空（u1@100 已取走）','dl：空（u1@150 已取走）'],n:'dts!=0，所以尝试 PopDelete；取到 pdts=150，与本例 dts 相同，不触发回滚。若插入时 pits!=its 已提前 return，就不会执行这一步删除。“空”只表示这本例的 u1。'},
+ {kind:'hold',l:['冲突版快照：il@100','实际取出：pits=120'],r:['pits≠its → PushInsert(u1,pvec,120)','后面的 dl：本次到达不了'],n:'若插入被并发替换，放回刚取出的版本并 return。删除清理被提前跳过：高版本没有被吞掉，但插入可能紧接着被并发覆盖，所以放回也不代表无条件留住这条数据。'},
+ {kind:'start',l:['完成条件：返回 nil'],r:['最终：kvs→oid 7，kts=300','本例 il / dl 中的 u1 已摘除','操作范围仅 u1；其他键未测试'],n:'常规成功例子在本步只展示记分；实际流程在第 5 步已经返回。这是更新路径的主动清理，GetObject 和 Exists 不调用它；“摘除”也不等于立即删除 kvs 中的向量。'}
+];
+let i=0;function rows(a,cls=''){return a.map((x,j)=>'<div class="row '+cls+'">'+x+'</div>').join('')}
+function draw(){i=Math.min(i,6);const s=S[i];$('no').textContent=(i+1)+' / 7';$('l').innerHTML=rows(s.l);
+$('r').innerHTML=s.r.map((x,j)=>'<div class="row '+(s.kind==='empty'?'empty':s.kind==='gone'&&(x.includes('空')||x.includes('跳过'))?'gone':s.kind==='hold'?'hold':s.kind==='move'&&j===0&&i>=1?'move':'')+'">'+x+'</div>').join('');
+$('note').textContent=s.n;$('legend').textContent=i===5?'紫色：异常交错，用刚读出的旧版本放回。':'橙色：队列摘除或跳过清理；绿色：kvs 时间戳变化。';$('prev').disabled=i===0;$('next').disabled=i===6}
+$('next').onclick=()=>{i++;draw()};$('prev').onclick=()=>{i--;draw()};$('reset').onclick=()=>{i=0;draw()};draw();
+</script></body></html>

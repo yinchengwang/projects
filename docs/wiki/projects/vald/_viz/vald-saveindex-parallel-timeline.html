@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>saveIndex 并发落盘时间轴</title>
+<!-- viz: project=vald feature=save-index-parallel-persistence
+     source: pkg/agent/core/ngt/service/ngt.go#saveIndex
+     kind: timeline-gantt
+     steps: 5 -->
+<style>
+:root{--ink:#183142;--line:#c8dae3;--teal:#0c746b}*{box-sizing:border-box}body{margin:0;padding:18px;background:#f5f9fb;color:var(--ink);font:14px/1.55 "Microsoft YaHei",sans-serif}
+h2{margin:0 0 5px;font-size:19px}.sub{color:#527182;font-size:12px}.bar{display:flex;gap:8px;align-items:center;margin:11px 0}button{border:1px solid #89b9be;background:#fff;border-radius:5px;padding:4px 12px;cursor:pointer}button:disabled{opacity:.4}#no{margin-left:auto;color:var(--teal);font-weight:bold}
+.board{display:grid;grid-template-columns:190px 1fr;gap:8px 13px;align-items:center}.name{font-size:13px;border-left:3px solid #a8c7d0;padding-left:8px}.name small{display:block;font-size:11px;color:#607a8d}.track{position:relative;height:39px;border:1px solid #d0dfe5;border-radius:4px;background:repeating-linear-gradient(90deg,#f4f8fa 0 25%,#edf3f6 25% 50%)}
+.seg{position:absolute;top:5px;height:26px;padding:2px 6px;border-radius:4px;white-space:nowrap;font-family:Consolas,monospace;overflow:hidden;background:#d4e6ed;color:#275062;font-size:10px;border:1px solid #b1ccd9}
+.seg.on{background:#a9e2d1;border-color:#06836d;color:#0b5349;font-weight:bold}.seg.warn{background:#ffe2bb;border-color:#db9a53;color:#84480d}.note{border-left:4px solid #108c7b;background:#e5f4f1;padding:10px 12px;margin-top:13px;min-height:67px}.bar-sub{font-size:11px;color:#607a8d;margin-left:203px;display:flex;justify-content:space-between}
+</style></head><body><h2>同一代数据：三路交叠，提交元数据最后</h2><div class="sub">示意时长，不按真实耗时等比；同一行内按先后步骤，不同行可重叠。假定 CoW 临时路径已存在，并展示成功保存。</div>
+<div class="bar"><button id="prev">上一步</button><button id="next">下一步</button><button id="reset">重放</button><span id="no"></span></div>
+<div class="board" id="board"></div><div class="bar-sub"><span>较早 ────────</span><span>──────── 较晚（相对标线）</span></div>
+<div class="note" id="note"></div>
+<script>
+const $=id=>document.getElementById(id);let i=0;
+const lanes=[
+ {name:'kvs 快照与写',sub:'n.kvs.Range，再跑内层 goroutine',bars:[[0,24,'Range 两张 map',0],[25,57,'inner go：写 kvs',0],[58,85,'写时间戳',0]]},
+ {name:'失败映射与索引',sub:'外层 eg 中的另两路',bars:[[15,39,'写失败映射',0],[42,84,'core.SaveIndexWithPath',0]]},
+ {name:'元数据提交',sub:'eg.Wait 后写并发布',bars:[[88,109,'metadata.Store',0]]},
+ {name:'目录切换与记账',sub:'成功后才走',bars:[[109,132,'MoveDir 旧→备份',0],[134,152,'MoveDir 新→活动',0],[152,160,'扣 nopvq',0]]}
+];
+const NT=['函数先检查 nocie/lastNocie、等待 indexing/saving/flushing 结束并拒绝刷新，设 saving=true；之后 removeInvalidIndex 完成，再为三路写准备本地路径、锁 smu。','kvs 路读集合到两张 map，kvsLen 是快照的条目数；每遍历一条就填 map 并在互斥区保护补写。完整 Range 结束后，才启动同路内部 goroutine 写正表，而本路主执行序列继续写时间戳。','正表 ngt-meta.kvsdb 与 ngt-timestamp.kvsdb 可并行相加、同步与关闭。另一路写失败映射，仅非空且路径非空才创建文件。索引路以相同 path 调用核心。外层 eg.Wait 收集这三路返回值，任一错不发布 metadata。','eg.Wait 返回 nil 后 metadata.Store 才写 JSON 临时文件、Sync、关闭并 rename 到 metadata.json。它原子发布这个单独文件，不是三份数据在瞬间一起提交。metadata 返回成功也还没完成目录切换。','在 CoW 下两次目录移动成功后才扣 nopvq，并由 mktmp 建下一轮 tmp；每次移动本身的持久化与原子性不由这张时间轴保证。K8s 导出在文件与切换记账之后。示意曲线不代表文件系统真实延迟。'];
+function draw(){const cursor=[10,37,68,94,140][i];let html='';lanes.forEach((r,j)=>{html+='<div class="name"><b>'+r.name+'</b><small>'+r.sub+'</small></div><div class="track">';r.bars.forEach((b,k)=>{let active=b[0]<=cursor;html+='<div class="seg '+(active?'on ':'')+(j===2&&i===3?'warn':'')+'" style="left:'+b[0]+'%;width:'+(b[1]-b[0])+'%">'+b[2]+'</div>';});if(i<4)html+='<div style="position:absolute;left:'+cursor+'%;top:-3px;bottom:-3px;width:2px;background:#b9622b"></div>';html+='</div>';});$('board').innerHTML=html;$('note').textContent=NT[i];$('no').textContent=(i+1)+' / 5';$('prev').disabled=i===0;$('next').disabled=i===4}
+$('next').onclick=()=>{i++;draw()};$('prev').onclick=()=>{i--;draw()};$('reset').onclick=()=>{i=0;draw()};draw();
+</script></body></html>

@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>saveIndex 的代次守卫与返回</title>
+<!-- viz: project=vald feature=save-index-parallel-persistence
+     source: pkg/agent/core/ngt/service/ngt.go#saveIndex
+     kind: flow-chart
+     steps: 6 -->
+<style>
+:root{--ink:#193244;--teal:#0e746d;--warm:#a75e17;--line:#c9dbe4}*{box-sizing:border-box}body{margin:0;padding:18px;background:#f5f9fb;color:var(--ink);font:14px/1.55 "Microsoft YaHei",sans-serif}h2{margin:0 0 7px;font-size:19px}.sub{font-size:12px;color:#557384}.bar{display:flex;gap:7px;align-items:center;margin:11px 0}button{border:1px solid #8ab9bd;border-radius:5px;background:#fff;padding:4px 12px;cursor:pointer}button[aria-pressed=true]{border-color:#128873;background:#d6f2e8}#no{margin-left:auto;font-weight:bold;color:var(--teal)}
+.flow{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}.box{border:1px solid var(--line);border-radius:8px;background:#fff;padding:10px;min-height:85px;font-size:12px}.box b{font-size:13px}.box.active{border-color:#007f75;background:#e1f5ef;box-shadow:0 0 0 2px #a6dace}.box.warn{border-color:#d59a63;background:#fff0dd}.res{background:#edf5f6;border-left:4px solid #159080;padding:10px 12px;margin-top:11px;min-height:56px}.big{display:flex;gap:14px;margin-top:11px;font:15px Consolas,monospace}.big span{border:1px solid #bed4de;border-radius:7px;padding:6px 12px;background:#fff}.arrow{text-align:center;color:#638291;font-size:12px}
+</style></head><body><h2>教它跳过什么，靠的不是一把阻止所有入口的门</h2><div class="sub">两条路线：A 紧接另一个 SaveIndex，B 保存中途失败后重试。代次值仅示意，`smu` 等停留于代码中的对应位置。</div>
+<div class="bar"><button data-route="equal" aria-pressed="true">同代跳过</button><button data-route="error" aria-pressed="false">失败回滚</button><button id="prev">上一步</button><button id="next">下一步</button><span id="no"></span></div>
+<div class="flow"><div class="box" id="n0"><b>① 加载 nocie</b><br>与 lastNocie 比较</div><div class="arrow">↓</div><div class="box" id="n1"><b>② Swap 占用代次</b><br>prev 留着供回滚</div><div class="arrow">↓</div><div class="box" id="n2"><b>③ 等待 flags</b><br>indexing / saving / flushing</div><div class="arrow">↓</div><div class="box" id="n3"><b>④ 窗口内落盘</b><br>saving 与 smu 保护写</div><div class="arrow">↓</div><div class="box" id="n4"><b>⑤ eg.Wait 的结果</b><br>错误提前返回</div><div class="arrow">↓</div><div class="box" id="n5"><b>⑥ defer 处置</b><br>成功保持，失败 CAS 回退</div></div>
+<div class="res" id="note"></div><div class="big"><span>lastNocie 初始 <b id="old">0</b></span><span>nocie=<b>1</b></span><span>lastNocie 当前 <b id="cur">0</b></span><span>err：<b id="err">nil</b></span></div>
+<script>
+const $=id=>document.getElementById(id),steps={equal:[['载入 nocie=1，见上一次已经记录 lastNocie=1，代码 `return err` 直接结束，不建立执行窗口；这一轮不进入等待、不落盘。',0,0,1,'nil'],['这里只说明未到达的步骤：本分支没有 Swap，因此不存在代次的占用或 defer 回滚。',1,1,1,'nil']],error:[['载入 nocie=1、lastNocie=0。递减前 Swap 返回 prev=0，lastNocie 立即记成 1，先占下有价值的代次。',1,1,0,'nil'],['等待 indexing、saving、flushing 终为假，才能开始保存。这里 Alternative：if 发现 flushing 时直接返回错误；等待期间的 ctx 取消也可报 err。',2,1,0,'nil'],['eg.Wait 得非 nil（如文件写错）。函数提前 return；defer 的名为 err 的返回变量已经非空。',4,1,0,'write error（示意）'],['defer CompareAndSwap(nocie=1,prev=0) 找机会回退：在当前 lastNocie 仍为 1 时改回 0。最后返回错误，但下一次同代保存可以重新尝试。',5,1,0,'write error（示意）'],['若以后再执行下一次 save：nocie 仍 1 而 lastNocie 回到 0，不满足跳过条件；如果期间 nocie 已变成 2，CAS 也仅在 lastNocie==1 时回滚，不会把别的代次进度回写成 0。',5,1,1,'nil（下一次，示意）']]};let route='error',i=0;
+function draw(){const s=steps[route][i];$('note').textContent=s[0];$('cur').textContent=s[2];$('err').textContent=s[4];$('old').textContent=route==='equal'?1:0;
+for(let j=0;j<6;j++){const n=$('n'+j);n.classList.remove('active','warn');if(j===s[1])n.classList.add(route==='error'&&j===5?'warn':'active')}
+$('no').textContent=(i+1)+' / '+steps[route].length;$('prev').disabled=i===0;$('next').disabled=i===steps[route].length-1;document.querySelectorAll('[data-route]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.route===route)));}
+$('prev').onclick=()=>{i--;draw()};$('next').onclick=()=>{i++;draw()};document.querySelectorAll('[data-route]').forEach(b=>b.onclick=()=>{route=b.dataset.route;i=0;draw()});draw();
+</script></body></html>
