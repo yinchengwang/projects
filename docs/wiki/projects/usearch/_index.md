@@ -96,7 +96,6 @@ refs:
 - **v2 新增**：[`f30-quantized-rerank-compensation.md`](f30-quantized-rerank-compensation.md) —— 有损量化的召回补偿：量化索引按 expansion_factor 粗取，调用方 get 原始精度向量后重排截断；库内不重排、两次搜索间索引字节不动
 
 - **v2 新增**：[`f31-quantization-tiers-memory-recall.md`](f31-quantization-tiers-memory-recall.md) —— 量化档位、内存与召回的三角取舍：f64→f32→bf16/f16→i8→i4x2→u1x8 每维位宽逐档减半，行内存线性降、召回随格点变粗下降、补偿算力把低档位收益拉回
-- **v2 新增**：[
 - **v2 新增**：[`f32-quad-lane-distance-reuse.md`](f32-quad-lane-distance-reuse.md) —— 1-to-4 距离核：一次加载四次复用，查询片段与四个候选共享乘加，范数列完成距离换算
 
 - **v2 新增**：[`f33-tiled-scan-batch-pack.md`](f33-tiled-scan-batch-pack.md) —— 16×16 tiled 扫描引擎：批量查询预打包、按配额流式扫描存储行、四路核完成度量换算
@@ -105,6 +104,7 @@ refs:
 - **v2 新增**：[`f35-cpu-class-dispatch.md`](f35-cpu-class-dispatch.md) —— CPU 类分派：类清单与父档、NumKong/StringZilla/ForkUnion 三张掩码、已编译且在档次上限内的变体表挑选
 - **v2 新增**：[`f36-kernel-trampoline.md`](f36-kernel-trampoline.md) —— 内核 trampoline：`invoke_scores_` 一份流程编排加载、累加、四槽定型与度量换算，`invoke_under_target_` 按 kit 目标域让全链内联
 
+- **v2 新增**：[`f38-neighbor-table-slot-zero.md`](f38-neighbor-table-slot-zero.md) —— 邻居表布局：首槽用哨兵、首边与释放写承担锁协议，正文读和重选写交错不承诺整行一致快照
 
 ## 关键取舍
 
