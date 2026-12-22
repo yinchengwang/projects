@@ -193,7 +193,7 @@ Milvus 是分布式向量数据库：协调层管 DDL、段元数据与加载调
 
 - **v2 新增**：[`f71-metatable-etcd-persistence.md`](f71-metatable-etcd-persistence.md) —— MetaTable 元数据表与 etcd 持久化：内存视图是从键值表重建出来的
 - **v2 新增**：[`f72-broker-coordinator-proxy.md`](f72-broker-coordinator-proxy.md) —— Broker 协调者中介：跨组件的 RPC 代理
-- **v2 新增**：[73-rootcoord-ddl-scheduler.md](f73-rootcoord-ddl-scheduler.md) —— DDL 任务调度：建删改的串行任务队列
+- **v2 新增**：[- **v2 新增**：[`f73-rootcoord-ddl-scheduler.md`](f73-rootcoord-ddl-scheduler.md) —— DDL 任务调度：建删改的串行任务队列
 - **v2 新增**：[`f74-rootcoord-timetick-sync.md`](f74-rootcoord-timetick-sync.md) —— 时间戳同步 TimetickSync 与水位推进
 
 ## 关键取舍
