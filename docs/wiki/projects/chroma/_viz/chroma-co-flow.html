@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>CompactOrchestrator 的三处分叉</title>
+<!-- viz: project=chroma feature=compact-orchestrator-execution
+     source: rust/worker/src/execution/orchestration/compact.rs#run_compaction
+     source: rust/worker/src/execution/orchestration/apply_logs_orchestrator.rs#ApplyLogsOrchestrator
+     kind: flow-chart
+     steps: 6 -->
+<style>
+:root{--ink:#1b2f31;--muted:#5d716e;--line:#dfe8e6;--bg:#fff;--paper:#f7faf9;--hit:#176b55;--warm:#fdf3e7;--bad:#fbe3de;--hot:#d0604f}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}
+.sub{color:var(--muted);font-size:11.5px;margin-bottom:8px}
+svg{display:block;width:100%;height:auto}
+.box rect{fill:#eef4f2;stroke:#a9cfc2;stroke-width:1.2}
+.box text{font-size:9.5px;fill:#1b3f39}.box .st{font-size:8px;fill:#5d716e}
+.box.hot rect{fill:var(--warm);stroke:var(--hot);stroke-width:2.4}
+.box.hit rect{fill:#d8ecdf;stroke:var(--hit);stroke-width:1.8}
+.box.warn rect{fill:var(--bad);stroke:#c98a7c}
+.edge{stroke:#9ab8b1;stroke-width:1.2;fill:none;marker-end:url(#ar)}
+.edge.hot{stroke:var(--hot);stroke-width:2.2;marker-end:url(#arh)}
+.elab{font-size:8px;fill:#6f8480;font-family:Consolas,monospace}
+.elab.hot{fill:#a0452f;font-weight:700}
+.controls{display:flex;gap:9px;align-items:center;margin-top:8px}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:var(--hit);border-color:var(--hit);color:#fff}
+.controls button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+.explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:92px;font-size:11.5px;line-height:1.7}
+.explain .t{font-weight:700;color:#123f39;margin-bottom:4px}
+</style>
+</head>
+<body>
+<h2>一次 compact() 调用里的六处分叉：哪里停、哪里并行、哪里退出</h2>
+<div class="sub">橙红 = 当前步骤讨论的分叉；绿 = 该分叉已经定下来的去向。读法与源码顺序一致：先取日志与判断修复/回填，再并行跑普通合拢与附加函数，最后统一注册。</div>
+<svg id="svg" viewBox="0 0 760 430"></svg>
+<div class="controls">
+<button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+<span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var NS="http://www.w3.org/2000/svg";
+var N=[];
+function n(id,x,y,w,h,label,st){N.push({id:id,x:x,y:y,w:w,h:h,label:label,st:st});}
+n("start",10,18,120,36,"compact()","CompactionContext::new");
+n("fetch",150,18,150,36,"run_get_logs","LogFetchOrchestrator");
+n("repair",330,18,130,36,"RequireCompactionOffsetRepair","直接返回枚举");
+n("bf",500,18,130,36,"RequireFunctionBackfill","函数落后于合拢位点");
+n("fndis",650,18,100,36,"is_function_disabled","跳过回填");
+n("bfrun",500,90,130,36,"run_backfill_attached_function_workflow","逐个 stale id");
+n("bfdone",650,90,100,36,"BackfillCompleted?","返回 Success 退出");
+n("split",330,90,130,36,"is_fn_consumer?","tokio::try_join!");
+n("fnfut",330,160,130,36,"run_attached_function_workflow","fn_future");
+n("cmpfut",150,160,150,36,"run_regular_compaction_workflow","→ run_apply_logs");
+n("collect",150,230,310,36,"results 组装","[fn_ctx+out] + [compact]");
+n("register",150,300,310,36,"run_register(results)","RegisterOrchestrator");
+n("end",150,370,310,36,"CompactionResponse","Success / RequireCompactionOffsetRepair");
+
+var E=[
+ {id:"e1",from:[130,36],to:[150,36],lab:"成功"},
+ {id:"e2",from:[300,36],to:[330,36],lab:"repair",hot:1},
+ {id:"e3",from:[460,36],to:[500,36],lab:"回填",hot:2},
+ {id:"e4",from:[630,36],to:[650,36],lab:"禁用?"},
+ {id:"e5",from:[565,54],to:[565,90],lab:"未禁用",hot:2},
+ {id:"e6",from:[630,108],to:[650,108],lab:"是→return",hot:2},
+ {id:"e7",from:[600,126],to:[600,160],to2:[460,178],lab:"否→复用 materialized",hot:1},
+ {id:"e8",from:[580,54],to:[580,70],to2:[395,70],to3:[395,90],lab:"跳过回填",hot:2},
+ {id:"e9",from:[330,126],to:[330,160],lab:"并行分支",hot:3},
+ {id:"e10",from:[395,160],to:[395,230],lab:"fn_result",hot:4},
+ {id:"e11",from:[300,178],to:[300,230],lab:"compact_result",hot:4},
+ {id:"e12",from:[305,266],to:[305,300],lab:"flush+size+schema+offset",hot:5},
+ {id:"e13",from:[305,336],to:[305,370],lab:"Ok→Success",hot:5}
+];
+var STEPS=[
+ {t:"① 取日志：成功的唯一入口写着两条旁路",
+  b:"compact() 是自由函数：new CompactionContext(is_fn_consumer=false) 后调 run_compaction。第一步 run_get_logs 把 collection_info 清成 OnceCell::new()，交给 LogFetchOrchestrator，用 fetch_log_batch_size、fetch_log_concurrency、max_compaction_size、max_partition_size 取增量日志并物化。它可能返回三种结果：Success(materialized, collection_info)、RequireCompactionOffsetRepair（拉不到日志且偏移异常）、RequireFunctionBackfill。",
+  hot:"e1"},
+ {t:"② 偏移修复：不抛错，变成返回值",
+  b:"RequireCompactionOffsetRepair 直接作为 run_compaction 的 Ok 返回给调度层。CompactionManager::process_completions 把这个枚举交给 scheduler.require_repair(collection_id, database_name, witnessed_offset_in_sysdb) 并 succeed_job；后续由 CompactionManager 取走并交给 RepairLogOffsets 算子（文件名 repair_log_offsets.rs）。调度器据此不把该集合算作失败。",
+  hot:"e2"},
+ {t:"③ 函数回填：禁用就复用，补完就退出",
+  b:"RequireFunctionBackfill 时先看 is_function_disabled。禁用：直接采用 backfill.materialized 与 collection_info，继续往下走。未禁用：调 run_backfill_attached_function_workflow，它先 stale_attached_function_ids 查 completion_offset < log_position 的函数，逐个 run_attached_function_workflow(…, is_backfill=true) 后再 run_register。若确实做了回填（BackfillCompleted）立即返回 Success，本次合拢的普通流程不跑；若 NoBackfillRequired 则复用已取的日志继续。",
+  hot:"e5"},
+ {t:"④ 并行：普通合拢与附加函数各跑一条",
+  b:"进入主体。先 clone 出 self_clone_fn 与 self_clone_compact 与各自 system 克隆。is_fn_consumer 为真时只 await fn_future；否则 tokio::try_join!(fn_future, compact_future) 并行跑两条：左侧 run_attached_function_workflow，它把输入 Collection 的物化日志交给附加函数，将 self.collection_info 换成输出集合的信息并 run_apply_logs 到输出集合；右侧 run_regular_compaction_workflow 对输入集合 run_apply_logs。try_join 任一侧出错整体失败。",
+  hot:"e9"},
+ {t:"⑤ 汇合：两块结果都只是 CollectionRegisterInfo",
+  b:"两侧返回后收集成 Vec<CollectionRegisterInfo>：函数侧若 Some((function_context, register_info)) 就记录 context 并 push；普通侧 push 前检查不变量——没有 flush_results 时 collection_logical_size_bytes 必须等于原有 size_bytes_post_compaction。两者共用的 RegisterInfo 字段是 collection_info、flush_results、collection_logical_size_bytes。",
+  hot:"e11"},
+ {t:"⑥ 统一注册：先 flush_compaction 再 update 日志位点",
+  b:"run_register 校验 results 长度 1..=2（空或三个直接 InvariantViolation）。有 function_context 时走 FinishAttachedFunctionOperator（同步函数）或 FinishAsyncWorkOperator（异步且 is_fn_consumer，需 work_queue_client）；否则走普通 RegisterOperator：先 sysdb.flush_compaction(…pulled_log_offset, version, flush_info, records, logical size, schema)，成功后才 log.update_collection_log_offset。注册成功返回 Success{job_id: collection_id.into()}。",
+  hot:"e12"}
+];
+var cur=0;
+function mk(tag,at){var e=document.createElementNS(NS,tag);for(var k in at)e.setAttribute(k,at[k]);return e;}
+function render(){
+ var s=STEPS[cur],svg=document.getElementById("svg");while(svg.firstChild)svg.removeChild(svg.firstChild);
+ var defs=mk("defs",{});[["ar","#9ab8b1"],["arh","#d0604f"]].forEach(function(it){var m=mk("marker",{id:it[0],markerWidth:8,markerHeight:8,refX:7,refY:3,orient:"auto",markerUnits:"userSpaceOnUse"});m.appendChild(mk("path",{d:"M0,0 L7,3 L0,6 z",fill:it[1]}));defs.appendChild(m);});svg.appendChild(defs);
+ E.forEach(function(e){
+  var pts=[e.from,e.to];if(e.to2)pts.push(e.to2);if(e.to3)pts.push(e.to3);
+  var d="M"+pts[0][0]+","+pts[0][1];for(var i=1;i<pts.length;i++)d+=" L"+pts[i][0]+","+pts[i][1];
+  var warm=s.hot===e.hot;
+  svg.appendChild(mk("path",{d:d,class:"edge"+(warm?" hot":"")}));
+  if(e.lab&&pts.length===2){var t=mk("text",{x:(pts[0][0]+pts[1][0])/2,y:pts[0][1]-4,"text-anchor":"middle",class:"elab"+(warm?" hot":"")});t.textContent=e.lab;svg.appendChild(t);}
+  else if(e.lab){var p=pts[1];var t2=mk("text",{x:p[0]+4,y:p[1]-2,class:"elab"+(warm?" hot":"")});t2.textContent=e.lab;svg.appendChild(t2);}
+ });
+ N.forEach(function(n){
+  var warm=s.hot===n.id;var g=mk("g",{class:"box"+(warm?" hot":"")});
+  g.appendChild(mk("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:5}));
+  var t=mk("text",{x:n.x+6,y:n.y+14});t.textContent=n.label;g.appendChild(t);
+  var st=mk("text",{x:n.x+6,y:n.y+28,class:"st"});st.textContent=n.st;g.appendChild(st);svg.appendChild(g);
+ });
+ document.getElementById("explain").innerHTML='<div class="t">'+s.t+'</div>'+s.b;
+ document.getElementById("cur").textContent=cur+1;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+render();
+window.__viz={nodes:N,edges:E,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

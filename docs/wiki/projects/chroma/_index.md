@@ -195,6 +195,7 @@ refs:
 - **v2 新增**：[`f77-rust-bindings-client.md`](f77-rust-bindings-client.md) —— Rust 绑定客户端：RustBindingsAPI 实现 ServerAPI，按文件句柄上限算 hnsw_cache_size，把参数转成字符串/JSON 后直调进程内 Bindings（fork/search/条件事务等抛 NotImplementedError）
 - **v2 新增**：[`f78-rust-chroma-client.md`](f78-rust-chroma-client.md) —— Rust chroma 客户端：ChromaCollection 以 Arc 共享模型、modify 先 PUT 后换 Arc；add/upsert/update 写前可本地嵌入，自带 BM25 稀疏与 Ollama/Chroma Cloud 嵌入实现，全部操作异步走 reqwest
 - **v2 新增**：[`f79-compaction-scheduler-policy.md`](f79-compaction-scheduler-policy.md) —— Compaction Scheduler 调度策略：日志服务报“有新数据”作候选，禁用名单、进行中表、分派与失败上限过滤后，按剩余容量先放 one-off 再交 SchedulerPolicy 选前 N 个，入队即登记 in_progress_jobs 占位
+- **v2 新增**：[`f80-compact-orchestrator-execution.md`](f80-compact-orchestrator-execution.md) —— CompactOrchestrator 执行编排：compact() 经 CompactionContext 串起 run_get_logs→run_apply_logs→run_register，偏移修复与函数回填是正常返回，apply/commit/flush 三 writer 并行，注册先 SysDB 后日志位点并带版本校验
 
 ## 源码落点
 

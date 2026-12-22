@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>本地回放与截断在各层各存一份什么</title>
+<!-- viz: project=chroma feature=local-compaction-manager
+     source: rust/log/src/local_compaction_manager.rs#LocalCompactionManager
+     kind: layer-graph
+     steps: 5 -->
+<style>
+:root{--ink:#1b2f31;--muted:#5d716e;--line:#dfe8e6;--bg:#fff;--paper:#f7faf9;--hit:#176b55;--warm:#fdf3e7;--hot:#d0604f}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}
+.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+.layer{border:1px solid var(--line);border-radius:8px;margin-bottom:8px;padding:8px 10px;background:#fff;display:flex;gap:10px;align-items:flex-start}
+.layer.warm{border-color:var(--hot);background:var(--warm)}
+.layer .name{min-width:150px;font-weight:700;font-size:12px;color:#123f39}
+.layer .what{font-size:11.5px;line-height:1.6}
+.layer .where{display:block;font:10.5px Consolas,monospace;color:var(--muted);margin-top:2px}
+.controls{display:flex;gap:9px;align-items:center;margin-top:6px}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:var(--hit);border-color:var(--hit);color:#fff}
+.controls button:disabled{opacity:.4}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+.explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:84px;font-size:11.5px;line-height:1.7}
+.explain .t{font-weight:700;color:#123f39;margin-bottom:3px}
+</style>
+</head>
+<body>
+<h2>同一份“本地回放与日志截断”在五层各有哪些副本、由谁写、由谁读</h2>
+<div class="sub">从最上层入口到最底层持久化，每层只负责一个概念。当前步骤讨论的层会高亮。</div>
+<div id="layers"></div>
+<div class="controls">
+<button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+<span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var L=[
+ {n:"CompactionManager（chroma_system 组件）",w:"发行者：BackfillMessage / PurgeLogsMessage 的起点，来自后台计时器 tick；收到 Result 后决定是否重发、记日志",where:"rust/worker/src/compactor/compaction_manager.rs"},
+ {n:"LocalCompactionManager（本文件）",w:"执行者：impl Handler<BackfillMessage> 与 impl Handler<PurgeLogsMessage>。不持有自己的持久状态，只用五个句柄",where:"rust/log/src/local_compaction_manager.rs#LocalCompactionManager"},
+ {n:"LocalSegmentManager / SqliteMetadata{Reader,Writer}",w:"适配/校验：get_hnsw_reader/writer、validate_persisted_checkpoint；current_max_seq_id、apply_logs、update_collection_schema",where:"chroma_segment / chroma_sqlite"},
+ {n:"本地索引与元数据段（持久层）",w:"真相：HNSW index 有 applied_seq_id 与 replay_complete 标志；SQLite 的 max_seq_id 表按段记录水位",where:"sqlite_db / HNSW 文件"},
+ {n:"日志服务 Log（Sqlite / Grpc / InMemory）",w:"被消费的数据：read(start_offset) 读未合拢记录、purge_logs(id, max_seq_id) 截断；has_purge_work 判有无可删行",where:"chroma_log::Log"}
+];
+var STEPS=[
+ {t:"层 1 · 驱动层：CompactionManager",
+  b:"本地模式下，真正决定“何时 backfill、何时 purge”的是 chroma_system 里 CompactionManager 的消息处理（见 f79/f80 之外的 compactor 模块）。它按计时器周期性地对每个已知集合发 BackfillMessage，在回放成功后发 PurgeLogsMessage；消息把 collection_id 原样带进来，管理器本身对“何时”不作决策。"},
+ {t:"层 2 · 组织层：LocalCompactionManager",
+  b:"本文件只做两件事：handle(BackfillMessage) 与 handle(PurgeLogsMessage)。它不创建独立线程，没有自循环，没有持久化字段；on_start 为空，get_name 是 \"Local Compaction manager\"。每个消息在 handle 里从 SysDB 重新取一次 collection_with_segments，用最新状态决定步骤。"},
+ {t:"层 3 · 适配层：本地段与 SQLite 读写器",
+  b:"两条路径共用的读取入口是 current_max_seq_id(segment_id)。Backfill 走 SqliteMetadataWriter::begin/apply_logs/update_collection_schema/commit 一个事务，并通过 LocalSegmentManager.get_hnsw_reader/writer 操作索引。Purge 一侧用 LocalSegmentManager.validate_persisted_checkpoint(vector_id, max_seq_id) 校验检查点是否仍可用。"},
+ {t:"层 4 · 持久层：两套水位 + 索引完成标志",
+  b:"SQLite 里 max_seq_id 表按 segment_id 记录水位（两段各一行）；HNSW index 自身有 applied_seq_id()（等待回放读了哪个记录偏移）与 set_replay_complete 标志。回填把两者追平到日志末尾后置完成标记；purge 一侧信的是持久化水位与检查点文件的可用性，两者互为保险。"},
+ {t:"层 5 · 数据层：日志流",
+  b:"日志服务是唯一“可丢”的一层：read 后应用并持久化，截断前的多份副本已不在日志里而落到索引与元数据段。has_purge_work 只在 Log::Sqlite 时被调用（若枚举不是 Sqlite 则跳过一次预检直接 validate）。"}
+];
+var cur=0;
+function render(){
+ var h="";for(var i=0;i<L.length;i++){h+='<div class="layer'+(i===cur?' warm':'')+'"><div class="name">'+L[i].n+'</div><div class="what">'+L[i].w+'<span class="where">'+L[i].where+'</span></div></div>';}
+ document.getElementById("layers").innerHTML=h;
+ var s=STEPS[cur];document.getElementById("explain").innerHTML='<div class="t">'+s.t+'</div>'+s.b;
+ document.getElementById("cur").textContent=cur+1;document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+render();
+window.__viz={layers:L,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

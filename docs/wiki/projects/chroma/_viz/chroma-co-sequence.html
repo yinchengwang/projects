@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>一次 compact() 的跨组件时序：谁发给谁、等谁回来</title>
+<!-- viz: project=chroma feature=compact-orchestrator-execution
+     source: rust/worker/src/execution/orchestration/compact.rs#compact
+     source: rust/worker/src/execution/operators/register.rs#RegisterOperator
+     kind: sequence-diagram
+     steps: 7 -->
+<style>
+:root{--ink:#1b2f31;--muted:#5d716e;--line:#dfe8e6;--bg:#fff;--paper:#f7faf9;--hit:#176b55;--hot:#d0604f}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}
+.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+table{border-collapse:collapse;width:100%;font:11px Consolas,"Microsoft YaHei",monospace}
+th,td{border:1px solid var(--line);padding:4px 7px;text-align:left;vertical-align:top}
+th{background:var(--paper);font-size:10.5px}
+tr.now td{background:#fdf8f2}
+tr.now td:first-child{font-weight:700;color:#a0452f}
+.t-call{color:#14513f}.t-ret{color:#7a5a2a}.t-reg{color:#2a4a78;font-weight:700}
+.controls{display:flex;gap:9px;align-items:center;margin-top:9px}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:var(--hit);border-color:var(--hit);color:#fff}
+.controls button:disabled{opacity:.4}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+.explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:80px;font-size:11.5px;line-height:1.7}
+.explain .t{font-weight:700;color:#123f39;margin-bottom:3px}
+</style>
+</head>
+<body>
+<h2>从调度器调 compact() 到 SysDB 收到 flush_compaction：七个往返</h2>
+<div class="sub">每个组件一列，箭头方向是「发起方 → 接收方」。按步推进，右侧只解释当前这一步。普通模式（is_fn_consumer=false、无附加函数）路径。</div>
+<table><thead><tr><th>步</th><th>发起方</th><th>接收方</th><th>动作 / 载荷</th></tr></thead><tbody id="rows"></tbody></table>
+<div class="controls">
+<button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button>
+<span class="stepno">第 <b id="cur">1</b> / <span id="total">7</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var STEPS=[
+ {from:"CompactionManager",to:"CompactionContext(dispatcher)",act:"compact(collection_id, database_name, tenant_id, None)",cls:"t-call",
+  t:"① 调度器把一个 job 变成 future",
+  b:"f79 的 start_compaction_batch 为每个 CompactionJob 建 future = context.clone().compact(collection_id, database_name.clone(), tenant_id, None)，发送到 compact_awaiter_channel。这里的 dispatcher 就是 CompactionContext 里持有的组件调度器：compact() 先 new CompactionContext（is_fn_consumer=false），再 run_compaction，结束后调 cleanup（当前为空实现）。"},
+ {from:"CompactionContext",to:"Log / SysDB（经 LogFetchOrchestrator）",act:"run_get_logs(collection_id, database_name, …, false, None)",cls:"t-call",
+  t:"② 取日志并物化：取集合段信息、拉增量日志、分块物化",
+  b:"LogFetchOrchestrator 的 initial_tasks 先 GetCollectionAndSegments 拿集合与段（顺带预取段、建 reader/writer）；随后按 collection.log_position + 1 起拉日志，maximum_fetch_count = max_compaction_size，以 fetch_log_concurrency 并发拉取，凑够一个 max_partition_size 的分区就派一个 MaterializeLogOperator。成功时把 materialized、collection_info、resolved_attached_functions 装进 Success 返回，CompactionContext 把 collection_info 写进自己的 OnceCell。"},
+ {from:"CompactionContext",to:"AttachedFunctionOrchestrator",act:"run_attached_function_workflow(input_collection_data, …, false, None)",cls:"t-call",
+  t:"③ 在 tokio::try_join! 里并行发出一条附加函数线",
+  b:"在 is_fn_consumer=false 且 is_function_disabled=false 时，fn_future 调 run_attached_function_workflow。它把输入集合的物化日志交给 AttachedFunctionOrchestrator；返回 Success 时其 output_collection_info 覆盖 self.collection_info（输出集合），再把函数物化输出 run_apply_logs 进输出集合，产出 CollectionRegisterInfo。普通模式无附加函数时这一步返回 Ok(None)，不产生第二个注册信息。"},
+ {from:"CompactionContext",to:"ApplyLogsOrchestrator",act:"run_regular_compaction_workflow(materialized) → run_apply_logs",cls:"t-call",
+  t:"④ 普通侧：物化日志已经备好，直接进 apply",
+  b:"run_apply_logs 先校验 log_fetch_records 非空（空则用 new_with_empty_results 直接返回现有计数与大小）；再 new ApplyLogsOrchestrator(self, Some(log_fetch_records)) 并 run(system)。ApplyLogsOrchestrator 依次向 Dispatcher 派发 ApplyLogToSegmentWriter / Seal / CommitSegmentWriter / FlushSegmentWriter 任务，通过组件消息回调收结果，直到 finish_materialized_output 发出 Response。"},
+ {from:"ApplyLogsOrchestrator",to:"Dispatcher → ChromaSegmentWriter（Record/Metadata/Vector）",act:"ApplyLogToSegmentWriterOperator → CommitSegmentWriterOperator → FlushSegmentWriterOperator",cls:"t-call",
+  t:"⑤ apply → commit → flush 的三段向 Dispatcher 派发",
+  b:"每个 writer 的 apply 完成后计数归零才 commit；commit 产出的 ChromaSegmentFlusher 被拿去 flush，得 file_paths 封成 SegmentFlushInfo。Flush 全部完成时 finish 把逻辑大小换算、补齐选择性重建未动段的 flush_info，并通过 Response 返回 total_records_post_compaction、flush_results、collection_logical_size_bytes、schema。"},
+ {from:"CompactionContext",to:"RegisterOrchestrator",act:"run_register(results, attached_function_context, system)",cls:"t-call",
+  t:"⑥ 统一注册：可有 1 或 2 个 CollectionRegisterInfo",
+  b:"tokio::try_join! 汇合后，results 里可能有函数输出侧的 register_info 和普通侧 register_info（长度 1..=2，否则 InvariantViolation）。有 function_context 时，同步函数派 FinishAttachedFunctionOperator（只允许一条 input_progress），异步且 is_fn_consumer 时派 FinishAsyncWorkOperator（调用 work queue，需 work_queue_client）；无函数上下文时派普通 RegisterOperator，输入包含 pulled_log_offset、collection.version、Arc<[SegmentFlushInfo]>、记录数、逻辑大小、schema。"},
+ {from:"RegisterOperator",to:"SysDB，然后 Log",act:"sysdb.flush_compaction(…) → log.update_collection_log_offset(…)",cls:"t-reg",
+  t:"⑦ 先落注册，再推进日志水位；成功后才回 Success",
+  b:"RegisterOperator 的注释强调顺序：先让 SysDB 里的 log_position 不小于日志服务的，否则会丢数据。flush_compaction 以 collection_version 做乐观校验（版本不一致则失败），成功后更新 SysDB 的版本、段文件路径与统计；再调 log.update_collection_log_offset(tenant, database_name, collection_id, log_position)。两步都 Ok 才返回 RegisterOutput，RegisterOrchestrator 回 RegisterOrchestratorResponse，run_compaction 最终返回 CompactionResponse::Success{job_id: collection_id.into()}。"}
+];
+var cur=0;
+function render(){
+ var h="";for(var i=0;i<=cur;i++){var s=STEPS[i];h+='<tr'+(i===cur?' class="now"':'')+'><td>'+String(i+1)+'</td><td>'+s.from+'</td><td>'+s.to+'</td><td class="'+s.cls+'">→ '+s.act+'</td></tr>';}
+ document.getElementById("rows").innerHTML=h;
+ var s=STEPS[cur];
+ document.getElementById("explain").innerHTML='<div class="t">'+s.t+'</div>'+s.b;
+ document.getElementById("cur").textContent=cur+1;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

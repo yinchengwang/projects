@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>合拢窗口的两个旋钮：max_compaction_size 与 max_partition_size</title>
+<!-- viz: project=chroma feature=compact-orchestrator-execution
+     source: rust/worker/src/compactor/config.rs#CompactorConfig
+     source: rust/worker/src/execution/orchestration/compact.rs#run_compaction
+     kind: curve-plot
+     steps: 5 -->
+<style>
+:root{--ink:#1b2f31;--muted:#5d716e;--line:#dfe8e6;--bg:#fff;--paper:#f7faf9;--hot:#176b55;--alt:#d0604f}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}
+.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+.row{display:flex;gap:10px;align-items:flex-start}
+.chart{flex:1.3;border:1px solid var(--line);border-radius:8px;background:#fff;padding:8px}
+.side{flex:1;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:8px 10px;font-size:11px;line-height:1.7}
+.side .k{font-weight:700;color:#123f39}
+.knobs{display:flex;gap:14px;flex-wrap:wrap;margin-top:8px}
+.knobs label{font-size:11.5px;display:flex;gap:6px;align-items:center}
+.knobs input[type=range]{width:190px}
+.knobs output{font:11px Consolas,monospace;color:var(--hot)}
+.controls{display:flex;gap:9px;align-items:center;margin-top:8px}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:5px 10px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:var(--hot);border-color:var(--hot);color:#fff}
+.controls button:disabled{opacity:.4}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+.explain{margin-top:8px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 12px;min-height:66px;font-size:11.5px;line-height:1.7}
+.explain .t{font-weight:700;color:#123f39;margin-bottom:3px}
+.legend{font-size:10.5px;color:var(--muted);margin-top:4px}
+.legend i{display:inline-block;width:14px;height:3px;vertical-align:middle;margin-right:4px}
+</style>
+</head>
+<body>
+<h2>两个旋钮的取舍：窗口内的工作量与每次物化的批大小</h2>
+<div class="sub">示意曲线，非实测数据：横轴是某一个参数取值，纵轴是相对于默认配置的定性代价。模型假设每 tick 每集合积压约 1200 条新日志；内存代价按“每批内存 × 批数”估算（批太小则调度/任务开销占主导，批太大则单批峰值内存高）。真实数值取决于机器与数据。</div>
+<div class="row">
+<div class="chart"><svg id="svg" viewBox="0 0 440 250" style="width:100%;height:auto"></svg>
+<div class="legend"><span><i style="background:var(--hot)"></i>吞吐/摊销（越大越好）</span><span><i style="background:var(--alt)"></i>内存峰值或单次停顿（越小越好）</span></div></div>
+<div class="side" id="side"></div>
+</div>
+<div class="knobs">
+<label>max_compaction_size（≤5000 条）<input type="range" id="mc" min="50" max="5000" step="50" value="1000"><output id="mcv">1000</output></label>
+<label>max_partition_size（≤5000 条）<input type="range" id="mp" min="50" max="5000" step="50" value="1000"><output id="mpv">1000</output></label>
+</div>
+<div class="controls">
+<button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+<span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var STEPS=[
+ {t:"默认值：max_compaction_size=10_000，max_partition_size=5_000",
+  b:"CompactorConfig::default_max_compaction_size 返回 10_000，default_max_partition_size 返回 5_000，default_fetch_log_batch_size 100、default_fetch_log_concurrency 10。max_compaction_size 被 CompactionContext 原样带给 LogFetchOrchestrator，作为 maximum_fetch_count 的一次拉取上限；max_partition_size 是 Partition 操作切块的大小上限。两个数值在源码里是配置项，没有随它们的“最优取值”而动态调整。"},
+ {t:"只调大 max_compaction_size：一次 tick 吃掉更多积压",
+  b:"它限制的是一次合拢任务能处理的日志条数。调大意味着一个 job 覆盖的积压区间更长、每 tick 能追上的增量更多——摊销掉每 job 的准备（取集合段信息、建读器、注册开销）。代价是单次 job 时长变长、提交前在内存里持有的物化结果更多，而调度器侧有 job_expiry_seconds 兜底：任务超过租期还在跑，会被当成过期回收并计入一次失败。积压量超过窗口时，多余的增量留到下一 tick，不会丢。"},
+ {t:"只调大 max_partition_size：每批物化更重",
+  b:"PartitionOperator 的文档说明 max_partition_size 是软上限：它把记录按 key（默认精确 id，集合元数据开启 GROUP_CHUNK_SIBLINGS_METADATA_KEY 后把 {base}-{digits} 折到 base）分组，同一 key 的操作必须落进同一分区，若某 key 的操作数超过上限，该分区就会超过上限。调大→分区/任务更少、每块持有的 Chunk<LogRecord> 与物化结果更大；调小→并行与每块调度开销上去，但单个 key 很重时仍会被撑破。"},
+ {t:"同时调大两者：吞吐最好看，租金最贵",
+  b:"窗口大且块大，一次 job 可能把积压全部处理完，但 join 阶段需要同时持有普通侧与函数侧的结果；而且 job_expiry_seconds 的默认 3600 秒是按“一次合拢能在租期内完成”预估的。异步函数消费者走 GetAsyncFnFetchBoundaries 求边界时，若下一边界窗口超过 max_compaction_size 会直接报错——窗口不是越大越安全。"},
+ {t:"保守取值：中小窗口与小块，配合更高的并发",
+  b:"窗口小、块小会把工作切成更多短 job，调度器的 max_concurrent_jobs（默认 100）与 fetch_log_concurrency（默认 10）决定能同时推进多少。代价是注册次数增加、每个 job 都要 flush 段并推进 log_position，注册冲突与版本竞争的机会更多（flush_compaction 时版本不匹配会失败）。取舍不在任何单个函数里，而是这组旋钮一起决定。"}
+];
+var cur=0;
+var PULL=1200;
+function clamp(v){return Math.max(0,Math.min(1,v));}
+// qualitative curves: x in [0,1] log scale index
+function thru(x){return clamp(1-Math.exp(-x*3.2));}       // rises fast then flattens
+function mem(x){return clamp(0.12+x*0.9+0.06*Math.pow(x,3));} // rises with batch
+function runCost(x){return clamp(0.85*Math.exp(-x*4)+0.15);}  // shrinks fast
+function draw(){
+ var svg=document.getElementById("svg");while(svg.firstChild)svg.removeChild(svg.firstChild);
+ var NS="http://www.w3.org/2000/svg";var W=440,H=250,L=36,B=H-30,T=14,R=W-14;
+ function el(t,a){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);return e;}
+ for(var i=0;i<=4;i++){var y=T+(B-T)*i/4;svg.appendChild(el("line",{x1:L,y1:y,x2:R,y2:y,stroke:"#e3ecea","stroke-width":1}));
+   var tx=el("text",{x:4,y:y+3,"font-size":8,fill:"#728182"});tx.textContent=(1-i/4).toFixed(2);svg.appendChild(tx);}
+ svg.appendChild(el("line",{x1:L,y1:B,x2:R,y2:B,stroke:"#b9cac6","stroke-width":1}));
+ var ticks=["50","200","1000","2500","5000"];ticks.forEach(function(t,i){var x=L+(R-L)*i/4;var tx=el("text",{x:x,y:B+12,"font-size":8,"text-anchor":"middle",fill:"#728182"});tx.textContent=t;svg.appendChild(tx);});
+ var xt=el("text",{x:(L+R)/2-80,y:H-4,"font-size":8.5,fill:"#5d716e"});xt.textContent="参数取值（对数刻度：小 → 大到默认上限）";svg.appendChild(xt);
+ var curStep=STEPS[cur];var mode=cur;
+ function path(fn,color){var d="";for(var i=0;i<=60;i++){var x=i/60;var y=fn(x);var px=L+(R-L)*x,py=B-(B-T)*y;d+=(i?" L":"M")+px.toFixed(1)+","+py.toFixed(1);}svg.appendChild(el("path",{d:d,fill:"none",stroke:color,"stroke-width":mode===1||mode===3?2.4:2,"stroke-linecap":"round"}));}
+ var mc=+document.getElementById("mc").value,mp=+document.getElementById("mp").value;
+ function lx(v){return Math.log(v/50)/Math.log(100);} // 50..5000 maps 0..1
+ var showThru=cur!==2, showMem=cur>=2||cur===4, showCost=true;
+ // x coordinate uses the active knob; for step1 default view uses compaction size
+ var ax = (cur===2)?lx(mp):lx(mc);
+ if(cur!==2){path(thru,"#176b55");path(runCost,"#d0604f");}
+ else {path(function(x){return clamp(0.1+x*0.95);},"#d0604f");}
+ if(cur===4){path(function(x){return clamp(0.3+0.7*Math.exp(-x*3));},"#7a8f8b");}
+ // markers
+ var yh=showThru?thru(ax):null, ym=cur>=2?mem(ax):null;
+ if(cur!==2&&yh!==null){var cy=B-(B-T)*yh;svg.appendChild(el("circle",{cx:L+(R-L)*ax,cy:cy,r:4,fill:"#176b55"}));}
+ var ymv=cur>=2?mem(ax):null;
+ if(ymv!==null){var cy2=B-(B-T)*ymv;svg.appendChild(el("circle",{cx:L+(R-L)*ax,cy:cy2,r:4,fill:"none",stroke:"#d0604f","stroke-width":2}));}
+ var taken=Math.min(PULL,mc);var parts=Math.max(1,Math.ceil(taken/Math.max(1,Math.min(mp,mc))));
+ document.getElementById("mcv").textContent=mc;document.getElementById("mpv").textContent=mp;
+ document.getElementById("side").innerHTML='<div><span class="k">你的取值：</span>max_compaction_size=<b>'+mc+'</b>，max_partition_size=<b>'+mp+'</b></div>'+
+  '<div>假定积压 '+PULL+' 条 → 本次窗口可覆盖 <b>'+taken+'</b> 条，'+(PULL>mc?'剩余 '+(PULL-mc)+' 条留给下一 tick ':'积压一次覆盖 ')+'</div>'+
+  '<div>物化分块数（按较小者）≈ <b>'+parts+'</b>；每集合每 tick 新派 job 数还受 max_concurrent_jobs 与已在进行数约束</div>'+
+  '<div style="color:#5d716e">曲线只是把“批量越大摊销越好、单批越大内存越高”画成形状，不是源码里的数值。</div>';
+ document.getElementById("explain").innerHTML='<div class="t">'+curStep.t+'</div>'+curStep.b;
+ document.getElementById("cur").textContent=cur+1;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;draw();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;draw();}});
+document.getElementById("mc").addEventListener("input",draw);document.getElementById("mp").addEventListener("input",draw);
+draw();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));draw();},get:function(){return cur;}};
+</script>
+</body>
+</html>

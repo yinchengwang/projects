@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>一次本地 backfill 与 purge 的访问轨迹</title>
+<!-- viz: project=chroma feature=local-compaction-manager
+     source: rust/log/src/local_compaction_manager.rs#BackfillMessage
+     source: rust/log/src/local_compaction_manager.rs#PurgeLogsMessage
+     kind: trace-path
+     steps: 7 -->
+<style>
+:root{--ink:#1b2f31;--muted:#5d716e;--line:#dfe8e6;--bg:#fff;--paper:#f7faf9;--hit:#176b55;--skip:#eef1f0;--hot:#d0604f}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}
+.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+table{border-collapse:collapse;width:100%;font:11px Consolas,"Microsoft YaHei",monospace}
+th,td{border:1px solid var(--line);padding:4px 7px;text-align:left;vertical-align:top}
+th{background:var(--paper);font-size:10.5px}
+tr.now td{background:#fdf8f2}
+.t-hit{color:#14513f;font-weight:700}.t-skip{color:#8a4a3a}.t-ok{color:#2a4a78}
+.controls{display:flex;gap:9px;align-items:center;margin-top:9px}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:var(--hit);border-color:var(--hit);color:#fff}
+.controls button:disabled{opacity:.4}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+.explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:90px;font-size:11.5px;line-height:1.7}
+.explain .t{font-weight:700;color:#123f39;margin-bottom:3px}
+</style>
+</head>
+<body>
+<h2>本地管理器收到两条消息：Backfill 先把日志追平，Purge 再截断日志</h2>
+<div class="sub">组件只实现两个 Handler：`BackfillMessage { collection_id }` 与 `PurgeLogsMessage { collection_id }`，都由 CompactionManager 派发。假设集合已初始化（dimension=3）、带 schema、两个段的持久水位 mt=40 / vec=40、HNSW reader 的 applied_seq_id=37、日志里 38..42 五条待追。逐条看哪一步会提前 return。</div>
+<table><thead><tr><th>步</th><th>消息</th><th>访问点</th><th>读数 / 判定</th><th>去向</th></tr></thead><tbody id="rows"></tbody></table>
+<div class="controls">
+<button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button>
+<span class="stepno">第 <b id="cur">1</b> / <span id="total">7</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var STEPS=[
+ {msg:"BackfillMessage",pt:"Handler::handle 入口",r:"replay_attempts += 1；get_collection_with_segments(None, id)",cls:"t-ok",to:"拿到 collection + 三个段；schema 已持久化 → schema_previously_persisted=true；dimension=Some(3)",t:"① 回填入口：先取集合与段",
+  b:"metrics.replay_attempts（计数器 local_log_replay_attempts）加一。然后按 collection_id 查 SysDB 取回集合、元数据段、向量段。若 collection.schema 为 None，则从 collection.config 构造 Schema 并写回 collection_and_segments.collection.schema（不持久化，仅供本次使用）。"},
+ {msg:"BackfillMessage",pt:"dimension 与 HNSW reader",r:"dimension=Some(3) → 继续；get_hnsw_reader 返回 Ok(reader)",cls:"t-ok",to:"hnsw_max_seq_id = applied_seq_id() = 37",t:"② 决定从哪个偏移开始追",
+  b:"若 dimension 为 None（集合尚未被写入）直接 return Ok(())。否则用 hnsw_segment_manager.get_hnsw_reader(collection, vector_segment, 3) 取 reader；UninitializedSegment 视为 None（此时 hnsw_max_seq_id 记 0）。拿到 reader 后先 set_replay_complete(false)，再读 applied_seq_id()。注释提醒：在读取元数据水位之前先作废回放完成标记，失败时后续读取仍能重试未消费日志。"},
+ {msg:"BackfillMessage",pt:"读取两段水位",r:"mt_max_seq_id = current_max_seq_id(metadata) = 40；hnsw_max_seq_id = 37",cls:"t-hit",to:"从 log.read(…, 37, -1, None) 拉取 → 日志 38,39,40,41,42",t:"③ 用两个水位的较小值拉日志",
+  b:"SqliteMetadataReader::new(sqlite_db).current_max_seq_id(metadata_segment.id) 得到 40。调用 log.read(tenant, dbname, collection_id, mt_min_hnsw = 37, -1, None) 拉取偏移之后的记录。之所以要取 min：元数据段已经写到 40，但 HNSW 索引只应用到 37，40 之后的向量仍需回放。"},
+ {msg:"BackfillMessage",pt:"按水位设可见性",r:"mt_visibility: 38..40 为 false，41、42 为 true；hnsw_visibility: 38..42 全 true",cls:"t-hit",to:"Chunk<LogRecord> 克隆成两个可见性版本",t:"④ 两条数据流各过滤一次",
+  b:"mt_visibility 与 hnsw_visibility 初始全 true；遍历 data_chunk，若 log_offset <= mt_max_seq_id 则把元数据那份置 false，若 <= hnsw_max_seq_id 则把向量那份置 false。两个 Chunk 共用底层记录、用布尔可见性掩码标记哪些记录需要应用；因为 37 < 40，元数据只补 41、42，HNSW 要补 38..42 五条。"},
+ {msg:"BackfillMessage",pt:"元数据写入事务",r:"begin() → apply_logs(mt_data_chunk, …, schema_previously_persisted ? schema : None, tx) → 有 schema_update 则 update_collection_schema → commit()",cls:"t-ok",to:"元数据段追平到 42，事务原子提交",t:"⑤ 先落元数据段：一个事务里应用并可选更新 schema",
+  b:"SqliteMetadataWriter::begin() 开事务；apply_logs 传入可见的元数据记录、metadata_segment.id 与 schema。若 schema 是之前就持久化的，apply_outcome.schema_update 存在时在本事务内 update_collection_schema(collection_id, &updated_schema, tx)；之后 commit。若此前没有持久化 schema，则传 None 且不更新。失败均映射成 MetadataApplyLogsFailed。"},
+ {msg:"BackfillMessage",pt:"向量写入",r:"get_hnsw_writer(…) → apply_log_chunk(hnsw_data_chunk) → set_replay_complete(true)",cls:"t-ok",to:"五条记录都进 HNSW writer 的待写缓冲（或索引）后才标记回放完成",t:"⑥ 再追向量索引并置完成",
+  b:"拿到 HNSW writer 后 apply_log_chunk 消费 hnsw_data_chunk（38..42 全部可见）。最后 set_replay_complete(true)：自此查询才能把这个本地索引视作“已追平日志”。注意这里没有 flush_index —— 复用重放只把增量应用到 writer/索引状态，不产生新文件路径；若某步失败，replay_complete 保持 false，下次 BackfillMessage 会重新来过。"},
+ {msg:"PurgeLogsMessage",pt:"handle：取水位并检查是否有活可干",r:"max_purge_seq_id = max(40, 40).min = 40；Log::Sqlite → has_purge_work(id, 40) = true",cls:"t-ok",to:"max_seq_id > 0 → 验持久检查点",t:"⑦ 截断日志前先验 HNSW 检查点",
+  b:"max_purge_seq_id 比较两段各自的 max_seq_id 表取 min，返回 40（只有元数据水位时返回 0）。若是 Sqlite 日志且 has_purge_work 为 false 直接 return Ok(())（automatically_purge 关闭、无旧行、已删或重置）。max_seq_id > 0 时 checkpoint_inspections 加一，并调 hnsw_segment_manager.validate_persisted_checkpoint(vector_segment.id, 40)；检查点无效会得到 UnsafeHnswCheckpoint → ErrorCodes::FailedPrecondition，purge_logs 不会执行。"}
+];
+var cur=0;
+function render(){
+ var h="";for(var i=0;i<=cur;i++){var s=STEPS[i];h+='<tr'+(i===cur?' class="now"':'')+'><td>'+String(i+1)+'</td><td>'+s.msg+'</td><td>'+s.pt+'</td><td class="'+(i===cur?s.cls:'')+'">'+s.r+'</td><td>'+s.to+'</td></tr>';}
+ document.getElementById("rows").innerHTML=h;
+ var s=STEPS[cur];document.getElementById("explain").innerHTML='<div class="t">'+s.t+'</div>'+s.b;
+ document.getElementById("cur").textContent=cur+1;document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

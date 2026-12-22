@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>LocalCompactionManager 与它持有的结构</title>
+<!-- viz: project=chroma feature=local-compaction-manager
+     source: rust/log/src/local_compaction_manager.rs#LocalCompactionManager
+     kind: struct-layout
+     steps: 4 -->
+<style>
+:root{--ink:#1b2f31;--muted:#5d716e;--line:#dfe8e6;--bg:#fff;--paper:#f7faf9;--hit:#176b55;--warm:#fdf3e7;--hot:#d0604f}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}
+.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+table{border-collapse:collapse;width:100%;font:11px Consolas,"Microsoft YaHei",monospace}
+th,td{border:1px solid var(--line);padding:4px 7px;text-align:left;vertical-align:top}
+th{background:var(--paper);font-size:10.5px}
+tr.warm td{background:var(--warm)}
+td.st{color:#14513f;font-weight:700}
+.controls{display:flex;gap:9px;align-items:center;margin-top:9px}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:var(--hit);border-color:var(--hit);color:#fff}
+.controls button:disabled{opacity:.4}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+.explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:84px;font-size:11.5px;line-height:1.7}
+.explain .t{font-weight:700;color:#123f39;margin-bottom:3px}
+</style>
+</head>
+<body>
+<h2>LocalCompactionManager 的字段与它包住的类型（字段顺序即源码声明顺序）</h2>
+<div class="sub">不是内存字节排布的直接转储：没有 repr(C)，字段对齐由 Rust 决定。表中「层 / 角色」列的是它在依赖图里的位置，「手册」列给出该类型的身份。</div>
+<table><thead><tr><th>序</th><th>字段</th><th>类型</th><th>手册 / 层</th><th>职责</th></tr></thead><tbody id="rows"></tbody></table>
+<div class="controls">
+<button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+<span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var ROWS=[
+ {g:0,f:"log",ty:"Log",m:"chroma_log · 枚举 InMemory / Sqlite / Grpc 等",d:"读取未消费日志（read）、截断（purge_logs）、检查 Sqlite 实现 has_purge_work"},
+ {g:0,f:"sqlite_db",ty:"SqliteDb",m:"chroma_sqlite · 本地 SQLite 句柄",d:"包在 SqliteMetadataReader / SqliteMetadataWriter 里读写 max_seq_id 与元数据段"},
+ {g:0,f:"hnsw_segment_manager",ty:"LocalSegmentManager",m:"chroma_segment · 本地段管理器",d:"取 HNSW reader / writer、validate_persisted_checkpoint"},
+ {g:0,f:"sysdb",ty:"SysDb",m:"chroma_sysdb · 目录服务枚举（Sqlite/Test/Grpc…）",d:"get_collection_with_segments(None, collection_id) 拿集合与段"},
+ {g:0,f:"metrics",ty:"LocalCompactionMetrics",m:"本文件 · Clone + Injectable",d:"两个计数器：replay_attempts、checkpoint_inspections"},
+ {g:1,f:"（impl）queue_size",ty:"usize → 1000",m:"Component trait · 不是字段",d:"代码常量并带 TODO(Sanket): Make this configurable；队列容量尚未可配"},
+ {g:2,f:"（impl）LocalCompactionManagerConfig",ty:"struct {} · 空",m:"本文件 · Serialize/Deserialize/Clone",d:"当前没有任何配置字段；try_from_config 忽略它，全靠 registry 取依赖"},
+ {g:3,f:"（派生）Debug 输出",ty:"f.debug_struct(\"LocalCompactionManager\").finish()",m:"本文件 · impl Debug",d:"不打印任何字段值；排障时看不到内部状态"}
+];
+var STEPS=[
+ {t:"四个协作句柄：log、sqlite_db、hnsw_segment_manager、sysdb",
+  b:"LocalCompactionManager 派生 Clone（不是 Debug 派生，Debug 手写）。它本身几乎无状态，真正的工作都由这五个（连同 metrics）句柄完成；try_from_config 用 registry.get 逐个取，再 registry.register(res.clone()) 把自己注册进去。新约束：本地管理器是复用的轻量壳，重状态都在被引用的组件里。"},
+ {t:"metrics: LocalCompactionMetrics 只有两个计数器",
+  b:"字段 replay_attempts（name local_log_replay_attempts）与 checkpoint_inspections（name local_purge_checkpoint_inspections），类型都是 opentelemetry::metrics::Counter<u64>。new(meter) 用 meter 注册；Default 用 opentelemetry::global::meter(\"chroma.local_compaction\")。测试可通过 Injectable 注入带自定义 meter 的实例以便断言，未注入则 unwrap_or_default()。"},
+ {t:"Component 的三个方法：get_name / queue_size / on_start",
+  b:"get_name 返回 \"Local Compaction manager\"；queue_size 固定返回 1000（注释 TODO(Sanket): Make this configurable.）；on_start 是空函数体 async。所以消息处理由 chroma_system 调度，队列上限硬编码为 1000。"},
+ {t:"配置与 Debug：空配置、无字段打印",
+  b:"LocalCompactionManagerConfig 是空 struct，try_from_config(_config, registry) 里 _config 未使用。Debug impl 只 finish() 结构体名，不输出任何字段。这两个事实决定了它没有独立可调参数，也不产生可直接检查的日志状态。"}
+];
+var cur=0;
+function render(){
+ var h="";ROWS.forEach(function(r){if(r.g>cur)return;h+='<tr'+(r.g===cur?' class="warm"':'')+'><td>'+ROWS.indexOf(r)+'</td><td>'+r.f+'</td><td>'+r.ty+'</td><td class="st">'+r.m+'</td><td>'+r.d+'</td></tr>';});
+ document.getElementById("rows").innerHTML=h;
+ var s=STEPS[cur];document.getElementById("explain").innerHTML='<div class="t">'+s.t+'</div>'+s.b;
+ document.getElementById("cur").textContent=cur+1;document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+render();
+window.__viz={rows:ROWS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>段写入器的三叉树：apply 完成后的 commit → flush，及 register 的合并</title>
+<!-- viz: project=chroma feature=compact-orchestrator-execution
+     source: rust/worker/src/execution/orchestration/apply_logs_orchestrator.rs#ApplyLogsOrchestrator
+     source: rust/worker/src/execution/orchestration/apply_logs_orchestrator.rs#finish_materialized_output
+     kind: tree-ops
+     steps: 6 -->
+<style>
+:root{--ink:#1b2f31;--muted:#5d716e;--line:#dfe8e6;--bg:#fff;--paper:#f7faf9;--hit:#176b55;--warm:#fdf3e7;--skip:#eef1f0;--hot:#d0604f}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}
+.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+svg{display:block;width:100%;height:auto}
+.tnode rect{fill:#eef4f2;stroke:#a9cfc2;stroke-width:1.1}
+.tnode text{font-size:9.5px;fill:#1b3f39}.tnode .st{font-size:8px;fill:#5d716e}
+.tnode.done rect{fill:#d8ecdf;stroke:#176b55;stroke-width:1.7}
+.tnode.cur rect{fill:#fdf3e7;stroke:#d0604f;stroke-width:2.4}
+.tnode.skip rect{fill:#eef1f0;stroke:#c9d3d1;stroke-dasharray:3 3}
+.tedge{stroke:#a6bdb7;stroke-width:1.2;fill:none}.tedge.done{stroke:#5d9d89;stroke-width:1.8}
+.tlab{font-size:7.5px;fill:#728182;font-family:Consolas,monospace}
+.controls{display:flex;gap:9px;align-items:center;margin-top:8px}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:var(--hit);border-color:var(--hit);color:#fff}
+.controls button:disabled{opacity:.4}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+.explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:86px;font-size:11.5px;line-height:1.7}
+.explain .t{font-weight:700;color:#123f39;margin-bottom:4px}
+</style>
+</head>
+<body>
+<h2>ApplyLogsOrchestrator 在写侧走遍的节点：三种 writer 各走 Apply → Commit → Flush</h2>
+<div class="sub">虚线灰框 = 当前配置下不活跃（如 scope 被选择性重建排除，或 shard_size 为 0 跳过 Seal）。每步只高亮正在被分派的那个节点与它的父边。</div>
+<svg id="svg" viewBox="0 0 760 330"></svg>
+<div class="controls">
+<button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+<span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var NS="http://www.w3.org/2000/svg";
+var N=[
+ {id:"root",x:300,y:10,w:160,h:34,lab:"ApplyLogsOrchestrator",st:"initial_tasks(materialized)",g:0},
+ {id:"seal",x:560,y:70,w:170,h:34,lab:"SealOperator",st:"shard_size>0 且非 rebuild",g:1,opt:true},
+ {id:"rec",x:20,y:80,w:140,h:38,lab:"Record writer",st:"Scope::RECORD 活跃",g:2},
+ {id:"meta",x:200,y:80,w:150,h:38,lab:"Metadata writer",st:"Scope::METADATA 活跃",g:3},
+ {id:"vec",x:390,y:80,w:140,h:38,lab:"Vector writer",st:"Scope::VECTOR 活跃",g:4},
+ {id:"recA",x:10,y:160,w:160,h:38,lab:"ApplyLogToSegmentWriter",st:"record + metadata chunk",g:5,parent:"rec"},
+ {id:"recC",x:10,y:215,w:160,h:38,lab:"CommitSegmentWriter",st:"record_reader 计数",g:7,parent:"rec"},
+ {id:"recF",x:10,y:270,w:160,h:38,lab:"FlushSegmentWriter",st:"flush_info 入 flush_results",g:9,parent:"rec"},
+ {id:"metaA",x:195,y:160,w:170,h:38,lab:"ApplyLogToSegmentWriter",st:"含 schema_update 合并",g:6,parent:"meta"},
+ {id:"metaC",x:195,y:215,w:170,h:38,lab:"Commit → Flush",st:"→ finish_materialized_output",g:8,parent:"meta"},
+ {id:"vecA",x:395,y:160,w:160,h:38,lab:"ApplyLogToSegmentWriter",st:"vector + record_reader",g:6,parent:"vec"},
+ {id:"vecC",x:395,y:215,w:160,h:38,lab:"Commit → Flush",st:"→ finish_materialized_output",g:8,parent:"vec"},
+ {id:"fin",x:560,y:280,w:180,h:38,lab:"finish_materialized_output",st:"state=Register, 返回 Response",g:10}
+];
+var E=[
+ {id:"r_seal",a:"root",b:"seal",g:1,opt:true},
+ {id:"r_rec",a:"root",b:"rec",g:2},{id:"r_meta",a:"root",b:"meta",g:3},{id:"r_vec",a:"root",b:"vec",g:4},
+ {id:"recA",a:"rec",b:"recA",g:5},{id:"recC",a:"recA",b:"recC",g:7},{id:"recF",a:"recC",b:"recF",g:9},
+ {id:"metaA",a:"meta",b:"metaA",g:6},{id:"metaC",a:"metaA",b:"metaC",g:8},
+ {id:"vecA",a:"vec",b:"vecA",g:6},{id:"vecC",a:"vecA",b:"vecC",g:8},
+ {id:"m_fin",a:"metaC",b:"fin",g:10,pts:[[280,253],[330,253],[330,299],[560,299]]},
+ {id:"v_fin",a:"vecC",b:"fin",g:10}
+];
+var STEPS=[
+ {t:"根：initial_tasks 把物化输出分给三个 writer（或先 Seal）",cur:"root",done:[],skip:["seal"],
+  b:"拿到 materialized_log_data.take() 后，若 context.shard_size 非零且不是 rebuild，唯一任务是 SealOperator（可能封掉活跃分片并建新分片）。否则对每个非空 MaterializedLogOutput 累加 collection_logical_size_delta（rebuild 时不累加），再为每个切块调用 create_apply_log_to_segment_writer_tasks：按 scope_is_active(RECORD / METADATA / VECTOR) 各建一个 ApplyLogToSegmentWriterOperator 任务，并给每个段 ID 在 num_uncompleted_tasks_by_segment 里记 1。"},
+ {t:"Record writer 的 apply",cur:"recA",done:["root","rec"],skip:["seal"],
+  b:"ApplyLogToSegmentWriterInput 带 record_log_writer、物化日志、record_reader。物化结果已经是 PartitionedMaterializeLogsResult{shards}，每个 shard 对应一个 reader 分片与 offset_id（由 reader 的最大 offset_id 加一得到；无 reader 时从 1 开始）。"  },
+ {t:"Metadata writer 的 apply 并合并 schema",cur:"metaA",done:["root","meta"],skip:["seal"],
+  b:"Metadata 侧输入带 collection.schema 克隆。输出若 segment_type 为 MetadataSegmentWriter 且带 schema_update，ApplyLogsOrchestrator 对现有 schema 调 merge(&update)，合并失败或原本为 None 会以 InvalidSchema 终止任务。因此新 schema 在 flush 注册前就先并进 CollectionCompactInfo。"},
+ {t:"Vector writer 的 apply",cur:"vecA",done:["root","vec"],skip:["seal"],
+  b:"Vector 侧同时拿到 record_reader，以便向量索引按记录段的状态写 posting/索引文件；VectorSegmentWriter 可能内部写多个索引实现（HNSW/SPANN/稀疏），具体由 scope 与 schema 决定。三个 writer 的 apply 任务都完成后，各自完成计数归零时由编排器调 dispatch_segment_writer_commit。"},
+ {t:"Commit 与 Flush：每个 writer 各自向下走",cur:"recF",done:["root","rec","recA","meta","metaA","vec","vecA"],skip:["seal"],
+  b:"CommitSegmentWriter 返回带 ChromaSegmentFlusher 的输出；若是 RecordSegment，编排器记下 record_segment_flusher.count() 作为 total_records_post_compaction。随后 dispatch_segment_flush 派发 FlushSegmentWriterOperator；其 run 从 Mutex<Option<ChromaSegmentFlusher>> 里 take 出 flusher，调 flush() 拿 file_paths，返回 SegmentFlushInfo{file_paths, segment_id}。每个 flush_info 进 flush_results 并从待完成表移除该段；表空即进入 finish。"},
+ {t:"Finish：补齐选择性重建时没动的段，换算逻辑大小",cur:"fin",done:["root","rec","recA","meta","metaA","vec","vecA","recF"],skip:["seal"],
+  b:"finish_materialized_output 把 num_materialized_logs 加进 total_logs_applied_flushed 计数器，将 state 设为 Register。若 rebuild_info.segment_scopes 非空（选择性重建），把 original_segment_flush_infos 中未出现在 flush_results 的段补进去，保证版本文件包含全部段。collection_logical_size_bytes = size_bytes_post_compaction.saturating_add_signed(delta)。最后返回 ApplyLogsOrchestratorResponse{job_id,total_records_post_compaction,flush_results,collection_logical_size_bytes,schema}。"}
+];
+var cur=0;
+function mk(t,at){var e=document.createElementNS(NS,t);for(var k in at)e.setAttribute(k,at[k]);return e;}
+function render(){
+ var s=STEPS[cur],svg=document.getElementById("svg");while(svg.firstChild)svg.removeChild(svg.firstChild);
+ N.forEach(function(n){if(n.parent){var p=N.filter(function(m){return m.id===n.parent;})[0];var e=E.filter(function(m){return m.a===n.parent&&m.b===n.id;})[0];
+  var d="M"+(p.x+p.w/2)+","+(p.y+p.h)+" L"+(n.x+n.w/2)+","+n.y;
+  if(e&&e.pts){d="M"+e.pts.map(function(q){return q[0]+","+q[1];}).join(" L");}
+  svg.appendChild(mk("path",{d:d,class:"tedge"+(s.done.indexOf(n.id)>=0||s.cur===n.id?" done":"")}));}});
+ E.filter(function(e){return !e.pts;}).forEach(function(e){
+  var a=N.filter(function(m){return m.id===e.a;})[0],b=N.filter(function(m){return m.id===e.b;})[0];
+  if(skipEdge(e))return;
+  var isCur=s.cur===e.b&&(s.done.indexOf(e.b)>=0);
+  svg.appendChild(mk("path",{d:"M"+(a.x+a.w/2)+","+(a.y+a.h)+" L"+(b.x+b.w/2)+","+b.y,class:"tedge"+(isCur?" done":"")}));
+ });
+ N.forEach(function(n){
+  var isCur=s.cur===n.id, isDone=s.done.indexOf(n.id)>=0, isSkip=s.skip.indexOf(n.id)>=0&&!isCur;
+  var cls="tnode"+(isCur?" cur":(isSkip?" skip":(isDone?" done":"")));
+  var g=mk("g",{class:cls});g.appendChild(mk("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:5}));
+  var t=mk("text",{x:n.x+6,y:n.y+15});t.textContent=n.lab;g.appendChild(t);
+  var st=mk("text",{x:n.x+6,y:n.y+29,class:"st"});st.textContent=n.st;g.appendChild(st);svg.appendChild(g);
+ });
+ document.getElementById("explain").innerHTML='<div class="t">'+s.t+'</div>'+s.b;
+ document.getElementById("cur").textContent=cur+1;document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+function skipEdge(e){var s=STEPS[cur];if(STEPS[cur].skip.indexOf(e.b)>=0)return true;return false;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+render();
+window.__viz={nodes:N,edges:E,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>
