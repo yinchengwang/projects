@@ -135,6 +135,7 @@ refs:
 - **v2 新增**：[`f50-fts-index-tokenizer-params.md`](f50-fts-index-tokenizer-params.md) —— 全文索引与分词参数：字段类型、块大小与构建期交接
 - **v2 新增**：[`f51-fts-query-dsl-boolean-boost.md`](f51-fts-query-dsl-boolean-boost.md) —— 全文查询 DSL：Match、Phrase、Boost 与布尔组合的表示与下发
 - **v2 新增**：[`f52-fts-table-function-query-json.md`](f52-fts-table-function-query-json.md) —— 全文检索表函数与查询 JSON：SQL 如何成为一个 FTS 扫描请求
+- **v2 新增**：[`f53-fts-result-score-column.md`](f53-fts-result-score-column.md) —— 全文检索结果与分数列：内置相关度字段、输出投影与排序
 
 ## 源码落点
 
