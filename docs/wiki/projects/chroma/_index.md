@@ -204,6 +204,7 @@ refs:
 - **v2 新增**：[`f86-storage-s3-object-backends.md`](f86-storage-s3-object-backends.md) —— Storage 与 S3Storage：枚举门面统一调用但不抹平后端条件写与流能力；Key、桶与分片边界，ObjectStorage 为 GCS 适配
 - **v2 新增**：[`f87-admissioncontrolleds3.md`](f87-admissioncontrolleds3.md) —— AdmissionControlledS3Storage：存储入口的计数槽并发许可与普通读合并，优先级升级、取消、强一致与多段写的真实边界
 - **v2 新增**：[`f88-foyer-cache-layer.md`](f88-foyer-cache-layer.md) —— Foyer 缓存层：CacheConfig 四变体的工厂分派，内存与混合缓存的真实参数、加权单位与命中计数
+- **v2 新增**：[`f89-local-sqlite-log.md`](f89-local-sqlite-log.md) —— LocalStorage 与 SqliteLog：本地文件存储与 SQLite 日志表实现、能力矩阵与分布式能力缺口
 
 ## 源码落点
 

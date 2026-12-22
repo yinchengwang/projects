@@ -1,0 +1,35 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>一次本地 push_logs 的时间线</title>
+<!-- viz: project=chroma feature=local-sqlite-log
+source: rust/log/src/sqlite_log.rs#SqliteLog
+source: rust/log/src/in_memory_log.rs#InMemoryLog
+kind: timeline-gantt
+steps: 3 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:22px;color:#193743;background:#fff;font:15px/1.55 "Segoe UI","Microsoft YaHei",sans-serif}main{max-width:1080px;margin:auto}h1{font-size:25px;margin:0 0 6px}p{color:#536d7b;margin:4px 0 12px}button{border:1px solid #a0bece;border-radius:6px;background:#ecf6fa;cursor:pointer;font:inherit;padding:7px 12px;margin:2px 4px 4px 0;color:#153845}button[aria-pressed=true]{background:#086d6b;color:#fff}svg{display:block;width:100%;height:auto;margin:10px 0;border:1px solid #a8c7d8;border-radius:9px;background:#f3f8fb}aside{background:#e9f5f1;border-left:4px solid #08706c;padding:10px 16px}</style></head><body><main>
+<h1>几条工作线在时间轴上如何重叠</h1><p>条形的左右位置是先后顺序的示意，不是墙钟毫秒；点选步骤看该段做了什么。</p><div id="choices"></div>
+<svg id="timeline" viewBox="0 0 950 300" role="img" aria-label="本地写入处理时间线"></svg><aside id="info" aria-live="polite"></aside></main><script>
+const rows=['调用方','SqliteLog::push_logs','SQLite 事务','LocalCompactionManager','InMemoryLog（对照）'];
+const tasks=[
+ [[0,30],[30,92],[34,88],[92,100],null],
+ [[0,28],[30,90],null,[90,100],[0,100]]
+];
+const notes=[
+ 'push_logs 先对每条 record 做校验与序列化：metadata 里出现 SparseVector 直接返回 Unimplemented；document 塞进 metadata 的 chroma:document 键，再 serde_json 序列化。',
+ '按 max_batch_size 分块（未设置时 999），每块 QueryBuilder 生成多行 INSERT INTO embeddings_queue，全部在同一个 tx 内，最后 tx.commit()。',
+ '提交后若 compactor_handle 已设置，先 request(BackfillMessage{collection_id})，再 request(PurgeLogsMessage{collection_id})；purge 失败仍会记录日志，backfill 先报错则通过 backfill_result?? 返回。',
+ 'InMemoryLog 走 add_log 直接追加到内存 Vec，不落盘；Log::InMemory 的 fork 与 scout_log_fragments 同样是错误分支。点按钮切换两种模式对照。'
+];
+const svg=document.getElementById('timeline');
+function draw(mode,k){let s='';
+ const X0=170,W=740;const col=['#8fc2d4','#7fb89b','#e3b569','#d9968a','#c9bfe0'];
+ for(let i=0;i<rows.length;i++){const y=40+i*50;s+=`<text x="18" y="${y+21}" font-size="13" font-weight="700">${rows[i]}</text>`;s+=`<rect x="${X0}" y="${y+6}" width="${W}" height="28" rx="4" fill="#e3edf3"/>`;}
+ tasks[mode].forEach((seg,i)=>{if(!seg)return;const x=X0+W*seg[0]/100,w=W*(seg[1]-seg[0])/100;const y=46+i*50;const dim=(mode===0&&k!==undefined&&i!==k);s+=`<rect x="${x}" y="${y}" width="${w}" height="28" rx="5" fill="${col[i]}" stroke="#fff" opacity="${dim?0.35:1}"/>`;if(w>70)s+=`<text x="${x+8}" y="${y+19}" font-size="11.5" fill="#193743">${i===1?'校验/分块 INSERT':i===2?'begin…commit':i===3?'Backfill → Purge':i===0?'push_logs 调用':'add_log / read'}</text>`;});
+ for(let t=0;t<=100;t+=25){const x=X0+W*t/100;s+=`<path d="M${x} 34 V${262}" stroke="#b7cbd8" stroke-dasharray="3 4"/><text x="${x}" y="285" text-anchor="middle" font-size="11" fill="#536d7b">${t}%</text>`;}
+ svg.innerHTML=s;
+ document.getElementById('info').textContent=(mode===0?'SqliteLog：':'InMemoryLog：')+notes[mode===0?(k===undefined?2:k):3];
+ document.querySelectorAll('button[data-m]').forEach(b=>b.setAttribute('aria-pressed',String(+b.dataset.m===mode)));
+ document.querySelectorAll('button[data-i]').forEach(b=>b.setAttribute('aria-pressed',String(mode===0&&k!==undefined&&+b.dataset.i===k)));
+}
+const segNotes=['调用方 → Log::Sqlite → push_logs','事务内分块 INSERT','commit 后的 Backfill 与 Purge'];
+document.getElementById('choices').innerHTML=segNotes.map((t,i)=>`<button data-i="${i}">${t}</button>`).join('')+`<button data-m="1">切到 InMemoryLog</button><button data-m="0">回到 SqliteLog</button>`;
+document.getElementById('choices').onclick=e=>{if(e.target.dataset.i!==undefined){draw(0,+e.target.dataset.i)} else if(e.target.dataset.m!==undefined){draw(+e.target.dataset.m)}};draw(0);
+</script></body></html>
