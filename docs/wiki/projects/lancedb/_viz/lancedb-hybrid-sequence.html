@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>两路派生、并发执行与汇合的顺序</title>
+<!-- viz: project=lancedb feature=execute-hybrid-two-leg-merge
+     source: rust/lancedb/src/query.rs#run_hybrid
+     kind: sequence-diagram
+     steps: 6 -->
+<style>*{box-sizing:border-box}body{margin:0;background:#eff4f2;color:#18383b;font:15px/1.6 "Microsoft YaHei",sans-serif}main{max-width:1080px;margin:auto;padding:18px}.kicker{font-size:11px;letter-spacing:2px;font-weight:bold;color:#087269}h1{font-size:24px;margin:3px 0}.note{font-size:13px;color:#527070}.board{background:#fff;border:1px solid #bdd2ce;border-radius:12px;overflow:hidden}svg{display:block;width:100%;height:auto}nav{display:flex;gap:7px;flex-wrap:wrap;margin:12px 0}button{padding:6px 10px;border:1px solid #78a8a2;border-radius:6px;background:#fff;color:#155f58;cursor:pointer}button[aria-pressed=true]{background:#176c64;color:#fff}aside{padding:12px 16px;background:#dff0ec;border-left:4px solid #158070;min-height:74px}</style></head>
+<body><main><div class="kicker">LANCEDB · 混排执行边界</div><h1>两路派生、并发执行与汇合的顺序</h1><p class="note">箭头只标实际派发与交接；并发先后不表示哪个引擎更快。语料和分数为结构示意。</p><div class="board" id="board"></div><nav aria-label="混排阶段"></nav><aside id="note"></aside></main>
+<script>
+const L=['调用方 Query','调度 run_hybrid','向量路执行','全文路执行','重排器输出'];
+const px=[83,309,547,772,1007];
+const steps=[
+ ['输入仍是混排构建器','表向量查询与全文条件由同一构建器携带。执行时走混排分支。','保留原调用，不直接写出两条 SQL。',0],
+ ['两路派生','调度准备 fts_query 与 vector_query；都要求有序。','普通路径内部加 _rowid；向量路移除全文条件。',1],
+ ['并行指定内部选项','向量与全文各用 inner_execute_with_options 的 Future 尝试。','内部去掉输出批上限；请求成功是收集筹码的前提。',2],
+ ['两批流汇入收集','try_join! 收集 FTS 与向量结果。任一路失败则不进入融合。','结果先合批与选择 schema；不是把未连接的行贸然相加。',3],
+ ['给重排器提交两份批次','各自按名次与所选分数处理，再交 RRFReranker 或其他实现。','重排器消费其约定字段，追加后验相关度。',4],
+ ['裁剪并返回','达到上限前先完成重排，随后按需要切批、处理内部行号。','上限由调用或默认值决定；并非所有查询都固定相同条数。',5]
+];
+function svgText(x,y,t,sz,c,a){return '<text x="'+x+'" y="'+y+'" font-size="'+sz+'" fill="'+c+'" text-anchor="'+a+'">'+t+'</text>';}
+function draw(){
+ const cur=steps[i];let s='<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 424" role="img"><rect width="1080" height="424" fill="#f8fbfa"/><defs><marker id="ar" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L8 4L0 8Z" fill="#386c60"/></marker></defs>';
+ L.forEach((t,k)=>{s+='<rect x="'+(px[k]-92)+'" y="22" width="184" height="45" rx="7" fill="'+(k===1?'#c68d46':k===2||k===3?'#276a5c':'#3b7568')+'"/><text x="'+px[k]+'" y="50" text-anchor="middle" font-size="14" fill="'+(k===1?'#39240a':'#fff')+'">'+t+'</text><line x1="'+px[k]+'" y1="68" x2="'+px[k]+'" y2="395" stroke="#a7c5b9" stroke-dasharray="4 5"/>';});
+ // 两路专职参与者之间只通过调度和各自类型交接，概念上两个并行区。
+ s+='<rect x="477" y="78" width="360" height="72" rx="8" fill="#eaf4ed" stroke="#a5c7b7"/><text x="657" y="104" font-size="12" text-anchor="middle" fill="#537769">两路在 try_join! 内开始；结果次序固定</text><text x="657" y="131" font-size="13" text-anchor="middle" fill="#2e6052">向量在前，全文在后（这是两路合并的初始顺序）</text>';
+ function arrow(y,a,b,isfull,dash,text,hot){let x=px[a],xx=px[b];return '<line x1="'+x+'" y1="'+y+'" x2="'+(xx+(xx<x?6:-6))+'" y2="'+y+'" stroke="'+(hot?'#b36e32':'#437969')+'" stroke-width="'+(isfull?3:2)+'" '+(dash?'stroke-dasharray="6 5"':'')+' marker-end="url(#ar)"/><text x="'+((x+xx)/2)+'" y="'+(y-9)+'" text-anchor="middle" font-size="12" fill="#254d41">'+text+'</text>';}
+ const onBase=[0,1,2,3,4,5];
+ function act(y,no,text,ret){const hot=cur[3]>=no;return arrow(y,no==0?1:no==1?1:no===2?1:no===3?1:1,(no==0?1:no==1?1:no===2?2:no===3?3:4),!!hot,true,text,cur[3]===no);}
+ s+=arrow(174,0,1,true,false,'execute_hybrid',cur[3]===0);
+ s+=act(219,1,'派生 / 准备',false);
+ s+=act(263,2,'向量查询',true)+act(300,3,'全文查询',true);
+ s+=arrow(346,3,1,true,true,'vec batches',cur[3]===3||cur[3]===4)+arrow(384,2,1,true,true,'fts batches',cur[3]===3||cur[3]===4);
+ // 分配器收集后的会合，按 event 描述，而非承诺物理先后。
+ s+='<line x1="'+px[1]+'" y1="344" x2="'+px[4]+'" y2="344" stroke="'+(cur[3]===4?'#b36e32':'#8ea99e')+'" stroke-width="2" stroke-dasharray="5 4" marker-end="url(#ar)"/><text x="659" y="335" font-size="12" text-anchor="middle" fill="#254d41">两份候选 → 对齐与重排</text>';
+ s+=arrow(366,1,0,true,false,'单批结果（可能再分片）',cur[3]===5);
+ s+='<text x="24" y="409" font-size="12" fill="#51766a">图中按 run_hybrid 的代码制作；不猜测底层扫描器的内部物理阶段。</text></svg>';board.innerHTML=s;note.textContent=cur[2];document.querySelectorAll('button').forEach((b,k)=>b.setAttribute('aria-pressed',k===i));}
+steps.forEach((step,k)=>{const b=document.createElement('button');b.textContent=(k+1)+' '+step[0];b.onclick=()=>{i=k;draw()};nav.appendChild(b)});let i=0;draw();
+</script></body></html>
