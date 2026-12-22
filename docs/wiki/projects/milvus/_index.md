@@ -264,3 +264,4 @@ Milvus 与主核（多模态数据库内核 `engine/db/`）在五个核心问题
 - **v2 新增**：[`f87-flush-message-growing-segment.md`](f87-flush-message-growing-segment.md) —— Flush 消息触发的段封存刷盘
 - **v2 新增**：[`f88-data-node-replay-checkpoint.md`](f88-data-node-replay-checkpoint.md) —— 消费者位点与重放恢复
 - **v2 新增**：[`f89-schema-change-version-alignment.md`](f89-schema-change-version-alignment.md) —— Schema 变更消息与版本对齐
+- **v2 新增**：[`f90-proxy-channel-blacklist-retry.md`](f90-proxy-channel-blacklist-retry.md) —— Proxy 渠道黑名单：失败节点的渠道级剔除与重试
