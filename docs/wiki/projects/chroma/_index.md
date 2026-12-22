@@ -199,6 +199,7 @@ refs:
 - **v2 新增**：[`f81-local-compaction-manager.md`](f81-local-compaction-manager.md) —— LocalCompactionManager 本地合拢：本地执行器 try_backfill_collection 与 SQLite 日志 push_logs 请求 BackfillMessage / PurgeLogsMessage，按两段水位较小值拉日志、掩码双写 SQLite 元数据与 HNSW，截断前取双段持久水位并验证检查点
 - **v2 新增**：[`f82-gc-orchestrator-version-reclaim.md`](f82-gc-orchestrator-version-reclaim.md) —— GarbageCollectorOrchestrator 版本回收：先构建版本图、核对保留约束标删；多集合并发列文件，Keep 加一、Delete 补零后删除零引用，等待日志/文件双回执再逆拓扑硬删目录
 - **v2 新增**：[`f83-version-graph-lineage-build.md`](f83-version-graph-lineage-build.md) —— VersionGraph 构建与 lineage 追溯：当前与邻接集合版本文件经 SysDB 批量定位后读入，用历史补 Alive、谱系补 Deleted 占位、加相邻边与分叉边并校验连通性，供版本保留及路径检查
+- **v2 新增**：[`f84-compute-unused-files-diff.md`](f84-compute-unused-files-diff.md) —— ComputeUnusedFiles 未用文件计算：校验版本历史与最小保留数，对相邻版本展开稀疏索引根的块并作差，旧 HNSW/USearch 和 Bloom filter 分类型归类到两个输出向量，不直接执行存储删除
 
 ## 源码落点
 
