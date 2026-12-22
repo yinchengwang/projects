@@ -137,6 +137,7 @@ refs:
 - **v2 新增**：[`f52-fts-table-function-query-json.md`](f52-fts-table-function-query-json.md) —— 全文检索表函数与查询 JSON：SQL 如何成为一个 FTS 扫描请求
 - **v2 新增**：[`f53-fts-result-score-column.md`](f53-fts-result-score-column.md) —— 全文检索结果与分数列：内置相关度字段、输出投影与排序
 - **v2 新增**：[`f54-execute-hybrid-two-leg-merge.md`](f54-execute-hybrid-two-leg-merge.md) —— execute_hybrid：双路召回、行标识对齐与融合前的批次交接
+- **v2 新增**：[`f55-normalize-scores-rank.md`](f55-normalize-scores-rank.md) —— rank 与 normalize_scores：融合前的两路分数尺度统一
 
 ## 源码落点
 
