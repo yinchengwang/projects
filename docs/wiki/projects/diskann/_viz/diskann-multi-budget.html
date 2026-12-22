@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>二跳名额与发现量：示意曲线</title>
+<!--
+viz: project=diskann
+feature: multihop-filter-search
+kind: curve-plot
+source: diskann/src/graph/search/multihop_filter_search.rs#candidates_two_hop_expansion
+steps: 4
+-->
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f4f6f8;color:#1d2633;font:14px/1.55 "Segoe UI","Microsoft YaHei",sans-serif}
+.wrap{max-width:1060px;margin:0 auto;padding:18px 16px 22px}
+h1{font-size:19px;margin:0 0 4px}
+.sub{color:#526176;font-size:13px;margin:0 0 12px}
+.card{background:#fff;border:1px solid #d5dce6;border-radius:12px;padding:12px 14px}
+.legend{display:flex;gap:18px;font-size:12.5px;color:#526176;margin-bottom:4px;flex-wrap:wrap}
+.legend i{display:inline-block;width:16px;height:3px;margin-right:5px;vertical-align:middle}
+svg{display:block;width:100%;height:auto}
+.read{margin-top:8px;display:flex;gap:10px;flex-wrap:wrap}
+.chip{background:#eef1f6;border-radius:8px;padding:5px 12px;font-size:13px}
+.chip b{font-family:Consolas,monospace}
+.note{color:#5b6a80;font-size:12.5px;margin-top:8px;line-height:1.5}
+</style>
+</head>
+<body>
+<div class="wrap">
+<h1>二跳名额不是越大越好，也不是越小越省事</h1>
+<p class="sub">教学模拟，不是基准数据：在固定一棵虚构邻接关系上改变每批名额 q = max_degree/2，看新增匹配量与谓词检查量。拖动滑条。</p>
+<div class="card">
+ <div class="legend"><span><i style="background:#2a7a55"></i>进入 best 的新匹配数（示意）</span><span><i style="background:#c25a1c"></i>因名额被截掉的被拒邻居（累计，示意）</span></div>
+ <svg id="svg" viewBox="0 0 900 320"></svg>
+ <input id="q" type="range" min="1" max="12" step="1" value="4" style="width:100%">
+ <div class="read" id="read"></div>
+ <div class="note">模拟规则（与源码的截断形状一致）：每轮取最近未访问的匹配节点作前沿，其一跳若被拒则按距离取前 q 个做二跳；二跳里匹配的才入队。图中只用来表达边际递减，并非任何真实数据集的召回率。</div>
+</div>
+</div>
+<script>
+// 玩具：一个虚构的度=24 的被拒中间层。第 i 个被拒邻居是前沿的第 i 近，(i mod 7==0) 时其邻接表含有新的匹配点，
+// 其余邻接表均为拒绝。二跳名额 q 越大，靠后的"有料"被拒邻居越可能进入本批。
+const DEG=24;
+function sim(q){
+ // 每轮只取一个前沿，做至多若干轮直到没有新匹配
+ let queue=[0],match=0,checks=0,rejected=0,trunc=0;let used=new Set();
+ for(let round=0;round<40&&queue.length;round++){
+  const front=queue.shift();
+  // 一跳：前沿有 DEG 个邻居，一半匹配一半拒，这里按位置确定性生成
+  const rej=[];
+  for(let j=0;j<DEG;j++){
+   if((j+round*3)%5===0){ queue.push(1000+round*100+j); match++; }
+   else rej.push({pos:j,id:round*100+j});
+  }
+  checks+=DEG; rej.sort((a,b)=>a.pos-b.pos);
+  const keep=rej.slice(0,q); trunc+=rej.length-keep.length;
+  for(const r of keep){
+   rejected++; checks+=DEG;
+   if(r.id%DEG%7===0){ match++; queue.push(2000+r.id); }
+  }
+ }
+ return {match,checks,rejected,trunc};
+}
+const W=900,H=320,ml=58,mr=24,mt=18,mb=44;
+const X=q=>ml+(q-1)/11*(W-ml-mr);
+const maxC=Math.max(...Array.from({length:12},(_,i)=>sim(i+1).checks));
+const Y=c=>mt+(1-c/maxC)*(H-mt-mb);
+const data=Array.from({length:12},(_,i)=>{const q=i+1;const s=sim(q);return {q,...s};});
+let g=`<rect x="0" y="0" width="${W}" height="${H}" fill="#fbfcfe"/>`;
+for(let k=0;k<=4;k++){const c=Math.round(maxC*k/4/10)*10;g+=`<line x1="${ml}" x2="${W-mr}" y1="${Y(c)}" y2="${Y(c)}" stroke="#e3e8f0"/><text x="${ml-8}" y="${Y(c)+4}" text-anchor="end" font-size="11" fill="#6a778c">${c}</text>`;}
+for(const q of [1,2,3,4,5,6,7,8,9,10,11,12]){g+=`<text x="${X(q)}" y="${H-mb+18}" text-anchor="middle" font-size="11" fill="#6a778c">${q}</text>`;}
+g+=`<text x="${W/2}" y="${H-8}" text-anchor="middle" font-size="12" fill="#526176">每批二跳名额 q（示意）</text><text x="16" y="${mt+8}" font-size="11" fill="#6a778c">次数</text>`;
+const line=(key,color)=>`<polyline points="${data.map(p=>X(p.q).toFixed(1)+','+Y(p[key]).toFixed(1)).join(' ')}" fill="none" stroke="${color}" stroke-width="2.6"/>`;
+g+=line('match','#2a7a55')+line('trunc','#c25a1c');
+g+=`<line id="cur" x1="0" x2="0" y1="${mt}" y2="${H-mb}" stroke="#6a778c" stroke-dasharray="4 4"/><circle id="cm" r="4.5" fill="#2a7a55"/><circle id="ct" r="4.5" fill="#c25a1c"/>`;
+const svg=document.getElementById('svg');svg.innerHTML=g;
+function show(q){const d=data[q-1];const x=X(q);document.getElementById('cur').setAttribute('x1',x);document.getElementById('cur').setAttribute('x2',x);document.getElementById('cm').setAttribute('cx',x);document.getElementById('cm').setAttribute('cy',Y(d.match));document.getElementById('ct').setAttribute('cx',x);document.getElementById('ct').setAttribute('cy',Y(d.trunc));
+ document.getElementById('read').innerHTML=`<span class="chip">名额 q = <b>${q}</b></span><span class="chip">新匹配 <b>${d.match}</b></span><span class="chip">被截掉的被拒邻居 <b>${d.trunc}</b></span><span class="chip">谓词检查 <b>${d.checks}</b></span><span class="chip">二跳被拒邻居被读 <b>${d.rejected}</b></span>`;
+ document.getElementById('q').value=q;}
+document.getElementById('q').oninput=e=>show(+e.target.value);
+show(4);
+</script>
+</body>
+</html>

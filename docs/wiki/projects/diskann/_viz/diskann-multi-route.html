@@ -1,0 +1,107 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>多跳过滤：穿过被拒邻居抵达匹配点</title>
+<!--
+viz: project=diskann
+feature: multihop-filter-search
+kind: trace-path
+source: diskann/src/graph/search/multihop_filter_search.rs#multihop_search_internal
+steps: 6
+-->
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f3f5f9;color:#182435;font:14px/1.55 "Segoe UI","Microsoft YaHei",sans-serif}
+.wrap{max-width:1060px;margin:0 auto;padding:18px 16px 22px}
+h1{font-size:19px;margin:0 0 4px}
+.sub{color:#4d5f75;font-size:13px;margin:0 0 14px}
+.cols{display:grid;grid-template-columns:1.35fr 1fr;gap:18px}
+.card{background:#fff;border:1px solid #d3dbe8;border-radius:12px;padding:12px 14px}
+.card h2{font-size:14px;margin:0 0 8px;color:#2b4a6e}
+svg{display:block;width:100%;height:auto}
+.log{font-size:13px;min-height:200px}
+.log div{margin:6px 0;padding:6px 8px;border-radius:6px;background:#f4f6fa}
+.log div.on{background:#e3effb;border-left:3px solid #2a6fb8}
+.tag{display:inline-block;padding:1px 7px;border-radius:10px;font-size:11.5px;font-weight:700;margin-right:5px}
+.m{background:#d9f2e3;color:#165a33}
+.r{background:#fde7dc;color:#8a3a12}
+.s{background:#e1e7f0;color:#324a68}
+.ctrl{display:flex;gap:8px;align-items:center;margin-top:14px;flex-wrap:wrap}
+button.bt{border:1px solid #2a5f9a;background:#fff;color:#244f80;border-radius:8px;padding:5px 14px;cursor:pointer;font:inherit}
+button.bt:hover{background:#e7f0fa}
+button.bt.primary{background:#2a5f9a;color:#fff}
+.hint{color:#566780;font-size:12.5px;margin-left:auto}
+.note{margin-top:10px;color:#45566d;font-size:12.5px}
+</style>
+</head>
+<body>
+<div class="wrap">
+<h1>一条被拒绝的路径，怎样抵达匹配点</h1>
+<p class="sub">教学图：起点 10 被拒；0 与 2、4、6 匹配。点“下一跳”按 <code>multihop_search_internal</code> 的批处理推进。</p>
+<div class="cols">
+ <div class="card">
+  <h2>图与当前批次</h2>
+  <svg id="svg" viewBox="0 0 520 300"></svg>
+  <div class="note">实心绿 = 匹配（可进结果）；实心橙 = 被拒但被用作入口；实心灰 = 被拒；灰色细线 = 未触及的边。浅蓝描边 = 本批前沿或二跳候选。</div>
+ </div>
+ <div class="card">
+  <h2>执行日志</h2>
+  <div class="log" id="log"></div>
+ </div>
+</div>
+<div class="ctrl">
+ <button class="bt" id="prev">上一步</button>
+ <button class="bt primary" id="next">下一跳 / 下一批</button>
+ <button class="bt" id="reset">重来</button>
+ <span class="hint" id="hint"></span>
+</div>
+</div>
+<script>
+// 节点：位置、是否匹配、标签
+const nodes={
+ 10:{x:55,y:150,m:false,lab:"起点·被拒"},
+ 0:{x:165,y:55,m:true,lab:"匹配"},
+ 1:{x:175,y:205,m:false,lab:"被拒"},
+ 3:{x:175,y:265,m:false,lab:"被拒"},
+ 2:{x:305,y:120,m:true,lab:"匹配"},
+ 4:{x:305,y:250,m:true,lab:"匹配"},
+ 6:{x:440,y:190,m:true,lab:"匹配（仅邻接 4）"}
+};
+const edges=[[10,0],[10,1],[10,3],[1,2],[3,4],[4,6]];
+const stages=[
+ {cap:"调用 accessor.start_point_distances：起点 10 被拒仍入队并记入被拒起点集合；visited={10}。", active:[], done:[], log:["<span class='tag s'>起点</span>10 被拒 → best=[10]，rejected={10}"]},
+ {cap:"第 1 轮取束：beam=[10]。expand_beam_filtered 给一跳邻居 0、1、3 都算距离，得到 0 接受、1 和 3 被拒。", active:[0,1,3], done:[], log:["<span class='tag s'>取束</span>beam=[10]","<span class='tag m'>接受一跳</span>0 入 best（距离最小者）","<span class='tag r'>拒绝一跳</span>1、3 已付距离，进入二跳候选"]},
+ {cap:"二跳候选按距离排序（1 在 3 前），截断到 max_degree/2=2，两个都保留。篮里是 [1, 3]。", active:[1,3], done:[], log:["<span class='tag r'>二跳输入</span>[1, 3]（均被拒，不直接进结果）"]},
+ {cap:"expand_beam_accept_only：读 1 与 3 的邻接表，只有匹配的 2、4 被算距并回调；随后插入 best。", active:[2,4], done:[1,3], log:["<span class='tag m'>接受二跳</span>2、4 入 best","<span class='tag r'>拒绝</span>二跳邻居若被拒则不回调、不算距"]},
+ {cap:"第 2 轮取束：最近的未访问节点 0。它邻接 1 与 10，都在 visited 里，无新距离与无新匹配。", active:[0], done:[1,3], log:["<span class='tag s'>取束</span>beam=[0]","<span class='tag s'>无新邻居</span>（visited 拦截）"]},
+ {cap:"第 3 轮取束：2（无新邻居）。第 4 轮取束：4，它的另一端连着 6（匹配），一跳算距后 6 直接入 best。最后按距离交付匹配点。", active:[4], done:[1,3], log:["<span class='tag s'>取束</span>beam=[2] 无新","<span class='tag m'>接受一跳</span>4 → 6，6 入 best（一跳即可，无需二跳）","<span class='tag s'>后处理</span>队列里的 10 被滤掉，只交匹配点"]}
+];
+let cur=0;
+function draw(i){
+ const s=stages[i];let g='';
+ for(const [a,b] of edges){
+  const A=nodes[a],B=nodes[b];
+  const hot=(s.active.includes(a)&&s.active.includes(b))||(s.active.includes(a)&&s.active.includes(b));
+  g+=`<line x1="${A.x}" y1="${A.y}" x2="${B.x}" y2="${B.y}" stroke="${hot?'#2a6fb8':'#c4ccd9'}" stroke-width="${hot?3:1.6}"/>`;
+ }
+ for(const k of Object.keys(nodes)){
+  const n=nodes[k],x=n.x,y=n.y,id=+k;
+  const col=n.m?'#2f8f5b':'#d06a2f';
+  g+=`<circle cx="${x}" cy="${y}" r="21" fill="${col}" stroke="${s.active.includes(id)?'#111':'#fff'}" stroke-width="${s.active.includes(id)?3:2}"/>`;
+  g+=`<text x="${x}" y="${y+5}" text-anchor="middle" font-size="15" font-weight="700" fill="#fff">${id}</text>`;
+  g+=`<text x="${x}" y="${y+36}" text-anchor="middle" font-size="11.5" fill="#45566d">${n.lab}</text>`;
+ }
+ document.getElementById('svg').innerHTML=g;
+ document.getElementById('log').innerHTML=s.log.map((l,j)=>`<div class="${j===s.log.length-1?'on':''}">${l}</div>`).join('');
+ document.getElementById('note').textContent=s.cap;
+ document.getElementById('hint').textContent=`步骤 ${i+1} / ${stages.length}`;
+}
+document.getElementById('next').onclick=()=>{if(cur<stages.length-1){cur++;draw(cur);}};
+document.getElementById('prev').onclick=()=>{if(cur>0){cur--;draw(cur);}};
+document.getElementById('reset').onclick=()=>{cur=0;draw(0);};
+draw(0);
+</script>
+</body>
+</html>

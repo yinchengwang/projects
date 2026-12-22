@@ -127,6 +127,7 @@ refs:
 - **v2 新增**：[`f33-filtered-range-search-predicate.md`](f33-filtered-range-search-predicate.md) —— 带谓词的过滤范围搜索：接受与拒绝都保留导航路径
 - **v2 新增**：[`f34-paged-search-resume.md`](f34-paged-search-resume.md) —— 分页搜索断点续搜：可增长队列、页缓冲与优先队列淘汰
 - **v2 新增**：[`f35-diverse-search-determinant.md`](f35-diverse-search-determinant.md) —— 多样性搜索：行列式去冗余
+- **v2 新增**：[`f36-multihop-filter-search.md`](f36-multihop-filter-search.md) —— 多跳过滤搜索：穿过不匹配点一步够到匹配邻居
 
 ## 关键取舍
 
