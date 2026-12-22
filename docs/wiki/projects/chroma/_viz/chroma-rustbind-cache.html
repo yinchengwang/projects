@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Rust 绑定客户端在进程内的层级与资源预算</title>
+<!-- viz: project=chroma feature=rust-bindings-client
+     source: chromadb/api/rust.py#start
+     source: chromadb/api/rust.py#__init__
+     source: chromadb/chromadb_rust_bindings.pyi#SqliteDBConfig
+     kind: cache-hierarchy
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#6b7f7f;--line:#d8e4e1;--bg:#fbfdfc;--accent:#176b55;--hot:#c4573f;--paper:#fff}
+  *{box-sizing:border-box}
+  body{margin:0;padding:20px 24px;background:var(--bg);color:var(--ink);font:13.5px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h1{font-size:17px;margin:0 0 2px}
+  .sub{color:var(--muted);font-size:12px;margin-bottom:12px}
+  .tier{border:1px solid var(--line);border-radius:10px;background:var(--paper);padding:9px 13px;margin-bottom:8px;transition:all .2s;opacity:.55}
+  .tier.on{opacity:1;border-color:var(--accent);box-shadow:0 1px 8px rgba(23,107,85,.1)}
+  .tier.hot.on{border-color:var(--hot)}
+  .tag{display:inline-block;font:11px Consolas,monospace;color:#fff;background:var(--accent);border-radius:5px;padding:1px 7px;margin-right:8px}
+  .tier.hot .tag{background:var(--hot)}
+  .name{font-weight:700}
+  .where{font:11.5px Consolas,monospace;color:var(--muted);margin-left:6px}
+  .d{font-size:12.5px;color:#33494a;margin-top:4px}
+  .code{font:11.5px Consolas,monospace;background:#eff5f3;border-radius:4px;padding:1px 5px}
+  .down{text-align:center;color:var(--muted);font-size:11px;line-height:1.2}
+  .controls{display:flex;gap:8px;align-items:center;margin:12px 0 0;flex-wrap:wrap}
+  button{font:inherit;font-size:12px;border:1px solid var(--line);border-radius:7px;padding:5px 12px;background:#fff;color:#2f4a48;cursor:pointer}
+  button:hover{border-color:var(--accent);color:var(--accent)}
+  .step{font:12px Consolas,monospace;color:var(--muted)}
+  .note{margin-top:10px;font-size:12.5px;background:#eef6f3;border-left:3px solid var(--accent);padding:7px 11px;border-radius:0 6px 6px 0;min-height:40px}
+  .formula{border:1px dashed #b9d2c8;border-radius:8px;padding:7px 12px;margin:8px 0 0;font:12px Consolas,monospace;color:#176b55;background:#f4faf7}
+</style>
+</head>
+<body>
+<h1>从文件句柄预算逐层下沉：<span style="font-family:Consolas,monospace">RustBindingsAPI</span> 在进程内怎么建起来</h1>
+<div class="sub">这层是「资源预算 → 配置对象 → 绑定对象 → 存储位置」的层级，不是内存缓存层。逐级点亮看每一步读哪个配置、生成哪个对象。</div>
+<div class="tier" data-i="0"><span class="tag">层 1 · OS 限额</span><span class="name">文件句柄上限</span><span class="where">__init__</span>
+  <div class="d">非 Windows：<span class="code">resource.getrlimit(resource.RLIMIT_NOFILE)[0]</span>；Windows：<span class="code">ctypes.windll.msvcrt._getmaxstdio()</span>。得到 <span class="code">max_file_handles</span>。</div></div>
+<div class="down">↓ 整数除法 ÷ 5</div>
+<div class="tier hot" data-i="1"><span class="tag">层 2 · 缓存预算</span><span class="name">self.hnsw_cache_size</span><span class="where">__init__</span>
+  <div class="d"><span class="code">self.hnsw_cache_size = max_file_handles // 5</span>。注释写明：每个 HNSW 索引有 4 个数据文件 + 1 个元数据文件。这是把 OS 句柄上限换算成索引缓存容量的直接做法。</div></div>
+<div class="down">↓ start() 统一映射设置</div>
+<div class="tier" data-i="2"><span class="tag">层 3 · 配置与绑定</span><span class="name">SqliteDBConfig → Bindings</span><span class="where">start()</span>
+  <div class="d"><span class="code">hash_type</span> 映射成 <span class="code">MigrationHash.MD5</span> 或 <span class="code">SHA256</span>；<span class="code">migrations</span> 映射成 <span class="code">MigrationMode.Apply</span> 或 <span class="code">Validate</span>；<span class="code">url = sqlite_persist_path</span>。再 <span class="code">chromadb_rust_bindings.Bindings(allow_reset=..., sqlite_db_config=sqlite_config, persist_path=persist_path, hnsw_cache_size=self.hnsw_cache_size)</span>。</div></div>
+<div class="down">↓ 按 is_persistent 分两支</div>
+<div class="tier" data-i="3"><span class="tag">层 4 · 持久化落地</span><span class="name">内存 / 磁盘两条路径</span><span class="where">start()</span>
+  <div class="d"><span class="code">is_persistent</span> 为假：<span class="code">persist_path=None</span>，<span class="code">sqlite_persist_path=None</span>，<span class="code">SqliteDBConfig.url=None</span>。为真：<span class="code">persist_path = settings.require("persist_directory")</span>，<span class="code">sqlite_persist_path = persist_path + "/chroma.sqlite3"</span>。两种情况下 <span class="code">Bindings</span> 都照常构造。</div></div>
+<div class="formula">max_file_handles 由 OS 决定 → hnsw_cache_size = max_file_handles // 5 → Bindings 构造参数</div>
+<div class="controls">
+  <button id="prev">上一步</button><button id="next">下一步</button>
+  <span class="step" id="step">步骤 1 / 4</span>
+</div>
+<div class="note" id="note"></div>
+<script>
+(function(){
+  var tiers=[].slice.call(document.querySelectorAll('.tier'));
+  var notes=[
+    "__init__ 不接触数据库、不构造 Bindings；它只取组件（ProductTelemetryClient）并读一次系统文件句柄上限。",
+    "这里没有单独的缓存层对象：hnsw_cache_size 是一个整数字段，之后作为 Bindings 构造参数传下去；除数是注释里写明的 5 个文件每索引。",
+    "start() 才建立绑定：先把字符串设置映射成枚举与路径，再一次性交给 Bindings 构造器（allow_reset、sqlite_db_config、persist_path、hnsw_cache_size）。",
+    "所谓本地模式不是一个单独的类，而是 start() 里 is_persistent 的布尔分支：url 与 persist_path 取 None 就是内存态，取拼接路径就是磁盘态。"
+  ];
+  var i=0;
+  function show(n){
+    i=Math.max(0,Math.min(tiers.length-1,n));
+    tiers.forEach(function(t,k){t.classList.toggle('on',k===i);});
+    document.getElementById('step').textContent='步骤 '+(i+1)+' / '+tiers.length;
+    document.getElementById('note').textContent=notes[i];
+  }
+  document.getElementById('next').onclick=function(){show(i+1);};
+  document.getElementById('prev').onclick=function(){show(i-1);};
+  show(0);
+})();
+</script>
+</body>
+</html>

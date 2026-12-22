@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>一次 add 与一次 query 的跨组件时序</title>
+<!-- viz: project=chroma feature=rust-bindings-client
+     source: chromadb/api/rust.py#_add
+     source: chromadb/api/rust.py#_query
+     source: chromadb/api/rust.py#_get
+     kind: sequence-diagram
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#6b7f7f;--line:#d8e4e1;--bg:#fbfdfc;--accent:#176b55;--hot:#c4573f;--paper:#fff}
+  *{box-sizing:border-box}
+  body{margin:0;padding:20px 24px;background:var(--bg);color:var(--ink);font:13.5px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h1{font-size:17px;margin:0 0 2px}
+  .sub{color:var(--muted);font-size:12px;margin-bottom:10px}
+  .stage{display:flex;gap:10px;margin:10px 0 6px}
+  .actor{flex:1;text-align:center;border:1px solid var(--line);border-radius:9px;background:#fff;padding:7px 6px;font-size:12px;font-weight:700;opacity:.5;transition:all .2s}
+  .actor.on{opacity:1;border-color:var(--accent);color:var(--accent);box-shadow:0 1px 7px rgba(23,107,85,.12)}
+  .actor .sm{display:block;font:10.5px Consolas,monospace;color:var(--muted);font-weight:400;margin-top:2px}
+  .lane{position:relative;padding-left:26px}
+  .msg{position:relative;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:7px 11px;margin:7px 0;font-size:12.5px;opacity:.45;transition:all .2s}
+  .msg.on{opacity:1;border-color:#a8ccbf;background:#f6fbf9}
+  .msg.hot.on{border-color:#e2b3a5;background:#fdf6f3}
+  .msg .num{position:absolute;left:-26px;top:7px;width:19px;height:19px;border-radius:50%;background:var(--accent);color:#fff;font:11px Consolas,monospace;text-align:center;line-height:19px}
+  .msg.hot .num{background:var(--hot)}
+  .msg .from{font:11px Consolas,monospace;color:var(--muted);margin-right:6px}
+  .code{font:11.5px Consolas,monospace;background:#eef5f3;border-radius:4px;padding:1px 5px}
+  .why{margin-top:10px;font-size:12.5px;border-left:3px solid var(--accent);background:#eef6f3;padding:7px 11px;border-radius:0 6px 6px 0;min-height:44px}
+  .controls{display:flex;gap:8px;align-items:center;margin:12px 0 0;flex-wrap:wrap}
+  button{font:inherit;font-size:12px;border:1px solid var(--line);border-radius:7px;padding:5px 12px;background:#fff;color:#2f4a48;cursor:pointer}
+  button:hover{border-color:var(--accent);color:var(--accent)}
+  .step{font:12px Consolas,monospace;color:var(--muted)}
+</style>
+</head>
+<body>
+<h1>一次 <span style="font-family:Consolas,monospace">add</span> 与一次 <span style="font-family:Consolas,monospace">query</span>：从上层到 Bindings 再回来</h1>
+<div class="sub">四个参与者都在同一个进程里；没有 HTTP 服务端、没有 socket、没有响应 JSON 解析。虚框的「FastAPI 后端」是这条路径不经过的对照。</div>
+<div class="stage">
+  <div class="actor" data-a="0">Collection<span class="sm">门面 / CollectionCommon</span></div>
+  <div class="actor" data-a="1">RustBindingsAPI<span class="sm">chromadb/api/rust.py</span></div>
+  <div class="actor" data-a="2">Bindings<span class="sm">chromadb_rust_bindings</span></div>
+  <div class="actor" data-a="3">Rust 内核<span class="sm">进程内存储与索引</span></div>
+</div>
+<div class="lane" id="lane">
+  <div class="msg" data-m="0"><span class="num">1</span><span class="from">Collection → RustBindingsAPI</span><span class="code">_add(ids, collection_id, embeddings, metadatas, documents, uris, tenant, database)</span>。门面已先完成参数校验、批量与嵌入，之后才到后端。<span class="why" style="display:none"></span></div>
+  <div class="msg" data-m="1"><span class="num">2</span><span class="from">RustBindingsAPI 内部</span>先 <span class="code">product_telemetry_client.capture(CollectionAddEvent(collection_uuid=str(collection_id), add_amount=len(ids), ...))</span>，再调绑定：<span class="code">self.bindings.add(ids, str(collection_id), embeddings, metadatas, documents, uris, tenant, database)</span>。注意 wrapper 参数里 <span class="code">collection_id</span> 在前，而绑定签名里 <span class="code">ids</span> 在前。</div>
+  <div class="msg hot" data-m="2"><span class="num">3</span><span class="from">Bindings → 内核</span>进程内调用，列表跨 FFI 传入；写入底层存储后返回 <span class="code">bool</span>，wrapper 原样返回给 <span class="code">_add</span> 的调用者。整个过程没有网络。</div>
+  <div class="msg" data-m="3"><span class="num">4</span><span class="from">Collection → RustBindingsAPI</span>稍后一次查询：<span class="code">_query(collection_id, query_embeddings, ids, n_results, where, where_document, include, tenant, database)</span>。</div>
+  <div class="msg" data-m="4"><span class="num">5</span><span class="from">RustBindingsAPI 内部</span>发 <span class="code">CollectionQueryEvent(...)</span> 后调 <span class="code">self.bindings.query(str(collection_id), ids, query_embeddings, n_results, json.dumps(where) if where else None, json.dumps(where_document) if where_document else None, include, tenant, database)</span>。这里只把 <span class="code">where</span> 与 <span class="code">where_document</span> 编码成字符串，<span class="code">include</span> 原样传。</div>
+  <div class="msg hot" data-m="5"><span class="num">6</span><span class="from">Bindings → 内核 → 回传</span>返回 <span class="code">QueryResponse</span> 对象，wrapper 用它的 <span class="code">ids</span>、<span class="code">embeddings</span>、<span class="code">documents</span>、<span class="code">uris</span>、<span class="code">metadatas</span>、<span class="code">distances</span> 构造 <span class="code">QueryResult(included=include, data=None, ...)</span>。中间没有 <span class="code">json.loads</span>。</div>
+</div>
+<div class="why" id="why"></div>
+<div class="controls">
+  <button id="prev">上一步</button><button id="next">下一步</button>
+  <span class="step" id="step">步骤 1 / 6</span>
+</div>
+<script>
+(function(){
+  var msgs=[].slice.call(document.querySelectorAll('.msg'));
+  var actors=[].slice.call(document.querySelectorAll('.actor'));
+  var why=[
+    "第 1 步只是接口交接：门面完成了校验与嵌入，后端看到的是已经处理好的列表与 UUID。",
+    "第 2 步体现「先监控、后调用」：遥测在绑定调用前发出，因此事件里的计数来自入参而非结果。",
+    "第 3 步是这条路径短的原因：绑定调用就是进程内的函数调用，省掉了 HTTP 往返；但列表仍要跨 FFI 传一次。",
+    "第 4 步与第 1 步对称：查询同样以已经嵌入的 query_embeddings 进入后端，文本转向量不在这里做。",
+    "第 5 步是这一层转换最明显的例子：过滤条件变成 JSON 文本穿过边界，include 则原样透传（.pyi 里它是字符串列表）。",
+    "第 6 步是结果装配：绑定响应被逐字段搬进旧式 Python 结果对象，上层不必知道绑定类型的存在。"
+  ];
+  var aMap=[1,1,2,1,1,2];
+  var i=0;
+  function show(n){
+    i=Math.max(0,Math.min(msgs.length-1,n));
+    msgs.forEach(function(m,k){m.classList.toggle('on',k===i);});
+    actors.forEach(function(a){a.classList.toggle('on',a.getAttribute('data-a')===String(aMap[i]));});
+    document.getElementById('why').textContent=why[i];
+    document.getElementById('step').textContent='步骤 '+(i+1)+' / '+msgs.length;
+  }
+  document.getElementById('next').onclick=function(){show(i+1);};
+  document.getElementById('prev').onclick=function(){show(i-1);};
+  show(0);
+})();
+</script>
+</body>
+</html>

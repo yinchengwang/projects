@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>ChromaCollection 的状态推进：add 与 query 每步改了什么</title>
+<!-- viz: project=chroma feature=rust-chroma-client
+     source: rust/chroma/src/collection.rs#ChromaCollection
+     source: rust/chroma/src/collection.rs#add
+     source: rust/chroma/src/collection.rs#query
+     source: rust/chroma/src/collection.rs#modify
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#6b7f7f;--line:#d8e4e1;--bg:#fbfdfc;--accent:#176b55;--hot:#c4573f;--paper:#fff}
+  *{box-sizing:border-box}
+  body{margin:0;padding:20px 24px;background:var(--bg);color:var(--ink);font:13.5px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h1{font-size:17px;margin:0 0 2px}
+  .sub{color:var(--muted);font-size:12px;margin-bottom:12px}
+  .machine{display:flex;flex-direction:column;gap:0}
+  .st{border:1px solid var(--line);border-radius:10px;background:var(--paper);padding:9px 13px;transition:all .2s;opacity:.55}
+  .st.on{opacity:1;border-color:var(--accent);box-shadow:0 1px 8px rgba(23,107,85,.12)}
+  .st.hot.on{border-color:var(--hot);box-shadow:0 1px 8px rgba(196,87,63,.14)}
+  .st .hd{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap}
+  .st .no{font:12px Consolas,monospace;color:#fff;background:var(--accent);border-radius:5px;padding:1px 7px}
+  .st.hot .no{background:var(--hot)}
+  .st .fn{font:700 13px Consolas,monospace}
+  .st .file{font:11px Consolas,monospace;color:var(--muted)}
+  .st .d{font-size:12.5px;color:#33494a;margin-top:5px}
+  .code{font:11.5px Consolas,monospace;background:#eff5f3;border-radius:4px;padding:1px 5px}
+  .arrow{text-align:center;color:var(--muted);font-size:11px;line-height:1.3}
+  .panel{margin-top:12px;border:1px solid var(--line);border-radius:10px;background:#fff;padding:9px 12px;font-size:12.5px}
+  .panel .k{font:10.5px Consolas,monospace;color:var(--muted);letter-spacing:.4px}
+  .fields{display:flex;gap:8px;margin-top:6px;flex-wrap:wrap}
+  .f{border:1px solid var(--line);border-radius:7px;padding:5px 9px;font:11.5px Consolas,monospace;background:#f8fbfa;min-width:150px}
+  .f .v{display:block;color:var(--accent);font-weight:700;margin-top:2px}
+  .f.chg{border-color:var(--hot);background:#fdf4f1}
+  .f.chg .v{color:var(--hot)}
+  .controls{display:flex;gap:8px;align-items:center;margin:12px 0 0;flex-wrap:wrap}
+  button{font:inherit;font-size:12px;border:1px solid var(--line);border-radius:7px;padding:5px 12px;background:#fff;color:#2f4a48;cursor:pointer}
+  button:hover{border-color:var(--accent);color:var(--accent)}
+  .step{font:12px Consolas,monospace;color:var(--muted)}
+</style>
+</head>
+<body>
+<h1><span style="font-family:Consolas,monospace">ChromaCollection</span> 三字段的状态推进</h1>
+<div class="sub">句柄字段：<span style="font-family:Consolas,monospace">client</span>（ChromaHttpClient）、<span style="font-family:Consolas,monospace">collection</span>（Arc&lt;Collection&gt;，含 id/name/version/metadata/schema）、<span style="font-family:Consolas,monospace">embedding_function</span>（Option&lt;Arc&lt;ErasedEF&gt;&gt;）。观察多数操作只读、只有 modify 会换 Arc。</div>
+<div class="machine" id="machine">
+  <div class="st" data-i="0"><div class="hd"><span class="no">1</span><span class="fn">get_collection</span><span class="file">ChromaHttpClient::get_collection → ChromaCollection::new</span></div>
+    <div class="d">GET <span class="code">/api/v2/tenants/{t}/databases/{d}/collections/{name}</span> 拿回 <span class="code">chroma_types::Collection</span>；构造句柄时 <span class="code">default_embedding_function</span> 只在 schema 的 <span class="code">dense_embedding_function_configuration</span> 为 <span class="code">Known(ChromaCloudQwen…)</span> 时挂上函数，其余为 <span class="code">None</span>。</div></div>
+  <div class="arrow">↓ 调用方 add（embeddings 可为 None）</div>
+  <div class="st" data-i="1"><div class="hd"><span class="no">2</span><span class="fn">add → resolve_embeddings</span><span class="file">collection.rs 1185</span></div>
+    <div class="d"><span class="code">embeddings.into_optional_embeddings()</span> 为 <span class="code">None</span> → 要求 <span class="code">documents</span> 每项为 <span class="code">Some</span>（否则 <span class="code">MissingDocumentsForEmbedding</span>）→ <span class="code">embed_documents(input).await?</span> → <span class="code">embed_with(input, false)</span>；<span class="code">embedding_function.as_ref()</span> 为 <span class="code">None</span> 则 <span class="code">MissingEmbeddingFunction</span>。</div></div>
+  <div class="arrow">↓ 得到 Vec&lt;Vec&lt;f32&gt;&gt;，构造请求</div>
+  <div class="st" data-i="2"><div class="hd"><span class="no">3</span><span class="fn">add → AddCollectionRecordsRequest</span><span class="file">collection.rs 844</span></div>
+    <div class="d"><span class="code">AddCollectionRecordsRequest::try_new(tenant, database, collection_id, ids, embeddings, documents, uris, metadatas)?</span> → <span class="code">into_payload()</span> → <span class="code">send(false, "add", "add", Method::POST, Some(request)).await</span>。句柄 <span class="code">collection</span> 不动（版本不更新）。</div></div>
+  <div class="arrow">↓ 另一条路径：query（query_embeddings 必须由调用方给）</div>
+  <div class="st" data-i="3"><div class="hd"><span class="no">4</span><span class="fn">query → QueryRequest</span><span class="file">collection.rs 592</span></div>
+    <div class="d"><span class="code">QueryRequest::try_new(tenant, database, collection_id, ids, r#where, query_embeddings, n_results.unwrap_or(10), include.unwrap_or_else(IncludeList::default_query))?</span> → <span class="code">into_payload()?</span> → <span class="code">send(true, "query", "query", Method::POST, Some(request)).await</span> → 返回 <span class="code">QueryResponse</span>。</div></div>
+  <div class="arrow">↓ 需要改名或改元数据时走 &amp;mut self</div>
+  <div class="st hot" data-i="4"><div class="hd"><span class="no">5</span><span class="fn">modify → PUT 后替换 Arc</span><span class="file">collection.rs 477</span></div>
+    <div class="d"><span class="code">send::&lt;_, serde_json::Value&gt;(false, "modify", "", Method::PUT, Some(json!({"new_name":…, "new_metadata":…}))).await?</span> 成功后才 <span class="code">let mut updated_collection = (*self.collection).clone();</span> 覆写 <span class="code">name</span>/<span class="code">metadata</span>，<span class="code">self.collection = Arc::new(updated_collection)</span>。这是唯一改写集合模型的方法。</div></div>
+  <div class="arrow">↓ 可手动换嵌入函数</div>
+  <div class="st" data-i="5"><div class="hd"><span class="no">6</span><span class="fn">set_embedding_function</span><span class="file">collection.rs 244</span></div>
+    <div class="d"><span class="code">self.embedding_function = embedding_function.map(erase_embedding_function)</span>：只换 <span class="code">embedding_function</span> 字段（或清成 <span class="code">None</span>）；<span class="code">client</span> 与 <span class="code">collection</span> 不变。</div></div>
+</div>
+<div class="panel">
+  <div class="k">此刻的句柄状态</div>
+  <div class="fields" id="fields"></div>
+</div>
+<div class="controls">
+  <button id="prev">上一步</button><button id="next">下一步</button>
+  <span class="step" id="step">步骤 1 / 6</span>
+</div>
+<script>
+(function(){
+  var sts=[].slice.call(document.querySelectorAll('.st'));
+  var i=0;
+  function render(){
+    var wrap=document.getElementById('fields'); wrap.innerHTML='';
+    fields.forEach(function(p){
+      var d=document.createElement('div'); d.className='f';
+      d.innerHTML='<span class="k">'+p+'</span><span class="v">'+ (p==='client (ChromaHttpClient)' ? 'base_url / 重试策略 / 鉴权' : p==='collection (Arc&lt;Collection&gt;)' ? 'name=notes, version=v' : 'None 或 Some(Arc&lt;dyn EF&gt;)') +'</span>';
+      wrap.appendChild(d);
+    });
+  }
+  var fields=['client (ChromaHttpClient)','collection (Arc&lt;Collection&gt;)','embedding_function (Option&lt;Arc&gt;)'];
+  function show(n){
+    i=Math.max(0,Math.min(sts.length-1,n));
+    sts.forEach(function(t,k){t.classList.toggle('on',k===i);});
+    render();
+    document.getElementById('step').textContent='步骤 '+(i+1)+' / '+sts.length;
+  }
+  document.getElementById('next').onclick=function(){show(i+1);};
+  document.getElementById('prev').onclick=function(){show(i-1);};
+  show(0);
+})();
+</script>
+</body>
+</html>

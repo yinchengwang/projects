@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>写前嵌入解析与 modify 的条件组合</title>
+<!-- viz: project=chroma feature=rust-chroma-client
+     source: rust/chroma/src/collection.rs#resolve_embeddings
+     source: rust/chroma/src/collection.rs#resolve_update_embeddings
+     source: rust/chroma/src/collection.rs#modify
+     kind: matrix-grid
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#6b7f7f;--line:#d8e4e1;--bg:#fbfdfc;--accent:#176b55;--hot:#c4573f;--paper:#fff}
+  *{box-sizing:border-box}
+  body{margin:0;padding:20px 24px;background:var(--bg);color:var(--ink);font:13.5px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h1{font-size:17px;margin:0 0 2px}
+  .sub{color:var(--muted);font-size:12px;margin-bottom:12px}
+  table{border-collapse:separate;border-spacing:6px;width:100%}
+  th,td{border:1px solid var(--line);border-radius:8px;padding:7px 9px;font-size:12.5px;text-align:left;vertical-align:top;background:#fff}
+  th{background:#eef5f3;font-size:12px;font-weight:700}
+  td{opacity:.55;transition:all .2s}
+  td.on{opacity:1;border-color:var(--accent)}
+  td.on.no{border-color:var(--hot);background:#fdf4f1}
+  .code{font:11.5px Consolas,monospace;background:#eff5f3;border-radius:4px;padding:1px 4px}
+  .tag{font:11px Consolas,monospace;border-radius:4px;padding:1px 6px;color:#fff;background:var(--accent);margin-right:5px}
+  .tag.no{background:var(--hot)}
+  .note{margin-top:11px;font-size:12.5px;background:#eef6f3;border-left:3px solid var(--accent);padding:7px 11px;border-radius:0 6px 6px 0;min-height:46px}
+  .controls{display:flex;gap:8px;align-items:center;margin:12px 0 0;flex-wrap:wrap}
+  button{font:inherit;font-size:12px;border:1px solid var(--line);border-radius:7px;padding:5px 12px;background:#fff;color:#2f4a48;cursor:pointer}
+  button:hover{border-color:var(--accent);color:var(--accent)}
+  .step{font:12px Consolas,monospace;color:var(--muted)}
+</style>
+</head>
+<body>
+<h1>写前嵌入解析与 modify 的条件组合：哪条路让谁赢</h1>
+<div class="sub">每一格是一种输入组合在源码里的落点。逐步只看一个函数，看它的前几个 if 把哪些组合短路掉。</div>
+<table id="grid">
+  <tr><th>输入组合</th><th>落到的分支</th><th>结果</th></tr>
+  <tr><td data-s="0">add/upsert：<span class="code">embeddings = Some(…)</span></td>
+    <td><span class="tag">resolve_embeddings</span>第一句 <span class="code">if let Some(embeddings) = embeddings { return Ok(embeddings); }</span></td>
+    <td>原样返回，<b>不</b>调用嵌入函数，也不看 documents。</td></tr>
+  <tr><td data-s="0"><span class="code">embeddings = None</span>，<span class="code">documents = None</span></td>
+    <td><span class="code">documents.as_ref().ok_or(MissingDocumentsForEmbedding)?</span></td>
+    <td>返回 <span class="code">Err(MissingDocumentsForEmbedding)</span>。</td></tr>
+  <tr><td data-s="0"><span class="code">embeddings = None</span>，文档列含任一项 <span class="code">None</span></td>
+    <td><span class="code">document.as_deref().ok_or(MissingDocumentsForEmbedding)?</span></td>
+    <td>同样报错；这条路径要求<b>每条</b>记录都有文本。</td></tr>
+  <tr><td data-s="0">以上都通过 → <span class="code">embed_documents(input).await?</span></td>
+    <td><span class="code">embed_with</span> 取 <span class="code">embedding_function.as_ref()</span></td>
+    <td>为 <span class="code">None</span> 则 <span class="code">MissingEmbeddingFunction</span>；否则调 <span class="code">embed_strs</span>，再核对返回条数等于输入条数。</td></tr>
+  <tr><td data-s="1">update：<span class="code">embeddings.is_some()</span> 或 <span class="code">documents.is_none()</span> 或 无嵌入函数</td>
+    <td><span class="code">resolve_update_embeddings</span> 的第一个 <span class="code">if … { return Ok(embeddings); }</span></td>
+    <td>原样返回传入值（可以是 <span class="code">None</span>）。</td></tr>
+  <tr><td data-s="1">update：三者都不成立，且有文档</td>
+    <td><span class="code">filter_map(|document| document.as_deref())</span> 只收集非空文档</td>
+    <td>全为空返回 <span class="code">Ok(None)</span>；否则按原位置还原成 <span class="code">Vec&lt;Option&lt;Vec&lt;f32&gt;&gt;&gt;</span>，数量不足报 <span class="code">EmbeddingFunctionError</span>。</td></tr>
+  <tr><td data-s="2">modify：<span class="code">new_name = Some</span> / <span class="code">new_metadata = Some</span></td>
+    <td><span class="code">send(... Method::PUT ...)</span> 成功后才克隆并覆写</td>
+    <td>服务端失败则本地模型完全不变；成功时 <span class="code">self.collection = Arc::new(updated)</span>，<span class="code">version</span> 不在此改写。</td></tr>
+  <tr><td data-s="2">modify：两者都 <span class="code">None</span></td>
+    <td>仍然发送 PUT 与 JSON 体，返回后不变更模型</td>
+    <td>文档说明合法但无效果；<span class="code">&amp;mut self</span> 只表示可能改。</td></tr>
+</table>
+<div class="note" id="note"></div>
+<div class="controls">
+  <button id="next">下一组</button>
+  <span class="step" id="step">条件组 1 / 3</span>
+</div>
+<script>
+(function(){
+  var tds=[].slice.call(document.querySelectorAll('td[data-s]'));
+  var notes=[
+    "add 与 upsert 共用 resolve_embeddings：先看 embeddings 是否已给；给了就短路。没给则要求 documents 列存在且每项非空文本，再进入 embed_with 的取函数与条数核对。",
+    "update 用 resolve_update_embeddings：三种情况短路（已给向量 / 没给文档 / 没嵌入函数），其余情况只对非空文档编码，并保持与列位置对齐；这是「部分更新」与「新增/整条覆盖」的核心差异。",
+    "modify 与嵌入无关：它只做一次 PUT，成功后才克隆模型、改 name/metadata、替换 Arc；user 视图里的句柄自身独立，clone 出去的旧句柄仍指向旧 Arc。"
+  ];
+  var i=0;
+  function show(n){
+    i=Math.max(0,Math.min(notes.length-1,n));
+    tds.forEach(function(td){td.classList.toggle('on', td.getAttribute('data-s')===String(i));});
+    document.getElementById('note').textContent=notes[i];
+    document.getElementById('step').textContent='条件组 '+(i+1)+' / '+notes.length;
+  }
+  document.getElementById('next').onclick=function(){show((i+1)%notes.length);};
+  show(0);
+})();
+</script>
+</body>
+</html>

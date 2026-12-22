@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>一次带自动嵌入的 add 的各阶段时间线</title>
+<!-- viz: project=chroma feature=rust-chroma-client
+     source: rust/chroma/src/collection.rs#add
+     source: rust/chroma/src/collection.rs#resolve_embeddings
+     source: rust/chroma/src/collection.rs#embed_with
+     source: rust/chroma/src/collection.rs#send_with_query
+     kind: timeline-gantt
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#6b7f7f;--line:#d8e4e1;--bg:#fbfdfc;--accent:#176b55;--hot:#c4573f;--paper:#fff}
+  *{box-sizing:border-box}
+  body{margin:0;padding:20px 24px;background:var(--bg);color:var(--ink);font:13.5px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h1{font-size:17px;margin:0 0 2px}
+  .sub{color:var(--muted);font-size:12px;margin-bottom:12px}
+  .axis{display:flex;margin:0 0 6px 190px;font:11px Consolas,monospace;color:var(--muted)}
+  .axis span{flex:1;text-align:left;padding-left:2px;border-left:1px solid var(--line)}
+  .lane{display:flex;align-items:stretch;margin-bottom:6px}
+  .lbl{flex:0 0 186px;font:12px Consolas,monospace;color:#2f4a48;padding:6px 8px 6px 0;text-align:right}
+  .track{flex:1;position:relative;height:28px;background:#f2f6f5;border:1px solid var(--line);border-radius:6px;overflow:hidden}
+  .bar{position:absolute;top:0;bottom:0;display:flex;align-items:center;justify-content:center;font:11px Consolas,monospace;color:#fff;white-space:nowrap}
+  .b1{background:#176b55}.b2{background:#3f8f78}.b3{background:#c4573f}.b4{background:#79b29f;color:#12352d}
+  .note{margin-top:11px;font-size:12.5px;background:#eef6f3;border-left:3px solid var(--accent);padding:7px 11px;border-radius:0 6px 6px 0;min-height:46px}
+  .code{font:11.5px Consolas,monospace;background:#eff5f3;border-radius:4px;padding:1px 5px}
+  .controls{display:flex;gap:8px;align-items:center;margin:12px 0 0;flex-wrap:wrap}
+  button{font:inherit;font-size:12px;border:1px solid var(--line);border-radius:7px;padding:5px 12px;background:#fff;color:#2f4a48;cursor:pointer}
+  button:hover{border-color:var(--accent);color:var(--accent)}
+  .step{font:12px Consolas,monospace;color:var(--muted)}
+</style>
+</head>
+<body>
+<h1>一次 <span style="font-family:Consolas,monospace">add(ids, None, Some(docs), None, None)</span> 的时间线</h1>
+<div class="sub">同一时刻只有一条线在跑：这是 <span style="font-family:Consolas,monospace">async fn</span> 的 await 顺序，不是并行度。条形长度只示意「本地 CPU 与远端 I/O」的先后与占比，不是实测耗时。</div>
+<div class="axis"><span>① 解析/校验</span><span>② 嵌入</span><span>③ 构造请求</span><span>④ HTTP 往返</span><span>⑤ 响应</span></div>
+<div class="lane"><div class="lbl">resolve_embeddings</div><div class="track"><div class="bar b1" style="left:0;width:20%">None → 收集 documents</div></div></div>
+<div class="lane"><div class="lbl">embed_documents → embed_with</div><div class="track"><div class="bar b2" style="left:20%;width:24%">embed_strs(input).await</div></div></div>
+<div class="lane"><div class="lbl">AddCollectionRecordsRequest</div><div class="track"><div class="bar b1" style="left:44%;width:12%">try_new / into_payload</div></div></div>
+<div class="lane"><div class="lbl">send_with_query → client.send</div><div class="track"><div class="bar b3" style="left:56%;width:32%">POST collection_add（跨进程网络）</div></div></div>
+<div class="lane"><div class="lbl">返回句柄</div><div class="track"><div class="bar b4" style="left:88%;width:12%">读出 AddCollectionRecordsResponse；句柄 collection 未变</div></div></div>
+<div class="note" id="note"></div>
+<div class="controls">
+  <button id="next">下一段</button>
+  <span class="step" id="step">阶段 1 / 5</span>
+</div>
+<script>
+(function(){
+  var bars=[].slice.call(document.querySelectorAll('.bar'));
+  var notes=[
+    "阶段 1（本地，零网络）：IntoOptionalEmbeddings 把 None 原样返回；resolve_embeddings 检查 documents 为 Some 且每条非 None，否则直接 Err(MissingDocumentsForEmbedding)，不会进入后续阶段。",
+    "阶段 2（本地 CPU 或远端请求）：embed_with 先取 self.embedding_function，没有则 Err(MissingEmbeddingFunction)；再调 embed_strs 或 embed_query_strs（这里 query=false）；返回数量必须等于输入条数，否则 Err(EmbeddingFunctionError)。若嵌入函数是 Ollama，本阶段内部又是一次独立的 HTTP 往返。",
+    "阶段 3（本地）：AddCollectionRecordsRequest::try_new 整理出请求对象，into_payload() 得到可序列化载荷；这一步失败会以问号返回，不会发任何网络请求。",
+    "阶段 4（跨进程）：send(false, add, add, Method::POST, Some(request)) → send_with_query 拼 /api/v2/tenants/{t}/databases/{d}/collections/{id}/add 与 operation_name=collection_add；read_only=false 走 client.send（含鉴权与重试策略）。",
+    "阶段 5（装配与返回）：反序列化为 AddCollectionRecordsResponse 返回给调用方；句柄未改 collection，所以 version() 仍是旧值，要重新 get_collection 才能看到服务端的新版本。"
+  ];
+  var i=0;
+  function show(n){
+    i=Math.max(0,Math.min(bars.length-1,n));
+    bars.forEach(function(b,k){b.style.opacity = (k<=i ? '1' : '0.25');});
+    document.getElementById('note').textContent=notes[i];
+    document.getElementById('step').textContent='阶段 '+(i+1)+' / '+bars.length;
+  }
+  document.getElementById('next').onclick=function(){show(i<bars.length-1?i+1:0);};
+  show(0);
+})();
+</script>
+</body>
+</html>

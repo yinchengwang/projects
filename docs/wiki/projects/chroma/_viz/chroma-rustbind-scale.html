@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Rust 绑定的参数与返回：哪些原样子，哪些改形了</title>
+<!-- viz: project=chroma feature=rust-bindings-client
+     source: chromadb/api/rust.py#_get
+     source: chromadb/api/rust.py#_query
+     source: chromadb/api/rust.py#_add
+     kind: space-scale
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#6b7f7f;--line:#d8e4e1;--bg:#fbfdfc;--accent:#176b55;--hot:#c4573f;--paper:#fff}
+  *{box-sizing:border-box}
+  body{margin:0;padding:20px 24px;background:var(--bg);color:var(--ink);font:13.5px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h1{font-size:17px;margin:0 0 2px}
+  .sub{color:var(--muted);font-size:12px;margin-bottom:12px}
+  .grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+  .card{border:1px solid var(--line);border-radius:10px;background:#fff;padding:9px 12px;opacity:.55;transition:all .2s}
+  .card.on{opacity:1;border-color:var(--accent);box-shadow:0 1px 7px rgba(23,107,85,.1)}
+  .card.hot.on{border-color:var(--hot)}
+  .hd{font-weight:700;font-size:10.5px;letter-spacing:.3px}
+  .small{font-size:12.5px;color:#33494a;margin-top:5px}
+  .scale{display:flex;align-items:center;gap:0;height:26px;border:1px solid var(--line);border-radius:6px;overflow:hidden;margin-top:6px;font:10.5px Consolas,monospace}
+  .seg{height:100%;display:flex;align-items:center;justify-content:center;color:#fff;white-space:nowrap;overflow:hidden}
+  .s1{background:#176b55}.s2{background:#3f8f78}.s3{background:#79b29f;color:#153d33}.s4{background:#c4573f}.s5{background:#d9a495;color:#4a2017}
+  .note{margin-top:11px;font-size:12.5px;background:#eef6f3;border-left:3px solid var(--accent);padding:7px 11px;border-radius:0 6px 6px 0;min-height:44px}
+  .controls{display:flex;gap:8px;align-items:center;margin:12px 0 0;flex-wrap:wrap}
+  button{font:inherit;font-size:12px;border:1px solid var(--line);border-radius:7px;padding:5px 12px;background:#fff;color:#2f4a48;cursor:pointer}
+  button:hover{border-color:var(--accent);color:var(--accent)}
+  .step{font:12px Consolas,monospace;color:var(--muted)}
+  code{font:11.5px Consolas,monospace;background:#eff5f3;border-radius:4px;padding:1px 4px}
+  .sub2{font:11px Consolas,monospace;color:var(--muted);margin-top:3px}
+</style>
+</head>
+<body>
+<h1>四类参数在进入绑定前的「变形程度」对照</h1>
+<div class="sub">这不是内存占用测量，而是逐参数看 wrapper 做过什么：原样透传 / 转字符串 / 转 JSON 文本 / 补默认值。条形的长度只是示意类别占比，非字节数。</div>
+<div class="grid">
+  <div class="card" data-i="0"><div class="hd">_add(ids, collection_id, embeddings, metadatas, documents, uris, ...)</div>
+    <div class="scale"><div class="seg s1" style="width:55%">ids / embeddings / metadata 原样</div><div class="seg s2" style="width:20%">collection_id→str</div><div class="seg s5" style="width:25%">tenant / database 原样</div></div>
+    <div class="small">绑定调用的参数顺序与 wrapper 不同：绑定是 <code>(ids, collection_id, embeddings, ...)</code>，wrapper 先收 <code>collection_id</code> 再收 <code>ids</code>，靠位置重排而非关键字。</div></div>
+  <div class="card" data-i="1"><div class="hd">_get(collection_id, ids, where, limit, offset, where_document, include, ...)</div>
+    <div class="scale"><div class="seg s1" style="width:30%">ids/include 原样</div><div class="seg s4" style="width:38%">where→json.dumps</div><div class="seg s5" style="width:17%">offset or 0</div><div class="seg s2" style="width:15%">id→str</div></div>
+    <div class="small"><code>where</code> 为空传 <code>None</code>，否则 <code>json.dumps(where)</code>；<code>offset or 0</code> 把 <code>None</code> 补成 0；返回 <code>GetResponse</code> 逐字段搬进 <code>GetResult(included=include, data=None, ...)</code>。</div></div>
+  <div class="card hot" data-i="2"><div class="hd">_query(collection_id, query_embeddings, ids, n_results, where, where_document, include, ...)</div>
+    <div class="scale"><div class="seg s1" style="width:36%">query_embeddings 原样</div><div class="seg s4" style="width:42%">两个 where 都→json.dumps</div><div class="seg s5" style="width:22%">include 原样</div></div>
+    <div class="small">两个过滤条件各自 <code>json.dumps</code>；<code>include</code> 原样传给绑定。响应 <code>QueryResponse</code> 的 <code>distances</code> 直接被包进 <code>QueryResult</code>，中间没有 <code>json.loads</code>。</div></div>
+  <div class="card" data-i="3"><div class="hd">不支持的操作（fork / search / 条件事务 / 附加函数）</div>
+    <div class="scale"><div class="seg s4" style="width:100%">NotImplementedError（根本不进 Bindings）</div></div>
+    <div class="small">这些方法在 <code>RustBindingsAPI</code> 里直接 <code>raise NotImplementedError</code>，消息写明仅 <code>HttpClient</code> 支持；不传参数、不建对象，能力边界在 wrapper 入口处就封住。</div></div>
+</div>
+<div class="note" id="note"></div>
+<div class="controls">
+  <button id="prev">上一步</button><button id="next">下一步</button>
+  <span class="step" id="step">步骤 1 / 4</span>
+</div>
+<script>
+(function(){
+  var cards=[].slice.call(document.querySelectorAll('.card'));
+  var notes=[
+    "写路径的四类参数里，大列表全部原样过 FFI；wrapper 只改标识与顺序。遥测在调用前用入参长度计数。",
+    "读单条路径：两个过滤结构变 JSON 文本，计数字段可选，include 原样；返回时做一次装配。",
+    "查询路径与读取同构，只是过滤条件有 where 与 where_document 两个，且结果多了 distances 列表。",
+    "第四类不涉及参数形状：不支持的方法在入口直接抛错，因此本地与 HttpClient 能力集不同。"
+  ];
+  var i=0;
+  function show(n){
+    i=Math.max(0,Math.min(cards.length-1,n));
+    cards.forEach(function(c,k){c.classList.toggle('on',k===i);});
+    document.getElementById('note').textContent=notes[i];
+    document.getElementById('step').textContent='步骤 '+(i+1)+' / '+cards.length;
+  }
+  document.getElementById('next').onclick=function(){show(i+1);};
+  document.getElementById('prev').onclick=function(){show(i-1);};
+  show(0);
+})();
+</script>
+</body>
+</html>

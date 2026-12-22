@@ -191,7 +191,9 @@ refs:
 - **v2 新增**：[`f74-default-embedding-function.md`](f74-default-embedding-function.md) —— DefaultEmbeddingFunction 默认模型：壳类延迟导入 ONNXMiniLM_L6_V2，首次调用才下载校验解压六个 ONNX 文件，按 32 条分批、每条 ≤256 token，掩码均值池化后 L2 归一化
 
 - **v2 新增**：[`f75-external-embedding-function-family.md`](f75-external-embedding-function-family.md) —— 外部厂商 EmbeddingFunction 家族：同一协议下 OpenAI/Cohere/Jina 等各自封装 SDK 或 httpx，配置只存环境变量名与模型参数，不存 api_key
-- **v2 新增**：[`f76-bm25-sparse-embedding.md`](f76-bm25-sparse-embedding.md) —— BM25 稀疏嵌入：Bm25EmbeddingFunction 委托 fastembed 的 Bm25 编码，经 normalize_sparse_vector 规整为升序 indices/values 平列列表，集合层按 schema 稀疏字段自动调用与回填
+- **v2 新增**：[`f76-bm25-sparse-embedding.md`](f76-bm25-sparse-embedding.md) —— BM25 稀疏嵌入：Bm25EmbeddingFunction 委托 fastembed 的 Bm25 编码，经 normalize_sparse_vector 规整为升序 indices/values 并列表，集合层按 schema 稀疏字段自动调用与回填
+- **v2 新增**：[`f77-rust-bindings-client.md`](f77-rust-bindings-client.md) —— Rust 绑定客户端：RustBindingsAPI 实现 ServerAPI，按文件句柄上限算 hnsw_cache_size，把参数转成字符串/JSON 后直调进程内 Bindings（fork/search/条件事务等抛 NotImplementedError）
+- **v2 新增**：[`f78-rust-chroma-client.md`](f78-rust-chroma-client.md) —— Rust chroma 客户端：ChromaCollection 以 Arc 共享模型、modify 先 PUT 后换 Arc；add/upsert/update 写前可本地嵌入，自带 BM25 稀疏与 Ollama/Chroma Cloud 嵌入实现，全部操作异步走 reqwest
 
 ## 源码落点
 
