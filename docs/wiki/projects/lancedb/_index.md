@@ -180,3 +180,5 @@ LanceDB 与主核（多模态数据库内核 `engine/db/`）在五个核心问�
 **但有一处成熟度差距值得主核与 agent 特别警惕：「状态、配置来源、执行路径要能查询」。** PG 的 `pg_locks`、`pg_stat_activity.wait_event_type`、`EXPLAIN ANALYZE`、`pg_settings.source`，主核的 `lockstat` / `catalog_stats`，都能回答「现在什么状态、为什么这样、实际做了什么」；LanceDB 的一致性策略、融合贡献与索引覆盖状态只在 Rust 代码里，缺少系统视图。
 
 **对 AI 工程，十个机制直接可用。** 其一，**句柄级一致性**：不同任务各持策略。其二，**版本快照**：长任务钉住版本。其三，**组合索引**：按内存/精度/延迟点选 builder。其四，**两路融合**：RRF 抗量纲。其五，**显式旋钮**：把取舍交给调用方。其六，**外部元数据不可信**：先探查再授权。其七，**模糊写不重放**：用幂等键。其八，**写后索引维护**：optimize 显式安排。其九，**下推协商**：不假设服务方能力。其十，**状态可观测**：没有可观测性就没有自诊断。**
+
+- **v2 新增**：[`f58-wal-pk-fusion-rte-primary-key-fallback.md`](f58-wal-pk-fusion-rte-primary-key-fallback.md) —— WAL-PK-FUSION：RTE 表混合检索的主键兜底
