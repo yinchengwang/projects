@@ -120,6 +120,7 @@ refs:
 - **v2 新增**：[`f35-distance-range-metric-scale.md`](f35-distance-range-metric-scale.md) —— distance_range 与距离类型：标量窗口、度量语义和余弦计划重写
 - **v2 新增**：[`f36-approx-mode-bypass-index.md`](f36-approx-mode-bypass-index.md) —— approx_mode 与 bypass_vector_index：近似路径偏好和暴力判定的接线
 - **v2 新增**：[`f37-create-plan-scanner-ann-normalize.md`](f37-create-plan-scanner-ann-normalize.md) —— create_plan：把查询装进扫描器，并在交接处统一距离尺度
+- **v2 新增**：[`f38-explain-and-analyze-diagnostics.md`](f38-explain-and-analyze-diagnostics.md) —— explain_plan 与 analyze_plan：从物理计划文本到按节点量出的指标
 
 ## 源码落点
 

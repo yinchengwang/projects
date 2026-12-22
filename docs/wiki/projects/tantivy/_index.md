@@ -106,6 +106,8 @@ Rust 全文检索库：把文档集建成「一组不可变段 + FST 词典 + �
 
 - **v2 新增**：[`f20-fastfield-bitpacked-random-access.md`](f20-fastfield-bitpacked-random-access.md) —— fast field 位压缩随机访问：min/gcd 归一化、整列定宽位流与一次 8 字节读取
 
+- **v2 新增**：[`f21-aggregation-segment-merge.md`](f21-aggregation-segment-merge.md) —— 聚合的分段-合并两阶段：段内中间态、同键桶归并、sketch 合并与最终化
+
 ## 源码落点
 
 | 路径 | 符号 | 作用 |

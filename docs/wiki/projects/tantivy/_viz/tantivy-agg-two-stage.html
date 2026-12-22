@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>AggregationCollector → 分段 Intermediate → 合并 → into_final_result</title>
+<!-- viz: project=tantivy feature=aggregation-segment-merge
+     source: src/aggregation/collector.rs#AggregationCollector
+     source: src/aggregation/intermediate_agg_result.rs#IntermediateAggregationResults
+     kind: arch-layers
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--l0:#d9efe4;--l1:#bee3d1;--l2:#a5d6c1;--l3:#8cc7b0;--hot:#f3b8ac;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .layer{border:1px solid #c9dcd6;border-radius:7px;padding:8px 12px;margin-bottom:6px;background:var(--l0);position:relative;cursor:pointer}
+  .layer.l1{background:var(--l1)}.layer.l2{background:var(--l2)}.layer.l3{background:var(--l3)}
+  .layer.sel{outline:2px solid var(--accent);outline-offset:-2px}
+  .layer .t{font-weight:700;font-size:12.5px}
+  .layer .d{font-size:11px;color:#3c5250}
+  .cols{display:flex;gap:8px}
+  .cols .layer{flex:1;margin-bottom:0}
+  .arrow{text-align:center;color:var(--muted);font-size:12px;margin:3px 0}
+  .detail{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:64px;font-size:11.5px;line-height:1.7}
+  .detail b{color:var(--accent)}
+  .note{margin-top:9px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>两阶段协议：Collector 只管两件事</h2>
+<div class="sub">点任一层看它的职责与源码入口。每段独立跑完 collect → harvest，全局只做 merge_fruits。</div>
+<div class="layer l0" data-i="0"><div class="t">AggregationCollector（请求级）</div><div class="d">Fruit = AggregationResults；for_segment 给每段造一个 AggregationSegmentCollector</div></div>
+<div class="arrow">↓ 每段一个 ↓</div>
+<div class="cols">
+  <div class="layer l1" data-i="1"><div class="t">段 A：collect / harvest</div><div class="d">逐文档累积 → 中间态</div></div>
+  <div class="layer l1" data-i="1"><div class="t">段 B：collect / harvest</div><div class="d">逐文档累积 → 中间态</div></div>
+  <div class="layer l1" data-i="1"><div class="t">段 C：collect / harvest</div><div class="d">逐文档累积 → 中间态</div></div>
+</div>
+<div class="arrow">↓ 各得一份 IntermediateAggregationResults ↓</div>
+<div class="layer l2" data-i="2"><div class="t">merge_fruits：递归合并中间态</div><div class="d">同名聚合递归合并；同键桶相加；sketch 合并</div></div>
+<div class="arrow">↓ 唯一一份合成中间态 ↓</div>
+<div class="layer l3" data-i="3"><div class="t">into_final_result：过滤、排序、格式化</div><div class="d">min_doc_count、size、extended_bounds、bucket_limit 校验 → AggregationResults</div></div>
+<div class="detail" id="detail"><b>选一层</b>查看该层的细节。</div>
+<div class="note">AggregationCollector 与 DistributedAggregationCollector 共用段收集器；后者把合并后的中间态作为 Fruit 返回，供再一轮 merge_fruits，最后自己调 into_final_result。</div>
+<script>
+var D=[
+ "AggregationCollector::from_segment 调 AggregationSegmentCollector::from_agg_req_and_reader：build_aggregations_data_from_req 建 AggTree，build_segment_agg_collectors 建各节点收集器，prepare_max_bucket(0) 预留顶层槽位。requires_scoring() 返回 false，聚合不靠 BM25 分数。",
+ "每段一个 AggregationSegmentCollector：collect(doc) 推进 LowCardBufferedSubAggs，collect_block 整块送；harvest 先 flush，再 add_intermediate_aggregation_result 换走自己的状态，产出 IntermediateAggregationResults。段收集器之后即被抽空。",
+ "merge_fruits：collector.rs 里折叠所有段的 Fruit；IntermediateAggregationResults::merge_fruits 按聚合名配对，桶合并递归到 doc_count 相加与子聚合归并。直方图用 merge_join_by 按已排序的 f64 键对齐；sketch 调 sketch.merge。",
+ "into_final_result(req, limits)：转终态后检查 bucket_limit（默认 65000）；terms 过滤 min_doc_count 再按 size/计数排序；直方图补空桶并在终态输出 BucketResult。缺失的聚合由 empty_from_req 补空位。"
+];
+document.querySelectorAll(".layer").forEach(function(el){el.onclick=function(){
+ document.querySelectorAll(".layer").forEach(function(x){x.classList.remove("sel")});el.classList.add("sel");
+ document.getElementById("detail").innerHTML="<b>第 "+(+el.dataset.i+1)+" 层</b>："+D[+el.dataset.i];});});
+</script>
+</body>
+</html>

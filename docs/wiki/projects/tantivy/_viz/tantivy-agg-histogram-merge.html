@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>三段的桶计数中间态：同键相加、对不上为 0</title>
+<!-- viz: project=tantivy feature=aggregation-segment-merge
+     source: src/aggregation/bucket/histogram/histogram.rs#SegmentHistogramCollector
+     source: src/aggregation/intermediate_agg_result.rs#IntermediateHistogramBucketEntry
+     kind: collection-state
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--b0:#d9efe4;--b1:#bfe4d3;--b2:#a8d8c4;--hit:#d0604f;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  table{border-collapse:collapse;width:100%;font-size:12px}
+  th,td{border:1px solid #c9dcd6;padding:6px 8px;text-align:center;min-width:56px}
+  th{background:#eef4f1;font-weight:600;font-size:11px;color:#3c5250}
+  td.k{background:#f7faf9;font-family:Consolas,monospace;font-size:11px}
+  td.b0{background:var(--b0)}td.b1{background:var(--b1)}td.b2{background:var(--b2)}
+  td.zero{color:#b0c0bc;background:#f3f7f5}
+  td.sum{font-weight:700;background:#fdf3e7}
+  td.hot{outline:2px solid var(--hit);outline-offset:-2px}
+  .steps{display:flex;gap:6px;margin-top:10px;flex-wrap:wrap}
+  .steps button{font:inherit;font-size:11px;border:1px solid var(--line);border-radius:6px;padding:4px 9px;background:#fff;cursor:pointer;color:#3c5250}
+  .steps button.cur{background:var(--accent);border-color:var(--accent);color:#fff}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:70px;font-size:11.5px;line-height:1.7}
+  .explain b{color:var(--accent)}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>直方图跨段：键是 f64 桶值，不是段内 ordinal</h2>
+<div class="sub">interval=10；每段一条中间态桶数组（harvest 后按键升序）。点列头或步骤切换高亮。</div>
+<table id="tbl">
+  <tr><th>桶键 key</th><th>0.0</th><th>10.0</th><th>20.0</th></tr>
+  <tr><td class="k">段 A doc_count</td><td class="b0" data-k="0">1</td><td class="b0" data-k="1">1</td><td class="zero" data-k="2">—</td></tr>
+  <tr><td class="k">段 B doc_count</td><td class="b1" data-k="0">0</td><td class="b1" data-k="1">2</td><td class="b1" data-k="2">1</td></tr>
+  <tr><td class="k">段 C doc_count</td><td class="b2" data-k="0">3</td><td class="b2" data-k="1">0</td><td class="zero" data-k="2">—</td></tr>
+  <tr><td class="k">全局相加</td><td class="sum" data-k="0">4</td><td class="sum" data-k="1">3</td><td class="sum" data-k="2">1</td></tr>
+</table>
+<div class="steps" id="steps"></div>
+<div class="explain" id="explain"></div>
+<div class="note">段内桶的位置 bucket_pos 是整数（(val-offset)/interval 向下取整），交给中间态时换成 key = interval × pos + offset。只有某段出现的桶（“—”）在归并连接里走 EitherOrBoth::Right/Left 直接保留，不补 0 行。</div>
+<script>
+var STEP=[
+ {t:"各段 harvest：各自一份完整桶数组",c:[0,1,2],b:"段 A 收过 0 与 10；段 B 收过 10 两次与 20 一次；段 C 收过 0 三次。每段出来的 buckets: Vec&lt;IntermediateHistogramBucketEntry&gt; 按键升序，只含 doc_count&gt;0 的桶。"},
+ {t:"merge_join_by：按 key 对齐",c:[1],b:"两个已排序向量连接归并：键相等时 EitherOrBoth::Both，调 left.merge_fruits(right) 做 self.doc_count += other.doc_count；键只在一侧出现时直接保留那个桶。"},
+ {t:"只有一段有的桶：直接保留",c:[0,2],b:"段 A 的 0.0、段 C 的 0.0、段 B 的 20.0 在别的段里没有同键桶，归并连接里作为单边元素原样进入全局结果，不造零计数桶。"},
+ {t:"全局结果",c:[0,1,2],b:"相加后：0.0 → 1+0+3 = 4，10.0 → 1+2+0 = 3，20.0 → 1。之后才由 into_final_result 按 min_doc_count 过滤、补空桶、按 size 排序。"}
+];
+var cur=0;
+function paint(){
+ var s=STEP[cur];
+ document.querySelectorAll("td[data-k]").forEach(function(td){td.classList.toggle("hot",td.classList.contains("sum")?false:s.c.indexOf(+td.dataset.k)>=0);});
+ document.getElementById("explain").innerHTML="<b>"+s.t+"</b><br>"+s.b;
+ Array.prototype.forEach.call(document.getElementById("steps").children,function(b,i){b.classList.toggle("cur",i===cur)});
+}
+var sb=document.getElementById("steps");
+STEP.forEach(function(s,i){var b=document.createElement("button");b.textContent=(i+1)+" "+s.t.slice(0,10);b.onclick=function(){cur=i;paint()};sb.appendChild(b)});
+document.querySelectorAll("th").forEach(function(th,i){if(i===0)return;th.style.cursor="pointer";th.onclick=function(){cur=1;paint()}});
+paint();
+</script>
+</body>
+</html>

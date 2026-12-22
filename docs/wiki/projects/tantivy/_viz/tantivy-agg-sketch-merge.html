@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>percentile：段内积累 sketch → 合并 sketch → 取分位</title>
+<!-- viz: project=tantivy feature=aggregation-segment-merge
+     source: src/aggregation/metric/percentiles.rs#PercentilesCollector
+     source: src/aggregation/metric/percentiles.rs#SegmentPercentilesCollector
+     kind: step-machine
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--head:#cfe8de;--slot:#b8dcce;--hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .steps{display:flex;gap:5px;flex-wrap:wrap;margin-bottom:10px}
+  .steps .st{flex:1;min-width:82px;border:1px solid var(--line);border-radius:6px;padding:6px 4px;text-align:center;font-size:10.5px;background:var(--paper);cursor:pointer;color:#5d716e}
+  .steps .st.on{background:var(--head);border-color:#8fc9b6;color:#123f39;font-weight:700}
+  .stage{border:1px solid #c9dcd6;border-radius:8px;background:#eef4f1;padding:12px;display:flex;gap:10px;align-items:center;justify-content:center;flex-wrap:wrap;min-height:96px}
+  .box{border:1px solid #9ccdb9;border-radius:7px;background:#fff;padding:8px 12px;font-size:11.5px;text-align:center;min-width:120px}
+  .box.sk{border-color:#176b55;background:#d9efe4}
+  .box.hot{border-color:var(--hot-line);background:var(--hot);font-weight:700}
+  .box .big{font-size:20px;line-height:1.2;font-weight:700;color:#123f39}
+  .box .lbl{font-size:10px;color:#5d716e}
+  .arrow{color:#5d716e;font-size:20px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:11px 13px;min-height:78px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:12px;line-height:1.7}
+  .controls{display:flex;gap:8px;margin-top:10px;align-items:center}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:6px;padding:5px 10px;background:#fff;cursor:pointer;color:#3c5250}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>分位数：合并 sketch，不重算样本</h2>
+<div class="sub">每个段持有自己的 DDSketch（示意图中的小柱 = sketch 的桶计数）。合并调用 sketch.merge，最终 quantile 才按 percents 取值。</div>
+<div class="steps" id="steps"></div>
+<div class="stage" id="stage"></div>
+<div class="controls"><button id="prev">← 上一步</button><button class="primary" id="next">下一步 →</button><button id="reset">重来</button><span id="cur" style="margin-left:auto;font-size:11.5px;color:#728182"></span></div>
+<div class="explain" id="explain"></div>
+<div class="note">Config::defaults() 创建的 DDSketch；请求 percents 默认 [1,5,25,50,75,95,99]，先除以 100 再调 quantile(0..1)。空 sketch 的 quantile 返回 None，结果里给 Null。</div>
+<script>
+var STEPS=[
+ {t:"段 A：collect 进 sketch",b:"每个命中把字段值转 f64 后 self.sketch.add(val)。sketch 内部按值分桶计数，内存有界，与段内样本数无关。",boxes:[{c:"sk",big:"sketch A",lbl:"段 A 的 DDSketch"}]},
+ {t:"段 A：harvest 交出 sketch",b:"add_intermediate_aggregation_result 用 std::mem::take 把 buckets[0] 换成空，原 sketch 装进 IntermediateMetricResult::Percentiles 推入中间结果。",boxes:[{c:"sk hot",big:"sketch A",lbl:"已移出段收集器"}]},
+ {t:"段 B、C 同样各持一份",b:"每段都产出独立的一份 PercentilesCollector。三份中间态相互独立，没法由每段 95 分位再平均得到全局 95 分位。",boxes:[{c:"sk",big:"sketch A",lbl:""},{c:"sk",big:"sketch B",lbl:""},{c:"sk",big:"sketch C",lbl:""}]},
+ {t:"merge_fruits：合并 sketch",b:"PercentilesCollector::merge_fruits 调 self.sketch.merge(&right.sketch)，把另一份 sketch 的桶映射并进来；误差由 sketch 的相对精度参数限定，不随段数线性放大。",boxes:[{c:"sk hot",big:"sketch A ∪ B",lbl:"合并中"},{c:"sk",big:"sketch C",lbl:""}]},
+ {t:"into_final_result：取分位",b:"合并后的唯一 sketch 按 percents 逐个 quantile(p/100)。默认 [1,5,25,50,75,95,99]，keyed=true 输出成 HashMap；空 sketch 给 f64::NAN，整份空索引串成 Null。",boxes:[{c:"sk",big:"主 sketch",lbl:"合并完成"},{c:"",big:"p50 = 12.3",lbl:"quantile(0.50)"},{c:"",big:"p95 = 41.7",lbl:"quantile(0.95, 示意)"}]}
+];
+var cur=0;
+function render(){
+ var s=STEPS[cur], st=document.getElementById("stage");st.innerHTML="";
+ s.boxes.forEach(function(b,i){
+   if(i){var a=document.createElement("div");a.className="arrow";a.textContent="＋";st.appendChild(a);}
+   var d=document.createElement("div");d.className="box "+b.c;d.innerHTML='<div class="big">'+b.big+'</div>'+(b.lbl?'<div class="lbl">'+b.lbl+'</div>':'');st.appendChild(d);
+ });
+ document.getElementById("explain").innerHTML='<div class="title">第 '+(cur+1)+' 步 · '+s.t+'</div><div class="body">'+s.b+'</div>';
+ document.getElementById("cur").textContent="第 "+(cur+1)+" / "+STEPS.length+" 步";
+ Array.prototype.forEach.call(document.getElementById("steps").children,function(b,i){b.classList.toggle("on",i===cur)});
+}
+var sb=document.getElementById("steps");
+STEPS.forEach(function(s,i){var d=document.createElement("div");d.className="st";d.textContent=(i+1)+" "+s.t.split("：")[0];d.onclick=function(){cur=i;render()};sb.appendChild(d);});
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render()}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render()}};
+document.getElementById("reset").onclick=function(){cur=0;render()};
+render();
+</script>
+</body>
+</html>

@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>基数聚合的两条段内收集路径：序号集合与直接 HLL</title>
+<!-- viz: project=tantivy feature=aggregation-segment-merge
+     source: src/aggregation/metric/cardinality/mod.rs#build_segment_cardinality_collector
+     source: src/aggregation/metric/cardinality/str_collector.rs#SegmentStrCardinalityCollector
+     kind: flow-chart
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--c1:#d9efe4;--c2:#fde7d6;--c3:#dce8f2;--hot:#f3b8ac;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .root{border:1px solid #b8ccc6;border-radius:7px;background:#eef4f1;padding:8px 12px;text-align:center;font-size:12px;font-weight:600}
+  .fork{display:flex;gap:14px;margin-top:8px;align-items:stretch}
+  .branch{flex:1;border:1px solid #c9dcd6;border-radius:8px;padding:10px;background:var(--paper)}
+  .branch.s{background:#eef7f3}.branch.n{background:#fdf5ee}
+  .branch h3{margin:0 0 6px;font-size:12px;color:#123f39}
+  .node{border:1px solid #9ccdb9;border-radius:6px;background:#fff;padding:6px 8px;font-size:11.5px;margin:5px 0;cursor:pointer;text-align:center}
+  .node.dim{opacity:.35}
+  .node.hot{border-color:#d0604f;background:var(--hot);font-weight:700}
+  .node .code{font-family:Consolas,monospace;font-size:10px;color:#728182;display:block}
+  .down{text-align:center;color:#5d716e;font-size:16px;margin:2px 0}
+  .merge{border:1px solid #7fb7a2;border-radius:7px;background:var(--c1);padding:8px 12px;text-align:center;font-size:12px;margin-top:10px;font-weight:600}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:66px;font-size:11.5px;line-height:1.7}
+  .steps{display:flex;gap:6px;margin-top:9px;flex-wrap:wrap}
+  .steps button{font:inherit;font-size:11px;border:1px solid var(--line);border-radius:6px;padding:4px 9px;background:#fff;cursor:pointer;color:#3c5250}
+  .steps button.cur{background:var(--accent);border-color:var(--accent);color:#fff}
+  .note{margin-top:9px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>build_segment_cardinality_collector：按列类型分叉，最终汇到同一个 sketch</h2>
+<div class="sub">点节点高亮它的段内路径；两条路径产出同一个 CardinalityCollector，所以全局只有一份 merge_fruits。</div>
+<div class="root">字段列 → req_data.accessor.column_type()</div>
+<div class="fork">
+  <div class="branch s">
+    <h3>ColumnType::Str（字符串列，字典编码）</h3>
+    <div class="node" data-g="s1">段内 collect：累积 term ordinal 集合<span class="code">TermOrdAccumulator：BitSet / TermOrdSet</span></div>
+    <div class="down">↓ harvest</div>
+    <div class="node" data-g="s1">build_coupon_cache：并集排序、一次 sorted_ords_to_term_cb 批量取词</div>
+    <div class="down">↓</div>
+    <div class="node" data-g="s2">每桶按自己的序号取 coupon，insert_coupon 进 HLL</div>
+  </div>
+  <div class="branch n">
+    <h3>非字符串（数值、Bool、日期、IP）</h3>
+    <div class="node" data-g="n1">段内 collect：字段值直接进 HLL<span class="code">cardinality.insert(val)</span></div>
+    <div class="down">↓（IP 先 compact_to_u128）</div>
+    <div class="node" data-g="n1">SegmentNumericCardinalityCollector 持有每桶的 HLL sketch</div>
+  </div>
+</div>
+<div class="merge" data-g="m">IntermediateMetricResult::Cardinality(CardinalityCollector) → merge_fruits：HllUnion::new(LG_K)</div>
+<div class="steps" id="steps"></div>
+<div class="explain" id="explain"></div>
+<div class="note">LG_K = 11 → 2048 个寄存器，注释给出约 2.3% 相对误差、每个 Hll8 sketch 约 1KB。salt 按列类型区分同值不同型。</div>
+<script>
+var STEPS=[
+ {g:"s1",t:"字符串路径：只记序号",b:"列里存的是 term ordinal，把序号解析成词字节是昂贵操作。段内收集只把遇到的序号加入每桶的集合：物理列按 max_term_ord 选 BitSet 或 TermOrdSet，非物理列用 TermOrdSet。"},
+ {g:"s2",t:"字符串路径：harvest 批量解析 coupon",b:"build_coupon_cache 先把所有桶的序号取并集排序，一次字典回调拿到全部词并生成 Coupon：词字节的哈希。每桶再把这些 coupon insert_coupon 进自己的 CardinalityCollector。"},
+ {g:"n1",t:"非字符串路径：直接插 HLL",b:"没有字典要解析，段内 collect 就把值插入每桶的 HllSketch；IP 列要先把 compact-space 的 u64 码展开成 u128 地址。段末整份 sketch 直接交给中间态。"},
+ {g:"m",t:"两条路径汇合：统一合并",b:"两条段内路径都产出 IntermediateMetricResult::Cardinality(CardinalityCollector)。CardinalityCollector::merge_fruits 新建 HllUnion、update 左右两份 sketch、to_sketch(HllType::Hll8) 得到并集；finalize 取 estimate().trunc()。"}
+];
+var cur=0;
+function paint(){
+ var s=STEPS[cur];
+ document.querySelectorAll("[data-g]").forEach(function(el){el.classList.toggle("hot",el.dataset.g===s.g)});
+ document.getElementById("explain").innerHTML="<b>"+s.t+"</b><br>"+s.b;
+ Array.prototype.forEach.call(document.getElementById("steps").children,function(b,i){b.classList.toggle("cur",i===cur)});
+}
+var sb=document.getElementById("steps");
+STEPS.forEach(function(s,i){var b=document.createElement("button");b.textContent=(i+1)+" "+s.t.slice(0,8);b.onclick=function(){cur=i;paint()};sb.appendChild(b)});
+document.querySelectorAll(".node,.merge").forEach(function(el){el.onclick=function(){var i=STEPS.findIndex(function(s){return s.g===el.dataset.g});if(i>=0){cur=i;paint();}}});
+paint();
+</script>
+</body>
+</html>
