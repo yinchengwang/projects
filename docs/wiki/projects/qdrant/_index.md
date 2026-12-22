@@ -199,7 +199,8 @@ Qdrant 的价值在于**把一条向量查询从 API 入口到磁盘的全链路
 - **v2 新增**：[`f84-wal-segment-rotation-and-retention.md`](f84-wal-segment-rotation-and-retention.md) —— SegmentCreator 预建、按段轮换与确认回收，逻辑首号和物理首号的边界
 - **v2 新增**：[`f85-segment-holder-swap-new.md`](f85-segment-holder-swap-new.md) —— SegmentHolder 短写窗发布与交接：成员表、旧引用、磁盘清单各有边界
 - **v2 新增**：[`f86-ordered-segment-flush-and-versions.md`](f86-ordered-segment-flush-and-versions.md) —— 刷盘顺序、点版本门槛与 WAL 兜底：先落数据不等于整段已确认
-- **v2 新增**：[`f87-unified-query-plan-tree.md`](f87-unified-query-plan-tree.md) —— 统一查询计划：矩形叶子工作项与嵌套合并树，谁能完成集合级融合
+- **v2 新增**：[`f87-unified-query-plan-tree.md`](f87-unified-query-plan-tree.md) —— 统一查询计划：叶子工作项与嵌套合并树，谁能完成集合级融合
+- **v2 新增**：[`f88-recommend-discover-context.md`](f88-recommend-discover-context.md) —— 推荐、发现、上下文：均值构造与多参照打分，参照数、残差和方向票的差异
 
 ## 关键取舍
 
