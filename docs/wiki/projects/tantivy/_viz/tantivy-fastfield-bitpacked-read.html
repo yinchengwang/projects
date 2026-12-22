@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>get(idx)：乘法定位、单次 8 字节加载、移位掩码、乘加还原</title>
+<!-- viz: project=tantivy feature=fastfield-bitpacked-random-access
+     source: bitpacker/src/bitpacker.rs#BitUnpacker
+     source: columnar/src/column_values/u64_based/bitpacked.rs#BitpackedReader
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--head:#cfe8de;--slot:#b8dcce;--data:#8fc9b6;--hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .steps{display:flex;gap:5px;flex-wrap:wrap;margin-bottom:10px}
+  .steps .st{flex:1;min-width:70px;border:1px solid var(--line);border-radius:6px;padding:6px 4px;text-align:center;font-size:10.5px;background:var(--paper);cursor:pointer;color:#5d716e}
+  .steps .st.on{background:var(--head);border-color:#8fc9b6;color:#123f39;font-weight:700}
+  .frame{border:1px solid #c9dcd6;border-radius:8px;background:#eef4f1;padding:12px;font-family:Consolas,monospace;font-size:12px;line-height:2}
+  .frame .row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+  .frame .k{color:var(--muted);min-width:150px}
+  .chip{border:1px solid #b8ccc6;border-radius:4px;padding:1px 7px;background:#fff}
+  .chip.hot{background:var(--hot);border-color:var(--hot-line);font-weight:700;color:#8a3a28}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:12px;line-height:1.7}
+  .controls{display:flex;gap:8px;margin-top:10px;align-items:center}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:6px;padding:5px 10px;background:#fff;cursor:pointer;color:#3c5250}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>一次 get(idx) 的六步：没有解压，只有算术和一次内存读</h2>
+<div class="sub">示例：num_bits=3，mask=0b111，min_value=100，gcd=100；取第 2 个值（反过来还原出 500）。</div>
+<div class="steps" id="steps"></div>
+<div class="frame" id="frame"></div>
+<div class="controls"><button id="prev">← 上一步</button><button class="primary" id="next">下一步 →</button><button id="reset">重来</button><span id="cur" style="margin-left:auto;font-size:11.5px;color:#728182"></span></div>
+<div class="explain" id="explain"></div>
+<div class="note">所有步骤对应 <code>BitUnpacker::get</code> 与 <code>BitpackedReader::get_val</code> 的函数体：get_val 本身只有一行 min + gcd × unpacker().get(doc, &amp;data)。</div>
+<script>
+var STEPS=[
+ {name:"基址",rows:[["idx","2（DocId）"],["num_bits","3"]],t:"输入两个量",b:"idx 是段内 DocId，num_bits 在 load 时由 ColumnStats 算出并固定。地址计算从这里开始。"},
+ {name:"乘加",rows:[["addr_in_bits","2 × 3 = 6"]],t:"乘出精确位地址",b:"BitUnpacker::get 第一步：idx as usize * self.num_bits。整列定宽，所以这是常数乘法，不依赖任何索引。"},
+ {name:"拆地址",rows:[["addr","6 >> 3 = 0"],["bit_shift","6 & 7 = 6"]],t:"拆成字节地址与字节内偏移",b:"右移 3 位得到从哪个字节开始读，与 7 得到从该字节第几位起算。值可以跨越字节边界，不要求对齐。"},
+ {name:"加载",rows:[["data[0..8]","u64::from_le_bytes(...)"]],t:"一次 8 字节未对齐读",b:"从 addr 起拼 8 字节省成 u64（小端）。num_bits 被限制在 56 位以内或 64 位，保证起点任意时 64 位窗口覆盖整个值。"},
+ {name:"移位掩码",rows:[[">> bit_shift","右移 6 得 0b100"],["& mask","& 0b111 = 4"]],t:"移位右对齐，掩码去高位",b:"把目标值的起始位挪到最低位，与 (1<<num_bits)-1 相与，去掉邻居值的高位。到这里得到的是归一化后的裸值 4。"},
+ {name:"还原",rows:[["min + gcd × 4","100 + 100 × 4 = 500"]],t:"乘回步长加回最小值",b:"BitpackedReader::get_val 的最后一步：self.stats.min_value + self.stats.gcd.get() * unpacked。读到了原值 500，全程无解压、无缓冲。"}
+];
+var cur=0;
+function render(){
+  var s=STEPS[cur];
+  document.getElementById("frame").innerHTML=s.rows.map(function(r){
+    return '<div class="row"><span class="k">'+r[0]+'</span><span class="chip '+(r[1].indexOf("=")>=0?"hot":"")+'">'+r[1]+'</span></div>';
+  }).join("");
+  document.getElementById("explain").innerHTML='<div class="title">第 '+(cur+1)+' 步 · '+s.t+'</div><div class="body">'+s.b+'</div>';
+  document.getElementById("cur").textContent="第 "+(cur+1)+" / "+STEPS.length+" 步";
+  Array.prototype.forEach.call(document.getElementById("steps").children,function(b,i){b.classList.toggle("on",i===cur)});
+}
+var sb=document.getElementById("steps");
+STEPS.forEach(function(s,i){var d=document.createElement("div");d.className="st"+(i===0?" on":"");d.textContent=(i+1)+" "+s.name;
+  d.onclick=function(){cur=i;render()};sb.appendChild(d);});
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render()}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render()}};
+document.getElementById("reset").onclick=function(){cur=0;render()};
+render();
+</script>
+</body>
+</html>

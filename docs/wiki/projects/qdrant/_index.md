@@ -188,6 +188,8 @@ Qdrant 的价值在于**把一条向量查询从 API 入口到磁盘的全链路
 - **v2 新增**：[`f73-proxy-write-routing-replica-affinity.md`](f73-proxy-write-routing-replica-affinity.md) —— 代理写入路由：写广播至可更新副本、配额失败只退一票、读按一致性与路由在可读副本上执行
 - **v2 新增**：[`f74-snapshot-recover-join-cluster.md`](f74-snapshot-recover-join-cluster.md) —— 快照恢复入集群：解包校验后再换入，按 SnapshotPriority 在快照与现有副本间裁决权威
 - **v2 新增**：[`f75-quota-manager-memory-disk-gates.md`](f75-quota-manager-memory-disk-gates.md) —— 配额 QuotaManager：内存与磁盘两道闸，共识下发阈值、写入口 check_update 判闸、释放余量防抖
+- **v2 新增**：[`f76-indexing-optimizer-proxy-rebuild.md`](f76-indexing-optimizer-proxy-rebuild.md) —— IndexingOptimizer 建图优化：按有效体积选段，以代理承接写、追平变化并发布新段
+- **v2 新增**：[`f77-vacuum-optimizer-reclaim-deleted-rows.md`](f77-vacuum-optimizer-reclaim-deleted-rows.md) —— VacuumOptimizer 清删点：点级与索引级删除比选出重建段，活点迁出、旧行延后释放
 
 ## 关键取舍
 

@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>余弦计划改写：把候选的距离带回公共尺度</title>
+<!-- viz: project=lancedb feature=create_plan
+     source: rust/lancedb/src/table/query.rs#normalized_l2_ann_indices
+     source: rust/lancedb/src/table/query.rs#create_scanner_plan
+     source: rust/lancedb/src/table/query.rs#normalize_ann_branches
+     source: rust/lancedb/src/table/query.rs#scale_distance_column
+     kind: trace-path
+     steps: 4 -->
+<style>
+:root{--ink:#173b37;--mute:#506860;--line:#c7d7ce;--hot:#177054;--warm:#b45428;--paper:#eff6f2}*{box-sizing:border-box}body{margin:0;padding:18px;background:#fff;color:var(--ink);font:15px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}h2{font-size:20px;line-height:1.35;margin:0 0 4px}p{margin:5px 0}.sub{font-size:13px;color:var(--mute)}svg{display:block;width:100%;height:auto;max-height:455px}button{font:inherit;padding:5px 13px;border:1px solid var(--line);border-radius:6px;background:#fff;color:var(--ink);cursor:pointer}button.primary{background:var(--hot);color:white}button:disabled{opacity:.4}.nav{display:flex;gap:9px;align-items:center;flex-wrap:wrap;margin:13px 0 8px}small{color:var(--mute)}.note{font-size:12px;color:var(--mute)}#explain{padding:10px 13px;background:var(--paper);border-left:4px solid var(--hot);border-radius:4px;min-height:60px}.legend{font-size:12px;color:var(--mute)}strong{color:var(--hot)}
+</style></head><body>
+<h2>余弦计划改写：把候选的距离带回公共尺度</h2>
+<p class="sub">数值为量纲举例。选中的 ANN 节点与父节点之间插入投影，不重写无关分支。</p>
+<div class="legend">公共尺度：1 − 余弦相似度　内部尺度由索引类型和规划器决定</div>
+<svg viewBox='0 0 1120 327' role='img' aria-label='余弦 ANN 距离乘公共尺度再交给父节点的追踪'><g stroke='#8da99a' stroke-width='3' fill='none'><path d='M72 166 H235'/><path d='M352 166 H485'/><path d='M663 166 H746'/><path d='M945 166 H1078'/></g><g font-size='15' text-anchor='middle' fill='#173b37'><rect x='16' y='123' width='142' height='85' rx='9' fill='#edf5f0' stroke='#8da99a'/><text x='87' y='155'>SQL 距离窗口</text><text x='87' y='179'>lower / upper</text><text x='87' y='197'>公共尺度</text><rect x='232' y='122' width='393' height='88' rx='9' fill='#e4f2ea' stroke='#7eb09b'/><text x='429' y='150'>scanner.create_plan() → 检查树</text><text x='429' y='177'>需要候选边界？scanner 上设置换算值</text><text x='429' y='198'>再创建 internal_plan</text><rect x='747' y='118' width='337' height='96' rx='9' fill='#fff2db' stroke='#d9ae6a'/><text x='915' y='146'>按节点选择来源</text><text x='915' y='173'>候选 ANN → internal_plan</text><text x='915' y='198'>精确兄弟 → public_plan</text></g><g data-s='1' class='dim'><path d='M82 132 V104 H279' stroke='#b45428' stroke-dasharray='6 4'/><rect x='154' y='34' width='551' height='65' rx='8' fill='#fff3dd' stroke='#d9ae6a'/><text x='429' y='57' text-anchor='middle' font-size='14'>仅挑选匹配费用尺度的节点</text><text x='429' y='82' text-anchor='middle' font-size='14'>cosine 查询 + 支持索引类型；已核查 UUID</text></g><g data-s='2' class='dim'><circle cx='485' cy='166' r='6' fill='#b45428'/><circle cx='566' cy='73' r='5' fill='#b45428'/><path d='M501 151 L566 78' stroke='#b45428' stroke-width='1.5' fill='none'/><rect x='15' y='235' width='1085' height='68' rx='9' fill='#edf5ef' stroke='#9ab6a8'/><text x='555' y='260' text-anchor='middle' font-size='15'>父节点需要的 public scale：候选节点输出 → ProjectionExec：仅 _distance × scale → 排序 / 过滤 / 归并</text><text x='555' y='286' text-anchor='middle' font-size='14'>例：cos = 0.8 → 余弦距离 = 0.2；若内部输出为 0.4，乘 0.5 归位（公式示意）</text></g></svg>
+<div class="nav"><button id="prev" aria-label="上一步">上一步</button><button id="next" class="primary">下一步</button><button id="reset">重置</button><span id="stepno"></span></div>
+<p id="explain" aria-live="polite"></p>
+<p class="note">示意图不提供阈值精度或浮点误差界；常量归约要与某类型组合读，不能误认为所有 ANN 输出都要乘。</p>
+<script>
+var steps=[{"title": "先识别分支再判断量纲", "body": "原计划可能混有 flat cosine 精确节点和压缩候选 ANN。normalized_l2_ann_indices 对 metric_type=Cosine 的向量子树提取分支所用索引 UUID，再查实际索引类型；去重避免重复查询。"}, {"title": "候选节点的边界与精确节点分开", "body": "normalized_l2_ann_indices 包含 IvfPq、IvfSq、IvfRq、IvfHnswPq、IvfHnswSq；非候选节点按保留原计划处理。精确分支维持调用者传来的 bounds；Lance 能翻译部分边界，但宿主仍明确构造 internal_plan 与树形替换。"}, {"title": "父节点只读取公开窗口", "body": "需有范围窗口时，用 bound / COSINE_ANN_SCALE 构造候选计划请求，但只在被选的 ANN 候选输出上做 scale_distance_column。schema 无 DIST_COL 时直接返回原计划，不无中生有造一列。"}, {"title": "尺度共用的限制", "body": "同条 ANN 分支混合公共与规范化索引会被拒绝，两个重建计划分支不对齐也会报 Runtime 错误。图中只说明宿主 reconstruction；在内部与精确分支已有可比距离时，融合编程无需再针对这些分支重复乘系数。"}], cur=0;
+var NS="http://www.w3.org/2000/svg";
+function render(){var s=steps[cur];document.querySelectorAll("[data-s]").forEach(function(n){var list=n.getAttribute("data-s").split(",").map(Number);n.classList.toggle("on",list.includes(cur));n.classList.toggle("dim",!list.includes(cur));});document.getElementById("explain").innerHTML="<strong>"+s.title+"</strong>　"+s.body;document.getElementById("stepno").textContent="第 "+(cur+1)+" / "+steps.length+" 步";document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===steps.length-1;var cb=window.onStep;if(cb)cb(cur,s);}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};
+document.getElementById("next").onclick=function(){if(cur<steps.length-1){cur++;render();}};document.getElementById("reset").onclick=function(){cur=0;render();};
+window.viz={go:function(i){cur=Math.max(0,Math.min(steps.length-1,i));render();},steps:steps};
+
+render();
+</script></body></html>

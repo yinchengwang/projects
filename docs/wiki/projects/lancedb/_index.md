@@ -119,6 +119,7 @@ refs:
 - **v2 新增**：[`f34-refine-factor-pq-rerank.md`](f34-refine-factor-pq-rerank.md) —— refine_factor 与 ef：PQ 候选放大和 HNSW 重排宽度的交界
 - **v2 新增**：[`f35-distance-range-metric-scale.md`](f35-distance-range-metric-scale.md) —— distance_range 与距离类型：标量窗口、度量语义和余弦计划重写
 - **v2 新增**：[`f36-approx-mode-bypass-index.md`](f36-approx-mode-bypass-index.md) —— approx_mode 与 bypass_vector_index：近似路径偏好和暴力判定的接线
+- **v2 新增**：[`f37-create-plan-scanner-ann-normalize.md`](f37-create-plan-scanner-ann-normalize.md) —— create_plan：把查询装进扫描器，并在交接处统一距离尺度
 
 ## 源码落点
 

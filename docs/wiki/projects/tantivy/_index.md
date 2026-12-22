@@ -104,6 +104,8 @@ Rust 全文检索库：把文档集建成「一组不可变段 + FST 词典 + �
 
 - **v2 新增**：[`f19-facet-faceted-collection.md`](f19-facet-faceted-collection.md) —— Facet 分面收集：0 字节编码层级路径、折叠映射把孙节点归到直接子节点，同趟查询输出类别计数
 
+- **v2 新增**：[`f20-fastfield-bitpacked-random-access.md`](f20-fastfield-bitpacked-random-access.md) —— fast field 位压缩随机访问：min/gcd 归一化、整列定宽位流与一次 8 字节读取
+
 ## 源码落点
 
 | 路径 | 符号 | 作用 |
