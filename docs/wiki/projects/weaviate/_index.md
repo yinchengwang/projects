@@ -200,3 +200,4 @@ Weaviate 与多模态数据库内核 `engine/db/`（PostgreSQL 风格：catalog 
 对 agent 的五条启示：其一，把记忆/全文/向量设计为可组合视图；其二，融合权重与解释要可追溯；其三，长任务升级/迁移要有中断恢复状态机；其四，状态与配置要可查询；其五，慢查询注解是最小可行的可观测性起点。
 - [f60 分片用量统计：shard_usage 容量盘点与对象数口径](f60-shard-usage-accounting.md)
 - [f61 副本 Finder：一致性级别如何决定读写等待](f61-replica-finder-consistency.md)
+- [f62 副本 Repairer：摘要比对、读修复与条件覆写](f62-replica-repairer-convergence.md)
