@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>调度一次 tick 的访问轨迹</title>
+<!-- viz: project=chroma feature=compaction-scheduler-policy
+     source: rust/worker/src/compactor/compaction_manager.rs#start_compaction_batch
+     source: rust/worker/src/compactor/scheduler.rs#schedule
+     kind: trace-path
+     steps: 6 -->
+<style>
+:root{--ink:#1b2f31;--muted:#5d716e;--line:#dfe8e6;--bg:#fff;--paper:#f7faf9;--hit:#176b55;--enter:#fdf3e7;--skip:#eef1f0;--hot:#d0604f}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}
+.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+table{border-collapse:collapse;width:100%;font:11px Consolas,"Microsoft YaHei",monospace}
+th,td{border:1px solid var(--line);padding:4px 7px;text-align:left}
+th{background:var(--paper);font-weight:600;font-size:10.5px}
+.tag{display:inline-block;padding:1px 6px;border-radius:3px;font-size:10px}
+.t-go{background:#d8ecdf;color:#14513f}.t-hit{background:#fdf3e7;color:#7a5a2a}.t-skip{background:var(--skip);color:#8a9a98}.t-end{background:#dce6f5;color:#2a4a78}
+.controls{display:flex;gap:9px;align-items:center;margin-top:10px}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:var(--hit);border-color:var(--hit);color:#fff}
+.controls button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+.explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:90px;font-size:11.5px;line-height:1.7}
+.explain .t{font-weight:700;color:#123f39;margin-bottom:4px}
+.explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:3px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>一次 tick 走过了哪些点，哪些被跳过、为什么跳过</h2>
+<div class="sub">场景：memberlist 有 2 个成员（本节点与对端）；本节点 max_concurrent_jobs=2，in_progress_jobs 里已有一格；日志服务报出 3 个有新数据集合：X 禁用、Y 归对端、Z 归本节点且已失败 2 次；另有 one-off 集合 W 由本节点点名。逐项推进。</div>
+<table><thead><tr><th>步</th><th>调用点</th><th>判定读数</th><th>去向</th><th>结果</th></tr></thead><tbody id="rows"></tbody></table>
+<div class="controls">
+<button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button>
+<span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var STEPS=[
+ {n:"CompactionManager::start_compaction_batch",r:"try_recv 通道空",tag:"t-go",tg:"先处理完成消息",res:"进入 scheduler.schedule()"},
+ {n:"schedule()",r:"memberlist.is_none() || is_empty() → false",tag:"t-go",tg:"不提前返回",res:"继续"},
+ {n:"schedule() → get_collections_with_new_data",r:"min_compaction_size 过滤后剩 X,Y,Z + one-off W",tag:"t-hit",tg:"拼出一个列表",res:"4 个候选"},
+ {n:"filter_collections",r:"X ∈ disabled_collections → continue；Y: assign_one(Y)≠my_member_id；Z: assign_one=my_member_id；W ∈ oneoff_collections（跳过 assign_one）。is_job_in_progress 对 X,Y,Z,W 都是 false。",tag:"t-skip",tg:"3 留 1 弃",res:"[Z, W]"},
+ {n:"verify_and_enrich_collections",r:"失败计数 2 < max_failure_count；log_position+1 ≥ first_log_offset；last_compaction_time 赋 Default::default()",tag:"t-hit",tg:"回 SysDB 分批取完整记录",res:"[Z, W]"},
+ {n:"schedule_internal",r:"rem_capacity = 2 − in_progress_jobs.len()(1) = 1；先 one-off take(1)：W 入队，remain=0；policy.determine([Z], 0) 截取 0 个，Z 留在 records 之外；末尾为 W add_in_progress。unaddressable 指标把 regular 1 记为超容量。",tag:"t-end",tg:"队列 = [W]",res:"下一轮再轮到 Z"}
+];
+var cur=0;
+function render(){
+ var h="";for(var i=0;i<=cur;i++){var s=STEPS[i],warm=i===cur;
+  h+='<tr'+(warm?' style="background:#fdf8f2;font-weight:700"':'')+'><td>'+String(i+1)+'</td><td>'+s.n+'</td><td>'+s.r+'</td><td><span class="tag '+s.tag+'">'+s.tg+'</span></td><td>'+s.res+'</td></tr>';}
+ document.getElementById("rows").innerHTML=h;
+ var s=STEPS[cur];
+ document.getElementById("explain").innerHTML='<div class="t">第 '+(cur+1)+' 步 · '+s.n+'</div>当前读数：<code>'+s.r+'</code><br>去向：'+s.tg+' → '+s.res+'<div class="sym">rem_capacity = max_concurrent_jobs.saturating_sub(in_progress_jobs.len())\npolicy.determine(records, rem_capacity as i32)\nselected.truncate(rem_capacity)</div>';
+ document.getElementById("cur").textContent=cur+1;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

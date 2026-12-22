@@ -114,6 +114,7 @@ refs:
 - **v2 新增**：[`f21-bitslice-bitpacking.md`](f21-bitslice-bitpacking.md) —— 位切片与 1 到 8 位打包：编译期位宽加可插拔排列，一套视图按位偏移读写任意位宽
 
 - **v2 新增**：[`f22-hadamard-rotation-preprocess.md`](f22-hadamard-rotation-preprocess.md) —— 哈达玛变换与随机旋转预处理：量化前把能量摊平到各维，四种保距变换按维度与目标分派
+- **v2 新增**：[23-multi-vector-maxsim-chamfer.md](f23-multi-vector-maxsim-chamfer.md) —— 多向量 MaxSim 与 Chamfer 距离：每个查询分量只取文档中最好的匹配，再跨分量求和
 
 ## 关键取舍
 

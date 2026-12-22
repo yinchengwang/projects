@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Compaction 调度一次 tick 前后字典差异</title>
+<!-- viz: project=chroma feature=compaction-scheduler-policy
+     source: rust/worker/src/compactor/scheduler.rs#schedule_internal
+     source: rust/worker/src/compactor/scheduler.rs#filter_collections
+     kind: state-diff
+     steps: 5 -->
+<style>
+:root{--ink:#1b2f31;--muted:#5d716e;--line:#dfe8e6;--bg:#fff;--paper:#f7faf9;--add:#d8ecdf;--del:#fbe3de;--mod:#fdf3e7;--hot:#176b55}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}
+.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.card{border:1px solid var(--line);border-radius:8px;overflow:hidden}
+.card h3{margin:0;padding:6px 10px;font-size:12px;background:var(--paper);border-bottom:1px solid var(--line)}
+table{width:100%;border-collapse:collapse;font:11px Consolas,"Microsoft YaHei",monospace}
+td,th{padding:3px 8px;border-bottom:1px solid var(--line);text-align:left}
+th{color:var(--muted);font-weight:600;font-size:10.5px}
+tr.add td{background:var(--add)}tr.del td{background:var(--del);text-decoration:line-through;color:#8a4a3a}tr.mod td{background:var(--mod)}
+.legend{margin-top:8px;font-size:10.5px;color:var(--muted)}
+.legend span{display:inline-block;padding:1px 6px;border-radius:4px;margin-right:6px;border:1px solid var(--line)}
+.controls{display:flex;gap:9px;align-items:center;margin-top:10px}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:var(--hot);border-color:var(--hot);color:#fff}
+.controls button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+.explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:72px;font-size:11.5px;line-height:1.7}
+.explain .t{font-weight:700;color:#123f39;margin-bottom:4px}
+</style>
+</head>
+<body>
+<h2>一次调度 tick 前后：四个集合、一份队列、一份进行中表</h2>
+<div class="sub">场景固定：成员列表只有本节点（Rendezvous 分派下全部归我），max_concurrent_jobs=2，min_compaction_size=3。A0 为手工点名的 one-off 请求（<code>add_oneoff_collections</code>），first_log_offset 记 0；A1 为普通集合、A2 为普通集合（A3 按场景被分派到别的成员）。点「下一步」看每一步改了哪张表。</div>
+<div class="grid">
+<div class="card"><h3>① 候选集合 records（富化后）</h3><table><thead><tr><th>集合</th><th>last_compaction_time</th><th>首次日志时间</th></tr></thead><tbody id="tA"></tbody></table></div>
+<div class="card"><h3>② job_queue 与 in_progress_jobs</h3><table><thead><tr><th>键</th><th>值</th></tr></thead><tbody id="tB"></tbody></table></div>
+</div>
+<div class="legend"><span style="background:var(--add)">新增</span><span style="background:var(--del)">移除</span><span style="background:var(--mod)">改写</span></div>
+<div class="controls">
+<button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+<span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var STEPS=[
+ {t:"tick 开始：job_queue.clear()，用日志服务列出「有新数据」的集合",
+  b:"schedule() 先清掉上一轮的 job_queue（注释说明假设没有待跑任务）。随后 get_collections_with_new_data(min_compaction_size) 向 Log 要集合列表；one-off 请求（operators 手工点名）的集合也拼进来，其 first_log_offset/first_log_ts 都记 0。若 memberlist 为 None 或空，直接 return，什么都不调度。",
+  rows:[{k:"A",c:0,col:"",v:["0","100"]},{k:"B",c:1,col:"",v:["0","400"]},{k:"C",c:2,col:"",v:["5","900"]},{k:"D",c:3,col:"",v:["7","1500"]}],
+  b:{q:"[]（空）",p:"{}（空）"}},
+ {t:"过滤：禁用 / 进行中 / 非本节点",
+  b:"filter_collections 先 assignment_policy.set_members(...)，再对每个集合判：在 disabled_collections 里→跳过；is_job_in_progress 为真→跳过（过期的会先 fail_job 再从表中删）；one-off 集合跳过 Rendezvous 直接留；其余用 assign_one(uuid) 得出成员，等于 my_member_id 才留。工具 D 被分派给其他成员，出局（实际执行 assign_one 后比较 member 与 my_member_id）。",
+  rows:[{k:"A",c:0,col:"",v:["0","100"]},{k:"B",c:1,col:"",v:["0","400"]},{k:"C",c:2,col:"",v:["5","900"]},{k:"D",c:3,col:"del",v:["7","1500"]}],
+  b:{q:"[]（空）",p:"{}（空）"}},
+ {t:"富化：按 topology 分批回 SysDB 取完整 Collection，写死 last_compaction_time",
+  b:"verify_and_enrich_collections 按 topology_name 分组、每批 1000 个查 SysDB，拿到 collection.tenant/database/log_position/version/size_bytes_post_compaction。失败数 ≥ max_failure_count 且非 one-off 的集合被忽略（这里 C 已达上限，出局）。注意：每个推送进 collection_records 的 CollectionRecord 的 last_compaction_time 都被赋成 Default::default()；offset 取 collection.log_position + 1。最终只 push 通过上限检查、且 log_position + 1 不小于 first_log_offset 的记录（否则打 error 日志丢弃）。",
+  rows:[{k:"A",c:0,col:"",v:["0","100"]},{k:"B",c:1,col:"",v:["0","400"]},{k:"C",c:2,col:"del",v:["5","900"]},{k:"D",c:3,col:"del",v:["7","1500"]}],
+  b:{q:"[]（空）",p:"{}（空）"}},
+ {t:"schedule_internal：按进行中集合扣容量，先 one-off 后普通",
+  b:"job_queue.clear() 后再清一遍；遍历 records，把 one-off 与普通分成两堆。rem_capacity = max_concurrent_jobs.saturating_sub(in_progress_jobs.len()) = 2 − 0 = 2。one-off 里先 take(rem_capacity)，取出即从 oneoff_collections 移除并压入 job_queue，rem_capacity 自减。本例无 one-off，容量仍为 2。",
+  rows:[{k:"A",c:0,col:"mod",v:["0 → Default","100"]},{k:"B",c:1,col:"mod",v:["0 → Default","400"]}],
+  b:{q:"[]（空）",p:"{}（空）"}},
+ {t:"调用 policy.determine(records, 2)，并登记 in_progress_jobs",
+  b:"LasCompactionTimeSchedulerPolicy 稳定排序（sort_by_key 是稳定排序，键全相等，原序保持：A 在前 B 在后），截取前 2 个 → [A, B]。Job 的 database_name 经 DatabaseName::new 校验构造。随后 job_queue.extend(selected)，并对每个 job 调 add_in_progress：插入 key=JobId(collection_id)、value=InProgressJob{expires_at: now+job_expiry_seconds, database_name}。此时队列与进行中表各两格。",
+  rows:[{k:"A",c:0,col:"mod",v:["0 → Default","100"]},{k:"B",c:1,col:"mod",v:["0 → Default","400"]}],
+  b:{q:"[Job(A, db1, tenant1), Job(B, db1, tenant2)]",p:"{JobId(A): InProgressJob{expires_at: t+job_expiry_seconds, database_name: db1}, JobId(B): InProgressJob{expires_at: t+job_expiry_seconds, database_name: db1}}"}}
+];
+var cur=0;
+function render(){
+ var s=STEPS[cur];
+ var h="";s.rows.forEach(function(r){h+='<tr class="'+r.col+'"><td>'+r.k+' #'+r.c+'</td><td>'+r.v[0]+'</td><td>'+r.v[1]+'</td></tr>';});
+ document.getElementById("tA").innerHTML=h;
+ document.getElementById("tB").innerHTML='<tr><td>job_queue</td><td>'+s.b.q+'</td></tr><tr><td>in_progress_jobs</td><td>'+s.b.p+'</td></tr>';
+ document.getElementById("explain").innerHTML='<div class="t">'+s.t+'</div>'+s.b;
+ document.getElementById("cur").textContent=cur+1;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Compaction 调度的三个容器此刻装着什么</title>
+<!-- viz: project=chroma feature=compaction-scheduler-policy
+     source: rust/worker/src/compactor/scheduler.rs#Scheduler
+     source: rust/worker/src/compactor/compaction_manager.rs#start_compaction_batch
+     kind: collection-state
+     steps: 5 -->
+<style>
+:root{--ink:#1b2f31;--muted:#5d716e;--line:#dfe8e6;--bg:#fff;--paper:#f7faf9;--q:#d8ecdf;--ip:#fdf3e7;--hot:#176b55}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}
+.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+.panels{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:8px 10px}
+.panel.wide{grid-column:1 / span 2}
+.panel h3{margin:0 0 6px;font-size:12px;color:#123f39}
+.slots{display:flex;gap:6px;flex-wrap:wrap}
+.slot{min-width:150px;flex:1;border:1px solid var(--line);border-radius:6px;background:#fff;padding:5px 8px;font:11px Consolas,"Microsoft YaHei",monospace}
+.slot.empty{background:var(--line);border-style:dashed;color:#86959a}
+.slot .kid{font-weight:700;display:block;font-size:11.5px}
+.slot .sub2{color:var(--muted);font-size:10px}
+.chip{display:inline-block;padding:2px 7px;border-radius:10px;background:var(--q);color:#14513f;font:10.5px Consolas,monospace;margin:2px 3px 2px 0;border:1px solid #b7d8cb}
+.chip.ip{background:var(--ip);color:#7a5a2a;border-color:#e3c79f}
+.eset{margin-top:6px;font:10.5px Consolas,monospace;color:#3c5250;word-break:break-all}
+.controls{display:flex;gap:9px;align-items:center;margin-top:10px}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:var(--hot);border-color:var(--hot);color:#fff}
+.controls button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+.explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:76px;font-size:11.5px;line-height:1.7}
+.explain .t{font-weight:700;color:#123f39;margin-bottom:4px}
+</style>
+</head>
+<body>
+<h2>Scheduler 的内存容器快照：容量 2 时，队列、进行中表与去重集合怎么配合</h2>
+<div class="sub">场景设定：max_concurrent_jobs=2、job_expiry_seconds=3600、max_failure_count=5；A、B 正在跑，C 是手工点名的 one-off，D 已失败 5 次被标记死信，E 在环境变量停用名单里。</div>
+<div class="panels">
+<div class="panel"><h3>① job_queue: Vec&lt;CompactionJob&gt;（本轮待派发，容量 2）</h3><div class="slots" id="q"></div></div>
+<div class="panel"><h3>② in_progress_jobs: HashMap&lt;JobId, InProgressJob&gt;</h3><div class="slots" id="p"></div></div>
+<div class="panel"><h3>③ oneoff_collections: HashMap&lt;CollectionUuid, DatabaseName&gt;</h3><div class="eset" id="o"></div></div>
+<div class="panel"><h3>④ disabled_collections: HashSet&lt;CollectionUuid&gt;</h3><div class="eset" id="d"></div></div>
+<div class="panel wide"><h3>⑤ 派生读数：rem_capacity / unaddressable_jobs_count</h3><div class="eset" id="r"></div></div>
+</div>
+<div class="controls">
+<button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+<span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var STEPS=[
+ {t:"快照 1：一个 tick 刚结束，两个槽被占满",
+  b:"job_queue 里是 A、B 两个 CompactionJob；in_progress_jobs 也恰好有两格 JobId(A)/JobId(B)——schedule_internal 末尾会对队列里每个 job 调 add_in_progress，键是 collection_id.into()。oneoff_collections 里还挂着 C；disabled_collections 里有 E。job_queue 的 Vec::with_capacity(max_concurrent_jobs) 只是预分配，不是硬上限，真正截断靠 rem_capacity。",
+  q:[["A","db1 / tenant1"],["B","db1 / tenant2"]],
+  p:[["JobId(A)","expires_at = t0+3600s"],["JobId(B)","expires_at = t0+3600s"]],
+  o:"{C: db1}",d:"{E}",r:"in_progress_jobs.len() = 2 → rem_capacity = 2.saturating_sub(2) = 0"},
+ {t:"新 tick 到来：process_completions 先回收已完成的 A",
+  b:"CompactionManager::start_compaction_batch 的第一步是 process_completions，try_recv 出 compact_awaiter_completion_channel 里的结果：Success{job_id} 调 succeed_job 把 in_progress_jobs 的该键 remove。A 离开后表里只剩 B。如果结果是 Unavailable 错误码，则 release_job_without_penalty 只清表不累加失败数；其它错误 fail_job 会 remove 并调 sysdb.increment_compaction_failure_count。",
+  q:[["A","db1 / tenant1"],["B","db1 / tenant2"]],
+  p:[["JobId(A)","即将移除"],["JobId(B)","expires_at = t0+3600s"]],
+  o:"{C: db1}",d:"{E}",r:"in_progress_jobs.len(): 2 → 1 → rem_capacity = 1"},
+ {t:"scheduler.schedule()：queue 先清空，再按日志与点名拼候选",
+  b:"schedule() 开头 job_queue.clear()，所以上轮残留的 A、B 两个待派发槽位即刻作废（队列只代表「本轮新派发」）。memberlist 非空，接着重读 CHROMA_COMPACTION_SERVICE_COMPACTOR_DISABLED_COLLECTIONS 环境变量刷新 disabled_collections。get_collections_with_new_data(min_compaction_size) 拿到有新数据的普通集合（假设 D 因失败达到上限被 verify 忽略，F 被 disabled 过滤掉）；C 以 first_log_offset=0 拼进列表。",
+  q:[],
+  p:[["JobId(B)","expires_at = t0+3600s"]],
+  o:"{C: db1}",d:"{E}",r:"queue 空；capacity 还需重新计算"},
+ {t:"schedule_internal：one-off 先占容量，普通集合交给 policy",
+  b:"rem_capacity = 2 − 1 = 1。oneoff_collections 先 take(1)：C 被压入 job_queue 并从 oneoff_collections.remove。rem_capacity 减到 0，普通集合 records 传入 policy.determine(records, 0)；LasCompactionTimeSchedulerPolicy 截取 0 个，队列不再增长。C 的 database_name 取 oneoff_collections 里存的值，不依赖 record.database_name。",
+  q:[["C","db1 / tenantC（one-off）"]],
+  p:[["JobId(B)","expires_at = t0+3600s"]],
+  o:"{}（C 已取走）",d:"{E}",r:"oneoff 剩 0，普通待选 0；dropped_jobs_count = regular_collections.len().saturating_sub(0)（仅作指标）"},
+ {t:"末尾登记：队列里的每个 job 写入 in_progress_jobs",
+  b:"对 job_queue 中每个 (collection_id, database_name) 调 add_in_progress(collection_id, database_name)，插入 InProgressJob::new(job_expiry_seconds, database_name)：expires_at = SystemTime::now()+Duration::from_secs(job_expiry_seconds)。此后表里有 B 与 C 两格，再来的 tick 在 is_job_in_progress 处会把 B、C 都判成进行中跳过；直到完成、失败、无惩罚释放，或 now ≥ expires_at 时 fail_job 清掉键才重新具备资格。",
+  q:[["C","db1 / tenantC（已转交 compact_awaiter）"]],
+  p:[["JobId(B)","expires_at = t0+3600s"],["JobId(C)","expires_at = t1+3600s"]],
+  o:"{}",d:"{E}",r:"queue 里 C 仍在（start_compaction_batch 按 get_jobs 拷一份 job 送通道）；进行中表 2 格"}
+];
+var cur=0;
+function slot(x){return x?('<div class="slot"><span class="kid">'+x[0]+'</span><span class="sub2">'+x[1]+'</span></div>'):'<div class="slot empty">空</div>';}
+function render(){
+ var s=STEPS[cur];
+ document.getElementById("q").innerHTML=s.q.length?s.q.map(slot).join(""):'<div class="slot empty">空</div>';
+ document.getElementById("p").innerHTML=s.p.length?s.p.map(slot).join(""):'<div class="slot empty">空</div>';
+ document.getElementById("o").textContent=s.o;
+ document.getElementById("d").textContent=s.d;
+ document.getElementById("r").textContent=s.r;
+ document.getElementById("explain").innerHTML='<div class="t">'+s.t+'</div>'+s.b;
+ document.getElementById("cur").textContent=cur+1;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

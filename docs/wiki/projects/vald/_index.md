@@ -106,6 +106,10 @@ refs:
 
 - **v2 新增**：[`f28-oversupply-replica-correction.md`](f28-oversupply-replica-correction.md) —— correctOversupply 裁多余副本：按地址顺序删、成功或 NotFound 才 diff++，删够即停不按时间戳挑
 
+- **v2 新增**：[`f29-replica-correction-admission.md`](f29-replica-correction-admission.md) —— 副本纠偏准入：found、skipped、读取失败与主副本进度，先判证据再做纠偏
+
+- **v2 新增**：[`f30-freshness-timestamp-correction.md`](f30-freshness-timestamp-correction.md) —— 时间戳纠偏：回源读最新对象，定向调用 UpdateTimestamp，按代理实际队列状态检查版本
+
 ## 源码落点
 
 | 路径 | 符号 | 作用 |

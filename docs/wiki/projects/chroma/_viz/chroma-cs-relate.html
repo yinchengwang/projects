@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Compaction 调度的指向关系</title>
+<!-- viz: project=chroma feature=compaction-scheduler-policy
+     source: rust/worker/src/compactor/scheduler.rs#Scheduler
+     source: rust/worker/src/compactor/scheduler_policy.rs#SchedulerPolicy
+     source: rust/worker/src/compactor/compaction_manager.rs#start_compaction_batch
+     kind: graph-relate
+     steps: 5 -->
+<style>
+:root{--ink:#1b2f31;--muted:#5d716e;--line:#dfe8e6;--bg:#fff;--paper:#f7faf9;--hit:#176b55;--warm:#fdf3e7;--hot:#d0604f}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}
+.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+svg{display:block;width:100%;height:auto}
+.node rect{fill:#eef4f2;stroke:#a9cfc2;stroke-width:1.2}
+.node text{font-size:10px;fill:#1b3f39}.node .st{font-size:8.5px;fill:#5d716e}
+.node.hit rect{fill:#d8ecdf;stroke:var(--hit);stroke-width:2}
+.node.hot rect{fill:var(--warm);stroke:var(--hot);stroke-width:2.4}
+.edge{stroke:#b3c7c1;stroke-width:1.2;fill:none;marker-end:url(#ar)}
+.edge.hot{stroke:var(--hot);stroke-width:2;marker-end:url(#arh)}
+.elab{font-size:8.5px;fill:#6f8480;font-family:Consolas,monospace}
+.elab.hot{fill:#a0452f;font-weight:700}
+.controls{display:flex;gap:9px;align-items:center;margin-top:8px}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:var(--hit);border-color:var(--hit);color:#fff}
+.controls button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+.explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:88px;font-size:11.5px;line-height:1.7}
+.explain .t{font-weight:700;color:#123f39;margin-bottom:4px}
+</style>
+</head>
+<body>
+<h2>谁持有谁：CompactionManager → Scheduler → 两个 trait 对象 → 任务</h2>
+<div class="sub">橙红高亮的边是当前步骤在讨论的持有/决定关系。trait 对象在图中用虚线框表示：字段本身只是 Box&lt;dyn ...&gt;，具体实现由构造方注入。</div>
+<svg id="svg" viewBox="0 0 760 330"></svg>
+<div class="controls">
+<button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+<span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var NS="http://www.w3.org/2000/svg";
+var NODES=[
+ {id:"cm",x:20,y:20,w:150,h:42,label:"CompactionManager",st:"持有 scheduler: Scheduler"},
+ {id:"sched",x:300,y:20,w:200,h:42,label:"Scheduler",st:"16 个字段的调度状态机"},
+ {id:"pol",x:580,y:20,w:160,h:42,label:"Box<dyn SchedulerPolicy>",st:"工厂里 new LasCompactionTime…"},
+ {id:"asg",x:580,y:120,w:160,h:42,label:"Box<dyn AssignmentPolicy>",st:"Rendezvous 等，filter 时赋值"},
+ {id:"log",x:20,y:150,w:150,h:42,label:"chroma_log::Log",st:"get_collections_with_new_data"},
+ {id:"sysdb",x:20,y:240,w:150,h:42,label:"chroma_sysdb::SysDb",st:"verify / fail_job 回写"},
+ {id:"q",x:300,y:150,w:200,h:42,label:"job_queue: Vec<CompactionJob>",st:"collection_id / database_name / tenant_id"},
+ {id:"ip",x:300,y:240,w:200,h:42,label:"in_progress_jobs: HashMap<JobId,…>",st:"expires_at + database_name"},
+ {id:"task",x:580,y:240,w:160,h:42,label:"CompactionTask 通道",st:"compact_awaiter_channel"},
+ {id:"oneoff",x:20,y:60,w:150,h:42,label:"oneoff_collections: HashMap",st:"手工点名 → 跳过分派"}
+];
+var EDGES=[
+ {id:"e1",a:"cm",b:"sched",lab:"scheduler",pts:[[170,41],[300,41]]},
+ {id:"e2",a:"sched",b:"pol",lab:"policy.determine(records, rem)",pts:[[500,41],[580,41]],g:2},
+ {id:"e3",a:"sched",b:"asg",lab:"assign_one(uuid)",pts:[[500,45],[540,45],[540,141],[580,141]],g:1},
+ {id:"e4",a:"sched",b:"log",lab:"get_collections_with_new_data",pts:[[300,60],[95,60],[95,150]],g:0},
+ {id:"e5",a:"sched",b:"sysdb",lab:"get_collections / increment_compaction_failure_count",pts:[[300,52],[262,52],[262,261],[170,261]],g:0},
+ {id:"e6",a:"sched",b:"q",lab:"extend(selected)",pts:[[400,62],[400,150]],g:3},
+ {id:"e7",a:"sched",b:"ip",lab:"add_in_progress(collection_id, …)",pts:[[380,62],[380,240]],g:4},
+ {id:"e8",a:"cm",b:"task",lab:"get_jobs() 逐个 send",pts:[[170,42],[660,42],[660,240]],g:4},
+ {id:"e9",a:"sched",b:"oneoff",lab:"take(rem_capacity)",pts:[[330,62],[330,102],[230,102],[230,100],[170,100]],g:3}
+];
+var STEPS=[
+ {t:"① CompactionManager 拥有唯一一个 Scheduler",
+  b:"CompactionManager 是 chroma_system::Component（get_name 返回 \"Compaction Manager\"），其字段 scheduler: Scheduler 由 try_from_config 里 Scheduler::new 构造并注入。start_compaction_batch 直接 self.scheduler.schedule().await，再 get_jobs() 拷贝一份 Vec 逐个包成 CompactionTask 送进 compact_awaiter_channel。整个调度状态都活在组件消息处理所在的 &mut self 里，没有锁也没有后台线程。",
+  hotN:["cm","sched"],hotE:["e1"]},
+ {t:"② Scheduler 的两个 trait 对象：策略可以换，归属由分派器决定",
+  b:"Scheduler 字段 policy: Box<dyn SchedulerPolicy>——policy 只回答「从一堆 CollectionRecord 里挑哪几个、按什么顺序」，签名 determine(collections, number_jobs) -> Vec<CompactionJob>；SchedulerPolicyClone 这个辅助 trait 让 Box<dyn SchedulerPolicy> 能 clone，且对任何 SchedulerPolicy + Clone + 'static 的 T 一律 blanket impl。assignment_policy: Box<dyn AssignmentPolicy> 则在 filter_collections 开头 set_members(memberlist 的 member_id)，再用 assign_one(uuid) 决定该集合归哪个节点（无类型 uuid，见 NOTE(rescrv) 注释）。",
+  hotN:["sched","pol","asg"],hotE:["e2","e3"]},
+ {t:"③ 两类数据源：日志服务给「有新数据」，SysDB 给「校验与回写」",
+  b:"get_collections_with_new_data(min_compaction_size) 打到 Log；verify_and_enrich_collections 按 topology_name 分批经 SysDb.get_collections 取完整集合、检查 compaction_failure_count 与 log_position，还检查收藏列表里的集合是否已从 SysDB 消失（消失则 oneoff_collections.remove 并记入 deleted_collections，等 drain_deleted_collections 取走）。fail_job 时回写 SysDb.increment_compaction_failure_count，是唯一会把失败持久化到跨节点的地方。",
+  hotN:["sched","log","sysdb"],hotE:["e4","e5"]},
+ {t:"④ 任务数据：job_queue 是待派发，in_progress_jobs 是占位",
+  b:"CompactionJob { collection_id: CollectionUuid, database_name: DatabaseName, tenant_id: String } 只是三元组，Vec 顺序即 priority 顺序——队列本身没有优先级堆，也不按集合大小排序。in_progress_jobs: HashMap<JobId, InProgressJob>，InProgressJob { expires_at: SystemTime, database_name: DatabaseName }：键是 JobId（由 collection_id 转换而来，CompactionManager 发出去的 job_id 就是 collection_id.into()），值只存到期时间与库名，续跑时 fail_job 靠这个 database_name 调 SysDb 累加失败数。oneoff_collections: HashMap<CollectionUuid, DatabaseName> 存手工点名，取走即 remove，保证只跑一轮。",
+  hotN:["sched","q","ip","oneoff"],hotE:["e6","e7","e9"]},
+ {t:"⑤ 从调度器到执行器：每个 job 一条 future",
+  b:"start_compaction_batch 拿到 scheduler.get_jobs() 的克隆，对每个 job 建 future = self.context.clone().compact(collection_id, database_name, tenant_id, None)，instrument 一个 span 后 send CompactionTask { job_id, future } 到 compact_awaiter_channel。完成结果从 compact_awaiter_completion_channel 收，process_completions 按 CompactionResponse::Success / RequireCompactionOffsetRepair / Err 分派到 succeed_job、require_repair、fail_job 或 release_job_without_penalty。这个回环把 ④ 里的占位释放，是 Scheduler 不依赖执行器具体实现的原因。",
+  hotN:["cm","sched","task"],hotE:["e8"]}
+];
+var cur=0;
+function el(tag,attrs){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);return e;}
+function render(){
+ var s=STEPS[cur],svg=document.getElementById("svg");while(svg.firstChild)svg.removeChild(svg.firstChild);
+ var defs=el("defs",{});var m=el("marker",{id:"ar",markerWidth:8,markerHeight:8,refX:7,refY:3,orient:"auto",markerUnits:"userSpaceOnUse"});m.appendChild(el("path",{d:"M0,0 L7,3 L0,6 z",fill:"#9ab8b1"}));defs.appendChild(m);
+ var m2=el("marker",{id:"arh",markerWidth:8,markerHeight:8,refX:7,refY:3,orient:"auto",markerUnits:"userSpaceOnUse"});m2.appendChild(el("path",{d:"M0,0 L7,3 L0,6 z",fill:"#d0604f"}));defs.appendChild(m2);svg.appendChild(defs);
+ EDGES.forEach(function(e){
+  var pts=e.pts,d="M"+pts[0][0]+","+pts[0][1];for(var i=1;i<pts.length;i++)d+=" L"+pts[i][0]+","+pts[i][1];
+  var warm=s.hotE.indexOf(e.id)>=0;
+  svg.appendChild(el("path",{d:d,class:"edge"+(warm?" hot":"")}));
+  if(e.lab){var mx=0,my=0;var idx=pts.length>2?1:0;mx=(pts[idx][0]+pts[idx+1][0])/2;my=(pts[idx][1]+pts[idx+1][1])/2-(pts[idx][1]===pts[idx+1][1]?6:0);
+   var tx=el("text",{x:mx-(idx===0&&pts.length<=2?(mx-230)*0:0),y:my,class:"elab"+(warm?" hot":"")});tx.textContent=e.lab;if(idx===0&&pts.length===2){tx.setAttribute("text-anchor","middle");tx.setAttribute("x",(pts[0][0]+pts[1][0])/2);}svg.appendChild(tx);}
+ });
+ NODES.forEach(function(n){
+  var warm=s.hotN.indexOf(n.id)>=0;
+  var g=el("g",{class:"node"+(warm?" hot":"")});
+  g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:6}));
+  var t=el("text",{x:n.x+8,y:n.y+16});t.textContent=n.label;g.appendChild(t);
+  var st=el("text",{x:n.x+8,y:n.y+32,class:"st"});st.textContent=n.st;g.appendChild(st);svg.appendChild(g);
+ });
+ document.getElementById("explain").innerHTML='<div class="t">'+s.t+'</div>'+s.b;
+ document.getElementById("cur").textContent=cur+1;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+render();
+window.__viz={nodes:NODES,edges:EDGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>
