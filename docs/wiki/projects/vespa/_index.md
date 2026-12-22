@@ -156,6 +156,12 @@ Vespa 是大规模实时搜索与向量检索平台：把文档建模、查询�
 
 - **v2 新增**：[`f57-concat.md`](f57-concat.md) —— Concat 的目标维度相加、缺轴补 unitTensor、稠密/稀疏两条拼接路径与偏移规则
 
+- **v2 新增**：[`f58-reduce.md`](f58-reduce.md) —— Reduce 的三条求值路径、七个聚合器与结果类型推导
+
+- **v2 新增**：[`f59-map.md`](f59-map.md) —— Map 的逐格 applyAsDouble、类型只抬不换形与 MapSubspaces 分界
+
+- **v2 新增**：[`f60-rename.md`](f60-rename.md) —— Rename 的维度改名、丢维校验与零拷贝 withType 路径
+
 ## 关键取舍
 
 **Vespa 最重要的取舍是「规划与执行分层」。** `Blueprint` 把代价决策放在昂贵迭代器创建之前；`RankProgram` 把依赖图编译成惰性程序；`TensorFunction` 把 AST 编译成指令——**三层都遵循「先规划、后执行」**。
