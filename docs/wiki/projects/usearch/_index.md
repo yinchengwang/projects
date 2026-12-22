@@ -116,6 +116,7 @@ refs:
 - **v2 新增**：[`f47-multiply-sparse-fold.md`](f47-multiply-sparse-fold.md) —— multiply：稀疏乘积折叠与输出预算；写完 span 后仍计准入，fold 是输出观察者，不是逐边乘法累加器
 - **v2 新增**：[`f48-attend-online-softmax.md`](f48-attend-online-softmax.md) —— attend：在线 softmax 与跨分片注意力合并；同一最大与分母同步重标度，RAM 延续 carry，GPU 归一分支另行合并
 - **v2 新增**：[`f49-maxsim-late-interaction.md`](f49-maxsim-late-interaction.md) —— maxsim：晚交互评分与多词行聚合；每查询词在文档词行中取最大，再跨查询词求和；走图提名与扫描各有范围
+- **v2 新增**：[`f50-shared-key-multivector.md`](f50-shared-key-multivector.md) —— 共享键的多向量条目；每行独立节点，导出按行计而折叠按键聚合；`get` 的预算不等于命中数
 
 ## 关键取舍
 
