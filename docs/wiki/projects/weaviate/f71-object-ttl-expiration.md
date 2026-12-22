@@ -53,7 +53,7 @@ refs:
 
 ### 修改配置有前置条件，不是后台自行猜字段
 
-`ValidateObjectTTLConfig` 要求 `DeleteOn` 非空、存在且是日期类型；自定义属性须显式启用可过滤或范围过滤之一。用内部创建/更新时间时要求 `InvertedIndexConfig.IndexTimestamps`；新增类可以在该路径补设，更新类缺时返回错误。内部时间基准的最小 TTL 默认一分钟，也可以用环境配置最低值；`DefaultTTL` 的单位是秒，不能把这个值当成毫秒。自定义属性走独立校验，代码不会对它套用内部时间分支的同样 TTL 下限；对零或负值，不能套用内建时间分支的结论，实际保留取决于是否有合法业务日期和比较结果。
+`ValidateObjectTTLConfig` 要求 `DeleteOn` 非空、存在且是日期类型；自定义属性须显式启用可过滤或范围过滤之一。用内部创建/更新时间时要求 `InvertedIndexConfig.IndexTimestamps`；新增类可以在该路径补设，更新类缺时返回错误。内部时间基准的最小 TTL 默认一分钟，也可以用 `OBJECTS_TTL_MINIMUM_DEFAULT_TTL` 指定最低值；`DefaultTTL` 的单位是秒，不能把这个值当成毫秒。自定义属性走独立校验，代码不会对它套用内部时间分支的同样 TTL 下限；对零或负值，不能套用内建时间分支的结论，实际保留取决于是否有合法业务日期和比较结果。
 
 启用时要求配置了删除频率，空频率会被拒绝。更新接口对 TTL 设定发生变化的请求另外检查集合数据的 `DELETE` 权限，不只是改元数据的 `UPDATE` 权限。这符合“把生存规则改为会删业务数据”的后果。读取库里已经持久化的配置与允许新配置是两步；规模、索引与权限问题并不靠轮询恢复正常。
 
@@ -95,7 +95,7 @@ refs:
 
 ### 远程派发：用节点状态防止同站点同时清扫
 
-`triggerDeletionObjectsExpiredNode` 路径中存在 `objectTTLLastNode`，若有历史选中节点，先通过 `/cluster/object_ttl/status` 看其是否仍有一个删除运行；错误只记日志，处理继续，真正仍在进行时返回跳过这一轮。随后把类名、版本、字段、`TtlMilli` 与 `DelMilli` 调成 `ObjectsExpiredPayload`，`StartRemoteDelete` 用 POST 发给选中的节点。对应 HTTP 被接受后异步做，415 风格的错误或状态不匹配不是业务删除证明，而处理函数原本用错误响应报告问题。
+`triggerDeletionObjectsExpiredRemoteNode` 路径中存在 `objectTTLLastNode`，若有历史选中节点，先通过 `/cluster/object_ttl/status` 看其是否仍有一个删除运行；错误只记日志，处理继续，真正仍在进行时返回跳过这一轮。随后把类名、版本、字段、`TtlMilli` 与 `DelMilli` 调成 `ObjectsExpiredPayload`，`StartRemoteDelete` 用 POST 发给选中的节点。HTTP 接受之后才是异步处理，`StartRemoteDelete` 遇到非接受状态会报错，而与运行状态分开。已接受或稍后查到正在运行，都不是具体对象已经删除的证明。
 
 节点接收方在散发 goroutine 前先 `SetRunning` 认领；另一份请求到来会被拒绝而返回，避免在该节点上叠加删除循环。解析请求失败时立即 `Finish`，成功时新协程最终执行 `Finish`。按类寻找目标索引，同类的后续 `IncomingDeleteObjectsExpired` 会先把上下文传给写入入口。网络层返回不代表远程所有批次已经完成，协调层仍要由本地状态／远端状态和后续轮次协调。`Abort` 可以走到各个节点，但正在删除的批仍可能已经完成。
 
@@ -150,14 +150,14 @@ refs:
 - **不是 WAL 或文件级 TTL。** 到期的是对象的逻辑条目；它的属性、向量图中相关条目和倒排会经删除路径与后续回收变化。文件是否可读、段文件何时合并、无需把整个集合的目录按条目的寿命分别定时删除。
 - **不是在期限到点那刻所有节点同步清理。** 调度入口有周期、节点执行有单槽与暂停、每次最多取一批，远程有结果回传，单副本失败不会令所有成员一起回滚。更不宜拿后台 `ttlTime` 与搜索当前时钟互换：查询上界的时间语义决定过滤，删除扫描阈值决定清单。
 - **不是每份过滤搜索都绝对遵守 TTL。** `FilterExpiredObjects`、`Enabled`、零 `searchStartTime`、调用路径是不同条件；大量读接口和混合搜索未必使用同一个过滤封装。自定义字段缺失在读取分支受保留，删除时的日期过滤也不会产生不存在的值。这一点需要按产品要求单独处理，而不是靠把普通日期属性取个名字。
-- **不是永久丢掉的标志。** 后台 Enabled 为真时，过滤开关关闭并不阻止真实墓碑删除；Enabled 关闭后配置仍在也不承诺清除此前已删除对象，要恢复还要满足数据副本或备份等恢复条件。多租户跳过懒加载分片、失败对象或批次取消都应在清理报告中解释为尚未处理，而不是“不可见即不存在”。
+- **清理有可选项不等于可以忽略时间顺序。** 后台 Enabled 为真时，过滤开关关闭并不阻止真实墓碑删除；Enabled 关闭后配置仍在，也不让已经删除对象自动回来，恢复需要满足数据副本或备份等条件。多租户跳过懒加载分片、失败对象或批次取消都应在清理报告中解释为尚未处理，而不是“不可见即不存在”。
 
 ## 源码落点
 
 - [类 TTL 规则](https://github.com/weaviate/weaviate/blob/main/entities/models/object_ttl_config.go) 与 [配置校验](https://github.com/weaviate/weaviate/blob/main/adapters/repos/db/ttl/config.go)。
 - [定时注册](https://github.com/weaviate/weaviate/blob/main/usecases/cron/gocron.go)；[节点协调与单槽](https://github.com/weaviate/weaviate/blob/main/usecases/object_ttl/object_ttl.go)；[HTTP 接收](https://github.com/weaviate/weaviate/blob/main/adapters/handlers/rest/clusterapi/object_ttl.go)。
 - [分片扫描与批删](https://github.com/weaviate/weaviate/blob/main/adapters/repos/db/index_objects_ttl.go)、[批量结果入口](https://github.com/weaviate/weaviate/blob/main/adapters/repos/db/index.go)、[删除与刷盘](https://github.com/weaviate/weaviate/blob/main/adapters/repos/db/shard_write_batch_delete.go)。
-- [令牌按对象产生的墓碑](https://github.com/weaviate/weaviate/blob/main/adapters/repos/db/shard_write_delete.go)；[读侧过滤](https://github.com/weaviate/weaviate/blob/main/usecases/traverser/explorer.go)。
+- [对象的墓碑删除与后续空间回收](https://github.com/weaviate/weaviate/blob/main/adapters/repos/db/shard_write_delete.go)；[读侧过滤](https://github.com/weaviate/weaviate/blob/main/usecases/traverser/explorer.go)。
 
 ## 参考
 

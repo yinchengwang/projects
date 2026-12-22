@@ -209,3 +209,4 @@ Weaviate 与多模态数据库内核 `engine/db/`（PostgreSQL 风格：catalog 
 - [f68 分布式备份 Coordinator：预约、冻结副本与各节点的完成回执](f68-distributed-backup-coordinator.md)
 - [f69 备份请求调度 Scheduler：授权、预检、单槽互斥与预算参数](f69-backup-scheduler-window.md)
 - [f70 恢复 Restorer：从备份清单拉齐文件、暂存验收与经 Raft 应用](f70-backup-restorer-staging-replay.md)
+- [f71 对象 TTL 过期：类级规则、查询过滤与分批墓碑删除](f71-object-ttl-expiration.md)
