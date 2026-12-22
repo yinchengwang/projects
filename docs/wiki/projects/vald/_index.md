@@ -129,6 +129,12 @@ refs:
 
 - **v2 新增**：[`f40-save-index-parallel-persistence.md`](f40-save-index-parallel-persistence.md) —— saveIndex 多路并发落盘：三路数据写完再提交元数据，按代次去重并在失败时回滚记录
 
+- **v2 新增**：[`f41-copy-on-write-switch.md`](f41-copy-on-write-switch.md) —— Copy-on-Write 切换与目录交换：新索引写进临时目录后再改名，失败靠旧目录回滚
+
+- **v2 新增**：[`f42-flush-and-regenerate.md`](f42-flush-and-regenerate.md) —— Flush 与索引重建：RegenerateIndexes 关掉内存映射、清掉磁盘目录、换上一个全新的 NGT 实例
+
+- **v2 新增**：[`f43-read-replica-rejects-write.md`](f43-read-replica-rejects-write.md) —— read replica 只读拒绝：CreateIndex / SaveIndex / Flush 在服务层拒绝，其余写路径没有这道守卫
+
 ## 源码落点
 
 | 路径 | 符号 | 作用 |

@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Flush 深入 RegenerateIndexes：从等待空闲到换上新核心</title>
+<!-- viz: project=vald feature=flush-and-regenerate
+     source: pkg/agent/core/ngt/service/ngt.go#RegenerateIndexes
+     kind: step-machine
+     steps: 6 -->
+<style>
+:root{--ink:#1b2f31;--muted:#657b7a;--line:#d9e4e1;--accent:#176b55;--acc-soft:#e3f2ec;--warn:#b3553f;--warn-soft:#fbeee8;--paper:#f7faf9;--gold:#9a6a1d;--gold-soft:#fdf3e2;}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:#fff;color:var(--ink);font:13px/1.65 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:15px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+code{font-family:Consolas,monospace;font-size:11.5px;background:#eef4f2;padding:0 3px;border-radius:3px}
+.controls{display:flex;align-items:center;gap:8px;margin-top:11px}
+button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:5px 11px;background:#fff;color:#334d49;cursor:pointer}
+button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+.explain{margin-top:10px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:10px 12px;min-height:62px}
+.explain b{color:#123f39;display:block;margin-bottom:2px}
+.sym{margin-top:6px;font:10.5px Consolas,monospace;color:#45635d;background:#fff;border:1px solid var(--line);border-radius:5px;padding:3px 6px;display:inline-block}
+.note{margin-top:9px;font-size:10.5px;color:#7a908d}
+svg{display:block;width:100%;height:auto}
+.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
+.card{border:1px solid var(--line);border-radius:9px;background:#fff;padding:10px 11px;min-height:74px}
+.card.active{border-color:var(--accent);box-shadow:0 0 0 2px #bfe3d5;background:var(--acc-soft)}
+.card.warn{border-color:#d9ad6d;background:var(--gold-soft)}
+.card.rest{border-color:#8aa8c9;background:#edf4fb}
+.card h3{margin:0 0 4px;font-size:12.5px}.card p{margin:0;font-size:11px;color:#45615c}
+table{width:100%;border-collapse:separate;border-spacing:5px}
+th,td{border:1px solid var(--line);border-radius:6px;padding:7px 8px;font-size:11.5px;text-align:left;vertical-align:top;background:#fff}
+th{background:#f0f6f4;font-weight:600}
+td.yes{background:var(--acc-soft);border-color:#8cc9b4;color:#0d5a44;font-weight:600}
+td.no{background:var(--warn-soft);border-color:#ecc0b3;color:#9a4431;font-weight:600}
+.panes{display:flex;gap:12px;flex-wrap:wrap}
+.pane{flex:1;min-width:300px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:10px 12px}
+.pane h3{margin:0 0 7px;font-size:12px;color:#123f39}
+.row{display:flex;justify-content:space-between;gap:10px;font-size:11px;border-bottom:1px dotted var(--line);padding:5px 0}
+.row:last-child{border-bottom:none}
+.row .k{color:#5d716e}.row .v{font-family:Consolas,"Microsoft YaHei",monospace;font-size:10.5px;text-align:right}
+.v.ok,.v.chg{color:var(--accent);font-weight:700}.v.bad{color:var(--warn);font-weight:700}.v.bna{color:var(--gold);font-weight:700}
+</style>
+</head>
+<body>
+<h2>Flush 深入 RegenerateIndexes：从等待空闲到换上新核心</h2>
+<div class="sub">先关门（flushing 与 indexing），再清内存与磁盘，最后新建核心实例。看每一步门是否还关着。</div>
+<svg viewBox="0 0 720 240"><defs><marker id="a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0 L10 5 L0 10 z" fill="#6f9188"/></marker></defs><g class="nd" id="b0"><rect x="10" y="10" width="222" height="86" rx="9"/><text x="22" y="34" font-size="13" font-weight="600">入参检查</text><text x="22" y="58" font-size="10.5" fill="#41605a">RegenerateIndexes 先检查只读副本，</text><text x="22" y="75" font-size="10.5" fill="#41605a">返回 ErrWriteOperationToRead</text><text x="22" y="90" font-size="10.5" fill="#41605a">Replica；接着 IsFlushing 为真则返</text></g><g class="nd" id="b1"><rect x="250" y="10" width="222" height="86" rx="9"/><text x="262" y="34" font-size="13" font-weight="600">等待不建不存</text><text x="262" y="58" font-size="10.5" fill="#41605a">只有 IsIndexing() 与 IsSaving</text><text x="262" y="75" font-size="10.5" fill="#41605a">() 都为假才继续。用 runtime.Gosche</text><text x="262" y="90" font-size="10.5" fill="#41605a">d 让出 CPU，每 100ms 的 ticker </text></g><g class="nd" id="b2"><rect x="490" y="10" width="222" height="86" rx="9"/><text x="502" y="34" font-size="13" font-weight="600">进入独占窗口</text><text x="502" y="58" font-size="10.5" fill="#41605a">拿到 cimu 并 defer 解锁；把 flush</text><text x="502" y="75" font-size="10.5" fill="#41605a">ing、indexing 两个标志都置 true，d</text><text x="502" y="90" font-size="10.5" fill="#41605a">efer 里按逆序清。清场期间 Search 返回 </text></g><g class="nd" id="b3"><rect x="10" y="128" width="222" height="86" rx="9"/><text x="22" y="152" font-size="13" font-weight="600">清内存 kvs</text><text x="22" y="176" font-size="10.5" fill="#41605a">n.kvs.Close() 关的是 Go 内存里的 </text><text x="22" y="193" font-size="10.5" fill="#41605a">BidiMap；即使返回错误也只记日志继续。随后 r</text><text x="22" y="208" font-size="10.5" fill="#41605a">untime.GC()，nogce 加一。不是删磁盘</text></g><g class="nd" id="b4"><rect x="250" y="128" width="222" height="86" rx="9"/><text x="262" y="152" font-size="13" font-weight="600">清盘上目录</text><text x="262" y="176" font-size="10.5" fill="#41605a">非内存模式删除 n.path（origin），开启 </text><text x="262" y="193" font-size="10.5" fill="#41605a">CoW 时还删 n.oldPath（backup）。</text><text x="262" y="208" font-size="10.5" fill="#41605a">错误只记日志不中断。broken 目录不动。</text></g><g class="nd" id="b5"><rect x="490" y="128" width="222" height="86" rx="9"/><text x="502" y="152" font-size="13" font-weight="600">换新实例与收尾</text><text x="502" y="176" font-size="10.5" fill="#41605a">newNGT(n.cfg, n.opts...) 成</text><text x="502" y="193" font-size="10.5" fill="#41605a">功后才 old := n.core；copyNGT(</text><text x="502" y="208" font-size="10.5" fill="#41605a">nn) 拷入新核心、kvs 等；old.Close(</text></g></svg><style>.nd rect{fill:#fff;stroke:#cfdcd8;stroke-width:1.4}.nd.active rect{fill:#e3f2ec;stroke:#176b55;stroke-width:2.2}</style><div class="controls"><button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total"></span> 步</span></div><div class="explain" id="explain"></div>
+<script>
+var ITEMS=[["入参检查", "RegenerateIndexes 先检查只读副本，返回 ErrWriteOperationToReadReplica；接着 IsFlushing 为真则返回 ErrFlushingIsInProgress。两者都不进入等待，不排队。", "if n.isReadReplica { return errors.ErrWriteOperationToReadReplica }"], ["等待不建不存", "只有 IsIndexing() 与 IsSaving() 都为假才继续。用 runtime.Gosched 让出 CPU，每 100ms 的 ticker 重查；ctx 取消返回 ctx.Err，未进 cimu 窗口。", "for n.IsIndexing() || n.IsSaving() { runtime.Gosched(); select { case <-ctx.Done(): return ctx.Err(); case <-ticker.C: } }"], ["进入独占窗口", "拿到 cimu 并 defer 解锁；把 flushing、indexing 两个标志都置 true，defer 里按逆序清。清场期间 Search 返回 ErrFlushingIsInProgress，各类写也被拒。", "n.flushing.Store(true)  n.indexing.Store(true)  defer n.flushing.Store(false)  defer n.indexing.Store(false)"], ["清内存 kvs", "n.kvs.Close() 关的是 Go 内存里的 BidiMap；即使返回错误也只记日志继续。随后 runtime.GC()，nogce 加一。不是删磁盘文件。", "err = n.kvs.Close(); runtime.GC(); n.nogce.Add(1)"], ["清盘上目录", "非内存模式删除 n.path（origin），开启 CoW 时还删 n.oldPath（backup）。错误只记日志不中断。broken 目录不动。", "file.DeleteDir(ctx, n.path); if n.enableCopyOnWrite { file.DeleteDir(ctx, n.oldPath) }"], ["换新实例与收尾", "newNGT(n.cfg, n.opts...) 成功后才 old := n.core；copyNGT(nn) 拷入新核心、kvs 等；old.Close() 等旧核心上的在飞调用结束。最后 loadStatistics；defer 清标志、解 cimu。", "if old != nil { old.Close() }  return n.loadStatistics(ctx)"]];
+var cur=0;
+function go(i){cur=Math.max(0,Math.min(ITEMS.length-1,i));r();}
+document.getElementById("prev").onclick=function(){go(cur-1);};
+document.getElementById("next").onclick=function(){go(cur+1);};
+document.getElementById("reset").onclick=function(){go(0);};
+document.getElementById("total").textContent=ITEMS.length;
+go(0);
+</script>
+<div class="note">这是正常完成的一次调用。只读副本与“已在 Flush”两种早退由另一张图单独画出；第⑥步若 newNGT 失败，函数返回错误，<code>n.core</code> 不被替换。</div></body>
+</html>

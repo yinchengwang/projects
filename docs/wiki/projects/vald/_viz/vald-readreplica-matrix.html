@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>写类 RPC 在只读副本上的行为矩阵：只有三个控制动作被拒</title>
+<!-- viz: project=vald feature=read-replica-rejects-write
+     source: pkg/agent/core/ngt/service/ngt.go#RegenerateIndexes
+     kind: matrix-grid
+     steps: 0 -->
+<style>
+:root{--ink:#1b2f31;--muted:#657b7a;--line:#d9e4e1;--accent:#176b55;--acc-soft:#e3f2ec;--warn:#b3553f;--warn-soft:#fbeee8;--paper:#f7faf9;--gold:#9a6a1d;--gold-soft:#fdf3e2;}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:#fff;color:var(--ink);font:13px/1.65 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:15px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+code{font-family:Consolas,monospace;font-size:11.5px;background:#eef4f2;padding:0 3px;border-radius:3px}
+.controls{display:flex;align-items:center;gap:8px;margin-top:11px}
+button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:5px 11px;background:#fff;color:#334d49;cursor:pointer}
+button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+.explain{margin-top:10px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:10px 12px;min-height:62px}
+.explain b{color:#123f39;display:block;margin-bottom:2px}
+.sym{margin-top:6px;font:10.5px Consolas,monospace;color:#45635d;background:#fff;border:1px solid var(--line);border-radius:5px;padding:3px 6px;display:inline-block}
+.note{margin-top:9px;font-size:10.5px;color:#7a908d}
+svg{display:block;width:100%;height:auto}
+.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
+.card{border:1px solid var(--line);border-radius:9px;background:#fff;padding:10px 11px;min-height:74px}
+.card.active{border-color:var(--accent);box-shadow:0 0 0 2px #bfe3d5;background:var(--acc-soft)}
+.card.warn{border-color:#d9ad6d;background:var(--gold-soft)}
+.card.rest{border-color:#8aa8c9;background:#edf4fb}
+.card h3{margin:0 0 4px;font-size:12.5px}.card p{margin:0;font-size:11px;color:#45615c}
+table{width:100%;border-collapse:separate;border-spacing:5px}
+th,td{border:1px solid var(--line);border-radius:6px;padding:7px 8px;font-size:11.5px;text-align:left;vertical-align:top;background:#fff}
+th{background:#f0f6f4;font-weight:600}
+td.yes{background:var(--acc-soft);border-color:#8cc9b4;color:#0d5a44;font-weight:600}
+td.no{background:var(--warn-soft);border-color:#ecc0b3;color:#9a4431;font-weight:600}
+.panes{display:flex;gap:12px;flex-wrap:wrap}
+.pane{flex:1;min-width:300px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:10px 12px}
+.pane h3{margin:0 0 7px;font-size:12px;color:#123f39}
+.row{display:flex;justify-content:space-between;gap:10px;font-size:11px;border-bottom:1px dotted var(--line);padding:5px 0}
+.row:last-child{border-bottom:none}
+.row .k{color:#5d716e}.row .v{font-family:Consolas,"Microsoft YaHei",monospace;font-size:10.5px;text-align:right}
+.v.ok,.v.chg{color:var(--accent);font-weight:700}.v.bad{color:var(--warn);font-weight:700}.v.bna{color:var(--gold);font-weight:700}
+</style>
+</head>
+<body>
+<h2>写类 RPC 在只读副本上的行为矩阵：只有三个控制动作被拒</h2>
+<div class="sub">每个单元格对应 service 入口的条件检查；第三列是 gRPC handler 包装后的状态。</div>
+<table><thead><tr><th style="width:26%">写或控制类 RPC</th><th>只读副本上的源码事实</th><th style="width:30%">gRPC 状态</th></tr></thead><tbody><tr><td><b>CreateIndex / CreateAndSaveIndex</b></td><td>调用 CreateIndex：只读副本在 switch 首项直接拒绝，排在 IsFlushing 之前</td><td class="yes">ErrWriteOperationToReadReplica；handler default → Internal</td></tr><tr><td><b>SaveIndex</b></td><td>saveIndex 开头检查只读副本，先于代号去重</td><td class="yes">ErrWriteOperationToReadReplica；handler → Internal</td></tr><tr><td><b>Flush（RegenerateIndexes）</b></td><td>RegenerateIndexes 第一行检查 isReadReplica</td><td class="yes">handler 特判 → Aborted “agent is read only”</td></tr><tr><td><b>Insert / MultiInsert / StreamInsert</b></td><td>service insert 系无 isReadReplica 检查，只查 IsFlushing、维度与向量</td><td class="no">没有只读拒绝；按普通写入路径走</td></tr><tr><td><b>Update / Upsert / UpdateTimestamp</b></td><td>update 系无只读检查；Upsert 先 Exists 再选 update 或 insert</td><td class="no">没有只读拒绝</td></tr><tr><td><b>Remove / MultiRemove / RemoveByTimestamp</b></td><td>delete 系无只读检查；PushDelete 只校验存在性</td><td class="no">没有只读拒绝</td></tr></tbody></table><div class="explain"><b>源码矩阵</b>只有 <code>CreateIndex</code>、<code>SaveIndex</code>、<code>RegenerateIndexes</code>（Flush）有 <code>isReadReplica</code> 检查并返回 <code>ErrWriteOperationToReadReplica</code>；Insert、Update、Upsert、Remove 系没有任何只读检查。此表按源码写，与“所有写操作都拒绝”的能力描述不一致。</div><div class="note">handler 包装：Flush 特判 ErrWriteOperationToReadReplica 为 Aborted；CreateIndex 的 switch 未列该错误、SaveIndex 直接 WrapWithInternal；Upsert 经底下的 Update/Insert 包装后仍为 Internal。</div></body>
+</html>

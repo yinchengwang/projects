@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>同一写请求在可写与只读副本上的返回差异</title>
+<!-- viz: project=vald feature=read-replica-rejects-write
+     source: pkg/agent/core/ngt/service/ngt.go#RegenerateIndexes
+     kind: state-diff
+     steps: 6 -->
+<style>
+:root{--ink:#1b2f31;--muted:#657b7a;--line:#d9e4e1;--accent:#176b55;--acc-soft:#e3f2ec;--warn:#b3553f;--warn-soft:#fbeee8;--paper:#f7faf9;--gold:#9a6a1d;--gold-soft:#fdf3e2;}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:#fff;color:var(--ink);font:13px/1.65 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:15px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+code{font-family:Consolas,monospace;font-size:11.5px;background:#eef4f2;padding:0 3px;border-radius:3px}
+.controls{display:flex;align-items:center;gap:8px;margin-top:11px}
+button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:5px 11px;background:#fff;color:#334d49;cursor:pointer}
+button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+.explain{margin-top:10px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:10px 12px;min-height:62px}
+.explain b{color:#123f39;display:block;margin-bottom:2px}
+.sym{margin-top:6px;font:10.5px Consolas,monospace;color:#45635d;background:#fff;border:1px solid var(--line);border-radius:5px;padding:3px 6px;display:inline-block}
+.note{margin-top:9px;font-size:10.5px;color:#7a908d}
+svg{display:block;width:100%;height:auto}
+.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
+.card{border:1px solid var(--line);border-radius:9px;background:#fff;padding:10px 11px;min-height:74px}
+.card.active{border-color:var(--accent);box-shadow:0 0 0 2px #bfe3d5;background:var(--acc-soft)}
+.card.warn{border-color:#d9ad6d;background:var(--gold-soft)}
+.card.rest{border-color:#8aa8c9;background:#edf4fb}
+.card h3{margin:0 0 4px;font-size:12.5px}.card p{margin:0;font-size:11px;color:#45615c}
+table{width:100%;border-collapse:separate;border-spacing:5px}
+th,td{border:1px solid var(--line);border-radius:6px;padding:7px 8px;font-size:11.5px;text-align:left;vertical-align:top;background:#fff}
+th{background:#f0f6f4;font-weight:600}
+td.yes{background:var(--acc-soft);border-color:#8cc9b4;color:#0d5a44;font-weight:600}
+td.no{background:var(--warn-soft);border-color:#ecc0b3;color:#9a4431;font-weight:600}
+.panes{display:flex;gap:12px;flex-wrap:wrap}
+.pane{flex:1;min-width:300px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:10px 12px}
+.pane h3{margin:0 0 7px;font-size:12px;color:#123f39}
+.row{display:flex;justify-content:space-between;gap:10px;font-size:11px;border-bottom:1px dotted var(--line);padding:5px 0}
+.row:last-child{border-bottom:none}
+.row .k{color:#5d716e}.row .v{font-family:Consolas,"Microsoft YaHei",monospace;font-size:10.5px;text-align:right}
+.v.ok,.v.chg{color:var(--accent);font-weight:700}.v.bad{color:var(--warn);font-weight:700}.v.bna{color:var(--gold);font-weight:700}
+</style>
+</head>
+<body>
+<h2>同一写请求在可写与只读副本上的返回差异</h2>
+<div class="sub">逐 RPC 看两个副本及其网关的返回，结论不是“总是 Aborted”。</div>
+<div class="panes"><div class="pane"><h3>可写副本 agent</h3><div id="ok"></div></div><div class="pane"><h3>只读副本 agent</h3><div id="bad"></div></div></div><div class="controls"><button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total"></span> 步</span></div><div class="explain" id="explain"></div>
+<script>
+var ITEMS=[{"title": "同一个请求：Insert", "body": "一条 Insert 到达两个副本。两边 service 的 insert 都只检查 IsFlushing，不检查 isReadReplica，于是都返回成功位置并写入队列。", "sym": "n.Insert(uuid, vec) → insert → n.vq.PushInsert(...)", "rw": ["成功返回位置并写入队列", "同样成功、入队", "ok", "bad"]}, {"title": "Flush", "body": "只读副本在 RegenerateIndexes 第一行返回 ErrWriteOperationToReadReplica，Flush handler 包成 Aborted；可写副本按前置条件继续。", "sym": "RegenerateIndexes: if n.isReadReplica { return ErrWriteOperationToReadReplica }", "rw": ["成功，或按自身条件失败", "Aborted（agent is read only）", "ok", "bad"]}, {"title": "CreateIndex / SaveIndex", "body": "service 同样拒绝，但 handler 不特判：CreateIndex 的 switch 落到 default 包 Internal，SaveIndex 直接 WrapWithInternal。", "sym": "CreateIndex handler: default: WrapWithInternal(...)  /  SaveIndex handler: WrapWithInternal", "rw": ["成功，或空队列 FailedPrecondition", "Internal", "ok", "bad"]}, {"title": "网关 Insert：成功数满足 replica", "body": "网关 Insert 走 DoMulti，只向 replica 数个目标请求。回调把非 AlreadyExists 的错误记进 errByTarget；只要 ins.locs 非空就返回成功，不把失败计入 errByTarget 的最终结果。", "sym": "if len(ins.locs) == 0 { ... }; return ce, nil  // errs 只记日志", "rw": ["成功，返回位置", "错误只记日志，客户端仍成功", "ok", "bna"]}, {"title": "网关 RemoveByTimestamp：BroadCast(WRITE)", "body": "它广播给所有已注册 agent。回调把非 NotFound 错误 Join 进 errs；只有所有目标成功才不返回错误，因此只读副本的拒绝会进入汇总。", "sym": "BroadCast(WRITE, ...) → errs = errors.Join(errs, err) → if errs != nil { return errors.Join(...) }", "rw": ["删除成功", "错误 Join 进 errs", "ok", "bad"]}, {"title": "网关 Update / Multi 系列按方法汇总", "body": "Update 走 broadcastUpdate：出错的 agent 记入 ferr，partialBroadCastResult 在 succeeded==0 时才返回，部分成功只记警告。Multi* 经 multiWrite 在 goroutine 中收集 rerr 再 errors.Join，因此任一目标失败会让整个响应带错。", "sym": "partialBroadCastResult(ctx,...); multiWrite → errList append → errors.Join(errList...)", "rw": ["成功", "按各方法规则可能致命或只记部分失败", "ok", "bna"]}];
+var cur=0;
+function go(i){cur=Math.max(0,Math.min(ITEMS.length-1,i));r();}
+document.getElementById("prev").onclick=function(){go(cur-1);};
+document.getElementById("next").onclick=function(){go(cur+1);};
+document.getElementById("reset").onclick=function(){go(0);};
+document.getElementById("total").textContent=ITEMS.length;
+go(0);
+</script>
+<div class="note">同一请求在两个副本上的实际返回，取决于 RPC 有没有只读检查、handler 怎么包状态，以及网关走哪条扇出路径。Inserts 经 DoMulti 只向 replica 个目标请求，未必打到只读副本。</div></body>
+</html>
