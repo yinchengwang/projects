@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>度量与索引类型组合不合法的拒绝分支</title>
+<!-- viz: project=milvus feature=index-config-validation
+     source: internal/util/indexparamcheck/vector_index_checker.go#StaticCheck
+     source: internal/util/indexparamcheck/vector_index_checker.go#HandleCStatus
+     source: internal/proxy/ddl/task_index.go#checkTrain
+     kind: flow-chart
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--ok:#176b55;--bad:#b5452f;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .lane{display:flex;flex-wrap:wrap;gap:6px;align-items:center;min-height:34px}
+  .node{border:1px solid #a8c4be;border-radius:7px;background:#fff;padding:5px 9px;font-size:11.5px;color:#2c4a44}
+  .node.q{background:#eef6f2;font-weight:700}
+  .node.good{border-color:var(--ok);background:#e6f3ec;color:#123f39;font-weight:700}
+  .node.bad{border-color:var(--bad);background:#fdf1ee;color:var(--bad);font-weight:700}
+  .arr{color:#8aa8a2;font-size:13px}
+  .panel{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:96px}
+  .panel .t{font-weight:700;color:#123f39;margin-bottom:4px}
+  .panel .m{font:11px/1.6 Consolas,monospace;color:#5d716e;white-space:pre-wrap}
+  .controls{display:flex;gap:8px;margin-top:9px}
+  .controls button{font:inherit;font-size:11px;border:1px solid var(--line);border-radius:7px;padding:4px 10px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--ok);border-color:var(--ok);color:#fff}
+  .note{margin-top:9px;font-size:10.5px;color:#8a9a98}
+  .pick{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px}
+  .pick button{font:inherit;font-size:11px;border:1px solid var(--line);border-radius:14px;padding:3px 10px;background:#fff;cursor:pointer}
+  .pick button.sel{background:var(--ink);border-color:var(--ink);color:#fff}
+</style>
+</head>
+<body>
+<h2>组合不合法怎么拒：先看白名单，再看内核 ConfigCheck</h2>
+<div class="sub">选一个输入组合，按「下一步」看它走到哪一个拒绝出口。</div>
+<div class="pick" id="pick"></div>
+<div class="lane" id="lane"></div>
+<div class="panel" id="panel"></div>
+<div class="controls"><button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button><span id="no" style="font-size:11px;color:#728182"></span></div>
+<div class="note">图中节点与旁注文字来自 vector_index_checker.go 的 StaticCheck / HandleCStatus 与 task_index.go 的 checkTrain。白名单常量在 constraints.go（FloatVectorMetrics、BinaryVectorMetrics、SparseMetrics）。</div>
+<script>
+var CASES = [
+  {name:"稠密浮点 + L2 + HNSW", chain:[
+    {t:"Proxy 装配", k:"ok", b:"extraParams 展平为 map：index_type=HNSW、metric_type=L2、dim 从 Schema 抄入"},
+    {t:"类型匹配", k:"q", b:"vecindexmgr.IsDataTypeSupport(HNSW, FloatVector) 为真 → 通过"},
+    {t:"度量白名单", k:"q", b:"CheckStrByValues(params, metric_type, FloatVectorMetrics)，L2 命中 → 通过"},
+    {t:"内核 ConfigCheck", k:"ok", b:"ValidateIndexParams 把参数序列化后交给 IndexStaticFaced<fp32>::ConfigCheck(HNSW, version, json)，返 success"},
+    {t:"放行", k:"good", b:"HandleCStatus 见 error_code==Success 返回 nil；索引任务继续到 DataCoord"}
+  ]},
+  {name:"二值向量 + L2", chain:[
+    {t:"Proxy 装配", k:"ok", b:"field 类型 BinaryVector，metric_type=L2"},
+    {t:"度量白名单", k:"bad", b:"BinaryVectorMetrics 不含 L2 → 返回 ParameterInvalid: metric type L2 not found or not supported"},
+    {t:"到这里为止", k:"bad", b:"CheckTrain 在 StaticCheck 处返回，C.ValidateIndexParams 根本不会被调用"},
+    {t:"发起者收到", k:"bad", b:"create index 请求失败，索引任务不进入调度"}
+  ]},
+  {name:"稀疏向量 + COSINE", chain:[
+    {t:"Proxy 装配", k:"ok", b:"field 类型 SparseFloatVector，metric_type=COSINE"},
+    {t:"度量白名单", k:"bad", b:"SparseMetrics 只有 IP、BM25 → 返回 ParameterInvalid"},
+    {t:"到这里为止", k:"bad", b:"没有走到内核；稀疏索引不会用 COSINE 建出来"}
+  ]},
+  {name:"HNSW，M 越界", chain:[
+    {t:"Go 层", k:"q", b:"StaticCheck 通过；hnsw_checker_test.go 用 HNSWMinM-1 与 HNSWMaxM+1 作为非法样例"},
+    {t:"CGO 入内核", k:"ok", b:"Go 侧把参数 marshal 成 IndexParams，C.ValidateIndexParams 传入"},
+    {t:"内核 ConfigCheck", k:"bad", b:"ConfigCheck 对 M 做范围校验，返回非 success"},
+    {t:"翻译错误码", k:"bad", b:"C++ 统一填 ConfigInvalid(2006)；HandleCStatus 把 2006 翻成 ParameterInvalid(1100, invalid parameter)"}
+  ]},
+  {name:"未知索引名 FOO", chain:[
+    {t:"Proxy checkTrain", k:"bad", b:"GetChecker(\"FOO\") 找不到 → invalid index type: FOO，ParameterInvalid"},
+    {t:"GetChecker 内部", k:"q", b:"vecindexmgr.IsVecIndex(FOO) 为假，回退查固定 checker 表；表里没有 FOO → 返回错误"},
+    {t:"发起者收到", k:"bad", b:"请求失败。参数表本身不参与——名字先被拒"}
+  ]}
+];
+var cur=0, step=0, lane=document.getElementById('lane'), panel=document.getElementById('panel'), pick=document.getElementById('pick'), no=document.getElementById('no');
+function drawPick(){
+  pick.innerHTML='';
+  CASES.forEach(function(c,k){
+    var b=document.createElement('button'); b.textContent=c.name; if(k===cur) b.className='sel';
+    b.onclick=function(){cur=k;step=0;draw();}; pick.appendChild(b);
+  });
+}
+function draw(){
+  if(step>=CASES[cur].chain.length) step=CASES[cur].chain.length-1;
+  drawPick();
+  var ch=CASES[cur].chain; lane.innerHTML='';
+  for(var k=0;k<=step;k++){
+    if(k) {var a=document.createElement('span'); a.className='arr'; a.textContent='→'; lane.appendChild(a);}
+    var n=document.createElement('div'); n.className='node '+(k<step?'':ch[k].k); n.textContent=(k+1)+'. '+ch[k].t; lane.appendChild(n);
+  }
+  var st=ch[step];
+  panel.innerHTML='<div class="t">'+st.t+' — '+(st.k==='good'?'放行':st.k==='bad'?'拒绝':'继续')+'</div><div class="m">'+st.b+'</div>';
+  no.textContent='第 '+(step+1)+' / '+ch.length+' 步';
+}
+document.getElementById('next').onclick=function(){ if(step<CASES[cur].chain.length-1)step++; draw(); };
+document.getElementById('prev').onclick=function(){ if(step>0)step--; draw(); };
+document.getElementById('reset').onclick=function(){ step=0; draw(); };
+draw();
+</script>
+</body>
+</html>

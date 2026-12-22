@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>用户参数到内核配置的映射链</title>
+<!-- viz: project=milvus feature=index-config-validation
+     source: internal/proxy/ddl/task_index.go#checkTrain
+     source: internal/core/src/segcore/vector_index_c.cpp#ValidateIndexParams
+     kind: graph-relate
+-->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--hot:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .chain{display:flex;flex-direction:column;gap:6px}
+  .step{display:flex;gap:8px;align-items:center;border:1px solid var(--line);border-radius:7px;padding:6px 9px;background:var(--paper)}
+  .step.hot{box-shadow:0 0 0 2px var(--hot) inset}
+  .tag{font:10px/1 Consolas,monospace;color:#5d716e;background:#fff;border:1px solid var(--line);border-radius:3px;padding:2px 5px;white-space:nowrap}
+  .bx{flex:1;text-align:center;border:1px solid #a8c4be;border-radius:5px;background:#fff;padding:3px 6px;font-size:11px;color:#2c4a44}
+  .bx b{font-family:Consolas,monospace;font-size:10.5px}
+  .bx.e{background:#e9f3ee}
+  .arrow{color:#8aa8a2;font-size:12px}
+  .detail{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 12px;min-height:78px;font-size:11.5px;line-height:1.7}
+  .detail .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:3px}
+  .controls{display:flex;gap:8px;margin-top:9px}
+  .controls button{font:inherit;font-size:11px;border:1px solid var(--line);border-radius:7px;padding:4px 10px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--hot);border-color:var(--hot);color:#fff}
+  .note{margin-top:9px;font-size:10.5px;color:#8a9a98}
+</style>
+</head>
+<body>
+<h2>用户参数到内核配置的映射链：五段，每段都可能成为拒绝点</h2>
+<div class="sub">点任一环节或按步骤看它读什么、写什么、在什么条件下拒绝。左到右是数据形态的变化。</div>
+<div class="chain" id="chain"></div>
+<div class="controls"><button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button><span id="no" style="font-size:11px;color:#728182"></span></div>
+<div class="detail" id="detail"></div>
+<div class="note">每个键都来自源码：Go 侧把 map[string]string 序列化为 IndexParams，C++ 侧转成 knowhere::Json（值仍是字符串，由内核解析），内核 ConfigCheck 决定是否接受。链路：checkTrain → ValidateFieldIndexParams → StaticCheck → ValidateIndexParams。</div>
+<script>
+var PIECES = [
+  {tag:"1 · Proxy", boxes:["createIndex 请求","extraParams / IndexParams（KeyValuePair）","索引类型字符串"],
+   title:"入口：Go 侧的键值对数组",
+   body:"创建索引请求带 field_name、index_name、index_type 与一组 KeyValuePair 的 extraParams。ExpandIndexParams 把 extraParams 与 legacy JSON 的 params 键展平成 map[string]string，同时拒绝重复键。此时值全是字符串：\"16\"、\"200\"、\"L2\"。"},
+  {tag:"2 · task_index", boxes:["checkTrain","GetChecker(index_type)","vecindexmgr 能力查询","ValidateFieldIndexParams"],
+   title:"分派：按索引类型拿一个 IndexChecker",
+   body:"checkTrain 先查 indexType 是否被 vecindexmgr 认识——未知索引名在这里直接 ParameterInvalid。随后 ValidateFieldIndexParams 做字段层面的检查：嵌套数组、可空数组、params 总大小、warmup 策略、ARRAY_OF_VECTOR 的度量族，以及 FillDimension 从 Schema 抄回维度（显式给了不一致维度就拒）。"},
+  {tag:"3 · IndexChecker", boxes:["CheckValidDataType","CheckTrain → StaticCheck","FloatVectorMetrics 白名单","baseChecker"],
+   title:"类型：索引名与字段类型、度量类型是否对得上",
+   body:"vecIndexChecker 先过 IsVectorType，再查 vecindexmgr 的 IsDataTypeSupport。然后 StaticCheck 按物理类型查度量白名单：稠密浮点是 L2/IP/COSINE，二值是 HAMMING/JACCARD/SUBSTRUCTURE/SUPERSTRUCTURE/MHJACCARD，稀疏是 IP/BM25。检查完白名单再把 map 交回内核。"},
+  {tag:"4 · CGO + segcore", boxes:["proto.Marshal(IndexParams)","ValidateIndexParams","IndexStaticFaced<T>::ConfigCheck","knowhere::Status"],
+   title:"内核：字符串表变成内核 JSON，交给 ConfigCheck",
+   body:"Go 侧把参数规范映射成 indexcgopb.IndexParams（protobuf）序列化，经 C.ValidateIndexParams 进入 C++；C++ 逐项写入 knowhere::Json，按 dataType 选 fp32/fp16/bf16/bin1/sparse_u32_f32/int8 之一调 IndexStaticFaced<T>::ConfigCheck。不认识的键、类型不对的值、越界的数都返回非 success；C++ 统一报 ConfigInvalid(2006)，Go 侧 HandleCStatus 再翻回 ParameterInvalid(1100)。"},
+  {tag:"5 · DataCoord", boxes:["ValidateIndexParams(model.Index)","重复键检查","ValidateMmapIndexParams","ValidateOffsetCacheIndexParams"],
+   title:"落库前：结构再查一遍",
+   body:"DataCoord 的 CreateIndex / AlterIndex 拿到规划好的索引后还会调用 ValidateIndexParams：检查 IndexParams / UserIndexParams / TypeParams 三组 KV 有没有重复键，并校验 mmap_enabled、index_offset_cache_enabled 只出现在支持它的索引类型上。这一层不看数值范围——数值范围由 CheckTrain 与内核负责。"}
+];
+var cursor=0, chain=document.getElementById('chain'), detail=document.getElementById('detail'), no=document.getElementById('no');
+function render(){
+  chain.innerHTML='';
+  var s=PIECES[cursor];
+  var row=document.createElement('div'); row.className='step hot';
+  row.innerHTML='<span class="tag">'+s.tag+'</span>';
+  s.boxes.forEach(function(b,k){
+    if(k) {var arrowEl=document.createElement('span'); arrowEl.className='arrow'; arrowEl.textContent='→'; row.appendChild(arrowEl);}
+    var boxEl=document.createElement('div'); boxEl.className='bx'+(k===s.boxes.length-1?' e':''); boxEl.innerHTML='<b>'+b+'</b>'; row.appendChild(boxEl);
+  });
+  chain.appendChild(row);
+  detail.innerHTML='<div class="title">'+s.title+'</div>'+s.body;
+  no.textContent='第 '+(cursor+1)+' / '+PIECES.length+' 段';
+}
+document.getElementById('next').onclick=function(){cursor=Math.min(PIECES.length-1,cursor+1);render();};
+document.getElementById('prev').onclick=function(){cursor=Math.max(0,cursor-1);render();};
+document.getElementById('reset').onclick=function(){cursor=0;render();};
+render();
+</script>
+</body>
+</html>
