@@ -58,6 +58,8 @@ Java 写的分布式搜索与分析引擎：以 Lucene 段为存储单位，靠�
 **盘点数据**：仓内 19533 个文件；`server/src/main/java/org/opensearch/` 下 5110 个 `.java`、约 94.4 万行。按包：`index/` 1030 文件 / 221493 行、`search/` 909 / 175118、`action/` 1056 / 148230、`cluster/` 341 / 89373、`indices/` 162 / 32774、`gateway/` 67 / 19144、`snapshots/` 30 / 11119、`repositories/` 37 / 12532。`index/` 内部最大的是 `mapper/`（132 / 38977）与 `engine/`（163 / 33744）；`search/` 内部 `aggregations/` 独占 540 文件 / 105034 行。
 
 - **v2 新增**：[`f01-inverted-postings.md`](f01-inverted-postings.md) —— 倒排表词项查询到 Lucene 格式与 _id fuzzy 短路的分派链
+- **v2 新增**：[`f32-tiered-merge-selection.md`](f32-tiered-merge-selection.md) —— TieredMergePolicy 分层：从大小取整、预算到可控的写放大
+
 - **v2 新增**：[`f02-immutable-segment.md`](f02-immutable-segment.md) —— 段不可变：写入追加、refresh 换可见、合并重写与提交点回收
 - **v2 新增**：[`f03-segment-infos-commit-point.md`](f03-segment-infos-commit-point.md) —— segments_N 提交点、safe/last 提交与重启恢复基座
 - **v2 新增**：[`f04-docvalues-columnar.md`](f04-docvalues-columnar.md) —— DocValues 列式字段：写入预建列，排序聚合顺序读，倒排表只管定位
