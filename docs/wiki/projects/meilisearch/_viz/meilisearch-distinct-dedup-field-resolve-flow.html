@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>distinct 字段解析：查询覆盖、索引设置、可过滤校验</title>
+<!-- viz: project=meilisearch feature=distinct-dedup-field
+     source: crates/milli/src/search/new/distinct.rs#distinct_fid
+     kind: flow-chart
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#6d8082;--line:#d3e1dd;--paper:#e4efec;--paper2:#f1f7f5;--accent:#176b55;--hot:#d0604f;--hotbg:#f7d9cf;--amber:#f6ead0}
+  *{box-sizing:border-box}
+  body{margin:0;padding:20px;background:#fff;color:var(--ink);font:14px/1.7 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:16px;margin:0 0 4px}
+  .sub{color:#5d7173;font-size:12.5px;margin-bottom:14px}
+  .flow{display:flex;flex-direction:column;gap:0}
+  .node{border:1px solid #b9d0ca;border-radius:10px;background:var(--paper);padding:9px 13px;font:12.5px/1.55 Consolas,monospace;color:#17413c}
+  .node.q{background:var(--amber);border-color:#d9bb77;text-align:center;font-weight:700}
+  .node.hot{background:var(--hotbg);border-color:var(--hot);color:#5d2419;box-shadow:0 0 0 2px #f3c3b5}
+  .node small{display:block;font-weight:400;color:#4a6b66}
+  .arr{text-align:center;color:#7fa59e;font-size:14px;line-height:1.2}
+  .branch{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+  .col{display:flex;flex-direction:column}
+  .lab{font:700 12px "Segoe UI",sans-serif;color:#1c4a43;text-align:center}
+  .panel{border:1px solid var(--line);border-radius:9px;background:var(--paper2);padding:11px 14px;font-size:13px;min-height:66px;line-height:1.75;margin-top:12px}
+  .panel b{color:var(--accent)}
+  .controls{display:flex;align-items:center;gap:10px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:13px;border:1px solid #b9d0ca;border-radius:7px;padding:7px 14px;background:#eef6f4;color:#1c443e;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff;font-weight:700}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;color:#5d7173;font-size:12.5px}
+</style>
+</head>
+<body>
+<h2>distinct 字段怎么定下来、又在哪里被拒</h2>
+<div class="sub">两步：入口校验（distinct 必须在 filterableAttributes 里）→ 解析字段号（查询 distinct 覆盖索引 distinctAttribute）→ 交给 bucket_sort。</div>
+<div class="flow" id="flow"></div>
+<div class="panel" id="panel"></div>
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<script>
+var STEPS = [
+  {hl:"q", eq:"if let Some(distinct) = &self.distinct { let filterable_fields = ctx.index.filterable_attributes_rules(ctx.txn)?; ... }", body:"入口校验发生在 milli::Search::execute：只在请求显式带 distinct 时才检查它是否可过滤，且检查的是 filterable_attributes_rules——即 filterableAttributes 里的模式规则，允许通配与嵌套。"},
+  {hl:"l", eq:"matching_features(distinct, &filterable_fields) → features.is_filterable()", body:"若不满足 is_filterable（字段没在 filterableAttributes 里声明），直接构造 UserError::InvalidDistinctAttribute 返回：错误里带 valid_patterns 与 hidden_patterns 让调用方知道哪些字段可以拿来去重。"},
+  {hl:"r", eq:"let distinct_field = match query_distinct_field { Some(d) => Some(d), None => index.distinct_field(rtxn)? };", body:"校验通过后，distinct_fid 解析字段号：查询里的 distinct 优先，否则读索引 distinct_attribute 设置。两者都没有就直接返回 distinct_fid = None——整条去重关闭。"},
+  {hl:"r", eq:"fields_ids_map.id(field) → Some(FieldId) | None", body:"把字段名映射成 FieldId。返回 None 说明这个名字在索引 schema 里不存在（或还没出现过）：去重不生效，但不会报错。"},
+  {hl:"out", eq:"bucket_sort(..., distinct: Option<&str>, ...) → distinct_fid = distinct_fid(distinct, ctx.index, ctx.txn, ...)?", body:"最终这个 FieldId 在 bucket_sort 入口再一次解析，传给 maybe_add_to_results 与空排名规则分支的 distinct 循环；同时 hybrid::merge 与 merge_partial_results 也各自独立调 distinct_fid。四处共用同一个解析函数。"}
+];
+var index = 0;
+function render(){
+  var s = STEPS[index];
+  var html =
+    '<div class="node q'+((s.hl==='q')?' hot':'')+'">Search::execute()  ← 请求带 distinct / 索引有 distinctAttribute</div>'+
+    '<div class="arr">↓</div>'+
+    '<div class="branch">'+
+      '<div class="col"><div class="lab">显式 distinct：先校验</div>'+
+      '<div class="node'+((s.hl==='q'||s.hl==='l')?' hot':'')+'">matching_features → is_filterable()<small>否 → Err(InvalidDistinctAttribute { valid_patterns, hidden_patterns })</small></div>'+
+      '<div class="arr">↓ 是</div></div>'+
+      '<div class="col"><div class="lab">索引 distinctAttribute：不校验</div>'+
+      '<div class="node'+((s.hl==='r')?' hot':'')+'">index.distinct_field(rtxn)?<small>读 main 库 DISTINCT_FIELD_KEY；None → 关闭</small></div>'+
+      '<div class="arr">↓</div></div>'+
+    '</div>'+
+    '<div class="arr">↓ 字段名</div>'+
+    '<div class="node'+((s.hl==='r')?' hot':'')+'">fields_ids_map.id(field) → Option&lt;FieldId&gt;<small>名字不在 schema 里 → None（不报错）</small></div>'+
+    '<div class="arr">↓</div>'+
+    '<div class="node'+((s.hl==='out')?' hot':'')+'">bucket_sort / hybrid::merge / merge_partial_results 四处入口各自 distinct_fid(...)<small>都走同一个 distinct_fid(query_distinct_field, index, rtxn, fields_ids_map)</small></div>';
+  document.getElementById("flow").innerHTML = html;
+  document.getElementById("panel").innerHTML = '<b>Step '+(index+1)+'</b>　'+s.eq+'<br>'+s.body;
+  document.getElementById("cur").textContent = String(index+1);
+  document.getElementById("prev").disabled = index === 0;
+  document.getElementById("next").disabled = index >= STEPS.length - 1;
+}
+document.getElementById("prev").onclick = function(){ if(index>0){ index--; render(); } };
+document.getElementById("next").onclick = function(){ if(index<STEPS.length-1){ index++; render(); } };
+render();
+</script>
+</body>
+</html>

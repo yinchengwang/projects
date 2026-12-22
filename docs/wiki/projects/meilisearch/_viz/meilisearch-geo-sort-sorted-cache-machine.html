@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>GeoSort 一次取桶：三种缓存状态与落袋判定</title>
+<!-- viz: project=meilisearch feature=geo-sort-distance-ranking
+     source: crates/milli/src/documents/geo_sort.rs#next_bucket
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#6d8082;--line:#d3e1dd;--paper:#e4efec;--paper2:#f1f7f5;--accent:#176b55;--hot:#d0604f;--hotbg:#f7d9cf;--amber:#f0dfb8}
+  *{box-sizing:border-box}
+  body{margin:0;padding:20px;background:#fff;color:var(--ink);font:14px/1.7 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:16px;margin:0 0 4px}
+  .sub{color:#5d7173;font-size:12.5px;margin-bottom:14px}
+  .cache{display:flex;gap:8px;align-items:stretch;flex-wrap:wrap;margin:6px 0 12px}
+  .cell{border:1px solid #b9d0ca;border-radius:9px;background:var(--paper);padding:8px 11px;font:12.5px/1.5 Consolas,monospace;color:#17413c;min-width:78px;text-align:center;box-shadow:0 1px 0 #cfdedb}
+  .cell b{display:block;font-size:17px}
+  .cell.hot{border-color:var(--hot);background:var(--hotbg);color:#5d2419;box-shadow:0 0 0 2px #f3c3b5}
+  .cell.dim{opacity:.4}
+  .cell.empty{background:#faf6ea;border-style:dashed;color:#7a6a45}
+  .arrow{font:700 16px Consolas,monospace;color:#7fa59e}
+  .eq{font:13px/1.7 Consolas,monospace;color:#1c4a43;background:#e4efec;border-radius:8px;padding:8px 12px;margin:10px 0}
+  .panel{margin-top:10px;border:1px solid var(--line);border-radius:9px;background:var(--paper2);padding:11px 14px;font-size:13px;min-height:66px;line-height:1.75}
+  .panel b{color:var(--accent)}
+  .controls{display:flex;align-items:center;gap:10px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:13px;border:1px solid #b9d0ca;border-radius:7px;padding:7px 14px;background:#eef6f4;color:#1c443e;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff;font-weight:700}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;color:#5d7173;font-size:12.5px}
+</style>
+</head>
+<body>
+<h2>GeoSort 的 next_bucket：cache 里装着什么、按 round 归桶</h2>
+<div class="sub">查询点 (0,0)，asc 排序。候选缓存按距离从近到远排成队列；每步看它怎么从队首取点、何时结束一桶。</div>
+<div class="cache" id="cache"></div>
+<div class="eq" id="eq"></div>
+<div class="panel" id="panel"></div>
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<script>
+var STEPS = [
+  {cells:[["cache", "(1,1) → (2,-1) → (-2,-2) → (0,0)"], ["当前桶", "∅"], ["current_distance", "未定"]], hl:[0], eq:"next(cache) = pop_front()  → (id=1, dist≈157.2 km)", body:"ascending 时从队首取，desc 从队尾取。缓存里每条是 (docid, [lat,lng])，按与目标点的距离升序排好；若策略选了 rtree，它刚从 RTree 的 nearest_neighbor_iter 填进缓存。"},
+  {cells:[["首点 id=1", "dist=157.2 km"], ["当前桶", "∅"], ["current_distance", "Some(([1,1], 157.2km))"]], hl:[0,2], eq:"current_distance = Some((point, distance))", body:"第一次进入循环时 current_distance 是 None：记录首点与距离作为本桶的基准，插入 bitmap，并从 geo_candidates 移除（避免同一文档被重复入桶）。"},
+  {cells:[["当前桶", "{1}"], ["next() → (2,-1)", "dist≈248.7 km"], ["|248.7 - 157.2| = 91.5 km > margin"], ["margin=1.0"], ], hl:[1,2,3], eq:"(bucket_distance - distance).abs() > distance_error_margin", body:"下一点的距离与桶基准差 91.5 km，超过 distance_error_margin（默认 1.0）。它不属于当前桶：put_back 放回队首并立刻返回 (current_bucket, Some(point0))——一个只有一个点的桶。"},
+  {cells:[["当前桶", "{2, 3} 并列 ?"], ["首点 id=2", "dist=248.7 km"], ["id=3: (-2,-2)", "dist≈314.4 km"]], hl:[0,2], eq:"floor 归桶：距离按 usize 取整后比较 / 误差带 ±1.0", body:"若下一个点与基准的差落在误差带内，就并入同一桶并从候选集移除；current_bucket.len() 达到 max_bucket_size（默认 1000）时也强制返回这一桶。测试里 max_bucket_size=2 时同距离的文档会被拆到相邻两桶，后续规则不再细分。"},
+  {cells:[["当前桶", "{2}"], ["队首 id=3", "dist≈314.4 km"], ["put_back", "放回队首"]], hl:[0,1,2], eq:"return Ok(Some((current_bucket, Some(point0))))", body:"当基准距离与下一点差值超出 margin，当前桶定形：返回的就是这一桶的 bitmap 和代表点 point0。bucket_sort 随后把它交给下一层排名规则，并在上面压一条 ScoreDetails::GeoSort{target_point, ascending, value}。"},
+  {cells:[["cache 耗尽", "refill via fill_cache"], ["geo_candidates", "∅"], ["返回", "空桶 (universe, None)"]], hl:[0,1], eq:"cache exhausted → fill_cache(...) → cached_sorted_docids.is_empty() → Some((universe.clone(), None))", body:"缓存取空且候选耗尽时：若已有 current_distance 则返回尚未定形的这一桶；否则返回 (universe.clone(), None) —— 一个 value=None 的兜底桶，把所有没有地理坐标或无法再排序的文档收进来。"}
+];
+var index = 0;
+function render(){
+  var s = STEPS[index];
+  document.getElementById("cache").innerHTML = s.cells.map(function(c,i){
+    var cls = "cell" + (s.hl.indexOf(i) >= 0 ? " hot" : "");
+    return '<div class="'+cls+'"><small>'+c[0]+'</small><b>'+c[1]+'</b></div>';
+  }).join('<span class="arrow">→</span>');
+  document.getElementById("eq").textContent = s.eq;
+  document.getElementById("panel").innerHTML = '<b>Step '+(index+1)+'</b>　'+s.body;
+  document.getElementById("cur").textContent = String(index+1);
+  document.getElementById("prev").disabled = index === 0;
+  document.getElementById("next").disabled = index >= STEPS.length - 1;
+}
+document.getElementById("prev").onclick = function(){ if(index>0){ index--; render(); } };
+document.getElementById("next").onclick = function(){ if(index<STEPS.length-1){ index++; render(); } };
+render();
+</script>
+</body>
+</html>

@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>坐标到距离：_geo.lat/lng、haversine、_geoDistance</title>
+<!-- viz: project=meilisearch feature=geo-sort-distance-ranking
+     source: crates/milli/src/lib.rs#distance_between_two_points
+     kind: struct-layout
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#6d8082;--line:#d3e1dd;--paper:#e4efec;--paper2:#f1f7f5;--accent:#176b55;--hot:#d0604f;--hotbg:#f7d9cf}
+  *{box-sizing:border-box}
+  body{margin:0;padding:20px;background:#fff;color:var(--ink);font:14px/1.7 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:16px;margin:0 0 4px}
+  .sub{color:#5d7173;font-size:12.5px;margin-bottom:14px}
+  .grid{display:grid;grid-template-columns:130px 1fr 210px;gap:10px;align-items:stretch}
+  .name{font:700 12.5px Consolas,monospace;color:#144e44;background:var(--paper2);border-radius:8px;padding:9px 8px;display:flex;align-items:center}
+  .bar{border:1px solid #b9d0ca;border-radius:8px;background:var(--paper);padding:9px 12px;font:12.5px/1.55 Consolas,monospace;color:#17413c;display:flex;align-items:center}
+  .val{font:12.5px Consolas,monospace;color:#1c4a43;background:#f1f7f5;border:1px solid var(--line);border-radius:8px;padding:9px 10px;text-align:center;display:flex;align-items:center;justify-content:center}
+  .name.hot{background:var(--hotbg);color:#5d2419;box-shadow:0 0 0 2px #f3c3b5}
+  .bar.hot{border-color:var(--hot);background:var(--hotbg);color:#5d2419;box-shadow:0 0 0 2px #f3c3b5}
+  .val.hot{border-color:var(--hot);background:#fdeee8;box-shadow:0 0 0 2px #f3c3b5}
+  .eq{font:13px/1.7 Consolas,monospace;color:#1c4a43;background:#e4efec;border-radius:8px;padding:8px 12px;margin:12px 0}
+  .panel{border:1px solid var(--line);border-radius:9px;background:var(--paper2);padding:11px 14px;font-size:13px;min-height:66px;line-height:1.75}
+  .panel b{color:var(--accent)}
+  .controls{display:flex;align-items:center;gap:10px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:13px;border:1px solid #b9d0ca;border-radius:7px;padding:7px 14px;background:#eef6f4;color:#1c443e;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff;font-weight:700}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;color:#5d7173;font-size:12.5px}
+</style>
+</head>
+<body>
+<h2>从文档里的 _geo 到 _geoDistance：坐标怎样变成可比较的距离</h2>
+<div class="sub">左侧是每一步激活的字段/函数，右侧是它对 (0,0) 查询点算出的值。文档 id=7 声明 _geo={lat:2,lng:2}；没有 _geo 字段的文档在第 5 步走兜底。</div>
+<div class="grid" id="rows"></div>
+<div class="eq" id="eq"></div>
+<div class="panel" id="panel"></div>
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<script>
+var ROWS = [
+  {name:"_geo 对象", bar:"{ \"lat\": 2, \"lng\": 2 }", val:"文档存储层字段"},
+  {name:"_geo.lat | _geo.lng", bar:"RESERVED_GEO_LAT_FIELD_NAME / RESERVED_GEO_LNG_FIELD_NAME", val:"facet 数值索引读取"},
+  {name:"geo_value(docid)", bar:"先查 facet_number_values，再查 facet_string_values 解析 f64", val:"[2, 2]"},
+  {name:"lat_lng_to_xyz", bar:"x=cosφcosλ, y=cosφsinλ, z=sinφ", val:"球面单位向量（RTree 用）"},
+  {name:"distance_between_two_points", bar:"geoutils::Location::haversine_distance_to(...).meters()", val:"≈ 314.4 km → _geoDistance 取整"}
+];
+var STEPS = [
+  {hl:[0], eq:"文档 JSON 的 _geo 字段是排序的唯一来源", body:"排序时只认 _geo 对象里的 lat 与 lng；geo_sort.rs 从 _geo.lat/_geo.lng 取出字段号。字段号来自 FieldsIdsMap，说明这两个值也进了字段映射。"},
+  {hl:[1], eq:"field_lat = fields_ids_map.id(\"_geo.lat\")", body:"geo_value 用 facet_number_values 在 field_id_docid_facet_f64s 上按 (field_id, docid) 前缀取数；若数值索引里没有，就从 facet_string_values 取字符串再 parse::<f64>()，这是写入端 geo 抽取允许「数字写成字符串」的对偶。"},
+  {hl:[2], eq:"Ok([lat, lng])  →  [2.0, 2.0]", body:"取出来的坐标是普通 [f64;2]。迭代式策略直接用它对目标点算 haversine；RTree 策略则先把坐标变成球面 xyz 再插入 RTree。"},
+  {hl:[3], eq:"lat_lng_to_xyz([2,2]) = (cos2°cos2°, cos2°sin2°, sin2°)", body:"RTree 的 GeoPoint 是 GeomWithData<[f64;3], (DocumentId, [f64;2])>：几何点用来最近邻迭代，data 里带着文档号与原经纬度。球面 xyz 让「近」变成欧氏三维距离，最近邻迭代因此高效。"},
+  {hl:[4], eq:"distance_between_two_points([0,0], [2,2]) ≈ 314400 m → round → 314400", body:"展示层的 _geoDistance 由 insert_geo_distance 再算一次 haversine，四舍五入到整数米写入响应文档；它只是展示字段。桶排序内部比较时用的是 f64 米数加 distance_error_margin（默认 1.0 米）。"}
+];
+var index = 0;
+function render(){
+  var s = STEPS[index];
+  document.getElementById("rows").innerHTML = ROWS.map(function(r,i){
+    var on = s.hl.indexOf(i)>=0 ? " hot" : "";
+    return '<div class="name'+on+'">'+r.name+'</div><div class="bar'+on+'">'+r.bar+'</div><div class="val'+on+'">'+r.val+'</div>';
+  }).join("");
+  document.getElementById("eq").textContent = s.eq;
+  document.getElementById("panel").innerHTML = '<b>Step '+(index+1)+'</b>　'+s.body;
+  document.getElementById("cur").textContent = String(index+1);
+  document.getElementById("prev").disabled = index === 0;
+  document.getElementById("next").disabled = index >= STEPS.length - 1;
+}
+document.getElementById("prev").onclick = function(){ if(index>0){ index--; render(); } };
+document.getElementById("next").onclick = function(){ if(index<STEPS.length-1){ index++; render(); } };
+render();
+</script>
+</body>
+</html>

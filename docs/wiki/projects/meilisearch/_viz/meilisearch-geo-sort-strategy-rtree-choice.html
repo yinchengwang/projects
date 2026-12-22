@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>RTree 还是逐点排序：GeoSortStrategy 的选择岔口</title>
+<!-- viz: project=meilisearch feature=geo-sort-distance-ranking
+     source: crates/milli/src/documents/geo_sort.rs#GeoSortStrategy
+     kind: flow-chart
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#6d8082;--line:#d3e1dd;--paper:#e4efec;--paper2:#f1f7f5;--accent:#176b55;--hot:#d0604f;--hotbg:#f7d9cf;--amber:#f6ead0}
+  *{box-sizing:border-box}
+  body{margin:0;padding:20px;background:#fff;color:var(--ink);font:14px/1.7 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:16px;margin:0 0 4px}
+  .sub{color:#5d7173;font-size:12.5px;margin-bottom:14px}
+  .flow{display:flex;flex-direction:column;gap:0;align-items:stretch}
+  .node{border:1px solid #b9d0ca;border-radius:10px;background:var(--paper);padding:9px 13px;font:12.5px/1.55 Consolas,monospace;color:#17413c}
+  .node.q{background:var(--amber);border-color:#d9bb77;text-align:center;font-weight:700}
+  .node.hot{background:var(--hotbg);border-color:var(--hot);color:#5d2419;box-shadow:0 0 0 2px #f3c3b5}
+  .node small{display:block;font-weight:400;color:#4a6b66}
+  .arr{text-align:center;color:#7fa59e;font-size:14px;line-height:1.25}
+  .branch{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+  .branch .col{display:flex;flex-direction:column;gap:0}
+  .label{font:700 12px "Segoe UI",sans-serif;color:#1c4a43;text-align:center}
+  .lab-r{font:700 12px "Segoe UI",sans-serif;color:#7a2e22;text-align:center}
+  .panel{border:1px solid var(--line);border-radius:9px;background:var(--paper2);padding:11px 14px;font-size:13px;min-height:66px;line-height:1.75;margin-top:12px}
+  .panel b{color:var(--accent)}
+  .controls{display:flex;align-items:center;gap:10px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:13px;border:1px solid #b9d0ca;border-radius:7px;padding:7px 14px;background:#eef6f4;color:#1c443e;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff;font-weight:700}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;color:#5d7173;font-size:12.5px}
+</style>
+</head>
+<body>
+<h2>fill_cache 选哪条路：GeoSortStrategy.use_rtree</h2>
+<div class="sub">默认是 Dynamic(1000)：候选数达到阈值才用 RTree，否则逐点算 haversine 再排序。点到某一步时，橙色的是当前走到的节点。</div>
+<div class="flow" id="flow"></div>
+<div class="panel" id="panel"></div>
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<script>
+var STEPS = [
+  {hl:"q", eq:"strategy.use_rtree(geo_candidates.len())", body:"fill_cache 先看候选数。AlwaysIterative 恒 false；AlwaysRtree 恒 true；Dynamic(i) 是 candidates >= i。默认参数为 Dynamic(1000)，所以「候选 < 1000 走迭代、≥ 1000 走 RTree」。"},
+  {hl:"r", eq:"Some(&*rtree.insert(index.geo_rtree(txn)?.expect(\"geo candidates but no rtree\")))", body:"走 RTree 时：若 self.rtree 已有实例就复用（它只在 end_iteration 才清 query 不清 rtree），否则从 index.geo_rtree(txn) 读 GEO_RTREE_KEY 的 bincode 并缓存。asc 用 lat_lng_to_xyz(target) 作查询点做 nearest_neighbor_iter；desc 则查对跖点再 push_front 反序压栈，让弹出的顺序是「最远在前」。"},
+  {hl:"l", eq:"documents.sort_by_cached_key(|(_, p)| distance_between_two_points(&target_point, p) as usize)", body:"走迭代时：对每个候选 id 查 geo_value 得 [lat,lng]，按 haversine 距离的整数米排序。注释明说距离计算昂贵所以缓存结果；代价是 O(n log n) 次比较与 n 次 haversine。"},
+  {hl:"out", eq:"cached_sorted_docids.clear() on end_iteration", body:"两条路都填进 cached_sorted_docids: VecDeque<(u32,[f64;2])> 且各取到 cache_size（Dynamic 下等于阈值 1000）条就停。之后 next_bucket 只消费这个队列，不再关心是 RTree 还是迭代产出的。"},
+  {hl:"panel", eq:"两者在 margin 内的结果相同，超出 max_bucket_size 时可能不同", body:"tests/geo_sort.rs 用 AlwaysIterative(2/1000) 与 AlwaysRtree(2/1000) 对同一查询断言顺序与分数完全一致；当 max_bucket_size 触发时注释明说「不应期待后续规则仍成立，也不应期待两种策略同桶内顺序一致」。"}
+];
+var index = 0;
+function render(){
+  var s = STEPS[index];
+  var html =
+    '<div class="node q'+((s.hl==='q')?' hot':'')+'">fill_cache(strategy, ascending, target_point, geo_candidates)</div>'+
+    '<div class="arr">↓ use_rtree(candidates.len()) ↓</div>'+
+    '<div class="branch">'+
+      '<div class="col"><div class="lab-r">true：RTree 最近邻</div>\n'+
+        '<div class="node'+((s.hl==='r')?' hot':'')+'">rtree.nearest_neighbor_iter(lat_lng_to_xyz(target))<small>asc 正向 / desc 对跖点反向</small></div>\n'+
+        '<div class="arr">↓ push_back / push_front ↓</div>\n'+
+        '<div class="node'+((s.hl==='out')?' hot':'')+'">cached_sorted_docids: VecDeque<(u32,[f64;2])><small>取满 cache_size 就停，留待 next_bucket 消费</small></div></div>'+
+      '<div class="col"><div class="label">false：逐候选迭代</div>\n'+
+        '<div class="node'+((s.hl==='l')?' hot':'')+'">geo_value(id) → haversine → sort_by_cached_key<small>距离按 usize 取整后排序</small></div>\n'+
+        '<div class="arr">↓ extend ↓</div>\n'+
+        '<div class="node'+((s.hl==='out'||s.hl==='panel')?' hot':'')+'">cached_sorted_docids<small>next_bucket 按 ±distance_error_margin 归同一距离桶</small></div></div>'+
+    '</div>';
+  document.getElementById("flow").innerHTML = html;
+  document.getElementById("panel").innerHTML = '<b>Step '+(index+1)+'</b>　'+s.eq+'<br>'+s.body;
+  document.getElementById("cur").textContent = String(index+1);
+  document.getElementById("prev").disabled = index === 0;
+  document.getElementById("next").disabled = index >= STEPS.length - 1;
+}
+document.getElementById("prev").onclick = function(){ if(index>0){ index--; render(); } };
+document.getElementById("next").onclick = function(){ if(index<STEPS.length-1){ index++; render(); } };
+render();
+</script>
+</body>
+</html>

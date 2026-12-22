@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Distinct 去重的一轮桶排序：best 先到，同值后来者被 excluded 吸收</title>
+<!-- viz: project=meilisearch feature=distinct-dedup-field
+     source: crates/milli/src/search/new/bucket_sort.rs#maybe_add_to_results
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#6d8082;--line:#d3e1dd;--paper:#e4efec;--paper2:#f1f7f5;--accent:#176b55;--hot:#d0604f;--hotbg:#f7d9cf;--amber:#f6ead0}
+  *{box-sizing:border-box}
+  body{margin:0;padding:20px;background:#fff;color:var(--ink);font:14px/1.7 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:16px;margin:0 0 4px}
+  .sub{color:#5d7173;font-size:12.5px;margin-bottom:14px}
+  .lanes{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+  .lanes .lane{border:1px solid #b9d0ca;border-radius:10px;background:var(--paper);padding:9px 10px}
+  .lane .who{font:700 12.5px Consolas,monospace;color:#144e44;margin-bottom:8px}
+  .tok{border:1px solid #b9d0ca;border-radius:8px;background:#fff;padding:6px 8px;font:12px/1.4 Consolas,monospace;color:#243b3d;margin:6px 0;box-shadow:0 1px 0 #d9e6e2}
+  .tok.hot{border-color:var(--hot);background:var(--hotbg);color:#5d2419;font-weight:700;box-shadow:0 0 0 2px #f3c3b5}
+  .tok.gone{background:#f4f1ea;color:#8a8172;text-decoration:line-through}
+  .eq{font:13px/1.7 Consolas,monospace;color:#1c4a43;background:#e4efec;border-radius:8px;padding:8px 12px;margin:10px 0}
+  .panel{border:1px solid var(--line);border-radius:9px;background:var(--paper2);padding:11px 14px;font-size:13px;min-height:66px;line-height:1.75;margin-top:10px}
+  .panel b{color:var(--accent)}
+  .controls{display:flex;align-items:center;gap:10px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:13px;border:1px solid #b9d0ca;border-radius:7px;padding:7px 14px;background:#eef6f4;color:#1c443e;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff;font-weight:700}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;color:#5d7173;font-size:12.5px}
+</style>
+</head>
+<body>
+<h2>distinctAttribute=letter 时的一轮桶排序</h2>
+<div class="sub">候选按排名规则分桶后逐桶调用 maybe_add_to_results。三列分别是：已做决定的候选、excluded 对位图、最终 valid_docids。</div>
+<div class="lanes" id="lanes"></div>
+<div class="eq" id="eq"></div>
+<div class="panel" id="panel"></div>
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<script>
+var CAND = [
+  {id:0, lab:"id0 letter=A", hotAt:0, goneFrom:1},
+  {id:1, lab:"id1 letter=A", hotAt:1, goneFrom:2},
+  {id:2, lab:"id2 letter=B", hotAt:2, goneFrom:4},
+  {id:3, lab:"id3 letter=A", hotAt:3, goneFrom:4},
+  {id:4, lab:"id4 letter=C", hotAt:4, goneFrom:5},
+  {id:5, lab:"id5 letter=A", hotAt:3, goneFrom:4},
+  {id:6, lab:"id6 无 letter", hotAt:5, goneFrom:99}
+];
+var STEPS = [
+  {t:1, eq:"distinct_fid = fields_ids_map.id(\"letter\")", body:"入口先解析去重字段：查询里的 distinct 优先，否则读索引的 distinct_field；再转成 FieldId 传给 bucket_sort。字段不存在（映射里没有）时 distinct_fid=None，整条去重不生效。"},
+  {t:2, eq:"apply_distinct_rule(ctx, field_id, &candidates)", body:"桶内候选按 id 升序（位图迭代序）逐个检查：不在 excluded 里的 id 被 distinct_single_docid 展开为「同字段同值的全部 docid」并并入 excluded；它自己进 remaining，因此同桶内第一个到达的 A 是 id0。"},
+  {t:3, eq:"excluded |= facet_docids   // facet_id_string_docids / facet_id_f64_docids", body:"distinct_single_docid 对每个字符串值查 facet_id_string_docids 的 FacetGroupKey{field_id, level:0, left_bound:值}；每个数值查 facet_id_f64_docids。它们返回的是「拥有该值的全部文档号」位图，整体 OR 进 excluded——不只是桶内那几篇。"},
+  {t:4, eq:"if excluded.contains(docid) { continue; }", body:"下一桶里若出现 id1(letter=A)，它在 excluded 中，被直接跳过：remaining 不含它，valid_docids 也不会追加它。若桶按排名先拿到 id3 或 id5(A)，最先进入的仍是位图序最小的那篇，而不是排名最靠前的那篇。"},
+  {t:5, eq:"*all_candidates -= &excluded; *universe -= &excluded;", body:"处理完一桶后，apply_distinct_rule 返回的 excluded 会从所有还没遍历的规则 universe 与 all_candidates 里减去——被同值收录的文档在后续规则层上也不再参与；这同时保证 totalHits 一类的计数用的是去重后集合。"},
+  {t:6, eq:"no facet value for field  →  docUinique", body:"没有 letter 值的 id6 不会把任何同值文档拉进 excluded；它按普通候选保留，多个无值文档也都能留下。测试 verify_distinct 跳过 \"__does_not_exist__\" 的重复判断，只要求有值文档的去重值唯一。"}
+];
+var index = 0;
+function render(){
+  var s = STEPS[index];
+  var t = s.t;
+  var cand = CAND.map(function(c){
+    var cls = "tok" + (c.hotAt === t ? " hot" : (c.goneFrom <= t ? " gone" : ""));
+    return '<div class="'+cls+'">'+c.lab+'</div>';
+  }).join("");
+  var ex = CAND.filter(function(c){ return c.goneFrom <= t && c.goneFrom !== 99; }).map(function(c){return "id"+c.id;});
+  var excls = (t>=2&&t<=4) ? "tok hot" : "tok";
+  var val = ["id0","id2","id4","id6"];
+  var lanes =
+    '<div class="lane"><div class="who">候选桶 / 逐一检查</div>'+cand+'</div>'+
+    '<div class="lane"><div class="who">excluded 位图</div><div class="'+excls+'">'+(ex.length? ex.join(" + ") : "∅")+'<br><small>'+(t===5?'all_candidates -= excluded':'随 distinct_single_docid 累积')+'</small></div></div>'+
+    '<div class="lane"><div class="who">valid_docids</div>'+val.map(function(v,i){
+      var on = (t===5 && i===3) || (t===4 && v==="id2") || (t===2 && i<1) || (t===3 && i<3);
+      return '<div class="tok'+(on?' hot':'')+'">'+v+(v==='id6'?' 无 letter':'')+'</div>';
+    }).join("")+'</div>';
+  document.getElementById("lanes").innerHTML = lanes;
+  document.getElementById("eq").textContent = s.eq;
+  document.getElementById("panel").innerHTML = '<b>Step '+t+'</b>　'+s.body;
+  document.getElementById("cur").textContent = String(index+1);
+  document.getElementById("prev").disabled = index === 0;
+  document.getElementById("next").disabled = index >= STEPS.length - 1;
+}
+document.getElementById("prev").onclick = function(){ if(index>0){ index--; render(); } };
+document.getElementById("next").onclick = function(){ if(index<STEPS.length-1){ index++; render(); } };
+render();
+</script>
+</body>
+</html>
