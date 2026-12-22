@@ -146,6 +146,8 @@ refs:
 
 - **v2 新增**：[`f59-reindex-checkpoint-resume.md`](f59-reindex-checkpoint-resume.md) —— 重建检查点：LastProcessedKey 续跑、先刷桶后写位置、iterating/iterated 信封
 
+- **v2 新增**：[`f58-index-shard-lifecycle.md`](f58-index-shard-lifecycle.md) —— 本地索引状态：Index/Shard 持有链、引用计数、惰性加载与撕裂关闭
+
 ## 关键取舍
 
 **源码事实：** `adapters/repos/db/lsmkv/bucket.go`（3148 行）注释明确锁序「lifetimeLock OUTER, flushLock INNER」「flushAndSwitchMu MUST be acquired BEFORE flushLock」，并解释两个并发 `FlushAndSwitch` 会让 `CursorOnDisk` 漏掉 `b.flushing` 里的数据（GH issue 212）。`adapters/repos/db/vector/dynamic/index.go`（1442 行）用 `verdictFlat=0`/`verdictUpgraded=1` 与独立的 `upgradingMarkerKey` 防止中断升级污染共享压缩桶。

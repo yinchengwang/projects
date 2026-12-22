@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>开一个分片：从空对象到可服务的推进过程</title>
+<!-- viz: project=weaviate feature=index-shard-lifecycle
+     source: adapters/repos/db/shard_init.go#NewShard
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--paper:#f7faf9;--c1:#176b55;--c2:#c8705c;--c3:#7b8f8b;--c4:#2a6fb0}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:#fff;color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:8px}
+  svg{display:block;width:100%;height:auto}
+  .st{fill:#fff;stroke:#9fbcb4;stroke-width:1.5}
+  .st.on{fill:#eef7f4;stroke:var(--c1);stroke-width:2.2}
+  .st.done{fill:#f3f8f6;stroke:#9fbcb4;stroke-width:1.4}
+  .st.blue{fill:#eef4fb;stroke:var(--c4);stroke-width:2}
+  .st.warn{fill:#fdf1ec;stroke:var(--c2);stroke-width:2}
+  .stt{font-size:10.5px;fill:#1b2f31;font-weight:700}
+  .sts{font-size:9px;fill:#6b7d7b;font-family:Consolas,monospace}
+  .e{stroke:#8fa8a3;stroke-width:1.7;fill:none;marker-end:url(#ar)}
+  .el{font-size:9px;fill:#5d716e}
+  .rowlab{font-size:10.5px;fill:#5d716e;font-weight:700}
+  .legend{display:flex;gap:14px;font-size:10.5px;color:#5d716e;margin-top:6px;flex-wrap:wrap}
+  .legend i{display:inline-block;width:12px;height:12px;border-radius:3px;vertical-align:-2px;margin-right:4px;border:1.5px solid #9fbcb4}
+  .legend .a i{background:#eef7f4;border-color:var(--c1)}.legend .b i{background:#eef4fb;border-color:var(--c4)}.legend .c i{background:#fdf1ec;border-color:var(--c2)}.legend .d i{background:#fff;border-color:#9fbcb4}
+  .explain{margin-top:8px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:8px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:6px;font-size:10.5px;color:#8a9a98;line-height:1.6}.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>开一个分片：从空对象到可服务的推进过程</h2>
+<div class="sub">NewShard 构造 *Shard 的顺序推进：每步之后 Shard 的 status 与内部部件各处于什么状态</div>
+<svg id="svg" viewBox="0 0 920 320" role="img" aria-label="分片启动步骤图"></svg>
+<div class="legend">
+  <span class="d"><i></i>步骤节点</span>
+  <span class="a"><i></i>当前步</span>
+  <span class="b"><i></i>冻结/切换点</span>
+  <span class="c"><i></i>失败退出后会被恢复</span>
+</div>
+<div class="explain"><div class="title" id="et"></div><div class="body" id="eb"></div><div class="sym" id="es"></div></div>
+<div class="controls">
+  <button id="prev">上一步</button>
+  <button id="next" class="primary">下一步</button>
+  <button id="reset">重来</button>
+  <span class="stepno">第 <b id="no">1</b> / <span id="tot">6</span> 步</span>
+</div>
+<div class="note"><b>读法：</b>沿箭头从左到右；下面第二条线是 status 在构造期间的变化，NewShard 返回后才由 Index 决定是否发布。</div>
+<script>
+var SVGNS="http://www.w3.org/2000/svg";
+function el(n,a,t){var e=document.createElementNS(SVGNS,n);for(var k in a)e.setAttribute(k,a[k]);if(t!=null)e.textContent=t;return e;}
+var STEPS=[
+ {cur:0,title:"① 清理残留 + 准备指标 + 置 LOADING",body:"NewShard 先删掉上次未加载分片留下的 usage 计算文件与已删除向量索引的残留，再建 prometheus 指标。构造 *Shard 时 status 初值就是 ShardStatus{Status: storagestate.StatusLoading}，shutCtx 也从这里起。",sym:"s.status = ShardStatus{Status: storagestate.StatusLoading}"},
+ {cur:1,title:"② initLSMStore：打开分片自己的 LSM 存储",body:"分片目录下的桶（对象、属性、倒排…）由 Store 统一管理。此步失败会让 NewShard 返回错误，此时还没有任何东西发布到 Index.shards。",sym:"if err := s.initLSMStore(); err != nil { return nil, fmt.Errorf(\"init lsm store: %w\", err) }"},
+ {cur:2,title:"③ initNonVector：对象桶、属性长度追踪、属性桶、元数据库",body:"在 errgroup 里并行跑 initObjectBucket、initProplenTracker、initProperties；geo 属性存在时先等一轮让对象桶就位。之后做 reindexDimensionsOnLoad / recountPropertyLengthsOnLoad，并按配置加载或丢弃 async replication 的 hashtree。",sym:"eg := enterrors.NewErrorGroupWrapper(s.index.logger); eg.Go(initObjectBucket); eg.Go(initProplenTracker); s.initProperties(eg, class); eg.Wait()"},
+ {cur:3,title:"④ initShardVectors：先开 manifest，再按命名向量建索引",body:"initShardVectors 从 index config 读取各命名向量的配置（legacy 用空名），按存储/跳过分开；manifest.Open 打开向量清单，首次加载时迁移压缩向量布局，然后对每个条目 createVectorIndex（HNSW 的 Skip 用 noop）。全部就绪后 manifest.Ready。",sym:"entries, firstLoad, err := s.manifest.Open(ctx, active, dropped); for _, e := range entries { s.createVectorIndex(...) }; s.manifest.Ready(active)"},
+ {cur:4,title:"⑤ 注册完成、通知就绪",body:"NewShard 末尾把 metrics 的 ShardRegistration 记上号，返回 *Shard。随后的 NotifyReady 把状态从 LOADING 推到 READY（若向量队列非空，GetStatus 会重算为 INDEXING）。Index 在 eg.Go 成功后才 promMetrics.NewLoadedShard 再 shards.Store(name, newShard)——不为未完成初始化的分片发计数器。",sym:"NewShard(...) → s.notifyReady() → i.shards.Store(shardName, newShard)"},
+ {cur:5,title:"⑥ 与 LazyLoadShard 的区别",body:"Index.initShard 在 EnableLazyLoadShards 或 mustLoad 为假时建 LazyLoadShard（此时真正的 NewShard 不跑）、构造函数里只做 NewUnloadedshard 计数；第一次访问 loadIfCold 才 NewShard 并把指针写进 atomic.Pointer[Shard]。惰性模式下退出时 GetStatus 会把 shard==nil 报成 StatusLazyLoading。",sym:"NewLazyLoadShard(...) → loadIfCold(ctx) → NewShard(...) → l.shard.Store(shard)"}
+];
+var XS=[14,166,318,470,622,774],W=132,Y=74,H=58;
+function draw(cur){
+ var svg=document.getElementById("svg");while(svg.firstChild)svg.removeChild(svg.firstChild);
+ var defs=el("defs",{});defs.innerHTML='<marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#8fa8a3"/></marker>';svg.appendChild(defs);
+ var s=STEPS[cur];
+ svg.appendChild(el("text",{x:14,y:24,"class":"rowlab"},"NewShard 的阶段序列"));
+ var names=["构造+清理","initLSMStore","initNonVector","initShardVectors","NotifyReady","LazyLoad 才触发"];
+ for(var i=0;i<6;i++){
+  var cls="st";if(i===s.cur)cls="st on";else if(i<s.cur)cls="st done";if(i===2)cls+=" blue";if(i===4&&s.cur===4)cls+=" warn";
+  var subs=["status=LOADING","s.store 打开","errgroup 并行","manifest→索引","status→READY","首访 loadIfCold"];
+  svg.appendChild(el("rect",{x:XS[i],y:Y,width:W,height:H,rx:9,"class":cls}));
+  svg.appendChild(el("text",{x:XS[i]+W/2,y:Y+22,"text-anchor":"middle","class":"stt"},names[i]));
+  svg.appendChild(el("text",{x:XS[i]+W/2,y:Y+40,"text-anchor":"middle","class":"sts"},subs[i]));
+  if(i<5)svg.appendChild(el("path",{d:"M"+(XS[i]+W)+","+(Y+H/2)+" l"+(XS[i+1]-XS[i]-W-2)+",0","class":"e"}));
+ }
+ if(cur===5){
+  // annotation: lazy path is separate row
+  svg.appendChild(el("path",{d:"M"+ (XS[5]+W/2) +",132 l0,24","class":"e"}));
+  svg.appendChild(el("rect",{x:XS[5]-80,y:158,width:154,height:34,rx:8,"class":"st blue"}));
+  svg.appendChild(el("text",{x:XS[5]-3,y:180,"text-anchor":"middle","class":"stt"},"Store 首次访问才加载"));
+ }
+ // status timeline
+ svg.appendChild(el("text",{x:14,y:218,"class":"rowlab"},"ShardStatus.Status（构造期间与加载后）"));
+ var lineY=244;
+ svg.appendChild(el("line",{x1:20,y1:lineY,x2:900,y2:lineY,stroke:"#b8c8c4","stroke-width":"1.4"}));
+ var marks=[{x:70,l:"LOADING",c:"#c8705c"},{x:400,l:"READY（或 INDEXING）",c:"#176b55"},{x:700,l:"SHUTDOWN/关闭",c:"#7b8f8b"}];
+ for(var m=0;m<marks.length;m++){svg.appendChild(el("circle",{cx:marks[m].x,cy:lineY,r:5,fill:marks[m].c}));svg.appendChild(el("text",{x:marks[m].x,y:lineY+18,"text-anchor":"middle","class":"sts"},marks[m].l));}
+ svg.appendChild(el("text",{x:70,y:232,"text-anchor":"middle","class":"el"},"NewShard 构造期"));
+ svg.appendChild(el("text",{x:400,y:232,"text-anchor":"middle","class":"el"},"NotifyReady 之后"));
+ svg.appendChild(el("text",{x:760,y:232,"text-anchor":"middle","class":"el"},"Shutdown / drop 之后"));
+ var t=STEPS[cur];document.getElementById("et").textContent=t.title;document.getElementById("eb").textContent=t.body;document.getElementById("es").textContent=t.sym;
+ document.getElementById("no").textContent=cur+1;document.getElementById("tot").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").onclick=function(){var c=parseInt(document.getElementById("no").textContent,10)-2;if(c>=0)draw(c);};
+document.getElementById("next").onclick=function(){var c=parseInt(document.getElementById("no").textContent,10);if(c<STEPS.length)draw(c);};
+document.getElementById("reset").onclick=function(){draw(0);};
+draw(0);
+</script>
+</body>
+</html>
