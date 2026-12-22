@@ -125,6 +125,8 @@ refs:
 - **v2 新增**：[`f40-order-by-scan-in-order.md`](f40-order-by-scan-in-order.md) —— order_by 与 scan_in_order：存储顺序和结果排序是两套契约
 - **v2 新增**：[`f41-index-enum-family.md`](f41-index-enum-family.md) —— Index 请求枚举与 IndexType 描述枚举：共用入口下的索引家族
 - **v2 新增**：[`f42-ivf-builder-parameters.md`](f42-ivf-builder-parameters.md) —— IVF 构建器参数面：距离、分区、采样、迭代与目标大小的交接
+- **v2 新增**：[`f43-pq-subvector-defaults.md`](f43-pq-subvector-defaults.md) —— PQ 参数与子向量数建议：缺省段数、位宽与构建请求的交接
+- **v2 新增**：[`f44-ivf-hnsw-combinations.md`](f44-ivf-hnsw-combinations.md) —— HNSW 组合索引：分区内图导航与三种向量表示的叠加
 
 ## 源码落点
 

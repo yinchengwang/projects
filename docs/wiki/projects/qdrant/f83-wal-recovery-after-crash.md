@@ -173,4 +173,5 @@ refs:
 <figure class="wiki-viz" data-viz="qdrant-wal-recovery-diff" data-kind="state-diff" data-title="恢复前后：哪些点、哪些版本、哪份持久状态真的变了"></figure>
 <script>window.pageTabs = [[1, 0], [2, 0], [3, 0]];</script>
 
-[打开恢复、版本和前后快照的交互图解](_viz/qdrant-wal-recovery-machine.html)。
+
+[打开恢复、版本、前后快照的交互图解](_viz/qdrant-wal-recovery-after-crash.html)。

@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>恢复的推进状态</title>
+<!-- viz: project=weaviate feature=backup-restorer-staging-replay
+     source: usecases/backup/restorer.go#restoreAll
+     kind: step-machine
+     steps: 5 -->
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+*{box-sizing:border-box}body{margin:0;background:#fff;color:#233c42;font:14px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+.viz{max-width:1020px;margin:auto;background:linear-gradient(140deg,#fff,#f1f8f5);padding:16px 19px}h2{font-size:19px;margin:0 0 2px}.sub{color:#536e70;font-size:12px}.trail{display:flex;align-items:center;gap:5px;margin:11px 0}.n{flex:1;border:2px solid #b9d1cf;border-radius:8px;background:#fff;color:#436365;text-align:center;padding:7px 2px;font-size:12px}.n.done{background:#cdebe3;border-color:#74b6aa;color:#124d43}.n.now{background:#176f66;border-color:#176f66;color:#fff;box-shadow:0 2px 8px #a8d8ce}.n.failed{background:#ffe1cf;border-color:#bf6a44;color:#8c381a}.chev{color:#ccaa64;font-weight:bold}.lane{display:grid;grid-template-columns:1.15fr .9fr;gap:13px}.panel{background:white;border:1px solid #c9dbd8;border-radius:10px;padding:10px 12px}.panel h3{font-size:13px;margin:0 0 3px;color:#145c52}.bytes{list-style:none;margin:7px 0 0;padding:0;display:flex;flex-direction:column;gap:4px;font:11px Consolas,monospace}.bytes li{border:1px solid #c1d8d4;background:#f5faf9;border-radius:4px;padding:3px 6px}.bytes li.good{border-left:4px solid #299680;background:#ecf8f3}.bytes li.bad{border-left:4px solid #c4613b;background:#fff1e9}.panel p{margin:5px 0 0;font-size:12px}.state{display:flex;flex-wrap:wrap;gap:8px;margin:9px 0 11px}.pill{padding:4px 9px;border-radius:14px;background:#e7f0ee;font-size:11px}.pill.yes{background:#d0e9df;color:#155848}.pill.no{background:#f8e6d8;color:#794625}.controls{display:flex;gap:7px;margin-top:10px;align-items:center}.controls button{font:inherit;font-size:12px;background:#fff;border:1px solid #aacbc4;border-radius:6px;padding:4px 11px;cursor:pointer;color:#195448}.controls button:disabled{opacity:.4;cursor:default}.where{margin-left:auto;color:#546e6d;font-size:11px}.bottom{margin-top:10px;background:#fff9ec;border-left:4px solid #c7a060;border-radius:4px;padding:9px 11px;font-size:12px}.bottom b{color:#654300}.note{font-size:11px;color:#526c6c;margin:7px 0 0}
+</style></head><body><section class="viz"><h2>恢复推进：控制状态和磁盘位置不相等</h2><div class="sub">点击下一步看一个分片何时已有文件、何时可对外查询。蓝色为主进度，橙色强调应用失败分支。</div><div id="trail" class="trail" aria-hidden="true"></div><div class="state" id="state"></div><div class="lane"><div class="panel"><h3>存储 / 暂存</h3><ul class="bytes" id="bytes"></ul></div><div class="panel"><h3>执行层与可见性</h3><div id="side"></div></div></div><div class="bottom" id="story" role="status"></div><div class="controls"><button id="prev">上一步</button><button id="next">下一步</button><button id="reset">重来</button><span class="where" id="where"></span></div><p class="note">直接恢复路径；恢复文件与查询构造例，不指定真实时延。应用失败时 NodeMeta 仍可能是 Success，示例以本页 Error 为准。</p></section>
+<script>
+const icons='① 预备已发生 ② 暂存 ③ 已转齐 ④ 应用 ⑤ 终态';
+const phases=['预备并发','暂存 / 转齐','应用','终态'];
+const steps=[
+ {state:['已占槽','协调器在等','准备中'],bytes:['对象存储：chunk 仍在','本地：并非都已拉回'],side:'OnCanCommit 在协调器放行前返回；也可先复核 nodeMeta。数据还没有被宣布为新的线上副本。',title:'开工前先拿资格',note:'各节点都会检查：这里只跟着一个成功分片。Coordinator 预约及运行状态与具体节点的进度独立。'},
+ {state:['已放行','传输中','准备中'],bytes:['对象存储：chunk 指令','本地：transferring/class 写入'],side:'恢复执行器拉取指令指定的 chunk，tar 条目落入暂存目录。查询通路尚未被此处挂接为新集合。',title:'在本地铺开文件',note:'fetch 并发解压；互相不等的源必须分趟。'],
+ {state:['转齐通知','完成等齐','准备中'],bytes:['对象存储可仍留包','本地：暂存/class 已校验'],side:'各节点提交后协调器还在等其余节点。一节点暂存就绪不等于集群已有新服务视图。',title:'转齐是一个节点事实',note:'重复写一处失败仍可能影响 commit 状态；没有只凭此节点就提交 schema。'},
+ {state:['全部终态已收到','转齐通知','准备中'],bytes:['对象存储可仍留包','本地：暂存/class 等待应用'],side:'终态是 Finalizing 时触发两类恢复：RestoreClass 经 Raft 在各成员应用类；身份快照按选项合并为一次角色与用户恢复。',title:'全齐后才进入应用',note:'SchemaManager.RestoreClass 试采纳目录后继续 Raft 事务应用；不保证采纳失败时 layer 也成功——要交叉看实返。'},
+ {state:['读类成功','已回执','实际失败示例'],bytes:['对象存储可仍留包','本地：目标索引目录已试采纳','暂存目录清理，磁盘旧字节未立即消失','若试用不失败，此处可显示查到的类'],side:'若应用成功，协调器可提交 Success 并写入全局恢复描述。示例中类恢复返回错误，协调器标 Failed；目录移动或落错不能只看节点上次 Success 推断。查询本页在错误分支按协调结果隐藏假设的新类。',title:'成功不是已挪一个目录',note:'真实结果由 Raft 返回和最终描述决定；局部暂存回收与现有线上集合的其余目录是不同的事。'}
+];
+let i=0;const $=id=>document.getElementById(id);
+function draw(){let tr='',labels=['预约','逐类暂存','等待转齐','进行应用','终态'];
+labels.forEach((l,j)=>{if(j)tr+='<span class="chev">›</span>';const cls=j<i?' done':j===i?(j===4?' failed':' now'):'';tr+='<span class="n '+cls+'">'+l+'</span>';});$('trail').innerHTML=tr;let s=steps[i];$('state').innerHTML=s.state.map((v,j)=>'<span class="pill '+([0,1,2].includes(j)?'yes':'no')+'">'+v+'</span>').join('');$('bytes').innerHTML=s.bytes.map(b=>'<li class="'+(b.includes('失败')?'bad':(b.includes('已校验')||b.includes('已试采纳')?'good':''))+'">'+b+'</li>').join('');$('side').innerHTML='<p>'+s.side+'</p>';$('story').innerHTML='<b>第 '+(i+1)+' 步 · '+s.title+'</b> '+s.note;$('prev').disabled=i===0;$('next').disabled=i===steps.length-1;$('where').textContent='集群阶段：'+phases[Math.min(i,3)];}
+$('prev').onclick=()=>{if(i>0){i--;draw();}};$('next').onclick=()=>{if(i<steps.length-1){i++;draw();}};$('reset').onclick=()=>{i=0;draw();};draw();
+</script></body></html>

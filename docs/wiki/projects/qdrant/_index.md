@@ -195,6 +195,8 @@ Qdrant 的价值在于**把一条向量查询从 API 入口到磁盘的全链路
 - **v2 新增**：[`f80-optimizer-worker-signal-scheduling.md`](f80-optimizer-worker-signal-scheduling.md) —— 优化调度：写后通知与预算唤醒、规划去重、每分片任务上限和回收句柄的再检查
 - **v2 新增**：[`f81-segment-optimizer-shared-rebuild.md`](f81-segment-optimizer-shared-rebuild.md) —— SegmentOptimizer 公共骨架：优化器选段，共用临时建段、追平、刷盘换段与释放协议
 - **v2 新增**：[`f82-wal-write-order-and-record-format.md`](f82-wal-write-order-and-record-format.md) —— WAL 写前日志与单条记录的 8 字节对齐布局：写、刷、应用、回收的边界
+- **v2 新增**：[`f83-wal-recovery-after-crash.md`](f83-wal-recovery-after-crash.md) —— WAL 恢复：崩溃后按序重演增量，点、段版本守卫与回收确认
+- **v2 新增**：[`f84-wal-segment-rotation-and-retention.md`](f84-wal-segment-rotation-and-retention.md) —— SegmentCreator 预建、按段轮换与确认回收，逻辑首号和物理首号的边界
 
 ## 关键取舍
 
