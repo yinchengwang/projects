@@ -139,6 +139,7 @@ refs:
 - **v2 新增**：[`f54-execute-hybrid-two-leg-merge.md`](f54-execute-hybrid-two-leg-merge.md) —— execute_hybrid：双路召回、行标识对齐与融合前的批次交接
 - **v2 新增**：[`f55-normalize-scores-rank.md`](f55-normalize-scores-rank.md) —— rank 与 normalize_scores：融合前的两路分数尺度统一
 - **v2 新增**：[`f56-rrf-reranker.md`](f56-rrf-reranker.md) —— RRFReranker：按各路的实际次序倒数求和
+- **v2 新增**：[`f57-rerankers-linear-mrr-colbert.md`](f57-rerankers-linear-mrr-colbert.md) —— 其他重排器：线性加权、加权倒数与 ColBERT 词级重排
 
 ## 源码落点
 
