@@ -135,6 +135,8 @@ refs:
 
 - **v2 新增**：[`f43-read-replica-rejects-write.md`](f43-read-replica-rejects-write.md) —— read replica 只读拒绝：CreateIndex / SaveIndex / Flush 在服务层拒绝，其余写路径没有这道守卫
 
+- **v2 新增**：[`f44-agent-grpc-search-error-mapping.md`](f44-agent-grpc-search-error-mapping.md) —— agent 搜索错误分类：Aborted 是索引状态，Internal 不限于 NGT 核心
+
 ## 源码落点
 
 | 路径 | 符号 | 作用 |
