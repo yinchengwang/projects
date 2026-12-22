@@ -234,3 +234,4 @@ Vespa 是大规模实时搜索与向量检索平台：把文档建模、查询�
 - **v2 新增**：[f78-document-db-reconfig.md](f78-document-db-reconfig.md) —— 文档库重配置的准备结果、主线程提交与应用边界。
 - **v2 新增**：[f79-tensor-attribute.md](f79-tensor-attribute.md) —— TensorAttribute 的引用向量、数据存储、可选近邻图与代际回收。
 - **v2 新增**：[f80-dense-tensor-attribute.md](f80-dense-tensor-attribute.md) —— DenseTensorStore 的格宽、对齐、EntryRef 定位、代际保持与回收。
+- **v2 新增**：[f81-direct-tensor-attribute.md](f81-direct-tensor-attribute.md) —— 直接张量属性的智能指针存储、对象与细胞视图、空值标记及压缩。

@@ -216,3 +216,4 @@ Weaviate 与多模态数据库内核 `engine/db/`（PostgreSQL 风格：catalog 
 - [f75 REST 对象接口：协议适配、CRUD 与批量边界](f75-rest-object-crud-batch.md)
 - [f77 Contextionary 向量化：gRPC 服务、概念解释与词表边界](f77-contextionary-grpc-vectorization.md)
 - [f76 text2vec 外部向量模块：写入、查询与复用边界](f76-text2vec-external-vectorization.md)
+- [f78 生成式模块：上下文组装、逐对象生成与错误投影](f78-generative-context-answer.md)
