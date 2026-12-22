@@ -213,3 +213,6 @@ Weaviate 与多模态数据库内核 `engine/db/`（PostgreSQL 风格：catalog 
 - [f72 查询准入与背压：节点预算、等待队列与过量回拒](f72-query-admission-backpressure.md)
 - [f73 GraphQL Get：类构建器、字段投影与查询计划](f73-graphql-get-field-selection.md)
 - [f74 GraphQL Aggregate：入口校验、度量树与跨分片小计](f74-graphql-aggregate-entry.md)
+- [f75 REST 对象接口：协议适配、CRUD 与批量边界](f75-rest-object-crud-batch.md)
+- [f77 Contextionary 向量化：gRPC 服务、概念解释与词表边界](f77-contextionary-grpc-vectorization.md)
+- [f76 text2vec 外部向量模块：写入、查询与复用边界](f76-text2vec-external-vectorization.md)

@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>有预取与无预取：一条邻居行的缺失停顿对比</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;padding:14px;background:#fff;color:#17343a;font:13px/1.55 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{margin:0 0 3px;font-size:16px}
+.sub{margin-bottom:10px;color:#526c72;font-size:12px}
+svg{display:block;width:100%;height:auto;max-height:340px}
+svg text{font-family:"Segoe UI","Microsoft YaHei",sans-serif}
+.ctrl{display:flex;align-items:center;gap:7px;flex-wrap:wrap;margin-top:11px}
+button{font:inherit;font-size:12px;background:#fff;color:#204a55;border:1px solid #bfd3d8;border-radius:6px;padding:5px 12px;cursor:pointer}
+button:hover,button.on{background:#e0f2ec;border-color:#27846f;color:#125747}
+button:disabled{opacity:.4;cursor:default}
+button.primary{background:#176e5e;color:#fff;border-color:#176e5e}
+.stepno{margin-left:auto;color:#526c72;font-size:12px}
+.box{margin-top:10px;padding:10px 12px;min-height:64px;border:1px solid #d7e4e4;border-radius:8px;background:#f6fafa}
+.box b{color:#125c50}
+.note{margin-top:8px;color:#6a7c80;font-size:11px}
+</style>
+</head>
+<body>
+<!-- viz: project=usearch feature=prefetch-cache-hints
+     source: include/usearch/dense/ram_index.hpp#search_around
+     kind: state-diff
+     steps: 5 -->
+<h2>有预取与无预取：一条邻居行的缺失停顿对比</h2>
+<div class="sub">同一段走图，在 A（prefetcher_t::prefetches_k == false）和 B（CPU 类选用 x86_cache_hints_t）两种编译下的内存访问状态。横轴不是毫秒，是“计算”与“等待”两种状态交替。</div>
+<svg viewBox="0 0 740 290" xmlns="http://www.w3.org/2000/svg">
+  <g font-size="11" fill="#125c50">
+    <text x="26" y="24">A · 无预取（dummy_cache_hints_t → prefetches_k=false）</text>
+    <text x="26" y="126">B · 有预取（x86_cache_hints_t 等，prefetches_k=true）</text>
+  </g>
+  <g data-step="0,1,2,3,4">
+    <rect x="14" y="34" width="712" height="74" rx="7" fill="#fbf7f4" stroke="#e0c9b8"/>
+    <rect x="30" y="48" width="150" height="26" rx="4" fill="#dff3e6" stroke="#2c8a6c"/><text x="36" y="65" font-size="10">算当前行</text>
+    <rect x="188" y="48" width="170" height="26" rx="4" fill="#fbe9e7" stroke="#c0604f"/><text x="194" y="65" font-size="10">等邻居行 / miss 停顿</text>
+    <rect x="366" y="48" width="170" height="26" rx="4" fill="#dff3e6" stroke="#2c8a6c"/><text x="372" y="65" font-size="10">算邻居行</text>
+    <rect x="544" y="48" width="160" height="26" rx="4" fill="#fbe9e7" stroke="#c0604f"/><text x="550" y="65" font-size="10">等下一行</text>
+  </g>
+  <g data-step="1,2,3,4">
+    <rect x="14" y="136" width="712" height="74" rx="7" fill="#f4faf7" stroke="#a9d3bd"/>
+    <rect x="30" y="150" width="300" height="26" rx="4" fill="#dff3e6" stroke="#2c8a6c"/><text x="36" y="167" font-size="10">算当前行（块尾已发 prefetch 下一行）</text>
+    <rect x="338" y="150" width="128" height="26" rx="4" fill="#fff3d8" stroke="#b58337"/><text x="344" y="167" font-size="10">命中即算邻居行</text>
+    <rect x="474" y="150" width="234" height="26" rx="4" fill="#dff3e6" stroke="#2c8a6c"/><text x="480" y="167" font-size="10">继续算 / 尾部请求重叠</text>
+  </g>
+  <g data-step="4">
+    <rect x="14" y="224" width="712" height="52" rx="7" fill="#fff9ea" stroke="#d9bd86"/>
+    <text x="28" y="244" font-size="10.5" fill="#6b4d18">差异：A 的邻居行从 miss 开始，第一名到达前 CPU 无活可干；B 把第一次请求提前发出，</text>
+    <text x="28" y="262" font-size="10.5" fill="#6b4d18">等真正读时字已在 L1/L2，停顿被“算当前行”的时间遮住。是否真命中还看缓存大小与替换。</text>
+  </g>
+  <g data-step="2,3">
+    <line x1="188" y1="100" x2="188" y2="120" stroke="#c0604f" marker-end="url(#none)"/>
+  </g>
+</svg>
+<div class="ctrl"><button id="prev">上一步</button><button id="next" class="primary">下一步</button><button id="reset">重来</button>
+<span class="stepno">第 <b id="cur">1</b> / <b>5</b> 步</span></div>
+<div class="box" id="explain"></div>
+<div class="note">停顿条宽度为示意，不是实测值。dummy_cache_hints_t 的 prefetches_k=false 来自 utilities/types.hpp；x86_cache_hints_t 的选型来自 src/lib.hpp 的 cache_hints_for_cpu_class。</div>
+<script>
+var STEPS = [
+  {title: "两条时间线代表两种编译", body: "A 是默认：dummy_cache_hints_t 的预取全部被 if constexpr 编掉，走图没有提前请求，读到新邻居表时才发现不在缓存。B 是 x86/skylake 以上的 CPU 类：运行时选型给 cache_hints_type_ 一个会发指令的类型。"},
+  {title: "A 每换一行就要付一次首读延迟", body: "当前行算完后，取下一行的第一个字才发现不在缓存，CPU 在填充 L1/L2 期间无处可算，只能等。等待期间不能推进前沿，下一份工作不能从内存提前到来。"},
+  {title: "B 把提示插进算当前行的块尾", body: "invoke_scores_ 的块尾判断 line_starts，给 next_candidates 各发一条 default_alignment_k 大小、指向当前偏移的提示。这条指令发出后立即返回，下面继续算当前行。"},
+  {title: "命中之后，等待被计算遮住", body: "下一路真正 load_step 时，字已在 L2。停顿不再表现为整段空白，而是与前面的乘加重叠；是否能遮全取决于行大小与内存延迟，远比这段计算长的话仍有残余等待。"},
+  {title: "不保证永远命中，只是把首读提前", body: "硬件可能因容量、替换、多核共享而未能保住这一行。预取是建议不是承诺。源码保留这一机制只是因为成本低、语义无副作用——它不影响结果，最坏只是浪费带宽。"}
+];
+var i = 0;
+function render() {
+  var s = STEPS[i];
+  document.getElementById("explain").innerHTML = "<b>第 " + (i + 1) + " 步 · " + s.title + "</b><br>" + s.body;
+  document.getElementById("cur").textContent = i + 1;
+  document.getElementById("prev").disabled = i === 0;
+  document.getElementById("next").disabled = i === STEPS.length - 1;
+  document.querySelectorAll("[data-step]").forEach(function (e) {
+    var on = (e.getAttribute("data-step") || "").split(",").indexOf(String(i)) >= 0;
+    e.style.opacity = on ? "1" : "0.22";
+  });
+}
+document.getElementById("prev").onclick = function () { if (i > 0) { i--; render(); } };
+document.getElementById("next").onclick = function () { if (i < STEPS.length - 1) { i++; render(); } };
+document.getElementById("reset").onclick = function () { i = 0; render(); };
+window.__viz = {steps: STEPS, set: function (n) { i = Math.max(0, Math.min(STEPS.length - 1, n)); render(); }, get: function () { return i; }};
+render();
+</script>
+</body>
+</html>

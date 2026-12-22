@@ -122,6 +122,7 @@ refs:
 - **v2 新增**：[`f28-priority-queue-bounded-insertion.md`](f28-priority-queue-bounded-insertion.md) —— 邻居优先队列：定长修剪、分离存储与可增长的插入路径
 - **v2 新增**：[`f29-search-scratch-pool.md`](f29-search-scratch-pool.md) —— 搜索暂存区复用：对象池借出、单次搜索独占与清空边界
 - **v2 新增**：[`f30-search-accessor-query-distance.md`](f30-search-accessor-query-distance.md) —— 搜索访问器：固定查询、后端邻域展开与算距
+- **v2 新增**：[`f31-search-output-buffers.md`](f31-search-output-buffers.md) —— 搜索输出缓冲：定长切片、可增长向量与平行结果列
 
 ## 关键取舍
 

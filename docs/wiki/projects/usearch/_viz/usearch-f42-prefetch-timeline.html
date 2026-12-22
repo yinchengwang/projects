@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>invoke_scores_ 一个维度块里的计算与下一四路的预取</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;padding:14px;background:#fff;color:#17343a;font:13px/1.55 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{margin:0 0 3px;font-size:16px}
+.sub{margin-bottom:10px;color:#526c72;font-size:12px}
+svg{display:block;width:100%;height:auto;max-height:340px}
+svg text{font-family:"Segoe UI","Microsoft YaHei",sans-serif}
+.ctrl{display:flex;align-items:center;gap:7px;flex-wrap:wrap;margin-top:11px}
+button{font:inherit;font-size:12px;background:#fff;color:#204a55;border:1px solid #bfd3d8;border-radius:6px;padding:5px 12px;cursor:pointer}
+button:hover,button.on{background:#e0f2ec;border-color:#27846f;color:#125747}
+button:disabled{opacity:.4;cursor:default}
+button.primary{background:#176e5e;color:#fff;border-color:#176e5e}
+.stepno{margin-left:auto;color:#526c72;font-size:12px}
+.box{margin-top:10px;padding:10px 12px;min-height:64px;border:1px solid #d7e4e4;border-radius:8px;background:#f6fafa}
+.box b{color:#125c50}
+.note{margin-top:8px;color:#6a7c80;font-size:11px}
+</style>
+</head>
+<body>
+<!-- viz: project=usearch feature=prefetch-cache-hints
+     source: include/usearch/dense/ram_metric.hpp#invoke_scores_
+     kind: timeline-gantt
+     steps: 5 -->
+<h2>invoke_scores_ 的循环体：当前四路在算，下一四路在“来”</h2>
+<div class="sub">每一步是一个维度块（passed_dimensions 以 kit_::step_dimensions 为步长）。上面是当前四路，下面是 next_candidates；预取指令发出后不等待，控制流继续下一块。</div>
+<svg viewBox="0 0 740 250" xmlns="http://www.w3.org/2000/svg">
+  <defs><marker id="t1" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0,0L7,3.5L0,7" fill="#83a6ad"/></marker></defs>
+  <g font-size="10.5" fill="#5b757c">
+    <text x="30" y="16">阶段 →</text>
+  </g>
+  <g data-step="0,1,2,3,4">
+    <rect x="14" y="22" width="712" height="200" rx="8" fill="#fbfdfd" stroke="#c7d9dc"/>
+    <line x1="196" y1="40" x2="196" y2="212" stroke="#e2ecee"/>
+    <line x1="366" y1="40" x2="366" y2="212" stroke="#e2ecee"/>
+    <line x1="536" y1="40" x2="536" y2="212" stroke="#e2ecee"/>
+    <text x="28" y="50" font-size="11" fill="#125c50">当前块（candidates[lane]）</text>
+    <text x="28" y="118" font-size="11" fill="#125c50">下一四路（next_candidates）</text>
+  </g>
+  <g data-step="1,2">
+    <rect x="196" y="66" width="160" height="26" rx="4" fill="#e6f1fb" stroke="#7fa6cf"/><text x="204" y="83" font-size="10">load_step(query + v_offset)</text>
+    <rect x="360" y="66" width="340" height="26" rx="4" fill="#dff3e6" stroke="#2c8a6c"/><text x="368" y="83" font-size="10">for lane &lt; fan_out: load_step + update_accumulator（四路累加）</text>
+  </g>
+  <g data-step="3,4">
+    <rect x="360" y="134" width="330" height="26" rx="4" fill="#fff3d8" stroke="#b58337"/><text x="368" y="151" font-size="10">line_starts 时：对 next_candidates[lane] + v_offset 发 prefetch</text>
+    <rect x="366" y="156" width="4" height="0" fill="none"/>
+    <text x="28" y="176" font-size="10.5" fill="#5b757c">预取不阻塞：发出后 CPU 继续做下一维度的乘加，等下一行进到 L4 之前，L1/L2 的缺失延迟就已被覆盖</text>
+    <text x="28" y="196" font-size="10" fill="#5b757c">条件 value_offset * sizeof(scalar_t) % default_alignment_k == 0 —— 只在每行起点发，不在块中间重复</text>
+  </g>
+  <g data-step="4">
+    <line x1="196" y1="100" x2="196" y2="100" stroke="#13765c"/>
+    <rect x="14" y="228" width="712" height="0" fill="none"/>
+  </g>
+</svg>
+<div class="ctrl"><button id="prev">上一步</button><button id="next" class="primary">下一步</button><button id="reset">重来</button>
+<span class="stepno">第 <b id="cur">1</b> / <b>5</b> 步</span></div>
+<div class="box" id="explain"></div>
+<div class="note">步骤与条件来自 include/usearch/dense/ram_metric.hpp 的 invoke_scores_；时间轴是顺序示意，不是实测周期。</div>
+<script>
+var STEPS = [
+  {title: "循环按编译期步长推进", body: "passed_dimensions 从 0 开始，每轮加 kit_::step_dimensions，直到放不下为止。后文的 value_offset = passed_dimensions / dims_per_value 是标量数组中的偏移。"},
+  {title: "当前四路先加载并累加", body: "query 只在循环外加载一次（load_step(query_base + value_offset)），随后四路 lane 各加载一次自己的候选步进，并调用 update_accumulator 累加到 accumulators[lane]。"},
+  {title: "四路累加器是固定的四个", body: "accumulators[4] 一次性初始化；fan_out_ 为 1 时只取 lane 0，但四格仍初始化，因为 NumKong 的 reduce_accumulators 会读全部四格——这是 ABI 约定的代价。"},
+  {title: "预取判断放在块尾", body: "块的最后才看 if constexpr (prefetcher_type_::prefetches_k)，再用 value_offset * sizeof(scalar_t) % default_alignment_k == 0 判断此刻是否恰好落在某个整行起点；只在行起点才发。"},
+  {title: "一条提示只取一行的下一块", body: "prefetch(next_candidates[lane].data() + value_offset, default_alignment_k)：地址是下一四路各自的行 + 当前偏移，长度只有一个 alignment。它把“等一会要读的那块”先举进 L2，然后循环进入下一轮继续算。"}
+];
+var i = 0;
+function render() {
+  var s = STEPS[i];
+  document.getElementById("explain").innerHTML = "<b>第 " + (i + 1) + " 步 · " + s.title + "</b><br>" + s.body;
+  document.getElementById("cur").textContent = i + 1;
+  document.getElementById("prev").disabled = i === 0;
+  document.getElementById("next").disabled = i === STEPS.length - 1;
+  document.querySelectorAll("[data-step]").forEach(function (e) {
+    var on = (e.getAttribute("data-step") || "").split(",").indexOf(String(i)) >= 0;
+    e.style.opacity = on ? "1" : "0.22";
+  });
+}
+document.getElementById("prev").onclick = function () { if (i > 0) { i--; render(); } };
+document.getElementById("next").onclick = function () { if (i < STEPS.length - 1) { i++; render(); } };
+document.getElementById("reset").onclick = function () { i = 0; render(); };
+window.__viz = {steps: STEPS, set: function (n) { i = Math.max(0, Math.min(STEPS.length - 1, n)); render(); }, get: function () { return i; }};
+render();
+</script>
+</body>
+</html>
