@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>分片搬移状态机：MOVE 走七步，COPY 少两步</title>
+<!-- viz: project=weaviate feature=shard-move-replication
+     source: cluster/replication/consumer.go#dispatchReplicationOp
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--paper:#f7faf9;--c1:#176b55;--c2:#c8705c;--c3:#7b8f8b;--c4:#2a6fb0}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:#fff;color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:8px}
+  svg{display:block;width:100%;height:auto}
+  .st{fill:#fff;stroke:#9fbcb4;stroke-width:1.5}
+  .st.on{fill:#eef7f4;stroke:var(--c1);stroke-width:2.2}
+  .st.done{fill:#f3f8f6;stroke:#9fbcb4;stroke-width:1.4}
+  .st.blue{fill:#eef4fb;stroke:var(--c4);stroke-width:2}
+  .st.warn{fill:#fdf1ec;stroke:var(--c2);stroke-width:2}
+  .st.dim{fill:#f6f8f8;stroke:#cfd9d7;stroke-width:1.2;stroke-dasharray:4 3}
+  .stt{font-size:11.5px;fill:#1b2f31;font-weight:700;font-family:Consolas,monospace}
+  .sts{font-size:9.5px;fill:#6b7d7b}
+  .e{stroke:#8fa8a3;stroke-width:1.7;fill:none;marker-end:url(#ar)}
+  .e2{stroke:var(--c4);stroke-width:1.7;fill:none;stroke-dasharray:5 3;marker-end:url(#ar2)}
+  .el{font-size:9.5px;fill:#5d716e}
+  .lane{font-size:10px;fill:#7b8f8b;font-weight:700}
+  .rowlab{font-size:10.5px;fill:#5d716e;font-weight:700}
+  .badge{font-size:9px;fill:#c8705c;font-weight:700}
+  .legend{display:flex;gap:14px;font-size:10.5px;color:#5d716e;margin-top:6px;flex-wrap:wrap}
+  .legend i{display:inline-block;width:12px;height:12px;border-radius:3px;vertical-align:-2px;margin-right:4px;border:1.5px solid #9fbcb4}
+  .legend .a i{background:#eef7f4;border-color:var(--c1)}.legend .b i{background:#eef4fb;border-color:var(--c4)}.legend .c i{background:#fdf1ec;border-color:var(--c2)}.legend .d i{background:#fff;border-color:#9fbcb4}
+  .explain{margin-top:8px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:8px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:6px;font-size:10.5px;color:#8a9a98;line-height:1.6}.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>分片搬移状态机：MOVE 走七步，COPY 少两步</h2>
+<div class="sub">每条 ShardReplicationOp 由目标节点上的 CopyOpConsumer 按状态推进；上排 MOVE，下排 COPY / SELF_RECOVERY 在 INTEGRATING 后分叉</div>
+<svg id="svg" viewBox="0 0 920 320" role="img" aria-label="分片搬移状态机"></svg>
+<div class="legend">
+  <span class="d"><i></i>状态节点</span>
+  <span class="a"><i></i>当前状态</span>
+  <span class="b"><i></i>路由影响</span>
+  <span class="c"><i></i>完成/分叉</span>
+</div>
+<div class="explain"><div class="title" id="et"></div><div class="body" id="eb"></div><div class="sym" id="es"></div></div>
+<div class="controls">
+  <button id="prev">上一步</button>
+  <button id="next" class="primary">下一步</button>
+  <button id="reset">重来</button>
+  <span class="stepno">第 <b id="no">1</b> / <span id="tot">6</span> 步</span>
+</div>
+<div class="note"><b>读法：</b>沿箭头从 REGISTERED 走到 READY；COPY 与 SELF_RECOVERY 在 INTEGRATING 之后直接到 READY，不走 DEHYDRATING。</div>
+<script>
+var SVGNS="http://www.w3.org/2000/svg";
+function el(n,a,t){var e=document.createElementNS(SVGNS,n);for(var k in a)e.setAttribute(k,a[k]);if(t!=null)e.textContent=t;return e;}
+var STEPS=[
+ {cur:"REGISTERED",title:"① REGISTERED：登记，还没碰任何数据",body:"Replicate() 通过冲突准入后插入 FSM，状态置 REGISTERED。此时目标节点不参与路由：filterOneReplicaReadWrite 对正在搬移的目标返回 (false,false)。",sym:"ShardReplicationFSM.Replicate(id, *api.ReplicationReplicateShardRequest)",done:0},
+ {cur:"HYDRATING",title:"② HYDRATING：先开源侧变更日志，再整份拷贝快照",body:"目标节点在多租户时先把租户置 HOT，然后 StartChangeCapture（源侧 ActivateChangeLog 打开 .log），再 CopyReplicaFiles（快照清单 + 并发下载 + validateLocalFolder）。源在这段时间照常读写，新写入都落进日志。",sym:"CopyOpConsumer.processHydratingOp → StartChangeCapture → CopyReplicaFiles",done:1},
+ {cur:"FINALIZING",title:"③ FINALIZING：加载目标分片，追日志到快照 LSN，再登记目标",body:"目标分片 LoadLocalShard 加载；SnapshotChangeLogLSN 取 S1；TailAndApply(0..S1) 把日志重放到目标；之后才 ReplicationAddReplicaToShard 把目标写进分片映射，状态进 INTEGRATING。",sym:"processFinalizingOp → TailAndApply → ReplicationAddReplicaToShard",done:2},
+ {cur:"INTEGRATING",title:"④ INTEGRATING：目标已可路由；等全集群收敛后封口重放",body:"filterOneReplicaReadWrite 对处于 INTEGRATING/READY/DEHYDRATING 的目标返回 targetOk。等全部节点 PerNodeState 至少到 INTEGRATING，再追平、FinalizeChangeLog 封口、无上限 tailer 排空。",sym:"processIntegratingOp → waitForAllNodesAtLeast(INTEGRATING) → finalizeAndTail",done:3},
+ {cur:"DEHYDRATING",title:"⑤ DEHYDRATING（仅 MOVE）：源侧被关路由，然后从映射里摘掉",body:"filterOneReplicaAsSourceReadWrite 对处于 DEHYDRATING 的源节点返回 (false,false)。等全集群收敛后 DeleteReplicaFromShard(源) 才执行；COPY 在这一步之前已经 READY。",sym:"processDehydratingOp → DeleteReplicaFromShard",done:4},
+ {cur:"READY",title:"⑥ READY：搬移结束",body:"MOVE 在摘源之后到达；COPY 与 SELF_RECOVERY 从 INTEGRATING 直接到达（nextStateAfterIntegrating）。状态机不再派发任何动作。",sym:"nextStateAfterIntegrating(MOVE)=DEHYDRATING，其它=READY",done:5}
+];
+var XS={REGISTERED:20,HYDRATING:160,FINALIZING:300,INTEGRATING:440,DEHYDRATING:580,READY:740};
+var Y=78,W=120,H=46;
+function draw(cur){
+ var svg=document.getElementById("svg");while(svg.firstChild)svg.removeChild(svg.firstChild);
+ var defs=el("defs",{});defs.innerHTML='<marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#8fa8a3"/></marker><marker id="ar2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#2a6fb0"/></marker>';svg.appendChild(defs);
+ var s=STEPS[cur];
+ svg.appendChild(el("text",{x:20,y:24,"class":"lane"},"MOVE 生命周期（源与目标不同节点）"));
+ var order=["REGISTERED","HYDRATING","FINALIZING","INTEGRATING","DEHYDRATING","READY"];
+ for(var i=0;i<order.length;i++){
+  var k=order[i],x=XS[k];
+  var cls="st";if(k===s.cur)cls="st on";else if(i<s.done)cls="st done";if(k==="DEHYDRATING")cls+=" warn";if(k==="INTEGRATING")cls+=" blue";
+  var sub={REGISTERED:"准入校验",HYDRATING:"开日志 + 拷文件",FINALIZING:"加载 + 追到 S1 + 加映射",INTEGRATING:"收敛 + 封口 + 排空",DEHYDRATING:"源关路由 + 摘源",READY:"终态"}[k];
+  svg.appendChild(el("rect",{x:x,y:Y,width:W,height:H,rx:9,"class":cls}));
+  svg.appendChild(el("text",{x:x+W/2,y:Y+19,"text-anchor":"middle","class":"stt"},k));
+  svg.appendChild(el("text",{x:x+W/2,y:Y+35,"text-anchor":"middle","class":"sts"},sub));
+  if(i<order.length-1)svg.appendChild(el("path",{d:"M"+(x+W)+","+(Y+H/2)+" l"+(XS[order[i+1]]-x-W-2)+",0","class":"e"}));
+ }
+ // 当前状态下方的说明箭头
+ var cx=XS[s.cur]+W/2;
+ svg.appendChild(el("path",{d:"M"+cx+",136 l0,26","class":"e"}));
+ svg.appendChild(el("text",{x:cx,y:180,"text-anchor":"middle","class":"el"},s.cur));
+ // COPY / SELF_RECOVERY 分叉
+ svg.appendChild(el("path",{d:"M"+(XS.INTEGRATING+W/2)+",124 C"+(XS.INTEGRATING+W/2)+",150 "+(XS.READY+W/2)+",150 "+(XS.READY+W/2)+",184","class":"e2"}));
+ svg.appendChild(el("text",{x:XS.INTEGRATING+W/2+16,y:166,"class":"el"},"COPY / SELF_RECOVERY 直接到 READY"));
+ svg.appendChild(el("rect",{x:XS.READY,y:188,width:W,height:34,rx:9,"class":"st blue"}));
+ svg.appendChild(el("text",{x:XS.READY+W/2,y:209,"text-anchor":"middle","class":"stt"},"READY（COPY 到达）"));
+ // 路由影响条
+ svg.appendChild(el("text",{x:20,y:262,"class":"rowlab"},"路由过滤器（FilterOneShardReplicasRead/Write）看到的状态："));
+ svg.appendChild(el("rect",{x:20,y:272,width:200,height:20,rx:5,fill:"#f6f8f8",stroke:"#cfd9d7"}));
+ svg.appendChild(el("text",{x:30,y:286,"class":"el"},"REGISTERED / HYDRATING / FINALIZING：目标不可路由"));
+ svg.appendChild(el("rect",{x:230,y:272,width:330,height:20,rx:5,fill:"#eef4fb",stroke:"#2a6fb0"}));
+ svg.appendChild(el("text",{x:240,y:286,"class":"el"},"INTEGRATING / READY / DEHYDRATING：目标纳入读写副本"));
+ svg.appendChild(el("rect",{x:570,y:272,width:330,height:20,rx:5,fill:"#fdf1ec",stroke:"#c8705c"}));
+ svg.appendChild(el("text",{x:580,y:286,"class":"el"},"DEHYDRATING：源节点读与写都被关掉"));
+ var t=STEPS[cur];document.getElementById("et").textContent=t.title;document.getElementById("eb").textContent=t.body;document.getElementById("es").textContent=t.sym;
+ document.getElementById("no").textContent=cur+1;document.getElementById("tot").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").onclick=function(){var c=parseInt(document.getElementById("no").textContent,10)-2;if(c>=0)draw(c);};
+document.getElementById("next").onclick=function(){var c=parseInt(document.getElementById("no").textContent,10);if(c<STEPS.length)draw(c);};
+document.getElementById("reset").onclick=function(){draw(0);};
+draw(0);
+</script>
+</body>
+</html>

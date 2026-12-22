@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>投影结果 schema 的字段布局</title>
+<!-- viz: project=lancedb feature=select-projection-four-modes
+     source: rust/lancedb/src/query.rs#Select
+     source: rust/lancedb/src/table/query.rs#configure_scanner
+     source: rust/lancedb/src/remote/table.rs#apply_query_params
+     kind: struct-layout
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;
+    --hot:#176b55;--ok:#3ba17f;--no:#c8705c}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .tabs{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:9px}
+  .tabs button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:5px 10px;background:#fff;color:#3c5250;cursor:pointer}
+  .tabs button.on{background:#176b55;border-color:#176b55;color:#fff}
+  .layout{display:flex;gap:8px;align-items:stretch;min-height:120px}
+  .src{width:210px;border:1px solid var(--line);border-radius:9px;padding:8px;background:var(--paper);font-size:11px}
+  .lbl{font-size:10px;color:var(--muted);margin-bottom:5px}
+  .fld{display:flex;justify-content:space-between;border:1px solid var(--box-line);border-radius:5px;padding:4px 7px;background:#fff;margin-bottom:4px;font-family:Consolas,monospace;font-size:11px}
+  .fld .ty{color:var(--muted)}
+  .fld.drop{opacity:.35;text-decoration:line-through}
+  .arrow{align-self:center;font-size:22px;color:#176b55;padding:0 4px}
+  .out{flex:1;border:1.6px solid var(--hot);border-radius:9px;padding:8px;font-size:11px}
+  .out .fld{border-color:var(--hot);background:#f1f8f5}
+  .out .fld .nm{font-weight:700;color:#123f39}
+  .note{margin-top:8px;font-size:11.5px;color:#3c5250;line-height:1.65;min-height:60px}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+</style>
+</head>
+<body>
+<h2>同一行数据，四种投影 → 四份不同的输出 schema</h2>
+<div class="sub">源表固定：id: Int32, vector: FixedSizeList&lt;Float32&gt;[4], body: Utf8。输出只保留投影列出的顺序。</div>
+<div class="tabs" id="tabs"></div>
+<div class="layout">
+  <div class="src"><div class="lbl">源表 schema（存储顺序）</div><div id="src"></div></div>
+  <div class="arrow">→</div>
+  <div class="out"><div class="lbl" id="outlbl"></div><div id="out"></div></div>
+</div>
+<div class="note" id="note"></div>
+<div class="controls">
+  <button type="button" id="prev">上一个</button>
+  <button type="button" id="next" class="primary">下一个</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno"><b id="cur">1</b> / 4</span>
+</div>
+<script>
+var SRC=[["id","Int32"],["vector","FixedSizeList[4]"],["body","Utf8"]];
+var CASES=[
+ {tab:"All",lbl:"Select::All 输出",out:[["id","Int32"],["vector","FixedSizeList[4]"],["body","Utf8"]],used:["id","vector","body"],
+  note:"全部非系统列，顺序与源表 schema 一致。Select::All 是 QueryRequest 的默认值；docstring 写明 All 总比只选所需列慢。系统列 _rowid 不在其中：reader.rs 的注释直接说它「不包含在 Select::All 里」，要它得调 with_row_id() 或写进投影列表。"},
+ {tab:"Columns",lbl:'Select::columns(&["body", "id"]) 输出',out:[["body","Utf8"],["id","Int32"]],used:["body","id"],
+  note:"按调用方给出的顺序输出：body 排在 id 前，vector 不读。输出里保留原名、没有新名字。命名空间下推把它翻成 QueryTableRequestColumns { column_names: Some([body,id]), column_aliases: None }；远端 HTTP 路径则写 body.columns 字符串数组。"},
+ {tab:"Dynamic",lbl:'Select::dynamic(&[("id2", "id * 2"), ("id", "id")]) 输出',out:[["id2","Int32（SQL 表达式）"],["id","Int32"]],used:["id"],
+  note:"输入两项分别叫「新列名」和「用来改名的 SQL 表达式」。Dynamic 是 SQL 字符串，由 Lance 侧的解析器求值。docstring 承诺「列总是按给定顺序返回」；测试 test_select_with_transform 断言输出 schema 恰为 id2、id 两个可空 Int32 字段。"},
+ {tab:"Expr",lbl:'Select::expr_projection(&[("id2", col("id") * lit(2)), ("id", col("id"))]) 输出',out:[["id2","Int32（Expr 求值）"],["id","Int32"]],used:["id"],
+  note:"测试 test_select_with_expr_projection 断言同名两字段且逐值验证 id * 2 == id2。Rust 侧虽用类型安全表达式，schema 与 Dynamic 一致。本地 configure_scanner 里 Dynamic/Expr 都走 scanner.project_with_transform，Expr 先逐项转成 SQL 字符串。若 Dynamic/Expr 重命名了 id，源列 id 仍被消耗，两个输出都不叫 body 或 vector。"}
+];
+var cur=0;
+function render(){
+  var tabs=document.getElementById("tabs"); tabs.innerHTML="";
+  CASES.forEach(function(c,i){var b=document.createElement("button");b.textContent=c.tab;if(i===cur)b.className="on";b.onclick=function(){cur=i;render();};tabs.appendChild(b);});
+  var c=CASES[cur];
+  var s=document.getElementById("src"); s.innerHTML="";
+  SRC.forEach(function(f){var d=document.createElement("div");d.className="fld";if(c.used.indexOf(f[0])<0)d.className+=" drop";d.innerHTML='<span>'+f[0]+'</span><span class="ty">'+f[1]+'</span>';s.appendChild(d);});
+  var o=document.getElementById("out"); o.innerHTML="";
+  c.out.forEach(function(f){var d=document.createElement("div");d.className="fld";d.innerHTML='<span class="nm">'+f[0]+'</span><span class="ty">'+f[1]+'</span>';o.appendChild(d);});
+  document.getElementById("outlbl").textContent=c.lbl;
+  document.getElementById("note").textContent=c.note;
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===3;
+}
+document.getElementById("prev").onclick=function(){cur=Math.max(0,cur-1);render();};
+document.getElementById("next").onclick=function(){cur=Math.min(3,cur+1);render();};
+document.getElementById("reset").onclick=function(){cur=0;render();};
+render();
+</script>
+</body>
+</html>

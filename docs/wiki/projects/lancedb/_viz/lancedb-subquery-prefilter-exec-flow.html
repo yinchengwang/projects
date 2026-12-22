@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>子查询资格与扫描器之间的数据流</title>
+<!-- viz: project=lancedb feature=subquery-prefilter-exec
+     source: rust/lancedb/src/table/query/subquery_filter.rs#PreparedSubquery
+     source: rust/lancedb/src/table/query/subquery_filter.rs#SubqueryPrefilterExec
+     source: rust/lancedb/src/table/query.rs#configure_scanner
+     kind: graph-relate
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;
+    --hot:#176b55;--ok:#3ba17f;--no:#c8705c}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .node rect{fill:var(--box);stroke:var(--box-line);stroke-width:1.4;rx:7}
+  .node.term rect{fill:#dcebe4;stroke:#8fbfa8}
+  .node.alt rect{fill:var(--dec);stroke:var(--dec-line)}
+  .node text{font-size:11px;fill:#173d37}
+  .node text.sm{font-size:9.5px;fill:#5f7473}
+  .node.on rect{stroke:var(--hot);stroke-width:2.4}
+  .node.dim{opacity:.3}
+  .edge{fill:none;stroke:#a8c4be;stroke-width:1.4}
+  .edge.on{stroke:var(--hot);stroke-width:2.3}
+  .edge.dim{opacity:.25}
+  .elab{font-size:9.5px;fill:#5f7473;font-family:Consolas,monospace}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:5px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace}
+</style>
+</head>
+<body>
+<h2>资格计划只产出 ROW_ID 掩码，取列与排名留在扫描器一侧</h2>
+<div class="sub">点击某一步可单独看该条数据流；亮点表示当前被强调的产出物。</div>
+<svg id="chart" viewBox="0 0 700 330" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <marker id="ar" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#a8c4be"/></marker>
+    <marker id="arh" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#176b55"/></marker>
+  </defs>
+  <g id="edges"></g>
+  <g id="nodes"></g>
+</svg>
+<div class="controls">
+  <button type="button" id="prev">上一条</button>
+  <button type="button" id="next" class="primary">下一条</button>
+  <button type="button" id="reset">看全图</button>
+  <span class="stepno">流 <b id="cur">0</b> / <span id="total">5</span></span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var NODES=[
+  {id:"outer",x:20,y:24,w:180,h:50,cls:"",t:"外层表 chunks",s:"LanceTableProvider(snapshot)"},
+  {id:"acl",x:500,y:24,w:180,h:50,cls:"alt",t:"同连接另一张表 acl",s:"BaseTableAdapter::try_new"},
+  {id:"df",x:240,y:24,w:220,h:50,cls:"term",t:"PreparedSubquery.plan",s:"filter → project([ROW_ID])"},
+  {id:"operand",x:20,y:130,w:180,h:50,cls:"alt",t:"左操作数 chunks.id",s:"Lance Planner 独立绑定"},
+  {id:"mask",x:240,y:130,w:220,h:50,cls:"term",t:"RowAddrMask（允许集）",s:"OnceCell<Arc<RowAddrMask>>"},
+  {id:"exec",x:240,y:238,w:220,h:52,cls:"",t:"SubqueryPrefilterExec",s:"延迟扫描器 with_row_id_prefilter"},
+  {id:"batch",x:500,y:238,w:180,h:52,cls:"",t:"RecordBatch 输出",s:"投影列 / _distance / _score"}
+];
+var EDGES=[
+  {a:"outer",b:"df",lab:"注册同快照 provider",d:"M200 49 L240 49"},
+  {a:"acl",b:"df",lab:"open_table → 注册",d:"M500 49 L460 49"},
+  {a:"acl",b:"operand",lab:"不跨库直读右表",d:"M590 74 L590 155 L200 155",dash:1},
+  {a:"operand",b:"df",lab:"替换回 Lance 绑定",d:"M110 130 L110 106 L300 106 L300 74"},
+  {a:"df",b:"mask",lab:"物化只取第 0 列 UInt64",d:"M350 74 L350 130"},
+  {a:"mask",b:"exec",lab:"with_row_id_prefilter",d:"M350 180 L350 238"},
+  {a:"operand",b:"exec",lab:"外层谓词仍是 Lance filter",d:"M110 180 L110 264 L240 264"},
+  {a:"exec",b:"batch",lab:"create_scanner_plan",d:"M460 264 L500 264"}
+];
+var STEPS=[
+  {on:["df","outer","acl"],ed:[0,1],title:"资格计划把两张表拉进同一个 DataFusion 会话",
+   body:"PreparedSubquery::try_new 建一个只带默认能力、table_functions 清空的 SessionContext。主表用 LanceTableProvider::new_with_ordering(dataset.clone(), true, false, false) 注册，所以外层扫描与子查询引用同一份数据快照；子查询里出现的其他表名必须是未加限定的裸名，且由 database.open_table 用同一 namespace 打开，再用 BaseTableAdapter 注册为只读数据源。",
+   sym:"ctx.register_table(table.name, Arc::new(provider))"},
+  {on:["acl","operand"],ed:[2],title:"全限定表名被拒绝，右表只能来自本连接",
+   body:"state.resolve_table_references 解析出的引用只要不是 TableReference::Bare 就返回 NotSupported：SQL subquery filters 只接受非限定表名。这不是语法洁癖——右表是通过第 266 行注释所说的 originating connection 的 database 打开的，限定名会被解析成编目路径，无法安全复用。左操作数 chunks.id 则由单独的 Lance Planner 绑定，避免 DataFusion 把 Lance 专有函数和类型转换重新解释。",
+   sym:"if !matches!(reference, TableReference::Bare { .. }) { Err(NotSupported) }"},
+  {on:["operand","df"],ed:[3],title:"左操作数回到 Lance 谓词，不丢给 DataFusion",
+   body:"MembershipSlots 访问器把每个 IN 子查询从谓词里摘出来，原位换成一个不冲突的布尔槽位列名（以 __lancedb_subquery_ 开头，名字还要在原 SQL 和 schema 里都查不到）。左操作数的原始文本由 operand_planner 解析后回填进 DataFusion 的 InSubquery 成员。于是外层表达式树最终是 Lance Planner 的 Filter，槽位再被 transform_up 还原为成员测试。",
+   sym:"membership.expr = Box::new(operand); bindings.insert(name, DfExpr::InSubquery(membership))"},
+  {on:["df","mask"],ed:[4],title:"输出被截窄成一列 ROW_ID",
+   body:"逻辑计划以子查询投影为输入，套上 filter 后马上 project([col(ROW_ID)])。物化时 execute_stream 只取第 0 列按 UInt64 展开，全部行地址装进 RowAddrTreeMap，再 RowAddrMask::from_allowed 包装成允许集。资格侧从头到尾没有搬运向量列、文本列或得分列——它只回答哪些行有资格进排名。",
+   sym:"rows.extend(batch.column(0).as_primitive::<UInt64Type>().iter().flatten())"},
+  {on:["exec","mask","batch"],ed:[5,6,7],title:"掩码交给扫描器后，取列和排名在另一边完成",
+   body:"SubqueryPrefilterExec 不把资格计划当子节点，而是把 Arc<RowAddrMask> 克隆后传给 scanner.with_row_id_prefilter，再调用 create_scanner_plan 让 Lance 在掩码限定的行集上执行选列、过滤与排名。打印计划时显示为 SubqueryPrefilterExec: eligibility before <preview.name>，说明名字本身就表示它排在实际扫描之前。",
+   sym:"DisplayAs: \"SubqueryPrefilterExec: eligibility before {}\""}
+];
+function render(k){
+  var ns=document.getElementById("nodes"), es=document.getElementById("edges");
+  ns.innerHTML=""; es.innerHTML="";
+  var s=k>=0?STEPS[k]:null;
+  EDGES.forEach(function(e,i){
+    var p=document.createElementNS("http://www.w3.org/2000/svg","path");
+    p.setAttribute("d",e.d);
+    var on=!s||s.ed.indexOf(i)>=0;
+    p.setAttribute("class","edge"+(on&&s?" on":"")+(s&&!on?" dim":"")); p.setAttribute("marker-end",(on&&s)?"url(#arh)":"url(#ar)");
+    if(e.dash) p.style.strokeDasharray="4 3";
+    es.appendChild(p);
+  });
+  var lab=[[220,40],[470,40],[390,150],[180,100],[360,120],[380,232],[170,258],[480,254]];
+  EDGES.forEach(function(e,i){
+    var t=document.createElementNS("http://www.w3.org/2000/svg","text");
+    t.setAttribute("x",lab[i][0]); t.setAttribute("y",lab[i][1]); t.setAttribute("class","elab");
+    if(s&&s.ed.indexOf(i)<0) t.style.opacity=".25";
+    t.textContent=e.lab; es.appendChild(t);
+  });
+  NODES.forEach(function(n){
+    var on=!s||s.on.indexOf(n.id)>=0;
+    var g=document.createElementNS("http://www.w3.org/2000/svg","g");
+    g.setAttribute("class","node "+n.cls+(on?" on":" dim"));
+    var r=document.createElementNS("http://www.w3.org/2000/svg","rect");
+    r.setAttribute("x",n.x);r.setAttribute("y",n.y);r.setAttribute("width",n.w);r.setAttribute("height",n.h);
+    if(n.cls==="term"){r.style.fill="#dcebe4";r.style.stroke="#8fbfa8";}
+    else if(n.cls==="alt"){r.style.fill="var(--dec)";r.style.stroke="var(--dec-line)";}
+    else{r.style.fill="var(--box)";r.style.stroke="var(--box-line)";}
+    r.setAttribute("rx",7); r.style.strokeWidth="1.4"; g.appendChild(r);
+    var t=document.createElementNS("http://www.w3.org/2000/svg","text");
+    t.setAttribute("x",n.x+n.w/2); t.setAttribute("y",n.y+22); t.setAttribute("text-anchor","middle"); t.textContent=n.t; g.appendChild(t);
+    var t2=document.createElementNS("http://www.w3.org/2000/svg","text");
+    t2.setAttribute("x",n.x+n.w/2); t2.setAttribute("y",n.y+38); t2.setAttribute("text-anchor","middle"); t2.setAttribute("class","sm"); t2.textContent=n.s; g.appendChild(t2);
+    ns.appendChild(g);
+  });
+  document.getElementById("cur").textContent=k+1;
+  document.getElementById("prev").disabled=k<=0;
+  document.getElementById("next").disabled=k<0||k>=STEPS.length-1;
+  document.getElementById("reset").disabled=k<0;
+  if(!s){document.getElementById("explain").innerHTML='<div class="title">全图：资格求值一侧与扫描排名一侧只通过一个掩码相连</div><div class="body">点「下一条」依次高亮五条关系：同快照注册、裸表名打开右表、左右操作数分属两个计划器、只投影 ROW_ID 转成允许集、掩码驱动延迟扫描。</div><div class="sym">PreparedSubquery { dataset, plan, context, shared_mask }</div>';return;}
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+}
+var cur=0;
+document.getElementById("prev").onclick=function(){cur=Math.max(0,cur-1);render(cur);};
+document.getElementById("next").onclick=function(){cur=Math.min(STEPS.length-1,cur+1);render(cur);};
+document.getElementById("reset").onclick=function(){cur=0;render(-1);};
+render(0);
+</script>
+</body>
+</html>

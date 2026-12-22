@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>参数组合与实际下推的探查调用矩阵</title>
+<!-- viz: project=lancedb feature=search-effort-probe-bounds
+     source: rust/lancedb/src/table/query.rs#create_plan
+     source: rust/lancedb/src/table/query.rs#configure_scanner
+     kind: matrix-grid
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;
+    --hot:#176b55;--ok:#3ba17f;--no:#c8705c}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .scroll{overflow-x:auto}
+  #grid{display:grid;grid-template-columns:86px 74px 74px 74px repeat(4,1fr);gap:4px;min-width:660px}
+  .h{font-size:10px;font-weight:700;color:#123f39;text-align:center;padding:4px 2px;background:var(--paper);border-radius:6px}
+  .h small{display:block;font-weight:400;color:var(--muted);font-family:Consolas,monospace;font-size:9px}
+  .c{border:1px solid #d3e2dd;border-radius:6px;padding:4px 3px;font-size:9.5px;line-height:1.35;text-align:center;font-family:Consolas,monospace;word-break:break-all;min-height:54px;display:flex;align-items:center;justify-content:center;background:#fff}
+  .c.in{background:#eef5f3;color:#173d37}
+  .c.no{background:#f4f5f5;color:#a3adac}
+  .c.yes{background:#d7efe5;color:#0e4a3a;font-weight:700;border-color:#3ba17f}
+  .c.on{outline:2px solid #176b55;outline-offset:1px}
+  .r{font-size:10.5px;color:#123f39;padding:4px 3px;display:flex;flex-direction:column;justify-content:center;font-weight:700}
+  .r small{font-weight:400;color:var(--muted);font-size:9px;font-family:Consolas,monospace}
+  .flds{padding:4px 7px;border-radius:6px;font-family:Consolas,monospace;font-size:9.5px;color:#4d6160;background:#fff;border:1px dashed var(--line);cursor:pointer;margin-top:2px}
+  .probe{font-size:11px;color:#3c5250;line-height:1.6;background:#fdf8ef;border:1px solid var(--dec-line);border-radius:7px;padding:6px 9px;margin-top:2px}
+  .flds{padding:5px 7px;border-radius:6px;font-family:Consolas,monospace;font-size:9.5px;color:#4d6160;background:#fff;border:1px dashed var(--line);cursor:pointer}
+  .flds b{color:#123f39}
+  .probe{margin-top:7px;font-size:11px;color:#3c5250;line-height:1.6;background:#fdf8ef;border:1px solid var(--dec-line);border-radius:7px;padding:6px 9px}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:5px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;word-break:break-all}
+</style>
+</head>
+<body>
+<h2>六种写法 × create_plan 实际调用哪几个 scanner 方法</h2>
+<div class="sub">绿格 = 实际调用；浅灰 = 跳过。每行对应一次向量请求的 search_effort、nprobes、minimum_nprobes、maximum_nprobes 四元组。</div>
+<div class="scroll"><div id="grid"></div></div>
+<div class="controls">
+  <button type="button" id="prev">上一组</button>
+  <button type="button" id="next" class="primary">下一组</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / 6 行</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var COLS=[["scanner.nprobes",'nprobes(20)'],["scanner.minimum_nprobes",'minimum(20)'],["scanner.minimum_nprobes",'minimum(5)'],["scanner.maximum_nprobes",'maximum(10)']];
+var ROWS=[
+ {name:"A 默认",sub:"e=None,n=None,min=None,max=None",vals:["None","None","None","None"]},
+ {name:"B 只 nprobes",sub:"e=None,n=20,min=None,max=None",vals:["nprobes(20)","—","—","—"]},
+ {name:"C 上下界",sub:"e=None,n=None,min=20,max=10",vals:["—","min(20)","—","max(10)"],invalid:1},
+ {name:"D 三管齐下",sub:"e=None,n=20,min=5,max=10",vals:["nprobes(20)","—","min(5)","max(10)"]},
+ {name:"E 努力度压 n",sub:"e=0.5,n=20,min=5,max=10",vals:["—","—","min(5)","max(10)"]},
+ {name:"F 无界 max",sub:"e=None,n=20,max=None(0),min=None",vals:["min(20)","—","—","—"]}
+];
+var DESC=[
+ {t:"A：全默认，没有一行下推发生",b:"search_effort 与 nprobes 都为 None，if let Some(nprobes) 不匹配；minimum None，maximum filter 不生效；effort None。create_plan 原样把 scanner 交给 create_scanner_plan，Lance 自己决定分区探测策略。矩阵这一行四个方法都是「—」。",sym:"create_plan: if query.search_effort.is_none() && let Some(nprobes) = query.nprobes { ... }"},
+ {t:"B：只设 legacy nprobes",b:"nprobes(20) 写入 request.nprobes；search_effort 未设，所以 create_plan 调 scanner.nprobes(20)。文档说 Lance 在这一刻把上下界都设为 20。远端 apply_vector_query_params 将 body[\"nprobes\"] 设为 20；命名空间下推也支持它，convert_to_namespace_query 填 nprobes: Some(20)。",sym:"scanner.nprobes(20)  // request.nprobes = Some(20)"},
+ {t:"C：min 大于 max，setter 当街拒绝",b:"即便设错了，setter 发出写在字段之前就检查。minimum_nprobes(20) 在 maximum 已设 10 时报错 minimum_nprobes must be less than or equal to maximum_nprobes；反过来先设 max=10 再调 min(20) 也一样（maximum_nprobes 的实现检查 maximum_nprobes < minimum_nprobes）。矩阵这一格只展示「如果合法时怎么下推」，真实调用在 setter 处就已返回错误。合法例子：minimum=5、maximum=10 各自独立调 scanner.minimum_nprobes(5)、scanner.maximum_nprobes(10)。",sym:"if minimum_nprobes > maximum_nprobes { return Err(Error::InvalidInput { message: \"minimum_nprobes must be less than or equal to maximum_nprobes\" }) }"},
+ {t:"D：三者合法共存，顺序固定",b:"search_effort 为 None 时先看 nprobes：调 scanner.nprobes(20)，随后 minimum 仍会再调 scanner.minimum_nprobes(5)，maximum 仍调 scanner.maximum_nprobes(10)。测试 test_namespace_query_probe_pushdown_compatibility 用 nprobes=8、minimum=20、maximum=20 且 effort=None 的三管齐下请求断言三字段原样转发。宿主不替调用方裁决冲突，三者都调，最终取谁由内核决定。",sym:"if let Some(nprobes) = query.nprobes 之后 if let Some(minimum_nprobes) { scanner.minimum_nprobes(minimum_nprobes); }"},
+ {t:"E：努力度存在，legacy 分支整个被跳过",b:"search_effort = Some(0.5) 时，if query.search_effort.is_none() 为假，nprobes(20) 不调。随后 minimum_nprobes 与 maximum_nprobes 两个独立 if 不受 effort 影响，min(5) 与 max(10) 仍被调用。最后 scanner.search_effort(0.5) 被执行。文档：「Any explicit value, including 0.5, overrides nprobes regardless of setter order. Explicit minimum and maximum bounds still apply.」。",sym:"if let Some(search_effort) = query.search_effort { scanner.search_effort(search_effort)?; }"},
+ {t:"F：maximum_nprobes(None) 把 nprobes 变成下界",b:"maximum_nprobes(Some(0)) 或调 maximum_nprobes(None) 都写成 Some(0)，表示「显式无界」。create_plan 的 nprobes 分支看到 query.maximum_nprobes == Some(0) 时改调 scanner.minimum_nprobes(nprobes) 而不是 scanner.nprobes(nprobes)；而 maximum 的 filter 要求 *nprobes != 0 才会调 scanner.maximum_nprobes，所以 0 既不设上界。远端 wire 测试 test_query_vector_search_effort_wire 里有 nprobes=7、minimum=2、maximum=8 的请求；命名空间测试断言 nprobes=8、maximum=Some(0) 原样转发。",sym:"if query.maximum_nprobes == Some(0) { scanner.minimum_nprobes(nprobes); } else { scanner.nprobes(nprobes); }"}
+];
+var cur=0;
+function hd(html){var d=document.createElement("div");d.className="h";d.innerHTML=html;return d;}
+function render(){
+  var g=document.getElementById("grid"); g.innerHTML="";
+  g.appendChild(hd("写法 <small>字段</small>"));
+  COLS.forEach(function(c){var d=document.createElement("div");d.className="h";d.innerHTML=c[0].replace("scanner.","")+" <small>"+c[1]+"</small>";g.appendChild(d);});
+  ["search_effort","nprobes","minimum_nprobes","maximum_nprobes"].forEach(function(h){var d=document.createElement("div");d.className="h";d.innerHTML=h+" <small>请求字段</small>";g.appendChild(d);});
+  ROWS.forEach(function(row,ri){
+    var r=document.createElement("div");r.className="r";r.innerHTML=row.name+"<small>"+row.sub+"</small>";g.appendChild(r);
+    row.vals.forEach(function(v,ci){
+      var d=document.createElement("div");d.className="c "+(v==="—"?"no":"yes")+(ri===cur?" on":"");d.textContent=v;g.appendChild(d);
+    });
+    [row.sub.split(",")][0].forEach(function(){});
+    var parts=row.sub.split(","); 
+    for(var k=1;k<parts.length;k++){var m=parts[k].split("=");var d=document.createElement("div");d.className="c in";d.style.fontSize="9px";d.textContent=m[1];g.appendChild(d);}
+    var cg=document.createElement("div");cg.style.gridColumn="1 / -1";cg.className="flds";cg.textContent="本行请求字段： "+row.sub;var hint=document.createElement("div");hint.className="probe";hint.style.gridColumn="1 / -1";
+    hint.style.display=ri===cur?"block":"none";
+    hint.textContent="提示：本行在 create_plan 的探查下推里实际做了："+row.vals.map(function(v,i){return v==="—"?"跳过 "+COLS[i][1]:v;}).join("；")+"。";
+    cg.onclick=function(){hint.style.display=hint.style.display==="none"?"block":"none";};
+    g.appendChild(cg);g.appendChild(hint);
+  });
+  var c=DESC[cur];
+  document.getElementById("explain").innerHTML='<div class="title">'+c.t+'</div><div class="body">'+c.b+'</div><div class="sym">'+c.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===ROWS.length-1;
+}
+document.getElementById("prev").onclick=function(){cur=Math.max(0,cur-1);render();};
+document.getElementById("next").onclick=function(){cur=Math.min(ROWS.length-1,cur+1);render();};
+document.getElementById("reset").onclick=function(){cur=0;render();};
+render();
+</script>
+</body>
+</html>

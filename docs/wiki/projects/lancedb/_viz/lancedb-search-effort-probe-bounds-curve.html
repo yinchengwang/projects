@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>努力度与分区探查数的两条曲线（示意）</title>
+<!-- viz: project=lancedb feature=search-effort-probe-bounds
+     source: rust/lancedb/src/query.rs#VectorQuery
+     source: rust/lancedb/src/query.rs#validate_search_effort
+     kind: curve-plot
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;
+    --hot:#176b55;--ok:#3ba17f;--no:#c8705c}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:8px}
+  svg{display:block;width:100%;height:auto}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:6px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .explain{margin-top:8px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:5px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;word-break:break-all}
+</style>
+</head>
+<body>
+<h2>分区探查数增加时召回与耗时的示意曲线（教学模型，非实测）</h2>
+<div class="sub">两轴都是示意单位；源码没有给出这些函数的实测数值，曲线只表达单调性与边际递减。点「下一步」看注释里的三段校准点。</div>
+<svg id="chart" viewBox="0 0 680 300" xmlns="http://www.w3.org/2000/svg">
+  <rect x="0" y="0" width="680" height="300" fill="#fbfdfc"/>
+  <g id="axes"></g>
+  <g id="curves"></g>
+  <g id="marks"></g>
+</svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / 4 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var X0=64,X1=636,Y0=26,Y1=250;
+function sx(p){return X0+(X1-X0)*p/100;}
+function rec(p){return 100*(1-Math.exp(-p/14));}
+function cost(p){return p;}
+function syRec(v){return Y1-(Y1-Y0)*v/100;}
+function syCost(p){return Y1-(Y1-Y0)*(p/100);}
+var STEPS=[
+ {mark:[],title:"① 两条曲线的形态",body:"横轴是实际探查的分区数占比（示意）。召回曲线先陡升后趋平：开头几批分区就覆盖了大多数近邻，再往后每多探一个分区的边际召回越来越小。耗时曲线近似线性上升：每多探一批分区就多算一批距离。两条线没有共同单位，这是示意，不是实测基准；源码里仅有 search_effort 文档给出的定性说明。",sym:"当前注释：nprobes 文档 Increasing this value will increase the recall ... also increase the latency."},
+ {mark:[10],title:"② 0.1：约 80% 的平均分区路由召回",body:"search_effort 文档说 0.1 和 0.25 分别面向 L2、余弦、点积在 k 不超过 100000 时的 80% 与 90% 经验平均分区路由召回。注意措辞是 partition-routing recall 的校准边界，选项方法自己的注释还说这不是召回保证。图上左侧橙色竖线是 0.1。",sym:"Efforts 0.1 and 0.25 target empirical mean partition-routing recall of 80% and 90%, respectively"},
+ {mark:[25],title:"③ 0.25：约 90%，从 0.1 到 0.25 有意犹未尽",body:"从 80% 到 90% 只多十个点，但需要从 0.1 升到 0.25：探查的分区多了，耗时线性增加，召回曲线的斜率已经下降。这正是「先陡后平」的含义：给固定的分区数不如根据召回目标选一个努力度。",sym:"Efforts 0.1 and 0.25 target ... 80% and 90% ... for L2, cosine and dot with k up to 100,000."},
+ {mark:[100],title:"④ 1.0 上限：在调用方上界内搜全部分区",body:"search_effort 文档说 0 从调用方下界起搜，1 在调用方上界内搜所有分区；其他值在档位间插值。Hamming 与更大的 k 保持未校准行为。文档还提醒：候选太少时后续探查会继续，且努力度不会改变 refine 与 HNSW 的 ef，不是召回保证。",sym:"At 0 the search starts at the caller minimum; at 1 it searches all partitions within the caller maximum."}
+];
+function build(){
+  var ax=document.getElementById("axes");
+  var s='';
+  for(var i=0;i<=4;i++){var y=Y0+(Y1-Y0)*i/4;s+='<line x1="'+X0+'" y1="'+y+'" x2="'+X1+'" y2="'+y+'" stroke="#e0e9e7" stroke-width="1"/>';}
+  for(var j=0;j<=4;j++){var x=X0+(X1-X0)*j/4;s+='<line x1="'+x+'" y1="'+Y0+'" x2="'+x+'" y2="'+Y1+'" stroke="#e0e9e7" stroke-width="1"/>';}
+  s+='<line x1="'+X0+'" y1="'+Y0+'" x2="'+X0+'" y2="'+Y1+'" stroke="#728182" stroke-width="1.4"/>';
+  s+='<line x1="'+X0+'" y1="'+Y1+'" x2="'+X1+'" y2="'+Y1+'" stroke="#728182" stroke-width="1.4"/>';
+  s+='<text x="'+(X1+4)+'" y="'+(Y1+4)+'" font-size="10" fill="#728182">分区探查数（示意）</text>';
+  s+='<text x="'+X0+'" y="'+(Y0-10)+'" font-size="10" fill="#728182">示意值</text>';
+  for(var t=0;t<=100;t+=25){s+='<text x="'+sx(t)+'" y="'+(Y1+16)+'" text-anchor="middle" font-size="9.5" fill="#728182">'+t+'%</text>';}
+  ax.innerHTML=s;
+}
+function drawCurve(fn,color,dashed){
+  var d="";
+  for(var p=0;p<=100;p+=1){d+=(p===0?"M":"L")+sx(p).toFixed(1)+" "+fn(p).toFixed(1)+" ";}
+  return '<path d="'+d+'" fill="none" stroke="'+color+'" stroke-width="2.4"'+(dashed?' stroke-dasharray="6 4"':'')+'/>';
+}
+function render(step){
+  if(!document.getElementById("axes").innerHTML)build();
+  var cs=document.getElementById("curves");
+  var h=drawCurve(function(p){return syRec(rec(p));},"#176b55")+drawCurve(function(p){return syCost(cost(p));},"#c8705c",true);
+  // legend
+  h+='<line x1="380" y1="22" x2="402" y2="22" stroke="#176b55" stroke-width="2.4"/><text x="408" y="26" font-size="10" fill="#176b55">示意召回（陡升后趋平，左轴/%）</text>';
+  h+='<line x1="380" y1="38" x2="402" y2="38" stroke="#c8705c" stroke-width="2.4" stroke-dasharray="6 4"/><text x="408" y="42" font-size="10" fill="#a6543f">示意耗时（线性上升，随探查数）</text>';
+  cs.innerHTML=h;
+  var ms=STEPS[step].mark, g=document.getElementById("marks"), m="";
+  ms.forEach(function(p){
+    var x=sx(p);
+    m+='<line x1="'+x+'" y1="'+Y0+'" x2="'+x+'" y2="'+Y1+'" stroke="#176b55" stroke-width="1.4" stroke-dasharray="3 3"/>';
+    m+='<circle cx="'+x+'" cy="'+syRec(rec(p)).toFixed(1)+'" r="5" fill="#176b55"/>';
+    m+='<circle cx="'+x+'" cy="'+syCost(cost(p)).toFixed(1)+'" r="5" fill="#c8705c"/>';
+    m+='<text x="'+(x+7)+'" y="'+(syRec(rec(p))-6).toFixed(1)+'" font-size="10" fill="#176b55">召回≈'+Math.round(rec(p))+'%</text>';
+  });
+  g.innerHTML=m;
+  var st=STEPS[step];
+  document.getElementById("explain").innerHTML='<div class="title">'+st.title+'</div><div class="body">'+st.body+'</div><div class="sym">'+st.sym+'</div>';
+  document.getElementById("cur").textContent=step+1;
+  document.getElementById("prev").disabled=step===0;
+  document.getElementById("next").disabled=step===STEPS.length-1;
+}
+document.getElementById("prev").onclick=function(){cur=Math.max(0,cur-1);render(cur);};
+document.getElementById("next").onclick=function(){cur=Math.min(STEPS.length-1,cur+1);render(cur);};
+document.getElementById("reset").onclick=function(){cur=0;render(cur);};
+var cur=0; render(0);
+</script>
+</body>
+</html>

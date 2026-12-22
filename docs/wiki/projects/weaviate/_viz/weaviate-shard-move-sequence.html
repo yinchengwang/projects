@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>一次 MOVE 的跨节点时序：快照、变更日志与封口</title>
+<!-- viz: project=weaviate feature=shard-move-replication
+     source: cluster/replication/copier/copier_changelog.go#TailAndApply
+     kind: sequence-diagram
+     steps: 7 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--paper:#f7faf9;--c1:#176b55;--c2:#c8705c;--c3:#7b8f8b;--c4:#2a6fb0}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:#fff;color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:8px}
+  svg{display:block;width:100%;height:auto}
+  .actor{fill:#fff;stroke:#9fbcb4;stroke-width:1.5}
+  .actor.on{fill:#eef7f4;stroke:var(--c1);stroke-width:2}
+  .actt{font-size:11px;fill:#1b2f31;font-weight:700}
+  .acts{font-size:9px;fill:#6b7d7b;font-family:Consolas,monospace}
+  .lifeline{stroke:#cfd9d7;stroke-width:1.3;stroke-dasharray:3 4}
+  .life{opacity:.25;fill:#eef4fb;stroke:#2a6fb0}
+  .msg{stroke:#8fa8a3;stroke-width:1.5;fill:none;marker-end:url(#ar)}
+  .msg.on{stroke:#176b55;stroke-width:2.2}
+  .msgt{font-size:9.5px;fill:#3c5250}
+  .msgt.on{fill:#0f513f;font-weight:700}
+  .ret{stroke:#c8705c;stroke-width:1.4;fill:none;stroke-dasharray:4 3;marker-end:url(#arR)}
+  .phase{fill:#f4f8f7;stroke:#cfd9d7;stroke-width:1}
+  .phaset{font-size:9.5px;fill:#7b8f8b;font-weight:700}
+  .legend{display:flex;gap:14px;font-size:10.5px;color:#5d716e;margin-top:6px;flex-wrap:wrap}
+  .legend i{display:inline-block;width:16px;height:2px;vertical-align:middle;margin-right:4px}
+  .legend .a i{background:#176b55}.legend .b i{background:#c8705c}.legend .c i{background:#8fa8a3}
+  .explain{margin-top:8px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:8px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:6px;font-size:10.5px;color:#8a9a98;line-height:1.6}.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>一次 MOVE 的跨节点时序：快照、变更日志与封口</h2>
+<div class="sub">激活游标自左向右；实线为请求，虚线为返回。一条竖线表示一个参与者，横向箭头表示一次 RPC 或一次本地调用</div>
+<svg id="svg" viewBox="0 0 920 470" role="img" aria-label="分片 MOVE 跨节点时序图"></svg>
+<div class="legend">
+  <span class="c"><i></i>请求/调用</span>
+  <span class="b"><i></i>返回</span>
+  <span class="a"><i></i>当前步</span>
+</div>
+<div class="explain"><div class="title" id="et"></div><div class="body" id="eb"></div><div class="sym" id="es"></div></div>
+<div class="controls">
+  <button id="prev">上一步</button>
+  <button id="next" class="primary">下一步</button>
+  <button id="reset">重来</button>
+  <span class="stepno">第 <b id="no">1</b> / <span id="tot">7</span> 步</span>
+</div>
+<div class="note"><b>读法：</b>点下一步看每一步强调的箭头；参与者的名字写在最上排，RPC 名写在箭头上方。</div>
+<script>
+var SVGNS="http://www.w3.org/2000/svg";
+function el(n,a,t){var e=document.createElementNS(SVGNS,n);for(var k in a)e.setAttribute(k,a[k]);if(t!=null)e.textContent=t;return e;}
+var ACTORS=[
+ {id:"leader",x:70,label:"Leader · Raft FSM",sub:"ShardReplicationFSM"},
+ {id:"target",x:250,label:"目标节点 · CopyOpConsumer",sub:"Copier + worker"},
+ {id:"source",x:430,label:"源节点 · Shard",sub:"ChangeLog / 对象桶"},
+ {id:"targetDb",x:610,label:"目标节点 · 本地分片",sub:"LSM 桶 + HNSW"},
+ {id:"cli",x:790,label:"数据面 · 客户端",sub:"一致性 ONE 写入"}
+];
+var PHASES=[
+ {y:76,h:34,t:"HYDRATING · 开日志与拷快照"},
+ {y:112,h:52,t:"FINALIZING · 加载、追平、登记目标"},
+ {y:166,h:108,t:"INTEGRATING · 收敛、封口、排空"},
+ {y:276,h:52,t:"DEHYDRATING · 关源路由、摘除源"}
+];
+var STEPS=[
+ {title:"① 先开日志：ActivateChangeLog(opID)",body:"processHydratingOp 先调 StartChangeCapture，源分片在 changelog/<opID>.log 新建日志并登记进 changeLogs。此后源上每个 PUT/DELETE 都追加一帧（带自增 LSN）。顺序不能反：先开日志，后面的快照才有一个确定的“从此刻起”变更流。",hl:[["target","source","StartChangeCapture → ActivateChangeLog","r"]]},
+ {title:"② 再拷文件：CreateReplicaSnapshot → 并发下载 → validateLocalFolder",body:"Copier 向源节点要快照文件清单，prepareLocalFolder 清掉本地残留，然后 metadataWorker 与 downloadWorker 并发拉取每个文件到目标分片目录，最后 validateLocalFolder 校验。此时目标是“某一时刻的源”，之后的写入只在日志里。",hl:[["target","source","CreateReplicaSnapshot","r"],["source","target","FileMetadata + 文件块 → 目标目录","r"]],extra:[["source","source","对象桶快照（只读段）","r"],["targetDb","targetDb","CopyReplicaFilesToLocalShard","r"]]},
+ {title:"③ FINALIZING：加载目标分片",body:"processFinalizingOp 先 WaitForUpdate 等本地 schema 追平，再 LoadLocalShard 把拷好的目录加载成可查询的本地分片（桶与向量索引从文件重建）。",hl:[["target","leader","WaitForUpdate(schemaVersion)","r"],["target","targetDb","LoadLocalShard","r"]],extra:[["targetDb","target","已加载","r"]]},
+ {title:"④ 追日志到快照 LSN：SnapshotChangeLogLSN → TailAndApply",body:"源侧 SnapshotChangeLogLSN 返回当前 LSN=S1；TailAndApply(0..S1) 经 GetChangeLog 流式拿到帧，交给 OverwriteObjectsFromChangeLog 在目标分片重放：连续 PUT 合并成批、遇 DELETE 先刷缓冲；按 LSN 顺序覆盖，不比时间戳。",hl:[["target","source","SnapshotChangeLogLSN → S1","r"],["target","source","GetChangeLog(untilLsn=S1)","r"],["source","target","ChangeLog 帧 · LSN 0..S1","r"],["target","targetDb","PutObjectBatch / DeleteObject","r"]]},
+ {title:"⑤ 登记目标：ReplicationAddReplicaToShard",body:"追到 S1 之后才把目标节点加进分片映射（经 leader 的 Raft），状态转 INTEGRATING。源码注释的用意：这样刚被加入路由的目标不会读到比 FINALIZING 边界更旧的状态。",hl:[["target","leader","ReplicationAddReplicaToShard","r"],["leader","leader","FSM 置 INTEGRATING","r"]],extra:[["cli","target","此后写入可路由到目标","r"]]},
+ {title:"⑥ INTEGRATING：等全集群收敛，再追到 S2 并封口",body:"waitForAllNodesAtLeast(INTEGRATING) 等到每个节点的 PerNodeState 都至少为 INTEGRATING；再取 LSN=S2 追平一次；然后 finalizeAndTail：一边用无上限 tailer 追日志，一边 FinalizeChangeLog（源等 PREPARE 清空、封住日志、返回 finalLSN），直到 tailer 读到 EOF 后 StopChangeCapture。",hl:[["target","leader","waitForAllNodesAtLeast(INTEGRATING)","r"],["target","source","SnapshotChangeLogLSN → S2","r"],["target","source","FinalizeChangeLog → finalLSN","r"],["source","target","封口后排空至 EOF","r"],["target","source","StopChangeCapture","r"]]},
+ {title:"⑦ DEHYDRATING：所有节点先关源，再摘源副本",body:"状态转 DEHYDRATING 后，每个节点的 FilterOneShardReplicasRead/Write 都让源节点不可读写（filterOneReplicaAsSourceReadWrite）。等这一状态在全集群收敛，才 DeleteReplicaFromShard 把源从分片映射里删除，最后 READY。",hl:[["target","leader","waitForAllNodesAtLeast(DEHYDRATING)","r"],["leader","target","DeleteReplicaFromShard(源)","r"],["leader","leader","FSM 置 READY","r"]],extra:[["cli","targetDb","此后读写只到目标","r"]]}
+];
+function draw(cur){
+ var svg=document.getElementById("svg");while(svg.firstChild)svg.removeChild(svg.firstChild);
+ var defs=el("defs",{});defs.innerHTML='<marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#8fa8a3"/></marker><marker id="arR" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#c8705c"/></marker>';svg.appendChild(defs);
+ // phase bands
+ for(var p=0;p<PHASES.length;p++){
+  var ph=PHASES[p];
+  svg.appendChild(el("rect",{x:8,y:ph.y,width:904,height:ph.h,rx:8,"class":"phase"}));
+  svg.appendChild(el("text",{x:16,y:ph.y+12,"class":"phaset"},ph.t));
+ }
+ // actors
+ var pos={};
+ for(var a=0;a<ACTORS.length;a++){
+  var ac=ACTORS[a];pos[ac.id]=ac.x;
+  svg.appendChild(el("rect",{x:ac.x-70,y:4,width:140,height:40,rx:8,"class":"actor"}));
+  svg.appendChild(el("text",{x:ac.x,y:20,"text-anchor":"middle","class":"actt"},ac.label));
+  svg.appendChild(el("text",{x:ac.x,y:34,"text-anchor":"middle","class":"acts"},ac.sub));
+  svg.appendChild(el("line",{x1:ac.x,y1:46,x2:ac.x,y2:452,"class":"lifeline"}));
+ }
+ // messages per phase (y positions)
+ var msgs=[];// [from,to,label,y,row]
+ var layout={
+  "StartChangeCapture → ActivateChangeLog":102,
+  "CreateReplicaSnapshot":86,
+  "FileMetadata + 文件块 → 目标目录":94,
+  "CopyReplicaFilesToLocalShard":104,
+  "WaitForUpdate(schemaVersion)":136,
+  "LoadLocalShard":146,
+  "已加载":124,
+  "SnapshotChangeLogLSN → S1":176,
+  "GetChangeLog(untilLsn=S1)":186,
+  "ChangeLog 帧 · LSN 0..S1":196,
+  "PutObjectBatch / DeleteObject":206,
+  "ReplicationAddReplicaToShard":216,
+  "FSM 置 INTEGRATING":226,
+  "此后写入可路由到目标":236,
+  "waitForAllNodesAtLeast(INTEGRATING)":180,
+  "SnapshotChangeLogLSN → S2":192,
+  "FinalizeChangeLog → finalLSN":204,
+  "封口后排空至 EOF":216,
+  "StopChangeCapture":228,
+  "waitForAllNodesAtLeast(DEHYDRATING)":286,
+  "DeleteReplicaFromShard(源)":298,
+  "FSM 置 READY":310,
+  "此后读写只到目标":322
+ };
+ // per-direction label offsets so opposite arrows sharing a row don't collide
+ var LABELDY={"CreateReplicaSnapshot":3,"FileMetadata + 文件块 → 目标目录":3,"snapshot":0,"GetChangeLog(untilLsn=S1)":3,"ChangeLog 帧 · LSN 0..S1":3,"ReplicationAddReplicaToShard":3,"SnapshotChangeLogLSN → S1":3,"SnapshotChangeLogLSN → S2":3,"FinalizeChangeLog → finalLSN":3,"DeleteReplicaFromShard(源)":3,"waitForAllNodesAtLeast(DEHYDRATING)":3};
+ // collect all messages (from current and previous steps) in a stable list
+ var seen={};var list=[];
+ for(var s=0;s<=cur;s++){
+  var st=STEPS[s];var arr=(st.hl||[]).concat(st.extra||[]);
+  for(var i=0;i<arr.length;i++){var m=arr[i];if(seen[m[2]])continue;seen[m[2]]=true;list.push(m);}
+ }
+ var curMsgs={};for(var i=0;i<cur%999999;i++){var m=(STEPS[cur].hl||[]).concat(STEPS[cur].extra||[])[i];if(m)curMsgs[m[2]]=1;}
+ // draw only step-by-step: messages belonging to phases up to current, highlighted if in current
+ for(var i=0;i<list.length;i++){
+  var m=list[i];var y=layout[m[2]];if(y==null){continue;}
+  var x1=pos[m[0]],x2=pos[m[1]];var on=!!curMsgs[m[2]];
+  if(x1===x2){
+   // self call: small loop
+   svg.appendChild(el("path",{d:"M"+(x1+6)+","+y+" c14,-8 14,8 0,0",fill:"none",stroke:"#8fa8a3","stroke-width":"1.4"}));
+   svg.appendChild(el("text",{x:x1+14,y:y+3,"class":"msgt"+(on?" on":"")},m[2]));
+   continue;
+  }
+  var dir=x2>x1?1:-1;
+  svg.appendChild(el("path",{d:"M"+x1+","+y+" L"+(x2-6*dir)+","+y,"class":"msg"+(on?" on":""),"marker-end":"url(#ar)"}));
+  svg.appendChild(el("text",{x:(x1+x2)/2,y:y-3,"text-anchor":"middle","class":"msgt"+(on?" on":"")},m[2]));
+ }
+ // lifecycle cursor
+ var t=STEPS[cur];document.getElementById("et").textContent=t.title;document.getElementById("eb").textContent=t.body;
+ document.getElementById("es").textContent="Source of truth: cluster/replication/consumer.go → CopyOpConsumer.{processHydratingOp, processFinalizingOp, processIntegratingOp, processDehydratingOp}";
+ document.getElementById("no").textContent=cur+1;document.getElementById("tot").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").onclick=function(){var c=parseInt(document.getElementById("no").textContent,10)-2;if(c>=0)draw(c);};
+document.getElementById("next").onclick=function(){var c=parseInt(document.getElementById("no").textContent,10);if(c<STEPS.length)draw(c);};
+document.getElementById("reset").onclick=function(){draw(0);};
+draw(0);
+</script>
+</body>
+</html>

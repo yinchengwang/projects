@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>VectorQueryRequest 里的探查与努力度字段</title>
+<!-- viz: project=lancedb feature=search-effort-probe-bounds
+     source: rust/lancedb/src/query.rs#VectorQueryRequest
+     source: rust/lancedb/src/query.rs#validate_search_effort
+     source: rust/lancedb/src/table/query.rs#create_plan
+     kind: struct-layout
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;
+    --hot:#176b55;--ok:#3ba17f;--no:#c8705c}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .chips{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px}
+  .chips button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:5px 10px;background:#fff;color:#3c5250;cursor:pointer}
+  .chips button.on{background:#176b55;border-color:#176b55;color:#fff}
+  .wrap{display:flex;gap:8px;align-items:stretch}
+  .grow{flex:1}
+  .grp{border:1px solid var(--line);border-radius:9px;padding:8px;margin-bottom:6px;background:var(--paper)}
+  .grp .gh{font-size:10px;color:var(--muted);margin-bottom:5px;letter-spacing:.02em}
+  .flds{display:grid;grid-template-columns:1fr 1fr;gap:5px}
+  .fld{border:1px solid var(--box-line);border-radius:6px;padding:4px 7px;background:#fff;font-family:Consolas,monospace;font-size:10.5px;line-height:1.35}
+  .fld .nm{display:block;color:#173d37}
+  .fld .ty{display:block;font-size:9.5px;color:var(--muted)}
+  .fld.on{border-color:var(--hot);background:#e7f4ef;box-shadow:0 0 0 2px rgba(23,107,85,.16)}
+  .fld.dim{opacity:.3}
+  .fld.hotleft{border-color:#c8705c;background:#fbeee9}
+  aside{width:210px;border:1px solid var(--line);border-radius:9px;padding:8px;background:#fff;font-size:11px;line-height:1.55}
+  aside b{display:block;font-size:11px;color:#123f39;margin-bottom:3px}
+  aside code{font-family:Consolas,monospace;font-size:10px;color:#176b55}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:5px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;word-break:break-all}
+</style>
+</head>
+<body>
+<h2>VectorQueryRequest：五个与 IVF 探查有关的字段并列</h2>
+<div class="sub">默认值全部是 None；选一个「你写了什么」看哪些字段亮起、其余置为待判。</div>
+<div class="chips" id="chips"></div>
+<div class="wrap">
+  <div class="grow" id="groups"></div>
+  <aside id="aside"></aside>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一组</button>
+  <button type="button" id="next" class="primary">下一组</button>
+  <button type="button" id="reset">重新开始</button>
+  <span class="stepno">第 <b id="cur">1</b> / 4 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var GROUPS=[
+ {gh:"外层：VectorQueryRequest 本体（部分字段）",fields:[
+  {id:"col",t:"column: Option<String>"},
+  {id:"qv",t:"query_vector: Vec<Arc<dyn Array>>"},
+  {id:"nprobes",t:"nprobes: Option<usize>"},
+  {id:"min",t:"minimum_nprobes: Option<usize>"},
+  {id:"max",t:"maximum_nprobes: Option<usize>"},
+  {id:"effort",t:"search_effort: Option<f64>"},
+  {id:"par",t:"query_parallelism: Option<i32>"},
+  {id:"lo",t:"lower_bound: Option<f32>"}
+ ]},
+ {gh:"同结构体里容易混淆的邻居（不参与本次优先级）",fields:[
+  {id:"hi",t:"upper_bound: Option<f32>"},
+  {id:"ef",t:"ef: Option<usize>"},
+  {id:"rf",t:"refine_factor: Option<u32>"},
+  {id:"dt",t:"distance_type: Option<DistanceType>"},
+  {id:"am",t:"approx_mode: Option<ApproxMode>"},
+  {id:"ui",t:"use_index: bool  (默认 true)"},
+  {id:"base",t:"base: QueryRequest  (含 limit / offset)"},
+  {id:"col2",t:"column: Option<String>"}
+ ]}
+];
+var STEPS=[
+ {name:"全不设",hot:["nprobes","min","max","effort"],aside:"<b>四个字段全是 None</b>VectorQueryRequest::default() 逐一把它们置 <code>None</code>。nprobes 文档说未调用时使用 Lance 自适应探查默认，<code>minimum_nprobes</code>/<code>maximum_nprobes</code> 未设时用 Lance 默认，<code>search_effort</code> 为 None 保留 Auto 与固定 nprobes。<br>到 create_plan：四个 Option 全 None 时一个 scanner 方法都不调。",
+  title:"① 一个都不设：四个 Option 都是 None",
+  body:"此时 create_plan 中「if let Some(nprobes)」不进入，minimum 与 maximum 也为 None，search_effort 为 None，一个 scanner 探查方法都不调。行为完全由 Lance 内核的默认策略决定，宿主不做兜底。",
+  sym:"VectorQueryRequest { nprobes: None, minimum_nprobes: None, maximum_nprobes: None, search_effort: None, .. }"},
+ {name:"只设 nprobes(20)",hot:["nprobes"],aside:"<b>nprobes = Some(20)</b>其余三个仍 None。nprobes(0) 报 <code>nprobes must be greater than 0</code>。docs 说「Lance sets both probe bounds to this value」——只在 <code>search_effort</code> 未设时。到 create_plan 走 <code>scanner.nprobes(20)</code>。",
+  title:"② 只设 nprobes：唯一的 legacy 字段",
+  body:"字段注释写的是「The legacy number of partitions to search」，并说 Lance 会在 search_effort 未设时把上下界都设为这个值。文档说它保留在本地与远端请求构造中；宿主里只有当 search_effort 为 None 时才把它交给 scanner.nprobes。测试 test_nprobes_validation 断言：连续 nprobes(30)、nprobes(1)、nprobes(50) 从不触碰显式上下界。",
+  sym:"pub fn nprobes(mut self, nprobes: usize) -> Result<Self> { if nprobes == 0 { Err(...) } ... }"},
+ {name:"只设 minimum 与 maximum",hot:["min","max"],aside:"<b>minimum=3, maximum=Some(10)</b>nprobes 仍 None。maximum_nprobes(None) 不是「不设」而是显式无界 Some(0)。测试 <code>test_setters_getters</code> 对 <code>maximum_nprobes(None)</code> 断言 <code>maximum_nprobes == Some(0)</code>，对只调 minimum 的查询断言 maximum 仍 None。",
+  title:"③ 显式上下界：与 nprobes 并列的细粒度控制",
+  body:"minimum_nprobes 与 maximum_nprobes 是后来加的两个独立字段，nprobes 的文档让读者去看它们获得更细控制。maximum 文档说超出 min 的余量只在初始搜索不够时才搜，上界按 index segment 生效而不会关掉 Auto probing；它适合窄过滤时多花时间避免漏召回。",
+  sym:"query.minimum_nprobes(20)?.maximum_nprobes(Some(10))?  // request: Some(20), Some(10)"},
+ {name:"设 search_effort(0.5)",hot:["nprobes","min","max","effort"],aside:"<b>努力度一设，legacy 停用</b><code>search_effort</code> 文档：任何显式值「including 0.5, overrides nprobes regardless of setter order」介绍。它仍保留 min 与 max。create_plan 中 <code>if query.search_effort.is_none()</code> 把整段 nprobes 下推跳过，但 min/max 两个 if 独立执行。",
+  title:"④ 设 search_effort：压住 nprobes，但保住上下界",
+  body:"注释写明：search_effort 的 None 保留 Auto 与固定 nprobes；任何显式值（包括 0.5，哪怕它也是文档所说 None 会解析成的校准点）都覆盖 nprobes，同时显式 min/max 仍然生效。setter 校验失败则压根不进 scanner。代码里的注释：This does not change refinement or HNSW ef and is not a recall guarantee.",
+  sym:"scanner.search_effort(0.5)?;  // 之前若设 nprobes(20)，这里不会调 scanner.nprobes"}
+];
+var cur=0;
+function render(){
+  var chips=document.getElementById("chips"); chips.innerHTML="";
+  STEPS.forEach(function(s,i){var b=document.createElement("button");b.textContent=s.name;if(i===cur)b.className="on";b.onclick=function(){cur=i;render();};chips.appendChild(b);});
+  var s=STEPS[cur];
+  var g=document.getElementById("groups"); g.innerHTML="";
+  GROUPS.forEach(function(gr){
+    var box=document.createElement("div");box.className="grp";
+    var h=document.createElement("div");h.className="gh";h.textContent=gr.gh;box.appendChild(h);
+    var fd=document.createElement("div");fd.className="flds";
+    gr.fields.forEach(function(f){
+      var d=document.createElement("div");
+      var hl=s.hot.indexOf(f.id)>=0;
+      d.className="fld"+(hl?" on":(f.id==="nprobes"&&s.off?" hotleft":""));
+      d.innerHTML='<span class="nm">'+f.t.replace(/</g,"&lt;").replace(/>/g,"&gt;")+'</span>';
+      if(f.id==="nprobes")d.querySelector(".nm").style.textDecoration=s.off?"line-through":"none";
+      fd.appendChild(d);
+    });
+    box.appendChild(fd);g.appendChild(box);
+  });
+  document.getElementById("aside").innerHTML=s.aside;
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").onclick=function(){cur=Math.max(0,cur-1);render();};
+document.getElementById("next").onclick=function(){cur=Math.min(STEPS.length-1,cur+1);render();};
+document.getElementById("reset").onclick=function(){cur=0;render();};
+render();
+</script>
+</body>
+</html>

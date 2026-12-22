@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>select 投影四态：语义 × 是否含计算</title>
+<!-- viz: project=lancedb feature=select-projection-four-modes
+     source: rust/lancedb/src/query.rs#Select
+     source: rust/lancedb/src/table/query.rs#configure_scanner
+     kind: matrix-grid
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;
+    --hot:#176b55;--ok:#3ba17f;--no:#c8705c}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  #grid{display:grid;grid-template-columns:66px 1fr 1fr 1fr 1.12fr;gap:5px}
+  .h{font-size:10.5px;font-weight:700;color:#123f39;text-align:center;padding:4px 2px;background:var(--paper);border-radius:6px;word-break:break-all}
+  .r{font-size:10.5px;color:#5f7473;padding:4px 3px;display:flex;flex-direction:column;justify-content:center}
+  .r b{color:#123f39}
+  .c{border:1px solid #d3e2dd;border-radius:7px;padding:5px 5px;font-size:10px;line-height:1.4;cursor:pointer;background:#f4faf7;min-height:72px}
+  .c .v{font-weight:700;font-size:11px;color:#176b55;display:flex;align-items:center;gap:4px}
+  .c .s{color:#4d6160;margin-top:2px}
+  .dot{display:inline-block;width:14px;height:14px;border-radius:50%;background:#3ba17f;color:#fff;font-size:10px;line-height:14px;text-align:center}
+  .c.bad{background:#fbeee9;border-color:#e8c3b7}
+  .c.bad .v{color:#a6543f}
+  .c.bad .dot{background:#c8705c}
+  .c.na{background:#f4f5f5;border-color:#e2e5e5;cursor:default}
+  .c.na .v{color:#8a9695}
+  .c.na .dot{background:#b8c1c0}
+  .c.on{border-color:var(--hot);box-shadow:0 0 0 2px rgba(23,107,85,.22)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:5px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;word-break:break-all}
+</style>
+</head>
+<body>
+<h2>四种投影取值落在同一张能力矩阵上</h2>
+<div class="sub">点任意一格看它对应的源码位置；灰格表示该能力不适用于这个变体。</div>
+<div id="grid"></div>
+<div class="controls">
+  <button type="button" id="prev">上一种变体</button>
+  <button type="button" id="next" class="primary">下一种变体</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">聚焦 <b id="cur">1</b> / 4</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var COLS=["Select::All","Select::Columns","Select::Dynamic","Select::Expr"];
+var ROWS=[{r:"全列（默认）"},{r:"按名改名"},{r:"算派生新值"},{r:"表达式类型安全"}];
+var OK=false,NA=null;
+var GRID=[
+ [OK,OK,NA,NA],
+ [OK,OK,OK,NA],
+ [NA,NA,OK,OK],
+ [NA,NA,OK,OK]
+];
+var CELLS=[
+ [["列","全部非系统列"],["列","按名只取给定列"],["列","改名或算新值"],["列","表达式算新列"]],
+ [["改","列可原样保留"],["改","还是原名字"],["改","第一项是新名"],["改","alias 可改名"]],
+ [["新","不计算"],["新","不计算"],["新","SQL 字符串求值"],["新","DataFusion Expr 求值"]],
+ [["型","无类型检查"],["型","只是字符串名"],["型","仍是 SQL 文本"],["型","Rust 类型安全"]]
+];
+var DESC=[
+ {t:"第 1 列：Select::All —— 全列，默认值",b:"docstring 写明选全部非系统列，并警告 All 总比只选需要的列慢。它不参与改名、不计算派生列，也不带类型安全检查对象；configure_scanner 对它什么都不调。",sym:"QueryRequest { select: Select::All } // Default"},
+ {t:"第 2 列：Select::Columns —— 按名取列",b:"Columns(Vec<String>) 用 scanner.project(columns.as_slice()) 下推。只按名字搬运，既不产生别名，也不放表达式，名字是普通字符串，不经过类型检查。目录适配器把它翻成 column_names，aliases 为空。",sym:"Select::Columns(ref columns) => scanner.project(columns.as_slice())?"},
+ {t:"第 3 列：Select::Dynamic —— 字符串表达式",b:"Dynamic 的第二项是 SQL 字符串，第一项是输出名；既能原样改名（(\"id\", \"id\")），也能算新列（(\"id2\", \"id * 2\")）。新一代存储可把它的字符串交给 Lance SQL 计划器，但 Rust 编译器对它一无所知。",sym:"scanner.project_with_transform(select_with_transform.as_slice())?"},
+ {t:"第 4 列：Select::Expr —— 带类型的表达式（终格）",b:"Expr(Vec<(String, datafusion_expr::Expr)>) 的 docstring 称它「类型安全」，它是 Dynamic 的结构化替代品，但要注意：给 Lance 扫描器之前每一步都要 expr_to_sql_string 转回 SQL 文本，失败会让整个查询报错。四格全亮的是它，最省事的仍是全列；文档的取舍不是「冠军一种写法」，而是四态并存各取所需。",sym:"Select::expr_projection(&[(\"id2\", col(\"id\") * lit(2)), (\"id\", col(\"id\"))])"}
+];
+function render(step){
+  var g=document.getElementById("grid"); g.innerHTML="";
+  var h=document.createElement("div");h.className="h";h.textContent="能力 / 变体";g.appendChild(h);
+  COLS.forEach(function(c){var d=document.createElement("div");d.className="h";d.textContent=c;g.appendChild(d);});
+  ROWS.forEach(function(row,ri){
+    var r=document.createElement("div");r.className="r";r.innerHTML="<b>"+row.r+"</b>";g.appendChild(r);
+    GRID[ri].forEach(function(has,ci){
+      var d=document.createElement("div");
+      var na=(has===null);
+      d.className="c"+(na?" na":"")+(!na&&ci===step?" on":"")+(!na&&ri===2?" bad":"");
+      var mark=na?"—":(ri===2?"≠":"✓");
+      var t=CELLS[ri][ci];
+      d.innerHTML='<div class="v"><span class="dot">'+mark+'</span>'+t[0]+'</div><div class="s">'+t[1]+'</div>';
+      if(!na)d.onclick=function(){highlight(ri,ci);};
+      g.appendChild(d);
+    });
+  });
+  var c=DESC[step];
+  document.getElementById("explain").innerHTML='<div class="title">'+c.t+'</div><div class="body">'+c.b+'</div><div class="sym">'+c.sym+'</div>';
+  document.getElementById("cur").textContent=step+1;
+  document.getElementById("prev").disabled=step===0;
+  document.getElementById("next").disabled=step===3;
+}
+function highlight(ri,ci){
+  document.getElementById("explain").innerHTML='<div class="title">单元格：'+COLS[ci]+' × '+ROWS[ri].r+'</div><div class="body">'+CELLS[ri][ci][1]+'。四种变体共用同一个 QueryBase::select(self, selection) 入口，只把值写进 self.request.select。</div><div class="sym">query.select(selection) -> QueryRequest.select = selection</div>';
+}
+var cur=0;
+document.getElementById("prev").onclick=function(){cur=Math.max(0,cur-1);render(cur);};
+document.getElementById("next").onclick=function(){cur=Math.min(3,cur+1);render(cur);};
+document.getElementById("reset").onclick=function(){cur=0;render(cur);};
+render(0);
+</script>
+</body>
+</html>

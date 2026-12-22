@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>检查点记录字节布局：键、值、路径</title>
+<!-- viz: project=weaviate feature=reindex-checkpoint-resume
+     source: adapters/repos/db/inverted_reindex_record_store.go#writeFileAtomicWithSync
+     kind: array-segments
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--paper:#f7faf9;--c1:#176b55;--c2:#c8705c;--c3:#7b8f8b;--c4:#2a6fb0}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:#fff;color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:8px}
+  svg{display:block;width:100%;height:auto}
+  .cell{fill:#fff;stroke:#b4c7c2;stroke-width:1.4}
+  .cell.hot{fill:#eef7f4;stroke:var(--c1);stroke-width:2}
+  .cell.hot2{fill:#fdf1ec;stroke:var(--c2);stroke-width:2}
+  .cell.blue{fill:#eef4fb;stroke:var(--c4);stroke-width:2}
+  .cell.key{fill:#f4f6f6}
+  .t{font-size:11.5px;fill:#1b2f31;font-weight:700}
+  .s{font-size:10px;fill:#6b7d7b;font-family:Consolas,monospace}
+  .hdr{font-size:10px;fill:#7b8f8b;font-weight:700}
+  .dim{font-size:10px;fill:#93a29f}
+  .bar{fill:#e6efec}
+  .bar2{fill:#fbeee9}
+  .bar3{fill:#e8f0f9}
+  .legend{display:flex;gap:14px;font-size:10.5px;color:#5d716e;margin-top:6px;flex-wrap:wrap}
+  .legend i{display:inline-block;width:12px;height:12px;border-radius:3px;vertical-align:-2px;margin-right:4px;border:1.5px solid #b4c7c2}
+  .legend .a i{background:#eef7f4;border-color:var(--c1)}.legend .b i{background:#fdf1ec;border-color:var(--c2)}.legend .c i{background:#eef4fb;border-color:var(--c4)}.legend .d i{background:#fff;border-color:#b4c7c2}
+  .explain{margin-top:8px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:8px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:6px;font-size:10.5px;color:#8a9a98;line-height:1.6}.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>检查点记录放在哪、由哪几段组成</h2>
+<div class="sub">同一个动作的两面：磁盘上是带三个字段名的 JSON 信封，内存里是一条按记录键取用的值</div>
+<svg id="svg" viewBox="0 0 920 420" role="img" aria-label="重建检查点记录的路径与段布局"></svg>
+<div class="legend">
+  <span class="c"><i></i>记录身份/键值</span>
+  <span class="b"><i></i>状态与检查点</span>
+  <span class="a"><i></i>当前关注的段</span>
+  <span class="d"><i></i>其他块</span>
+</div>
+<div class="explain"><div class="title" id="et"></div><div class="body" id="eb"></div><div class="sym" id="es"></div></div>
+<div class="controls">
+  <button id="prev">上一步</button>
+  <button id="next" class="primary">下一步</button>
+  <button id="reset">重来</button>
+  <span class="stepno">第 <b id="no">1</b> / <span id="tot">4</span> 步</span>
+</div>
+<div class="note"><b>读法：</b>上排是记录在磁盘上的名字与位置，下排是把文件内容摊开后按字段排的段；JSON 缩进只是可读性，字段名才是契约。</div>
+<script>
+var SVGNS="http://www.w3.org/2000/svg";
+function el(n,a,t){var e=document.createElementNS(SVGNS,n);for(var k in a)e.setAttribute(k,a[k]);if(t!=null)e.textContent=t;return e;}
+var STEPS=[
+ {title:"① 文件名就是记录的身份",body:"键由 taskVersion、strategyCode、unitID 三段用下划线拼出，后缀 .json。它落在分片目录的 .migrations/records/ 下。单元名里带节点名，是为了让备份或分片搬迁带来的外来副本文件不会与本机记录重名。",sym:"{taskVersion}_{strategyCode}_{unitID}.json   // 例如 7_searchable_retokenize_tenantA__node-2.json",hot:["k1","k2","k3"],hotcls:"blue"},
+ {title:"② 信封头：格式版本与状态",body:"文件是一个 JSON 信封，首两字段是 formatVersion 与 state。版本号目前固定为 1，不等于它的文件不会被解码为已知记录；state 为 iterating 时下面才允许出现 checkpoint 块，这就是块与状态的配对约束。",sym:"\"formatVersion\": 1, \"state\": \"iterating\"",hot:["e1","e2"],hotcls:"hot"},
+ {title:"③ 主体与检查点：LastProcessedKey 加 UpdatedAt",body:"subject 描述这次迁移属于谁（任务号、类型、属性目录等）。iterating 态必带 checkpoint：只是两个字段——最后处理过的键和写入时刻。键的默认形态是 16 字节 UUID；空键表示还没处理过任何对象。",sym:"checkpoint.LastProcessedKey []byte (omitempty)  ·  checkpoint.UpdatedAt time.Time",hot:["e3","e4","e4a"],hotcls:"hot2"},
+ {title:"④ 同一份内容在内存里长什么样",body:"写入成功后，内存 map 按记录键存下这整条记录，Get 只读 map 不碰盘。文件替换用 CreateTemp → Write → Sync → Close → RenameAndSync，路径若在改名后失败还要回读比对。内存里没有的文件字段，只有一条不可变的记录值。",sym:"records map[MigrationRecordKey]MigrationRecord",hot:["m1","m2","m3"],hotcls:"hot2"}
+];
+function draw(cur){
+ var svg=document.getElementById("svg");while(svg.firstChild)svg.removeChild(svg.firstChild);
+ var s=STEPS[cur],isHot=function(id){return s.hot.indexOf(id)>=0;},clsOf=function(id,base){return isHot(id)?s.hotcls:base;};
+ // ---- 上排：磁盘路径
+ svg.appendChild(el("text",{x:16,y:28,"class":"hdr"},"数据目录（分片 lsm 根）"));
+ var path=["lsm/",".migrations/","records/","{taskVersion}_{strategyCode}_{unitID}.json"];
+ var w=[150,190,180,360],x=16;
+ for(var i=0;i<path.length;i++){
+  var g=el("g",{});g.appendChild(el("rect",{x:x,y:38,width:w[i]-10,height:46,rx:8,"class":"box cell "+(i===3?clsOf("k3", clsOf("k1",clsOf("k2",""))):"")}));
+  g.appendChild(el("text",{x:x+(w[i]-10)/2,y:66,"text-anchor":"middle","class":"t"},path[i]));
+  svg.appendChild(g);
+  if(i<3)svg.appendChild(el("text",{x:x+w[i]-9,y:66,"class":"dim"},"›"));
+  x+=w[i];
+ }
+ svg.appendChild(el("text",{x:16,y:100,"class":"s"},"文件名三段：version=7 · strategy=searchable_retokenize · unit=tenantA__node-2（示意值）"));
+ // ---- 下排：磁盘 JSON 段
+ svg.appendChild(el("text",{x:16,y:134,"class":"hdr"},"文件内容（截取关键段，缩进省略）"));
+ // 信封的外层两块
+ var defs=el("defs",{});defs.innerHTML='<marker id="ar2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#b4c7c2"/></marker>';svg.appendChild(defs);
+ var rows=[
+  ["e1","\"formatVersion\": 1",16,140,300,38,"hot"],
+  ["e2","\"state\": \"iterating\"",326,140,300,38,"hot"],
+  ["e3","\"subject\": { key, taskID, iterationCutoff, props }",16,188,430,38,"key"],
+  ["e4","\"checkpoint\": {",456,188,300,26,"hot2"],
+  ["e4a","\"lastProcessedKey\": \"<16 字节 UUID>\",",456,218,300,38,"hot2"],
+  ["e4b","\"updatedAt\": \"2026-12-22T…\" }",456,260,300,38,"hot2"],
+  ["e5","\"flip\": 仅 swapped / promoted 态出现",16,280,430,38,"key"]
+ ];
+ for(var r=0;r<rows.length;r++){
+  var row=rows[r],c=clsOf(row[0],row[6]);
+  var g2=el("g",{});g2.appendChild(el("rect",{x:row[2],y:row[3],width:row[4],height:row[5],rx:7,"class":"box cell "+c}));
+  g2.appendChild(el("text",{x:row[2]+12,y:row[3]+row[5]/2+4,"class":"s"},row[1]));
+  svg.appendChild(g2);
+ }
+ // 括号关系
+ svg.appendChild(el("path",{d:"M16,144 L16,332 L450,332 L450,144","fill":"none",stroke:"#b4c7c2","stroke-width":"1.2"}));
+ svg.appendChild(el("text",{x:26,y:346,"class":"dim"},"migrationRecordEnvelope（整个文件）"));
+ svg.appendChild(el("path",{d:"M770,194 L782,194 L782,302 L770,302","fill":"none",stroke:"#b4c7c2","stroke-width":"1.2"}));
+ svg.appendChild(el("text",{x:790,y:250,"class":"dim"},"仅 iterating 态携带"));
+ // ---- 内存
+ svg.appendChild(el("text",{x:16,y:378,"class":"hdr"},"内存镜像（Put 成功后）"));
+ var mem=[["m1","map key: MigrationRecordKey",16,388,260,26],["m2","→ MigrationRecord 值（不可变）",292,388,300,26],["m3","Get() 只读 map，不触盘",610,388,294,26]];
+ for(var m=0;m<mem.length;m++){var mm=mem[m],gc=clsOf(mm[0],"");
+  var g3=el("g",{});g3.appendChild(el("rect",{x:mm[2],y:mm[3],width:mm[4],height:mm[5],rx:7,"class":"box cell "+gc}));g3.appendChild(el("text",{x:mm[2]+mm[4]/2,y:mm[3]+17,"text-anchor":"middle","class":"t"},mm[1]));svg.appendChild(g3);}
+ var t=STEPS[cur];document.getElementById("et").textContent=t.title;document.getElementById("eb").textContent=t.body;document.getElementById("es").textContent=t.sym;
+ document.getElementById("no").textContent=cur+1;document.getElementById("tot").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").onclick=function(){var c=parseInt(document.getElementById("no").textContent,10)-2;if(c>=0)draw(c);};
+document.getElementById("next").onclick=function(){var c=parseInt(document.getElementById("no").textContent,10);if(c<STEPS.length)draw(c);};
+document.getElementById("reset").onclick=function(){draw(0);};
+draw(0);
+</script>
+</body>
+</html>

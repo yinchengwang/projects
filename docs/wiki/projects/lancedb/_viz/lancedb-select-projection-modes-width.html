@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>投影前后返回列数与读取字节示意</title>
+<!-- viz: project=lancedb feature=select-projection-four-modes
+     source: rust/lancedb/src/query.rs#Select
+     source: rust/lancedb/src/table/query.rs#configure_scanner
+     kind: state-diff
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;
+    --hot:#176b55;--ok:#3ba17f;--no:#c8705c}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .bars{display:flex;flex-direction:column;gap:8px}
+  .row{display:grid;grid-template-columns:112px 1fr 170px;gap:8px;align-items:center;font-size:11.5px}
+  .row .nm{font-family:Consolas,monospace;color:#173d37}
+  .track{position:relative;height:26px;background:var(--paper);border-radius:6px;overflow:hidden;border:1px solid var(--line)}
+  .bar{position:absolute;top:0;bottom:0}
+  .bar.before{background:#cfe5db;border-right:1px dashed #176b55}
+  .bar.after{background:#176b55}
+  .bar.plus{background:#c8705c}
+  .lbl{font-weight:700;color:#123f39}
+  .lbl small{font-weight:400;color:var(--muted)}
+  .legend{display:flex;gap:14px;font-size:10.5px;color:#5f7473;margin:6px 0 4px;flex-wrap:wrap}
+  .sw{display:inline-block;width:11px;height:11px;border-radius:3px;vertical-align:-1px;margin-right:4px}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:5px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace}
+</style>
+</head>
+<body>
+<h2>全列扫描 vs 投影后：返回列数与每行载荷示意</h2>
+<div class="sub">示意假设：id 4 字节、vector 4×4=16 字节、body 约 36 字节、派生整数列 4 字节。像素是教学示意，不是实测基准。</div>
+<div class="legend">
+  <span><i class="sw" style="background:#cfe5db;border:1px solid #176b55"></i>投影前整行载荷（示意 56 B）</span>
+  <span><i class="sw" style="background:#176b55"></i>投影后实际返回</span>
+  <span><i class="sw" style="background:#c8705c"></i>表达式派生的新增列</span>
+</div>
+<div class="bars" id="bars"></div>
+<div class="controls">
+  <button type="button" id="prev">上一个</button>
+  <button type="button" id="next" class="primary">下一个</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / 4 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var FULL=56;
+var CASES=[
+ {nm:"All",bef:56,ret:[["id",4,0],["vector",16,0],["body",36,0]],cols:"3 → 3",
+  title:"① 不投影：三列全取，列数不变",
+  body:"默认 Select::All，configure_scanner 的 Select::All 分支是空操作，不调任何投影方法。返回保持三列，载荷示意 56 字节。docstring 明说它总比只选需要的列慢，列存的 I/O 可以只读所需列。",
+  sym:"match query.base.select { Select::All => {} ... }"},
+ {nm:"Columns",bef:56,ret:[["id",4,0]],cols:"3 → 1",
+  title:"② 窄投影：三变一，只留 id",
+  body:"select(Select::columns(&[\"id\"])) 经 scanner.project 下推，输出只剩一列 4 字节，示意载荷约降 93%。节省的部分是 vector 与 body 两列不参与这次扫描；真实比例随压缩和存储布局而变，本仓测试并不量化这一比例。这是投影作为首要优化手段的原因。",
+  sym:"scanner.project(&[\"id\"])?  // Select::Columns"},
+ {nm:"Dynamic",bef:56,ret:[["id * 2 求值中",4,0],["id2",4,1]],cols:"读 2 列 → 出 2 列",
+  title:"③ Dynamic：读入变窄，但输出新增派生列",
+  body:"Select::dynamic(&[(\"id2\", \"id * 2\"), (\"id\", \"id\")]) 只消耗 id 一列和常数 2，不需要读 vector 与 body；但 id2 是用表达式算出来的新列，红色段表示它来自计算而非源列。返回列数仍为 2，示意载荷 8 字节：相比全列降，但比只取 id 多一倍，这正好体现派生的代价。",
+  sym:"scanner.project_with_transform(&[(\"id2\", \"id * 2\"), (\"id\", \"id\")])"},
+ {nm:"Expr",bef:56,ret:[["col(\"id\") * lit(2)",4,0],["id2",4,1]],cols:"读 1 列 → 出 2 列",
+  title:"④ Expr：同样的返回形态，多了 Rust 侧的类型检查",
+  body:"Select::expr_projection 用 col/lit 拼出带类型的表达式树，configure_scanner 逐项 expr_to_sql_string 后仍调 project_with_transform，返回仍是两列 8 字节示意。它不会让下层少读；卖点是构造期由 Rust 类型系统兜住列名与算子，以及编译器自动报告类型不匹配；真正的 I/O 节省来自 Columns 或只引用少量输入的 Dynamic 投影。",
+  sym:"Select::expr_projection(&[(\"id2\", col(\"id\") * lit(2)), (\"id\", col(\"id\"))])"}
+];
+var cur=0;
+function render(){
+  var el=document.getElementById("bars"); el.innerHTML="";
+  var c=CASES[cur];
+  function row(nm,segs,cls,lbl,sub){
+    var r=document.createElement("div");r.className="row";
+    var n=document.createElement("div");n.className="nm";n.textContent=nm;r.appendChild(n);
+    var tr=document.createElement("div");tr.className="track";tr.style.position="relative";
+    var off=0,win=100/FULL;
+    segs.forEach(function(s){
+      var b=document.createElement("div");b.className="bar "+(s[2]?"plus":cls);
+      b.style.left=(off*win)+"%";b.style.width=(s[1]*win)+"%";off+=s[1];
+      tr.appendChild(b);
+    });
+    r.appendChild(tr);
+    var l=document.createElement("div");l.className="lbl";l.innerHTML=lbl+' <small>'+sub+'</small>';r.appendChild(l);
+    return r;
+  }
+  el.appendChild(row("投影前",[["整行",56,0]],"before","三列整行","56 B（示意）"));
+  var outcol=modeOut();
+  el.appendChild(row(c.nm,outcol.segs,"after",outcol.lbl,outcol.sub));
+  document.getElementById("explain").innerHTML='<div class="title">'+c.title+'</div><div class="body">'+c.body+'</div><div class="sym">'+c.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===3;
+}
+function modeOut(){
+  var c=CASES[cur];
+  var total=0; c.ret.forEach(function(x){total+=x[1];});
+  return {segs:c.ret,lbl:c.cols,sub:total+" B（示意）"};
+}
+document.getElementById("prev").onclick=function(){cur=Math.max(0,cur-1);render();};
+document.getElementById("next").onclick=function(){cur=Math.min(3,cur+1);render();};
+document.getElementById("reset").onclick=function(){cur=0;render();};
+render();
+</script>
+</body>
+</html>

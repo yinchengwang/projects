@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>迁移失败或取消时的分叉：重试、取消清理与保留</title>
+<!-- viz: project=weaviate feature=shard-move-replication
+     source: cluster/replication/consumer.go#cancelOp
+     kind: flow-chart
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--paper:#f7faf9;--c1:#176b55;--c2:#c8705c;--c3:#7b8f8b;--c4:#2a6fb0}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:#fff;color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:8px}
+  svg{display:block;width:100%;height:auto}
+  .box{fill:#fff;stroke:#9fbcb4;stroke-width:1.4}
+  .box.on{fill:#eef7f4;stroke:var(--c1);stroke-width:2.2}
+  .box.warn{fill:#fdf1ec;stroke:var(--c2);stroke-width:2}
+  .box.blue{fill:#eef4fb;stroke:var(--c4);stroke-width:2}
+  .box.dim{fill:#f6f8f8;stroke:#cfd9d7;stroke-width:1.2;stroke-dasharray:4 3}
+  .t{font-size:11.5px;fill:#1b2f31;font-weight:700}
+  .s{font-size:9.5px;fill:#6b7d7b;font-family:Consolas,monospace}
+  .e{stroke:#8fa8a3;stroke-width:1.6;fill:none;marker-end:url(#ar)}
+  .el{font-size:9.5px;fill:#5d716e}
+  .diamond{fill:#fff;stroke:#9fbcb4;stroke-width:1.5}
+  .layerlab{font-size:10px;fill:#7b8f8b;font-weight:700}
+  .legend{display:flex;gap:14px;font-size:10.5px;color:#5d716e;margin-top:6px;flex-wrap:wrap}
+  .legend i{display:inline-block;width:12px;height:12px;border-radius:3px;vertical-align:-2px;margin-right:4px;border:1.5px solid #9fbcb4}
+  .legend .a i{background:#eef7f4;border-color:var(--c1)}.legend .b i{background:#fdf1ec;border-color:var(--c2)}.legend .c i{background:#eef4fb;border-color:var(--c4)}.legend .d i{background:#fff;border-color:#9fbcb4}
+  .explain{margin-top:8px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:8px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:6px;font-size:10.5px;color:#8a9a98;line-height:1.6}.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>迁移失败或取消时的分叉：重试、取消清理与保留</h2>
+<div class="sub">状态处理函数抛错后走哪条路，由错误性质决定；请求取消后哪些资源被清、哪些保留由守卫决定</div>
+<svg id="svg" viewBox="0 0 920 430" role="img" aria-label="迁移失败或取消时的分叉流程图"></svg>
+<div class="legend">
+  <span class="d"><i></i>判定/动作</span>
+  <span class="a"><i></i>正常推进</span>
+  <span class="b"><i></i>失败/取消</span>
+  <span class="c"><i></i>重试或保留</span>
+</div>
+<div class="explain"><div class="title" id="et"></div><div class="body" id="eb"></div><div class="sym" id="es"></div></div>
+<div class="controls">
+  <button id="prev">上一步</button>
+  <button id="next" class="primary">下一步</button>
+  <button id="reset">重来</button>
+  <span class="stepno">第 <b id="no">1</b> / <span id="tot">4</span> 步</span>
+</div>
+<div class="note"><b>读法：</b>从“状态处理函数抛错”出发，先问错的是什么类型，再问操作处在哪个阶段；两条清理线最后都落到“操作状态与清理结果”。</div>
+<script>
+var SVGNS="http://www.w3.org/2000/svg";
+function el(n,a,t){var e=document.createElementNS(SVGNS,n);for(var k in a)e.setAttribute(k,a[k]);if(t!=null)e.textContent=t;return e;}
+var STEPS=[
+ {on:["n1","n2"],title:"① 处理器抛错：先分辨错误类型",body:"processStateAndTransition 包裹每个状态处理器。错误若为 context.Canceled 直接永久终止；若操作已被取消（errOpCancelled）转入 cancelOp；若属可逆拒绝（IsReversibleRefusal）不记错误预算、交回外层 worker 等下次轮询。其余错误 ReplicationRegisterError 记入当前错误列表。",sym:"if IsReversibleRefusal(err) { return api.ShardReplicationState(\"\"), backoff.Permanent(err) }"},
+ {on:["n3","n4"],title:"② 普通错误重试；可逆拒绝不计预算",body:"普通错误在 backoff.RetryWithData 里重试，并在 FSM 的 AddError 里累计；MaxErrors=50，超过后 ErrMaxErrorsReached。可逆拒绝（比如对端暂时不能接受）直接永久返回给 worker，由 worker 决定下一次派发时间，不消耗 50 次预算、也不会自动取消搬移。",sym:"backoff.RetryWithData(handler, c.backoffPolicy) · MaxErrors = 50"},
+ {on:["n5","n6","n7"],title:"③ 取消请求：cancelOp 在状态机之外清理三样东西",body:"ops 调度器看到 ShouldCancel 且操作在飞时 Cancel 其上下文，进入 cancelOp：20 秒清理上下文里依次 StopChangeCapture（源日志）、ReleaseReplicaSnapshot（源快照）、dropCancelledOpTargetShard（目标分片残留）。这些清理失败都只记告警/log，不阻塞取消完成。",sym:"c.replicaCopier.StopChangeCapture(...) → ReleaseReplicaSnapshot(...) → dropCancelledOpTargetShard(...)"},
+ {on:["n8","n9"],title:"④ 能不能删目标分片：三道守卫说清楚",body:"dropCancelledOpTargetShard 只在“目标是自己、操作确实处于取消/删除、重读 ShardReplicas 后本节点不是该分片副本”三条全成立时才调 DropLocalShard。若已不可取消（SELF_RECOVERY 进入 FINALIZING 后 UnCancellable），CancelReplication 直接返回 ErrCancellationImpossible，清理根本不发生。",sym:"if !op.Status.ShouldCancel && ... || slices.Contains(nodes, c.nodeId) { return nil }"}
+];
+function box(id,x,y,w,h,t1,t2,cls){var g=el("g",{});g.appendChild(el("rect",{x:x,y:y,width:w,height:h,rx:8,"class":"box "+cls}));g.appendChild(el("text",{x:x+w/2,y:y+(t2?h/2-1:h/2+4),"text-anchor":"middle","class":"t"},t1));if(t2)g.appendChild(el("text",{x:x+w/2,y:y+h/2+13,"text-anchor":"middle","class":"s"},t2));return g;}
+function edge(id,d,lab,tx,ty){var g=el("g",{});g.appendChild(el("path",{d:d,"class":"e"}));if(lab)g.appendChild(el("text",{x:tx,y:ty,"class":"el"},lab));return g;}
+function diamond(id,x,y,w,h,lab,cls){var g=el("g",{});g.appendChild(el("polygon",{points:(x+w/2)+","+y+" "+(x+w)+","+(y+h/2)+" "+(x+w/2)+","+(y+h)+" "+x+","+(y+h/2),"class":"diamond"}));g.appendChild(el("text",{x:x+w/2,y:y+h/2+4,"text-anchor":"middle","class":"t"},lab));return g;}
+function draw(cur){
+ var svg=document.getElementById("svg");while(svg.firstChild)svg.removeChild(svg.firstChild);
+ var defs=el("defs",{});defs.innerHTML='<marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#8fa8a3"/></marker>';svg.appendChild(defs);
+ var s=STEPS[cur],hot=function(id){return s.on.indexOf(id)>=0;},cl=function(id,base){return hot(id)?base:"";};
+ // 入口
+ svg.appendChild(box("n0",20,14,240,44,"状态处理函数抛错","processStateAndTransition",""));
+ svg.appendChild(edge("", "M140,58 L140,84",0,0));
+ // 判定一
+ svg.appendChild(diamond("n1",60,86,160,52,"错误类型？",""));
+ svg.appendChild(edge("", "M220,112 L262,112","",0,0));
+ svg.appendChild(el("text",{x:226,y:106,"class":"el"},"可逆拒绝"));
+ svg.appendChild(box("n3",266,84,210,52,"IsReversibleRefusal / 取消","不记预算，交回 worker 或转 cancelOp",cl("n3","blue")));
+ // 普通错误
+ svg.appendChild(edge("", "M140,138 L140,166",0,0));
+ svg.appendChild(el("text",{x:148,y:156,"class":"el"},"普通错误"));
+ svg.appendChild(box("n2",30,170,220,52,"ReplicationRegisterError","累计到当前状态错误列表",cl("n2","warn")));
+ svg.appendChild(edge("", "M250,196 L296,196",0,0));
+ svg.appendChild(box("n4",300,170,240,52,"AddError ≥ MaxErrors(50)","ErrMaxErrorsReached；否则退避后重试",cl("n4","blue")));
+ // 取消分支
+ svg.appendChild(edge("", "M471,110 L560,110",0,0));
+ svg.appendChild(box("n5",564,84,320,52,"cancelOp（状态机之外）","ShouldCancel 被调度器看到后触发",cl("n5","warn")));
+ svg.appendChild(el("text",{x:476,y:106,"class":"el"},"请求取消/删除"));
+ // 清理三步
+ svg.appendChild(edge("", "M724,136 L724,164",0,0));
+ svg.appendChild(box("n6",560,168,160,52,"① StopChangeCapture","源日志去激活删文件",cl("n6","warn")));
+ svg.appendChild(edge("", "M720,194 L746,194",0,0));
+ svg.appendChild(box("n7",750,168,150,52,"② ReleaseReplicaSnapshot","源侧快照释放",cl("n7","warn")));
+ svg.appendChild(edge("", "M825,220 L825,246",0,0));
+ svg.appendChild(box("n8",730,250,180,52,"③ dropCancelledOpTargetShard","三道守卫都过才删",cl("n8","warn")));
+ // 守卫判定
+ svg.appendChild(box("n9",280,250,290,52,"守卫：目标是自己 ∧ 已取消/删除 ∧ 非副本","满足才 DropLocalShard；否则拒绝并保留",cl("n9","blue")));
+ svg.appendChild(edge("", "M730,276 L574,276",0,0));
+ // 不可取消
+ svg.appendChild(box("n10",20,250,230,52,"UnCancellable → ErrCancellationImpossible","SELF_RECOVERY 进 FINALIZING 后不可取消",""));
+ svg.appendChild(edge("", "M140,222 L140,248",0,0));
+ svg.appendChild(el("text",{x:148,y:240,"class":"el"},"CancelReplication 被拒"));
+ // 结局
+ svg.appendChild(edge("", "M140,302 L140,330",0,0));
+ svg.appendChild(box("n11",20,334,230,44,"状态不变：提升继续","活目录不被覆盖成未追平副本",""));
+ svg.appendChild(edge("", "M826,302 L826,330",0,0));
+ svg.appendChild(box("n12",704,334,206,44,"ReplicationRemoveReplicaOp","或 ReplicationCancellationComplete",""));
+ svg.appendChild(edge("", "M430,302 L430,330",0,0));
+ svg.appendChild(box("n13",360,334,270,44,"清理失败仅告警，不阻塞取消","Drop 失败返回错误交由取消流程重试",""));
+ // 再次说明
+ svg.appendChild(el("text",{x:20,y:400,"class":"el"},"注：ReplicationRegisterError / cancelOp / dropCancelledOpTargetShard 均见 cluster/replication/consumer.go"));
+ var t=STEPS[cur];document.getElementById("et").textContent=t.title;document.getElementById("eb").textContent=t.body;document.getElementById("es").textContent=t.sym;
+ document.getElementById("no").textContent=cur+1;document.getElementById("tot").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").onclick=function(){var c=parseInt(document.getElementById("no").textContent,10)-2;if(c>=0)draw(c);};
+document.getElementById("next").onclick=function(){var c=parseInt(document.getElementById("no").textContent,10);if(c<STEPS.length)draw(c);};
+document.getElementById("reset").onclick=function(){draw(0);};
+draw(0);
+</script>
+</body>
+</html>
