@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>vqueue 里 il 与 dl 两个分队的布局</title>
+<!-- viz: project=vald feature=vqueue-dual-queue
+     source: pkg/agent/internal/vqueue/queue.go#vqueue
+     kind: struct-layout
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#dbe6e4;--bg:#fbfdfd;--paper:#f3f8f7;--slot:#eaf2f0;--slotline:#c5d8d4;--used:#bfe2d5;--hot:#176b55;--warn:#d0604f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:15px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .bar{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px}
+  button{font:inherit;border:1px solid #b9d0cb;border-radius:5px;background:#fff;color:#14524a;padding:3px 10px;cursor:pointer}
+  button:hover{background:#e4f1ed}
+  button:disabled{opacity:.4;cursor:default}
+  .quote{border-left:3px solid #2c8a77;background:var(--paper);padding:6px 10px;margin-bottom:10px;font-size:12px;color:#2a4441}
+  .row{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px;margin-bottom:8px}
+  .hd{display:flex;align-items:baseline;gap:8px;margin-bottom:6px}
+  .hd b{font-size:13px;color:#123f39}
+  .hd span{font-size:11px;color:#7a8b89;font-family:Consolas,monospace}
+  .slots{display:flex;flex-wrap:wrap;gap:5px}
+  .slot{width:118px;min-height:46px;border:1px solid var(--slotline);border-radius:5px;background:var(--slot);display:flex;flex-direction:column;align-items:center;justify-content:center;font-size:10px;font-family:Consolas,monospace;color:#45605c;padding:3px;text-align:center}
+  .slot.on{background:var(--used);border-color:#5aa893}
+  .slot.hot{background:#ffe6c9;border-color:#d89a55}
+  .slot.empty{background:#fff;color:#9aa8a6;border-style:dashed}
+  .tag{font-size:10px;color:#8a9a98;font-family:Consolas,monospace}
+  .note{margin-top:10px;border-top:1px dashed var(--line);padding-top:8px;font-size:12px;color:#314946}
+  .note b{color:#14524a}
+  .legend{display:flex;gap:12px;font-size:11px;color:var(--muted);margin:6px 0 2px;flex-wrap:wrap}
+  .legend i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:4px;vertical-align:-1px}
+</style>
+</head>
+<body>
+<h2 id="ttl">vqueue 里 il 与 dl 两个同步表的布局</h2>
+<div class="sub">同一把结构：插入队库存向量，删除队库只存时间戳；下标仅示意 Go map 的一格，哈希桶实现不在此展开。</div>
+<div class="bar"><button id="prev">上一步</button><button id="next">下一步</button><button id="reset">重来</button><span class="tag" id="stepno"></span></div>
+<div class="quote" id="quote"></div>
+<div id="heap"></div>
+<div class="legend"><span><i style="background:#bfe2d5;border:1px solid #5aa893"></i>有值</span><span><i style="background:#ffe6c9;border:1px solid #d89a55"></i>本步关注</span><span><i style="background:#fff;border:1px dashed #9aa8a6"></i>空槽</span></div>
+<div class="note" id="note"></div>
+<script>
+var STEPS = [
+  { q: "vqueue 结构体里是两个 sync.Map 加两个 uint64 计数：il/ic 管插入，dl/dc 管删除。",
+    il: ["h(a) → index", "h(b) → index", "空", "空"], dl: ["空", "空"], ic: "2", dc: "0",
+    note: "<b>index</b> 字段是 uuid、vector、timestamp；两个 map 都是 Map[string, index]，但删除队库的 vector 恒为 nil。" },
+  { q: "PushInsert 为本次写入构造 index{uuid, vector, timestamp}，按 uuid 放进 il；同一 uuid 再推只在同一格上换指针。",
+    il: ["h(a) → index", "h(b) → index", "空", "空"], dl: ["空", "空"], ic: "2", dc: "0",
+    note: "il 的键是 uuid，值含完整的 []float32 向量：这是插入队库比删除队库占内存大的直接原因。" },
+  { q: "PushDelete 构造的 index 只有 uuid 和时间戳，vector 为零值 nil，放进 dl；dc 从 0 变 1。",
+    il: ["h(a) → index", "h(b) → index", "空", "空"], dl: ["h(b) → index{ts, vec:nil}", "空"], ic: "2", dc: "1",
+    note: "删除队库不持有被删向量本身，只记“哪个 uuid 在什么时候删”。旧向量在 kvs/索引里，由 CreateIndex 的删除相去处理。" },
+  { q: "两个队库互不挤占：ic 与 dc 独立递增、独立递减，同一 uuid 可以同时各占一格。",
+    il: ["h(a) → index", "h(b) → index", "空", "空"], dl: ["h(b) → index{ts, vec:nil}", "空"], ic: "2", dc: "1",
+    note: "这就是双队库的全部：没有共享链表、没有全局锁，插与删各走各的 sync.Map；合并判断发生在读取与建图时。" }
+];
+var cur = 0;
+function render(){
+  var s = STEPS[cur];
+  document.getElementById("quote").textContent = s.q;
+  document.getElementById("stepno").textContent = "第 " + (cur+1) + " / " + STEPS.length + " 步";
+  function sl(arr, hot){
+    return arr.map(function(x, i){
+      var cls = "slot" + (x === "空" ? " empty" : "") + (hot && i === 0 ? " hot" : "");
+      return '<div class="' + cls + '">' + x + '</div>';
+    }).join("");
+  }
+  document.getElementById("heap").innerHTML =
+    '<div class="row"><div class="hd"><b>il</b><span>插入队库 sync.Map · ic = ' + s.ic + '</span></div><div class="slots">' + sl(s.il, false) + '</div></div>' +
+    '<div class="row"><div class="hd"><b>dl</b><span>删除队库 sync.Map · dc = ' + s.dc + '</span></div><div class="slots">' + sl(s.dl, false) + '</div></div>';
+  document.getElementById("note").innerHTML = s.note;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").onclick = function(){ if(cur>0){cur--;render();} };
+document.getElementById("next").onclick = function(){ if(cur<STEPS.length-1){cur++;render();} };
+document.getElementById("reset").onclick = function(){ cur = 0; render(); };
+render();
+window.__viz = { steps: STEPS.length, set: function(i){ cur = Math.max(0, Math.min(STEPS.length-1, i)); render(); }, get: function(){ return cur; } };
+</script>
+</body>
+</html>

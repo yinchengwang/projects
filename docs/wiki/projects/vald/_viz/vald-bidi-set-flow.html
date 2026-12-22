@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Set 写入正反两张表并带时间戳的推进</title>
+<!-- viz: project=vald feature=bidi-sharded-mapping
+     source: pkg/agent/internal/kvs/kvs.go#Set
+     kind: step-machine
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#dbe6e4;--bg:#fbfdfd;--paper:#f3f8f7}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:15px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .bar{display:flex;gap:6px;margin-bottom:8px;align-items:center}
+  button{font:inherit;border:1px solid #b9d0cb;border-radius:5px;background:#fff;color:#14524a;padding:3px 10px;cursor:pointer}
+  button:hover{background:#e4f1ed}
+  button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#176b55;font-size:13px}
+  .machine{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
+  .st{border:1px solid var(--line);border-radius:8px;background:#fff;padding:8px}
+  .st b{display:block;font-size:12px;color:#123f39;margin-bottom:4px}
+  .st code{font-family:Consolas,monospace;font-size:10.5px;color:#14524a;display:block;margin-bottom:3px}
+  .st.on{border-color:#2c8a77;background:#e8f5f0;box-shadow:inset 3px 0 #2c8a77}
+  .st.done{opacity:.6}
+  .st.bad{border-color:#d0604f}
+  table{width:100%;border-collapse:collapse;margin-top:10px;background:#fff}
+  th,td{border:1px solid var(--line);padding:5px 7px;font-family:Consolas,monospace;font-size:11px;text-align:left}
+  th{background:#eef4f2;color:#14524a}
+  td.chg{background:#ffe9c9}
+  .note{margin-top:10px;border-top:1px dashed var(--line);padding-top:8px;font-size:12px;color:#314946}
+  .note b{color:#14524a}
+</style>
+</head>
+<body>
+<h2>Set(uuid, oid, ts)：正向先落、反向再落、旧反向顺手清理</h2>
+<div class="sub">下表是正向表 uo[uuid] 与反向表 ou[oid] 的内容随步骤的推进（uuid 假设哈希到同一片）。</div>
+<div class="bar"><button id="prev">上一步</button><button id="next">下一步</button><button id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span></div>
+<div class="machine" id="machine"></div>
+<table><thead><tr><th>步骤</th><th>uo[u1]</th><th>uo[u2]</th><th>ou[7]</th><th>ou[8]</th><th>ou[9]</th></tr></thead><tbody id="tb"></tbody></table>
+<div class="note" id="note"></div>
+<script>
+var STEPS = [
+  { on: 0, u1: "(空)", u2: "(空)", o7: "(空)", o8: "(空)", o9: "(空)",
+    note: "初始状态：新 key 不存在，u1/u2 都还没写入。" },
+  { on: 1, u1: "{7, 100}", u2: "(空)", o7: "(空)", o8: "(空)", o9: "(空)",
+    note: "正向片 uo[key] 加锁，建 map 若为空，写 u1 → {value:7, timestamp:100}，开锁。" },
+  { on: 2, u1: "{8, 200}", u2: "(空)", o7: "{u1, 100}", o8: "{u1, 200}", o9: "(空)",
+    note: "同一 uuid 重新 Set 到新 oid 8：正向条目的 value 从 7 改成 8；然后锁旧 oid 7 所在的反向片，发现 ou[7] 的值确实是 u1，删掉。" },
+  { on: 3, u1: "{8, 200}", u2: "{9, 300}", o7: "(空)", o8: "{u1, 200}", o9: "{u2, 300}",
+    note: "第二次换值：先删 ou[8] 里指向 u1 的旧条，再写 ou[9] 的 u2 → 9。注意 Set 里没有与其它 Set 的比较——它无条件覆盖正向条目，时间戳由调用方保证。" }
+];
+var cur = 0;
+function render(){
+  document.getElementById("cur").textContent = cur + 1;
+  var s = STEPS[cur];
+  var labels = [
+    ["锁 uo 片", "uo.mu.Lock()", "已存在则记下旧 ValueStructUo"],
+    ["写正向条目", "uo.m[key] = {val, ts}", "loaded 为真时还会清理旧反向条"],
+    ["写反向条目", "ou.m[val] = {key, ts}", "ou.mu.Lock 罩住这一行"],
+    ["解锁", "uo.mu.Unlock() / ou.mu.Unlock()", "两个锁分开加、分开放"]
+  ];
+  document.getElementById("machine").innerHTML = labels.map(function(l, i){
+    var cls = "st" + (i === s.on ? " on" : (i < s.on ? " done" : ""));
+    return '<div class="' + cls + '"><b>' + l[0] + '</b><code>' + l[1] + '</code>' + l[2] + '</div>';
+  }).join("");
+  document.getElementById("tb").innerHTML = '<tr><td>' + (cur+1) + '</td><td>' + s.u1 + '</td><td>' + s.u2 + '</td><td class="' + (s.on===2?'chg':'') + '">' + s.o7 + '</td><td class="' + (s.on>=2?'chg':'') + '">' + s.o8 + '</td><td>' + s.o9 + '</td></tr>';
+  document.getElementById("note").textContent = s.note;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").onclick = function(){ if(cur>0){cur--;render();} };
+document.getElementById("next").onclick = function(){ if(cur<STEPS.length-1){cur++;render();} };
+document.getElementById("reset").onclick = function(){ cur = 0; render(); };
+render();
+window.__viz = { steps: STEPS.length, set: function(i){ cur = Math.max(0, Math.min(STEPS.length-1, i)); render(); }, get: function(){ return cur; } };
+</script>
+</body>
+</html>

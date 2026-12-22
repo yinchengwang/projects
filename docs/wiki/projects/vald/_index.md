@@ -118,6 +118,12 @@ refs:
 
 - **v2 新增**：[`f34-ngt-start-auto-index.md`](f34-ngt-start-auto-index.md) —— NGT 服务启动：随机延迟后的四路 ticker 与自动索引水位
 
+- **v2 新增**：[`f35-vqueue-dual-queue.md`](f35-vqueue-dual-queue.md) —— vqueue 插入删除双队列：写请求先进两个内存队列，建图时才真正落地
+
+- **v2 新增**：[`f36-newest-wins-timestamp.md`](f36-newest-wins-timestamp.md) —— newest-wins 时间戳判定：同一 uuid 的插入与删除谁新谁赢
+
+- **v2 新增**：[`f37-bidi-sharded-mapping.md`](f37-bidi-sharded-mapping.md) —— bidi 双向映射：512 分片的 uuid↔oid 两张表，单把分片锁与时间戳更新
+
 ## 源码落点
 
 | 路径 | 符号 | 作用 |

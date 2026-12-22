@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>一次过期插入被丢弃前后的 kvs 与队列状态</title>
+<!-- viz: project=vald feature=newest-wins-timestamp
+     source: pkg/agent/core/ngt/service/ngt.go#CreateIndex
+     kind: state-diff
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#dbe6e4;--bg:#fbfdfd;--paper:#f3f8f7}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:15px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .bar{display:flex;gap:6px;margin-bottom:8px;align-items:center}
+  button{font:inherit;border:1px solid #b9d0cb;border-radius:5px;background:#fff;color:#14524a;padding:3px 10px;cursor:pointer}
+  button:hover{background:#e4f1ed}
+  button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#176b55;font-size:13px}
+  .cols{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+  .col{border:1px solid var(--line);border-radius:8px;background:#fff;padding:10px}
+  .col h3{margin:0 0 6px;font-size:12.5px;color:#123f39}
+  .kv{font-family:Consolas,monospace;font-size:11.5px;background:var(--paper);border:1px solid var(--line);border-radius:4px;padding:4px 8px;margin-top:4px;color:#14524a}
+  .kv.chg{background:#ffe9c9;border-color:#d89a55;color:#8a4a12}
+  .kv.same{opacity:.75}
+  .note{margin-top:10px;border-top:1px dashed var(--line);padding-top:8px;font-size:12px;color:#314946}
+  .note b{color:#14524a}
+  .badge{display:inline-block;border-radius:4px;padding:1px 6px;font-size:11px;margin-left:4px;border:1px solid #9cc9bd;background:#e2f4ec;color:#14524a}
+  .badge.same{border-color:#b9c9c6;background:#eef4f2;color:#45605c}
+</style>
+</head>
+<body>
+<h2>过期插入被丢弃：kvs 不变，队列也退回原样</h2>
+<div class="sub">场景：kvs 里 u1 的 oid=7、时间戳 200；队列中躺着一条时间戳 150 的插入。左边是处理前，右边是本步处理后。</div>
+<div class="bar"><button id="prev">上一步</button><button id="next">下一步</button><button id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span></div>
+<div class="cols">
+  <div class="col"><h3 id="lh">处理前</h3><div id="left"></div></div>
+  <div class="col"><h3 id="rh">处理后</h3><div id="right"></div></div>
+</div>
+<div class="note" id="note"></div>
+<script>
+var STEPS = [
+  { bg: "kvs[u1] = oid 7, ts=200", q: "il: u1@150（旧）", bq: "il: u1@150（旧）", note: "队列里的插入 150 比 kvs 里已经索引的 200 旧，这条插入是过期写入。",
+    hl: 0, hr: 0 },
+  { bg: "kvs[u1] = oid 7, ts=200", q: "il: u1@150（旧）", bq: "il: u1@150（还在）", note: "这一条是 CreateIndex 的插入相回调挡下的：入口读到 kvs 时间戳 kts=200，发现不满足 kts < timestamp，于是本条不被处理。",
+    hl: 0, hr: 0 },
+  { bg: "kvs[u1] = oid 7, ts=200", q: "il: u1@150（旧）", bq: "il: 空（已摘掉）", note: "回调返回 true 表示这条已经处理完毕，外面的 RangePopInsert 随即 popIfSame 把它从 il 摘掉；kvs 依旧没有动。",
+    hl: 0, hr: 1 },
+  { bg: "kvs[u1] = oid 7, ts=200", q: "il: u1@150（旧）", bq: "kvs[u1] = oid 7, ts=200（未变）", note: "最终 kvs 没变：没有 <code>kvs.Set</code>、没有 <code>core.Insert</code>、没有 oid 变更。幂等不是靠去重表，而是靠这次时间戳比较直接返回真。",
+    hl: 0, hr: 0 }
+];
+var cur = 0;
+function kv(label, val, cls){ return '<div class="kv ' + cls + '"><b>' + label + '</b> ' + val + '</div>'; }
+function render(){
+  document.getElementById("cur").textContent = cur + 1;
+  var s = STEPS[cur];
+  document.getElementById("left").innerHTML = kv("kvs:", s.bg, "") + kv("队列:", s.q, "");
+  document.getElementById("right").innerHTML = kv("kvs:", s.bg, s.hr === 0 && cur >= 3 ? "same" : "") + kv("队列:", s.bq, s.hr ? "chg" : "");
+  document.getElementById("note").innerHTML = s.note;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").onclick = function(){ if(cur>0){cur--;render();} };
+document.getElementById("next").onclick = function(){ if(cur<STEPS.length-1){cur++;render();} };
+document.getElementById("reset").onclick = function(){ cur = 0; render(); };
+render();
+window.__viz = { steps: STEPS.length, set: function(i){ cur = Math.max(0, Math.min(STEPS.length-1, i)); render(); }, get: function(){ return cur; } };
+</script>
+</body>
+</html>

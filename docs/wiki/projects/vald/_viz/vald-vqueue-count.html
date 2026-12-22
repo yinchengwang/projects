@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>插入队列与删除队列此刻的条目与计数</title>
+<!-- viz: project=vald feature=vqueue-dual-queue
+     source: pkg/agent/internal/vqueue/queue.go#IVQLen
+     kind: collection-state
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#dbe6e4;--bg:#fbfdfd;--paper:#f3f8f7}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:15px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .bar{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px;align-items:center}
+  button{font:inherit;border:1px solid #b9d0cb;border-radius:5px;background:#fff;color:#14524a;padding:3px 10px;cursor:pointer}
+  button:hover{background:#e4f1ed}
+  button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#176b55;font-size:13px}
+  .cards{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+  .card{border:1px solid var(--line);border-radius:8px;background:#fff;padding:10px}
+  .card h3{margin:0 0 6px;font-size:12.5px;color:#123f39}
+  .cnt{font-family:Consolas,monospace;font-size:20px;color:#176b55}
+  .cnt small{font-size:11px;color:#8a9a98;margin-left:4px}
+  .item{display:flex;justify-content:space-between;font-family:Consolas,monospace;font-size:11px;background:var(--paper);border:1px solid var(--line);border-radius:4px;padding:3px 7px;margin-top:4px}
+  .item.bad{background:#ffe9e0;border-color:#e0a184;color:#8a3a24}
+  .item.new{background:#e2f4ec;border-color:#78bfa6;color:#14624f}
+  .empty{font-size:11px;color:#8a9a98;font-family:Consolas,monospace;padding:3px 0}
+  .sum{margin-top:10px;font-size:12px;border-top:1px dashed var(--line);padding-top:8px}
+  .sum code{background:#eef4f2;border-radius:3px;padding:0 5px;font-size:11.5px}
+  .note{margin-top:8px;font-size:12px;color:#314946}
+  .row{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;margin-top:10px}
+  .cell{border:1px solid var(--line);border-radius:6px;background:#eef5f3;padding:6px 8px;font-family:Consolas,monospace;font-size:11px;min-height:40px}
+  .cell b{display:block;color:#14624f;font-size:10px}
+  .chip{display:inline-block;border-radius:4px;padding:1px 5px;margin:1px 2px 1px 0;font-size:10px;background:#e2f4ec;border:1px solid #78bfa6;color:#14624f}
+  .chip.new{background:#ffe9c9;border-color:#d89a55;color:#8a4a12}
+  .chip.none{background:#fff;border:1px dashed #b9c9c6;color:#9aa8a6}
+  .chip.il{background:#d8efe6;border-color:#5aa893}
+</style>
+</head>
+<body>
+<h2>两个队列此刻各自的条目与计数</h2>
+<div class="sub">ic / dc 是 atomic 计数的快照，只增不减地跟着地图的插入与弹出走。</div>
+<div class="bar"><button id="prev">上一步</button><button id="next">下一步</button><button id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span></div>
+<div class="cards">
+  <div class="card"><h3>插入队列 il</h3><div class="cnt" id="ic"></div><div id="ilitems"></div></div>
+  <div class="card"><h3>删除队列 dl</h3><div class="cnt" id="dc"></div><div id="ditems"></div></div>
+</div>
+<div class="sum" id="sum"></div>
+<div class="row" id="strip"></div>
+<div class="note" id="note"></div>
+<script>
+var STEPS = [
+  { ic: 0, dc: 0, il: [], dl: [],
+    sum: "CreateIndex 入口算 <code>ic := IVQLen() + DVQLen()</code>，等于 <b>0</b> 时直接回 ErrUncommittedIndexNotFound。",
+    note: "刚启动时两个队列都是空的：没有未提交插入，也没有待删除 uuid，建索引无事可做。" },
+  { ic: 3, dc: 0, il: [["u-1", 100], ["u-2", 110], ["u-3", 120]], dl: [],
+    sum: "ic = <b>3</b>，dc = <b>0</b>，总量 = <b>3</b>：入口校验放行。",
+    note: "三次 PushInsert 各自让 ic 加一；键不重复时计数器每一次都加，重复推送同一个 uuid 则只在同一格上换指针。" },
+  { ic: 3, dc: 1, il: [["u-1", 100], ["u-2", 110], ["u-3", 120]], dl: [["u-2", 130, "new"]],
+    sum: "ic = <b>3</b>，dc = <b>1</b>，总量 = <b>4</b>：两个队列都被算进总量。",
+    note: "PushDelete 只让 dc 加一，不会立刻把 u-2 从 il 里摘掉；u-2 同时出现在两边，删与插谁新由读取和建图时比较时间戳决定。" },
+  { ic: 3, dc: 3, il: [["u-1", 100], ["u-2", 110], ["u-3", 120]], dl: [["u-2", 130], ["u-4", 140, "new"], ["u-5", 150, "new"]],
+    sum: "ic = <b>3</b>，dc = <b>3</b>，总量 = <b>6</b>：即使 il 为空，只要有删除待处理，总量仍不为 0。",
+    note: "两条删除被推进来，il 一条没少；只要三者相加不为 0，CreateIndex 就不会以“无可提交”提前返回。" }
+];
+var cur = 0;
+function item(x){ return '<div class="item' + (x[2] ? ' ' + x[2] : '') + '"><span>' + x[0] + '</span><span>ts=' + x[1] + '</span></div>'; }
+function render(){
+  var s = STEPS[cur];
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("ic").innerHTML = s.ic + '<small>IVQLen()</small>';
+  document.getElementById("dc").innerHTML = s.dc + '<small>DVQLen()</small>';
+  document.getElementById("ilitems").innerHTML = s.il.length ? s.il.map(item).join("") : '<div class="empty">（空）</div>';
+  document.getElementById("ditems").innerHTML = s.dl.length ? s.dl.map(item).join("") : '<div class="empty">（空）</div>';
+  document.getElementById("sum").innerHTML = s.sum;
+  document.getElementById("note").textContent = s.note;
+  var strip = "";
+  for (var k = 0; k < 9; k++) {
+    var li = s.il[k] || null, di = s.dl[k] || null;
+    var tags = [];
+    if (li) tags.push('<span class="chip il">' + li[0] + ' · il t=' + li[1] + '</span>');
+    if (di) tags.push('<span class="chip' + (di[2] ? ' new' : '') + '">' + di[0] + ' · dl t=' + di[1] + '</span>');
+    strip += '<div class="cell"><b>槽 ' + (k+1) + '</b>' + (tags.length ? tags.join("") : '<span class="chip none">空</span>') + '</div>';
+  }
+  document.getElementById("strip").innerHTML = strip;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").onclick = function(){ if(cur>0){cur--;render();} };
+document.getElementById("next").onclick = function(){ if(cur<STEPS.length-1){cur++;render();} };
+document.getElementById("reset").onclick = function(){ cur = 0; render(); };
+render();
+window.__viz = { steps: STEPS.length, set: function(i){ cur = Math.max(0, Math.min(STEPS.length-1, i)); render(); }, get: function(){ return cur; } };
+</script>
+</body>
+</html>
