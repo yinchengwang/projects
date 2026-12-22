@@ -231,3 +231,4 @@ Vespa 是大规模实时搜索与向量检索平台：把文档建模、查询�
 **但有一处成熟度差距值得主核与 agent 特别警惕：「执行画像、配置来源、等待关系、变更日志要能查询」。** 主核有 `EXPLAIN ANALYZE`、`pg_settings.source`、`pg_locks` / `pg_stat_activity.wait_event_type`、WAL 重放；Vespa 虽然用 OTel span 与 `ReachabilityResult` 做诊断，**但没有把它们做成可查询的产品化视图**。
 
 **对 AI 工程，这十条机制直接可用。** 其一，**规划与执行分层**。其二，**内外 ID 分离**。其三，**打分降级与可解释**。其四，**不可变责任链 + 审计**。其五，**索引写操作可重放**。其六，**超时下沉到最内层循环**。其七，**配置来源可查询**。
+- **v2 新增**：[f78-document-db-reconfig.md](f78-document-db-reconfig.md) —— 文档库重配置的准备结果、主线程提交与应用边界。
