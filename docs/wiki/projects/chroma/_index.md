@@ -202,6 +202,7 @@ refs:
 - **v2 新增**：[`f84-compute-unused-files-diff.md`](f84-compute-unused-files-diff.md) —— ComputeUnusedFiles 未用文件计算：校验版本历史与最小保留数，对相邻版本展开稀疏索引根的块并作差，旧 HNSW/USearch 和 Bloom filter 分类型归类到两个输出向量，不直接执行存储删除
 - **v2 新增**：[`f85-truncate-dirty-log-gc.md`](f85-truncate-dirty-log-gc.md) —— TruncateDirtyLog：仅按当前成员及游标做旧调度日志的 WAL3 三阶段回收，先持久更新清单再删段；区分跳过与部分失败
 - **v2 新增**：[`f86-storage-s3-object-backends.md`](f86-storage-s3-object-backends.md) —— Storage 与 S3Storage：枚举门面统一调用但不抹平后端条件写与流能力；Key、桶与分片边界，ObjectStorage 为 GCS 适配
+- **v2 新增**：[`f87-admissioncontrolleds3.md`](f87-admissioncontrolleds3.md) —— AdmissionControlledS3Storage：存储入口的计数槽并发许可与普通读合并，优先级升级、取消、强一致与多段写的真实边界
 
 ## 源码落点
 
