@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>根协调在集群各组件之上的位置</title>
+<!-- viz: project=milvus feature=rootcoord-metadata-steward
+     source: internal/rootcoord/root_coord.go#Core
+     source: internal/rootcoord/ddl_callbacks_create_collection.go#applyCollectionCreation
+     kind: arch-layers
+-->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --l0:#c3e3d6;--l1:#d8ecdf;--l2:#e6f2ea;--l3:#f2f7f4;--hot:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .layers{display:flex;flex-direction:column;gap:5px}
+  .layer{border:1px solid var(--line);border-radius:7px;padding:7px 9px;background:var(--paper)}
+  .layer.L0{background:var(--l0)}.layer.L1{background:var(--l1)}.layer.L2{background:var(--l2)}.layer.L3{background:var(--l3)}
+  .layer .hd{display:flex;align-items:baseline;gap:7px;margin-bottom:4px}
+  .layer .tag{font:9.5px/1 Consolas,monospace;color:#5d716e;background:#fff;border:1px solid var(--line);border-radius:3px;padding:2px 5px}
+  .layer .name{font-size:11.5px;font-weight:700;color:#123f39}
+  .boxes{display:flex;gap:5px;flex-wrap:wrap}
+  .bx{border:1px solid #a8c4be;border-radius:5px;background:#fff;padding:4px 8px;font-size:10.5px;color:#2c4a44;cursor:pointer}
+  .bx.hot{background:#176b55;border-color:#176b55;color:#fff;font-weight:700}
+  .bx .sm{font-size:8.5px;color:#8a9a98;display:block}.bx.hot .sm{color:#c9e6db}
+  .detail{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:74px}
+  .detail .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .detail .body{font-size:11.5px;line-height:1.7}
+  .controls{display:flex;gap:9px;margin-top:9px}
+  .controls button{font:inherit;font-size:11px;border:1px solid var(--line);border-radius:7px;padding:5px 10px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+</style>
+</head>
+<body>
+<h2>四层位置：客户端语义请求 → 协调层决策 → 执行的组件状态 → 内核存储</h2>
+<div class="sub">点任一模块看它是「认定的元数据」还是「消费元数据的组件」。根协调只在中间两层做决策，不碰数据本身。</div>
+<div class="layers" id="layers"></div>
+<div class="controls"><button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button></div>
+<div class="detail" id="detail"></div>
+<script>
+var LAYERS=[
+ {tag:"L0",name:"客户端与 Proxy",boxes:[
+   {id:"sdk",text:"SDK / REST",sm:"CreateCollection 等",d:"用户发来的 CreateCollection、DropCollection、CreateAlias 请求先到 Proxy；Proxy 做鉴权、参数与 Schema 的初步检查，再把语义操作转给 MixCoord。Proxy 不是元数据的权威。"},
+   {id:"proxy",text:"Proxy",sm:"校验后转发",d:"Proxy 自身有 MetaCache 和路由表，但它只是缓存：RootCoord 在 DDL 完成后会向 Proxy 发 InvalidateCollMetaCache，驱逐旧视图。"}]},
+ {tag:"L1",name:"协调层（决策）",boxes:[
+   {id:"root",text:"RootCoord（Core）",sm:"本页主角",d:"Core 装配 meta(IMetaTable)、scheduler、broker、ddlTsLockManager；CreateCollection 等入口先检查状态健康，再走 broadcast* 发起广播。它定义「集合存在、叫什么、挂哪些分区与渠道」，不保存任何向量。"},
+   {id:"ddl",text:"DDLCallback",sm:"ack 时落元数据",d:"RegisterDDLCallbacks 注册 createCollectionV1AckCallback 等回调；广播被控制通道 ack 后才执行 applyCollectionCreation，把 CollectionCreated 的模型交给 MetaTable。"},
+   {id:"mix",text:"MixCoord",sm:"组合协调接口",d:"Core 通过 c.mixCoord 调 WatchChannels、DropVirtualChannel、CreateCollectionDataView；这些是向其他协调者的转调，不归 RootCoord 自己实现。"}]},
+ {tag:"L2",name:"执行层与消息层（消费）",boxes:[
+   {id:"stream",text:"Broadcast / Streaming",sm:"广播与 ack",d:"broadcaster 持资源键锁（集合名或数据库名），消息广播到若干 vchannel；控制通道返回的 timeTick 成为集合创建时间与 start position 的依据。"},
+   {id:"data",text:"DataCoord / DataNode",sm:"段与 binlog",d:"DataCoord 接收 WatchChannels 后才开始跟踪该集合的虚拟通道；数据节点写段、落 binlog。RootCoord 从不读这些文件。"},
+   {id:"query",text:"QueryCoord / QueryNode",sm:"加载与检索",d:"QueryCoord 读集合目标、副本与段分布；QueryNode 在内存里加列与索引。删除集合时 RootCoord 的 ack 回调先让 QueryCoord 释放 load config，再删索引。"}]},
+ {tag:"L3",name:"元数据存储（权威）",boxes:[
+   {id:"kv",text:"MetaTable + Catalog",sm:"内存视图与持久化",d:"MetaTable 里有 dbName2Meta、collID2Meta、names、aliases、partitionName2ID；Catalog 是根协调元数据存储接口，etcd 实现是 rootcoord 的 kv.MetaKv。它们一起定义集合、分区、别名与权限的权威副本。"}]}
+];
+var IDX={};
+LAYERS.forEach(function(l){l.boxes.forEach(function(b){IDX[b.id]=b;});});
+var i=0, layers=document.getElementById('layers'), detail=document.getElementById('detail');
+function render(){
+  layers.innerHTML=''; detail.innerHTML='';
+  LAYERS.forEach(function(l,k){
+    var d=document.createElement('div'); d.className='layer L'+k;
+    if(k===i) d.style.boxShadow='0 0 0 2px var(--hot) inset';
+    d.innerHTML='<div class="hd"><span class="tag">'+l.tag+'</span><span class="name">'+l.name+'</span></div>';
+    var bx=document.createElement('div'); bx.className='boxes';
+    l.boxes.forEach(function(b){
+      var el=document.createElement('div'); el.className='bx'+(k===i?' hot':'');
+      el.innerHTML=b.text+'<span class="sm">'+b.sm+'</span>';
+      el.onclick=function(){show(b);};
+      bx.appendChild(el);
+    });
+    d.appendChild(bx); layers.appendChild(d);
+  });
+  detail.innerHTML='<div class="title">'+LAYERS[i].name+'</div><div class="body">'+LAYERS[i].boxes.map(function(b){return b.d;}).join(' ')+'</div>';
+}
+function show(b){ detail.innerHTML='<div class="title">'+b.text+'</div><div class="body">'+b.d+'</div>'; }
+document.getElementById('next').onclick=function(){ i=(i+1)%LAYERS.length; render(); };
+document.getElementById('prev').onclick=function(){ i=(i+LAYERS.length-1)%LAYERS.length; render(); };
+render();
+</script>
+</body>
+</html>

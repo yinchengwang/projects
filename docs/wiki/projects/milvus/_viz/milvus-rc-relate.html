@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>集合元数据到分区、别名与渠道的引用网</title>
+<!-- viz: project=milvus feature=rootcoord-metadata-steward
+     source: internal/rootcoord/meta_table.go#MetaTable
+     source: internal/rootcoord/ddl_callbacks_create_collection.go#applyCollectionCreation
+     source: internal/rootcoord/ddl_callbacks_drop_collection.go#dropCollectionV1AckCallback
+     kind: graph-relate
+-->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--node:#cfe8de;--edge:#8aa8a2;--hot:#d0604f;--accent:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .canvas{position:relative;border:1px solid var(--line);border-radius:10px;background:var(--paper);overflow:auto}
+  svg{display:block}
+  .node-rect{cursor:pointer}.node-rect:hover{filter:brightness(1.06)}
+  .node-label{font-size:11.5px;font-weight:600;pointer-events:none;fill:#1b3f39}
+  .node-sub{font-size:9.5px;pointer-events:none;fill:#5d716e}
+  .edge-line{stroke:var(--edge);stroke-width:1.4;fill:none}
+  .edge-label{font-size:9.5px;fill:#7b8f8b;pointer-events:none}
+  .edge-line.hot{stroke:var(--hot);stroke-width:2.4}
+  .node-rect.hot{stroke:var(--hot);stroke-width:2}
+  .detail{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 12px;min-height:74px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}.detail .meta{color:var(--muted);font-size:10.5px;margin-top:2px;font-family:Consolas,monospace}
+  .detail ul{margin:5px 0 0;padding-left:18px}.detail li{margin:2px 0}
+  .controls{display:flex;gap:8px;margin-top:9px}
+  .controls button{font:inherit;font-size:11px;border:1px solid var(--line);border-radius:7px;padding:4px 10px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .note{margin-top:9px;font-size:10.5px;color:#8a9a98}
+</style>
+</head>
+<body>
+<h2>一张集合引用四面：分区、虚拟渠道、别名、名字索引各执一个 ID</h2>
+<div class="sub">点节点高亮相连的边；用「下一步」走一遍「建集合 → 当前拓扑 → 删集合」。所有键名取自 MetaTable 字段。</div>
+<div class="canvas" id="canvas"></div>
+<div class="controls"><button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button><span id="no" style="font-size:11px;color:#728182"></span></div>
+<div class="detail" id="detail"><span class="k">点一个节点</span></div>
+<div class="note">边标签写的是真实的字段或调用：collID2Meta / partitionName2ID / VirtualChannelNames / aliases / names / dropCollectionV1AckCallback。</div>
+<script>
+var W=700, H=330;
+var STATES = [
+ {name:"建集完成：四个方向的引用刚建立",
+  nodes:[
+   {id:"db",label:"Database",sub:"dbName2Meta[默认库]",x:24,y:128,w:120,h:46,detail:{title:"Database 模型",meta:"dbName2Meta / dbID2Name",lines:["db.ID 与 db.Name 都入表；集合用 DBID 与 DBName 两个字段指向它。"]}},
+   {id:"coll",label:"Collection",sub:"collID2Meta[ID]",x:250,y:128,w:140,h:50,detail:{title:"model.Collection",meta:"CollectionID, Name, State=CollectionCreated",lines:["State 只允许 CollectionCreated 或 CollectionRestoring 才能被 AddCollection 接收。","ShardsNum = len(VirtualChannelNames)；Partitions 数组由消息里的 PartitionIDs 构造。"]}},
+   {id:"parts",label:"Partitions",sub:"Partitions[] / partitionName2ID",x:490,y:24,w:170,h:46,detail:{title:"分区（每个集合多个）",meta:"PartitionID, PartitionName, CollectionID",lines:["建集时展示名 _default 的分区作为 PartitionID 随消息下发；AddCollection 遍历可用分区写入 partitionName2ID。","CreatePartition 先 GetPartitionIDByName 判重，再经 AddPartition 追加并发布 QueryViews 资源。"]}},
+   {id:"vch",label:"Virtual channels",sub:"VirtualChannelNames / ShardInfos",x:490,y:92,w:170,h:46,detail:{title:"渠道（每分片一条 vchannel）",meta:"ShardInfo{VChannelName, PChannelName}",lines:["NewCreateCollection 消息按 shard 广播到每个 vchannel；控制通道 timeTick 成为 CreateTime。","StartPositions 从各 vchannel 的追加结果 MessageID 生成；AddCollection 还会向 PChannelStatsManager 加这些 vchannel。"]}},
+   {id:"names",label:"names",sub:"nameDb: 库→名→ID",x:490,y:160,w:170,h:44,detail:{title:"names 是集合名索引",meta:"mt.names.insert(dbName, Name, CollectionID)",lines:["按库名分桶；GetCollectionID 先查 aliases 再查 names。","RemoveCollection 用 removeIfMatched 按持有 ID 删，避免误删同名新集合。"]}},
+   {id:"aliases",label:"aliases",sub:"nameDb: 别名→collID",x:490,y:228,w:170,h:46,detail:{title:"aliases 由 AlterAlias 维护",meta:"mt.aliases.insert(dbName, alias, header.CollectionId)",lines:["创建与修改别名都走 AlterAliasMessageV2 广播，控制通道 ack 后 mt.AlterAlias 先写 catalog 再插内存。","删除走 DropAliasMessageV2：先 catalog.DropAlias 再 mt.aliases.remove。"]}}
+  ],
+  edges:[
+   {from:"db",to:"coll",label:"DBID / DBName",curve:0},
+   {from:"coll",to:"parts",label:"Partitions",curve:0},
+   {from:"coll",to:"vch",label:"ShardsNum",curve:0},
+   {from:"coll",to:"names",label:"CollectionID",curve:0},
+   {from:"coll",to:"aliases",label:"CollectionID",curve:0}
+  ]},
+ {name:"删除 ack：先墓碑后拆引用",
+  nodes:[
+   {id:"coll",label:"Collection",sub:"State=CollectionDropping",x:250,y:128,w:140,h:50,detail:{title:"markCollectionDropping",meta:"persistCollectionDropping → setCollectionLocked",lines:["DropCollection 先在 catalog.AlterCollection 写 Dropping 墓碑，再更新内存 state。","Available 计数减一，PChannelStatsManager 移除这些 vchannel。"]}},
+   {id:"gc",label:"tombstoneSweeper",sub:"collectionTombstone{collectionID}",x:24,y:128,w:150,h:46,detail:{title:"异步 GC 墓碑",meta:"newCollectionTombstone(meta, broker, collectionID)",lines:["ConfirmCanBeRemoved 调 broker.GcConfirm(collectionID, AllPartitionsID) 问其他协调者还有无引用。","Remove 调 meta.RemoveCollection 才做最终物理删除。"]}},
+   {id:"parts",label:"Partitions",sub:"随删除消息一起清",x:490,y:24,w:170,h:46,detail:{title:"分区的生命周期",meta:"RemoveCollection 时 model 克隆 Partitions 传入 catalog.DropCollection",lines:["catalog.DropCollection 的 newColl 带上 Partitions、Fields、Aliases、Functions，键值存储可以一并回收。"]}},
+   {id:"vch",label:"Virtual channels",sub:"DropVirtualChannel",x:490,y:92,w:170,h:46,detail:{title:"按 vchannel 逐个删",meta:"c.mixCoord.DropVirtualChannel(ctx, &datapb.DropVirtualChannelRequest{ChannelName: vchannel})",lines:["ack 回执里非控制通道的结果会逐个触发 DropVirtualChannel；控制通道则先处理 release、drop index、tombstone。"]}},
+   {id:"names",label:"names",sub:"removeIfMatched(db, name, collID)",x:490,y:160,w:170,h:46,detail:{title:"删名先核对归属",meta:"removeAllNamesIfMatchedInternal",lines:["同时调用 mt.names.removeIfMatched 与 mt.aliases.removeIfMatched；ID 不同则不动，保护同名新建集合。"]}},
+   {id:"aliases",label:"aliases",sub:"同样 removeIfMatched",x:490,y:228,w:170,h:46,detail:{title:"别名随集合删除",meta:"listAliasesByID → allNames",lines:["RemoveCollection 先用 listAliasesByID(collectionID) 取得该集合全部别名，经 catalog.DropCollection 写入，再同步清内存。"]}}
+  ],
+  edges:[
+   {from:"gc",to:"coll",label:"GcConfirm",curve:0},
+   {from:"coll",to:"parts",label:"随 DropCollection",curve:0},
+   {from:"coll",to:"vch",label:"逐条 Drop",curve:0},
+   {from:"coll",to:"names",label:"归属校验",curve:0},
+   {from:"coll",to:"aliases",label:"归属校验",curve:0}
+  ]}
+];
+var st=0, canvas=document.getElementById('canvas'), detail=document.getElementById('detail'), no=document.getElementById('no');
+function nodeById(id){ var s=STATES[st]; for(var k=0;k<s.nodes.length;k++) if(s.nodes[k].id===id) return s.nodes[k]; return null; }
+function center(n,side){ if(side==='l') return {x:n.x,y:n.y+n.h/2}; if(side==='r') return {x:n.x+n.w,y:n.y+n.h/2}; if(side==='t') return {x:n.x+n.w/2,y:n.y}; return {x:n.x+n.w/2,y:n.y+n.h}; }
+function edgePath(a,b,curve){
+  var dx=(b.x+b.w/2)-(a.x+a.w/2), dy=(b.y+b.h/2)-(a.y+a.h/2), from, to;
+  if(Math.abs(dx)>=Math.abs(dy)){from=center(a,dx>=0?'r':'l');to=center(b,dx>=0?'l':'r');}else{from=center(a,dy>=0?'b':'t');to=center(b,dy>=0?'t':'b');}
+  return {d:'M'+from.x+','+from.y+' L'+to.x+','+to.y, mid:{x:(from.x+to.x)/2,y:(from.y+to.y)/2}};
+}
+function render(){
+  var s=STATES[st], svg=['<svg viewBox="0 0 '+W+' '+H+'" width="100%" height="'+H+'" xmlns="http://www.w3.org/2000/svg">'];
+  s.edges.forEach(function(e,k){
+    var a=nodeById(e.from), b=nodeById(e.to); if(!a||!b) return;
+    var p=edgePath(a,b,e.curve||0);
+    svg.push('<path class="edge-line" data-edge="'+k+'" d="'+p.d+'"></path>');
+    svg.push('<text class="edge-label" x="'+p.mid.x+'" y="'+(p.mid.y-6)+'" text-anchor="middle">'+e.label+'</text>');
+  });
+  s.nodes.forEach(function(n){
+    svg.push('<g data-node="'+n.id+'">');
+    svg.push('<rect class="node-rect" x="'+n.x+'" y="'+n.y+'" width="'+n.w+'" height="'+n.h+'" rx="8" fill="#cfe8de" stroke="#a9cfc2"></rect>');
+    svg.push('<text class="node-label" x="'+(n.x+n.w/2)+'" y="'+(n.y+19)+'" text-anchor="middle">'+n.label+'</text>');
+    svg.push('<text class="node-sub" x="'+(n.x+n.w/2)+'" y="'+(n.y+33)+'" text-anchor="middle">'+n.sub+'</text>');
+    svg.push('</g>');
+  });
+  svg.push('</svg>'); canvas.innerHTML=svg.join('');
+  bind(); no.textContent='状态 '+(st+1)+' / '+STATES.length+'：'+s.name;
+}
+function bind(){
+  document.querySelectorAll('[data-node]').forEach(function(g){
+    g.addEventListener('click',function(){ var n=nodeById(g.dataset.node); highlight(n.id); showNode(n); });
+  });
+}
+function highlight(id){
+  var s=STATES[st];
+  document.querySelectorAll('.edge-line').forEach(function(line){ var e=s.edges[Number(line.dataset.edge)]; line.classList.toggle('hot',e.from===id||e.to===id); });
+  document.querySelectorAll('[data-node]').forEach(function(g){
+    var rel=g.dataset.node===id||s.edges.some(function(e){return (e.from===id&&e.to===g.dataset.node)||(e.to===id&&e.from===g.dataset.node);});
+    g.querySelector('.node-rect').classList.toggle('hot',g.dataset.node===id);
+    g.style.opacity=rel?'1':'0.55';
+  });
+}
+function showNode(n){
+  var outs=[];
+  outs.push('<span class="k">'+n.detail.title+'</span>');
+  outs.push('<div class="meta">'+n.detail.meta+'</div>');
+  outs.push('<ul>'+n.detail.lines.map(function(l){return '<li>'+l+'</li>';}).join('')+'</ul>');
+  detail.innerHTML=outs.join('');
+}
+document.getElementById('next').onclick=function(){ st=(st+1)%STATES.length; render(); };
+document.getElementById('prev').onclick=function(){ st=(st+STATES.length-1)%STATES.length; render(); };
+document.getElementById('reset').onclick=function(){ st=0; render(); };
+render();
+</script>
+</body>
+</html>

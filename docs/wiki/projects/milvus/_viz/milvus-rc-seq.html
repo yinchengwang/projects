@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>建集请求从协调者到落元数据的往返</title>
+<!-- viz: project=milvus feature=rootcoord-metadata-steward
+     source: internal/rootcoord/ddl_callbacks_create_collection.go#broadcastCreateCollectionV1
+     source: internal/rootcoord/ddl_callbacks_create_collection.go#applyCollectionCreation
+     source: internal/rootcoord/ddl_callbacks.go#RegisterDDLCallbacks
+     kind: sequence-diagram
+     -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--hot:#176b55;--bad:#b5452f;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .roles{display:flex;gap:6px;margin-bottom:8px}
+  .role{flex:1;text-align:center;border:1px solid #a8c4be;border-radius:6px;background:#eef6f2;font-size:11px;font-weight:700;padding:4px 6px}
+  .role.hot{background:var(--hot);color:#fff;border-color:var(--hot)}
+  .role .s{display:block;font-weight:400;font-size:9px;color:#5d716e}.role.hot .s{color:#c9e6db}
+  .steps{display:flex;flex-direction:column;gap:5px}
+  .row{display:flex;gap:6px;align-items:center;border:1px solid var(--line);border-radius:7px;background:var(--paper);padding:5px 8px;font-size:11.5px}
+  .row.done{opacity:.45}
+  .row.cur{box-shadow:0 0 0 2px var(--hot) inset;background:#fff}
+  .arrow{font-weight:700;color:#176b55;white-space:nowrap}
+  .t{flex:1;color:#2c4a44}
+  .no{font:10px/1 Consolas,monospace;color:#728182}
+  .panel{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 12px;min-height:64px;font-size:11.5px;line-height:1.7}
+  .panel .t2{font-weight:700;color:#123f39;margin-bottom:2px}
+  .controls{display:flex;gap:8px;margin-top:9px}
+  .controls button{font:inherit;font-size:11px;border:1px solid var(--line);border-radius:7px;padding:4px 10px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--hot);border-color:var(--hot);color:#fff}
+  .note{margin-top:9px;font-size:10.5px;color:#8a9a98}
+</style>
+</head>
+<body>
+<h2>建集：Proxy 语义请求 → RootCoord 广播 → ack 回调落 MetaTable → 让 Proxy 缓存失效</h2>
+<div class="sub">按「下一步」走时序。每步加粗的是当前环节；控制面板写着这一步操作的真实状态变化。</div>
+<div class="roles" id="roles"></div>
+<div class="steps" id="steps"></div>
+<div class="controls"><button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button><span id="no2" style="font-size:11px;color:#728182"></span></div>
+<div class="panel" id="panel"></div>
+<div class="note">今天路线 v1 消息：NewCreateCollectionMessageBuilderV1().WithBroadcast(broadcastChannel)；非控制通道的 ack 会建 shard 与 DataView，控制通道 ack 提供 CreateTime；最后 AddCollection 在 catalog.CreateCollection 落盘后更新内存与 Proxy 缓存。</div>
+<script>
+var ROLES=[{id:"proxy",n:"Proxy",s:"发请求 / 收失效"},{id:"core",n:"RootCoord",s:"校验 / 广播"},{id:"radio",n:"Broadcast/WAL",s:"控制通道+数据通道"},{id:"cb",n:"DDLCallback",s:"ack 后执行"},{id:"meta",n:"MetaTable",s:"catalog → 内存"},{id:"cache",n:"Proxy MetaCache",s:"被驱逐的视图"}];
+var SEQS=[
+ {from:"proxy",to:"core",t:"PostCreateCollection：语义请求进入 RootCoord",d:"Proxy 做完鉴权后把用户请求交给 MixCoord/RootCoord。Core.CreateCollection 先 merr.CheckHealthy(GetStateCode())，不健康直接返回，不广播任何东西。"},
+ {from:"core",to:"core",t:"CreateCollection → broadcastCreateCollectionV1",d:"先 Unmarshal Schema；ShardsNum 未设则用 common.DefaultShardsNum；带 partition key 的集合 NumPartitions 用 DefaultPartitionsWithPartitionKey，普通集合强制 1。startBroadcastWithCollectionLock 拿 SharedDBNameResourceKey 与 ExclusiveCollectionNameResourceKey 两把锁。"},
+ {from:"core",to:"core",t:"createCollectionTask.Prepare：填 header/body 与渠道名",d:"任务准备阶段分配 CollectionID、PartitionID 与默认分区名，生成 VirtualChannelNames 与 PhysicalChannelNames；Schema 校验不过则 releaseFileResources 并返回。此阶段只有内存与资源租约，尚无集合元数据。"},
+ {from:"core",to:"radio",t:"Broadcaster.Broadcast：广播 CreateCollectionMessageV1",d:"消息 WithBroadcast 发到每条 vchannel；broadcasterWithRK 把 BroadcastID 盖进 header，同时投到控制通道。若 IsBroadcastTaskNotCreated 才释放 Prepared 预留的文件资源——广播任务一旦建立就由任务持有锁与资源。"},
+ {from:"radio",to:"cb",t:"各通道 ack → createCollectionV1AckCallback",d:"对每个非控制通道的 vchannel 结果调 createCollectionShard（WatchChannels，带 StartPosition 与 CreateTimestamp）；有 transformCreator 时 CreateCollectionDataViewWithTransformStarts，否则 CreateCollectionDataView。此时 Proxy 仍看不到这个集合的名字。"},
+ {from:"cb",to:"meta",t:"newCollectionModelWithMessage → MetaTable.AddCollection",d:"控制通道 TimeTick 填 CreateTime 与 UpdateTimestamp，数据通道 MessageID 生成 StartPositions。AddCollection 先确认 State=CollectionCreated，再 catalog.CreateCollection 落盘，最后在 ddLock 下写 collID2Meta、names、partitionName2ID、计数并把 vchannel 加入统计。"},
+ {from:"cb",to:"cache",t:"ExpireCaches → 所有 Proxy 驱逐旧缓存",d:"ce.NewBuilder().WithLegacyProxyCollectionMetaCache(dbName, collName, collID, MsgType_CreateCollection) 逐 Proxy InvalidateCollectionMetaCache。Core.CreateCollection 才返回成功；此刻集合已在权威元数据中，且名字首次对客户端可见。"}
+];
+var cur=0;
+function draw(){
+  var roles=document.getElementById('roles'); roles.innerHTML='';
+  ROLES.forEach(function(r){
+    var d=document.createElement('div'); d.className='role'+(r.id===SEQS[cur].from||r.id===SEQS[cur].to?' hot':'');
+    d.innerHTML=r.n+'<span class="s">'+r.s+'</span>'; roles.appendChild(d);
+  });
+  var box=document.getElementById('steps'); box.innerHTML='';
+  SEQS.forEach(function(s,k){
+    var a=document.createElement('div'); a.className='row '+(k<cur?'done':k===cur?'cur':'');
+    a.innerHTML='<span class="no">'+String(k+1).padStart(2,'0')+'</span><span class="arrow">'+s.from+' → '+s.to+'</span><span class="t">'+s.t+'</span>';
+    a.onclick=function(){cur=k;draw();}; box.appendChild(a);
+  });
+  document.getElementById('panel').innerHTML='<div class="t2">'+SEQS[cur].t+'</div>'+SEQS[cur].d;
+  document.getElementById('no2').textContent='第 '+(cur+1)+' / '+SEQS.length+' 步';
+}
+document.getElementById('next').onclick=function(){cur=Math.min(SEQS.length-1,cur+1);draw();};
+document.getElementById('prev').onclick=function(){cur=Math.max(0,cur-1);draw();};
+document.getElementById('reset').onclick=function(){cur=0;draw();};
+draw();
+</script>
+</body>
+</html>
