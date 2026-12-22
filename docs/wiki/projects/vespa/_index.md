@@ -241,3 +241,4 @@ Vespa 是大规模实时搜索与向量检索平台：把文档建模、查询�
 - **v2 新增**：[f85-cluster-state.md](f85-cluster-state.md) —— ClusterState 的节点视图、版本快照、广播激活与路由保护。
 - **v2 新增**：[f86-content-cluster.md](f86-content-cluster.md) —— ContentCluster 的节点角色账本、编排代际与安全停机判断。
 - **v2 新增**：[f88-search-cluster.md](f88-search-cluster.md) —— SearchCluster 的文档数据库派生、搜索节点分组登记与容器侧分片调度。
+- **v2 新增**：[f89-document-protocol.md](f89-document-protocol.md) —— DocumentProtocol 的消息和回执、分布器路由的版本与重试，以及内容副本确认。
