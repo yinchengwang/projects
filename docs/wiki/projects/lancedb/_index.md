@@ -131,6 +131,7 @@ refs:
 - **v2 新增**：[`f46-bloom-zonemap-skip-summary.md`](f46-bloom-zonemap-skip-summary.md) —— BloomFilter 与 ZoneMap：从构建参数到跳过不匹配组的证据
 - **v2 新增**：[`f47-create-index-pipeline-replacement.md`](f47-create-index-pipeline-replacement.md) —— 建索引流水：字段解析、命名守卫与一次重建的边界
 - **v2 新增**：[`f48-index-progress-and-waiter.md`](f48-index-progress-and-waiter.md) —— 索引构建进度与等待：作业句柄、名集轮询与超时边界
+- **v2 新增**：[`f49-index-optimize-remap.md`](f49-index-optimize-remap.md) —— 索引优化与段重映射：增量索引、延迟重映射与 SQ 分区预检
 
 ## 源码落点
 
