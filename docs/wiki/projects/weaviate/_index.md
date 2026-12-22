@@ -220,3 +220,4 @@ Weaviate 与多模态数据库内核 `engine/db/`（PostgreSQL 风格：catalog 
 - [f79 重排式 Reranker：候选文本、逐项分数与结果顺序](f79-reranker-candidate-rescore.md)
 - [f80 模块注册表：名称索引、能力判定与配置校验](f80-module-registry-capabilities.md)
 - [f81 Additional：按需投影距离、评分与向量](f81-additional-properties-control.md)
+- [f82 引用与嵌套展开：选择子树、按层取数和结果回填](f82-graphql-reference-nested-expansion.md)
