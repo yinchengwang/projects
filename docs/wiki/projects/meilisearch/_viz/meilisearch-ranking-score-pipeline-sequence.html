@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>一次搜索的评分链路：ScoreDetails 从桶排序走到 _rankingScore</title>
+<!-- viz: project=meilisearch feature=ranking-score-normalization
+     source: crates/meilisearch/src/search/mod.rs#make_hit
+     kind: sequence-diagram
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#6d8082;--line:#d3e1dd;--paper:#e4efec;--paper2:#f1f7f5;--accent:#176b55;--hot:#d0604f;--hotbg:#f7d9cf}
+  *{box-sizing:border-box}
+  body{margin:0;padding:20px;background:#fff;color:var(--ink);font:14px/1.7 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:16px;margin:0 0 4px}
+  .sub{color:#5d7173;font-size:12.5px;margin-bottom:14px}
+  .lanes{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}
+  .lane{border:1px solid #bcd3cd;border-radius:10px;background:var(--paper);padding:10px 10px 12px;min-height:250px}
+  .lane .who{font:700 12.5px Consolas,monospace;color:#144e44;margin-bottom:9px;letter-spacing:.2px}
+  .msg{border:1px solid #b9d0ca;border-radius:8px;background:#fff;padding:8px 9px;font-size:12.5px;line-height:1.5;margin:8px 0;color:#243b3d;box-shadow:0 1px 0 #d9e6e2}
+  .msg.hot{border-color:var(--hot);background:var(--hotbg);color:#5d2419;font-weight:700;box-shadow:0 0 0 2px #f3c3b5}
+  .msg.dim{opacity:.42}
+  .msg small{display:block;font:11.5px Consolas,monospace;color:#557a73;margin-top:3px;font-weight:400}
+  .panel{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper2);padding:11px 14px;font-size:13px;min-height:66px;line-height:1.75}
+  .panel b{color:var(--accent)}
+  .controls{display:flex;align-items:center;gap:10px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:13px;border:1px solid #b9d0ca;border-radius:7px;padding:7px 14px;background:#eef6f4;color:#1c443e;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff;font-weight:700}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;color:#5d7173;font-size:12.5px}
+</style>
+</head>
+<body>
+<h2>一次普通搜索：ScoreDetails 在哪条链路里被算出来、又在哪里变成 JSON</h2>
+<div class="sub">四列是四个软件模块边界。每步点亮一个调用点，灰色的是尚未发生或已经结束的调用。</div>
+<div class="lanes" id="lanes"></div>
+<div class="panel" id="panel"></div>
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<script>
+var LANES = [
+  {who: "meilisearch HTTP", msgs: [{t:"prepare_search", s:"showRankingScore → Detailed"},{t:"search_from_kind", s:"KeywordOnly / Hybrid 分派"},{t:"make_hit", s:"_rankingScore / _rankingScoreDetails"}]},
+  {who: "milli::Search", msgs: [{t:"execute_single_search", s:"offset / limit 预算"},{t:"execute_search", s:"query_graph → bucket_sort"},{t:"global_score", s:"规范化读数"}]},
+  {who: "ranking rule / graph", msgs: [{t:"next_bucket", s:"rank + max_rank"},{t:"rank_to_score", s:"Words / Typo / Proximity"},{t:"ScoreDetails", s:"Vec<ScoreDetails> 逐桶追加"}]}
+];
+var STEPS = [
+  {hl: [[0,0],[1,0]], title: "入口决定要不要 Detailed", body: "showRankingScore、showRankingScoreDetails 或 rankingScoreThreshold 任一为真，prepare_search 设 ScoringStrategy::Detailed；否则 Skip。Skip 下桶大小 ≤1 时不必跑完规则，只留极少明细。"},
+  {hl: [[1,1],[2,0]], title: "bucket_sort 拆开规则逐个要桶", body: "每条规则 next_bucket 返回 RankingRuleOutput{query, candidates, score}；bucket_sort 把它压进 ranking_rule_scores，然后可能下钻到下一层规则。"},
+  {hl: [[2,1],[2,2]], title: "桶落袋时把 score 栈深拷贝", body: "maybe_add_to_results 在把候选写入 valid_docids 时，同时把当前 ranking_rule_scores 整段克隆进 valid_scores——同一桶里的多篇文档共享这一份明细。"},
+  {hl: [[1,2],[0,2]], title: "make_hit 把明细翻译成字段", body: "showRankingScore 时对每篇文档算一次 ScoreDetails::global_score；showRankingScoreDetails 时调 to_json_map 出 {words, typo, proximity, attribute...}。只有展示才做，排序本身在 milli 内完成。"},
+  {hl: [[0,1],[1,1]], title: "Hybrid 与阈值都复用同一读数", body: "execute_hybrid 用 global_score 做 GOOD_ENOUGH_SCORE 短路；ranking_score_threshold 用 global_score(当前规则栈) 提前截断候选。二者消费的是同一个混进制归一。"},
+  {hl: [[0,2],[1,2]], title: "最终响应上的两个字段", body: "SearchHit.ranking_score 是全局分 number，ranking_score_details 是按规则拆开的 JSON map；前者用于展示与阈值，后者用于解释哪一段把分拉高或拉低。"}
+];
+var index = 0;
+function render(){
+  var s = STEPS[index];
+  document.getElementById("lanes").innerHTML = LANES.map(function(l, li){
+    return '<div class="lane"><div class="who">'+l.who+'</div>'+l.msgs.map(function(m, mi){
+      var on = s.hl.some(function(p){ return p[0]===li && p[1]===mi; });
+      var done = s.hl.every(function(p){ return p[0]<li || (p[0]===li && p[1]<=mi); });
+      var cls = "msg" + (on ? " hot" : (done ? "" : " dim"));
+      return '<div class="'+cls+'">'+m.t+'<small>'+m.s+'</small></div>';
+    }).join("")+'</div>';
+  }).join("");
+  document.getElementById("panel").innerHTML = '<b>'+s.title+'</b>　'+s.body;
+  document.getElementById("cur").textContent = String(index+1);
+  document.getElementById("prev").disabled = index === 0;
+  document.getElementById("next").disabled = index >= STEPS.length - 1;
+}
+document.getElementById("prev").onclick = function(){ if(index>0){ index--; render(); } };
+document.getElementById("next").onclick = function(){ if(index<STEPS.length-1){ index++; render(); } };
+render();
+</script>
+</body>
+</html>

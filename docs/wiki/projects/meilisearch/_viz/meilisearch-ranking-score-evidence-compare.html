@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>证据比较：ScoreDetails::rank 的序列决定顺序，global_score 只是旁证</title>
+<!-- viz: project=meilisearch feature=ranking-score-normalization
+     source: crates/milli/src/score_details.rs#score_values
+     kind: state-diff
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--paper:#f7faf9;--accent:#176b55;--hot:#d0604f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:#fff;color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .pair{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+  .card{border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:10px 11px}
+  .card .who{font-weight:700;font-size:12.5px;color:#123f39}
+  .card .meta{font-size:11px;color:var(--muted);margin:2px 0 7px}
+  .seq{display:flex;gap:5px;flex-wrap:wrap;margin:6px 0}
+  .tok{border:1px solid #b8dcce;border-radius:6px;background:#eef7f3;font:11px/1.4 Consolas,monospace;padding:4px 6px;color:#24524a;min-width:66px;text-align:center}
+  .tok small{display:block;color:#6d8480;font-size:9.5px}
+  .tok.hot{border-color:var(--hot);background:#f8e3dd;color:#7a2e22}
+  .tok.dim{opacity:.45}
+  .g{border-top:1px dashed #c9dcd6;margin-top:8px;padding-top:6px;font:11.5px/1.5 Consolas,monospace;color:#255a50}
+  .verdict{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 12px;margin-top:10px;font-size:12px;min-height:58px}
+  .verdict b{color:var(--accent)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;color:var(--muted);font-size:11.5px}
+</style>
+</head>
+<body>
+<h2>同一对文档，在比较器眼里前后有两侧证据</h2>
+<div class="sub">左边是文档 A 的得分明细，右边是文档 B 的。逐步看它用哪一段证据下定论。</div>
+<div class="pair" id="pair"></div>
+<div class="verdict" id="verdict"></div>
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<script>
+var DOCS = {
+  A: {name: "A：Words 3/3，但 Typo 无值", meta: "words=3/3（rank 3/3），typo=Skipped（rank 0/1）→ 全局 0.6667",
+      toks: [{v:"words", r:"3/3 → 1.0", g:"0.6667"},{v:"typo=Skipped", r:"0/1 → 0.0", g:"Skipped 被并入合并"},{v:"proximity", r:"缺", g:"记 0"}], trend:"index=0, rankScore=0.6667"},
+  B: {name: "B：Words 2/3，Typo 无错", meta: "words=2/3（rank 2/3），typo=0/2（rank 1/1）→ 全局 0.6667",
+      toks: [{v:"words", r:"2/3 → 0.6667", g:"0.6667"},{v:"typo", r:"1/1 → 1.0", g:"1.0"},{v:"proximity", r:"缺", g:"记 0"}], trend:"index=0, rankScore=0.6667"}
+};
+var STEPS = [
+  {title: "第 1 步：看首项 words 的局部分数", hl: 0, verdict: "score_values 逐项把 Rank 折算成 local_score。A 的 3/3 得 1.0 高于 B 的 2/3≈0.6667，比较器在第 0 段就分出 A 大——尽管下游规则还没算完。"},
+  {title: "第 2 步：B 用 typo 的 1.0 在后段追分", hl: 1, verdict: "后面的段只能给 B 加分，没法超过 A 在更前一段的领先。图框架的 cost 升序：先消费完 A 的 Typo 规则，A 的 Typo 槽位本来应该由该规则给分，但这次它被跳过，于是 ScoreDetails::Skipped 被当成 Rank{0,1} 占住。"},
+  {title: "第 3 步：两端 global_score 竟然相等", hl: -1, verdict: "把两段合并后，A=0.6667、B=0.6667；单看 _rankingScore 会以为平手。真正排序时用的是前两步的逐段比较，而不是这个标量。"},
+  {title: "第 4 步：Skipped 槽位没有消失", hl: 2, verdict: "A 的明细里 Skipped 占了一个位置，后续的 proximity、attribute 仍然会往序列尾部追加。若是完整评分，A 的 Typo 本可为满分，尾部可继续提升。"},
+  {title: "第 5 步：结论是「首差定序、后段只追分」", hl: -1, verdict: "compare 在两个 score_values 迭代器上按位比较，第一对不等的局部分数决定 Document 顺序；只有全部相等才看下一文档。global_score 是给阈值、混合检索、联邦合同看的另一路读数。"}
+];
+var index = 0;
+function esc(s){return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;");}
+function render(){
+  var s = STEPS[index];
+  var html = ["A","B"].map(function(k){
+    var d = DOCS[k];
+    return '<div class="card"><div class="who">'+esc(d.name)+'</div><div class="meta">'+esc(d.meta)+'</div><div class="seq">'+
+      d.toks.map(function(t,i){
+        var cls = "tok" + (s.hl === i ? " hot" : (s.hl >= 0 && i > s.hl ? " dim" : ""));
+        return '<div class="'+cls+'">'+esc(t.v)+'<small>rank '+esc(t.r)+'</small></div>';
+      }).join("")+'</div><div class="g">global_score = '+esc(d.trend)+'</div></div>';
+  }).join("");
+  document.getElementById("pair").innerHTML = html;
+  document.getElementById("verdict").innerHTML = '<b>'+esc(s.title)+'</b>　'+esc(s.verdict);
+  document.getElementById("cur").textContent = String(index+1);
+  document.getElementById("prev").disabled = index === 0;
+  document.getElementById("next").disabled = index >= STEPS.length - 1;
+}
+document.getElementById("prev").onclick = function(){ if(index>0){ index--; render(); } };
+document.getElementById("next").onclick = function(){ if(index<STEPS.length-1){ index++; render(); } };
+render();
+</script>
+</body>
+</html>
