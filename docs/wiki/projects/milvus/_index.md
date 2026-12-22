@@ -263,3 +263,4 @@ Milvus 与主核（多模态数据库内核 `engine/db/`）在五个核心问题
 - **v2 新增**：[`f86-timetick-ack-boundary-visibility.md`](f86-timetick-ack-boundary-visibility.md) —— TimeTick、已确认边界与查询可见性
 - **v2 新增**：[`f87-flush-message-growing-segment.md`](f87-flush-message-growing-segment.md) —— Flush 消息触发的段封存刷盘
 - **v2 新增**：[`f88-data-node-replay-checkpoint.md`](f88-data-node-replay-checkpoint.md) —— 消费者位点与重放恢复
+- **v2 新增**：[`f89-schema-change-version-alignment.md`](f89-schema-change-version-alignment.md) —— Schema 变更消息与版本对齐
