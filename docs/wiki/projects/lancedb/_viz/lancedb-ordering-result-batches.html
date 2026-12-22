@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>不为下游提供隐式顺序：存储批次与排序配置的差别</title>
+<!-- viz: project=lancedb feature=order-by-scan-in-order
+     source: rust/lancedb/src/table/query.rs#configure_scanner
+     source: rust/lancedb/src/table/query.rs#execute_generic_query
+     source: rust/lancedb/src/query.rs#ordered_results
+     kind: state-diff
+     steps: 4 -->
+<style>
+:root{--ink:#173b37;--muted:#506860;--line:#c7d7ce;--hot:#177054;--paper:#eff6f2}*{box-sizing:border-box}body{margin:0;padding:18px;background:#fff;color:var(--ink);font:15px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}h2{font-size:20px;margin:0 0 5px}p{margin:5px 0}.sub{font-size:13px;color:var(--muted)}svg{display:block;width:100%;height:auto}.dim{opacity:.20}.on{opacity:1}.nav{display:flex;gap:9px;align-items:center;margin:12px 0 8px}button{font:inherit;padding:6px 14px;border:1px solid var(--line);border-radius:6px;background:white;color:var(--ink);cursor:pointer}button.primary{background:var(--hot);color:#fff}button:disabled{opacity:.4}#explain{min-height:76px;padding:10px 13px;background:var(--paper);border-left:4px solid var(--hot)}strong{color:var(--hot)}.note{font-size:12px;color:var(--muted)}svg text{font-family:inherit}
+</style></head><body>
+<h2>不为下游提供隐式顺序：存储批次与排序配置的差别</h2>
+<p class="sub">逐项点击上排状态；下排是观测到内容的方式，不是 Lance 内核固定的分批算法。</p>
+<svg viewBox="0 0 1020 441" role="img" aria-label="本地保序扫描、默认扫描和排序的配置变化及示意结果">
+<g text-anchor="middle" stroke-width="2" font-size="16">
+<g data-s="0"><rect x="15" y="17" width="317" height="123" rx="10" fill="#e9f3ed" stroke="#82a995"/><text x="173" y="44">要求存储顺序</text><text x="173" y="72" font-size="14">scan_in_order(true)</text><text x="173" y="99" font-size="14">use_scalar_index(false)</text><text x="173" y="123" font-size="12">过滤仍在有序 fragments 上求值</text></g>
+<g data-s="1"><rect x="351" y="17" width="318" height="123" rx="10" fill="#e9f3ed" stroke="#82a995"/><text x="510" y="43">默认 · 标量索引过滤可替换计划</text><text x="510" y="72" font-size="14">scan_in_order 未要求为 true</text><text x="510" y="99" font-size="14">结果集合不由此变成有序的保证</text><text x="510" y="123" font-size="12">某类索引计划可能跨 fragments 物化</text></g>
+<g data-s="2"><rect x="687" y="17" width="315" height="123" rx="10" fill="#e9f3ed" stroke="#82a995"/><text x="845" y="44">显式全局排序</text><text x="845" y="72" font-size="14">order_by = [价格升序, 编号升序]</text><text x="845" y="99" font-size="14">键决定排序，不承诺文件邻接</text><text x="845" y="123" font-size="12">并列规则需另行确认</text></g>
+<g stroke="#74968a" fill="none"><path d="M173 141 V168 M510 141 V168 M845 141 V168"/><path d="M173 187 H845"/></g>
+<g data-s="3"><rect x="15" y="215" width="987" height="129" rx="10" fill="#f3faf6" stroke="#6e9c88"/><text x="509" y="241" style="font-size:14px">三种示意输出（按需求决定先后，非主次约定）</text>
+<text x="170" y="279" style="font-size:15px">manifest 所定存序</text><text x="173" y="313" style="font-size:15px">A → B → C</text><text x="173" y="333" style="font-size:11.5px">筛选淘汰 B 后仍保留其余相对次序</text>
+<text x="510" y="279" style="font-size:15px">分区的示意批次</text><text x="510" y="313" style="font-size:15px">[ P1:A ] · [ P0:C ][ P2:B ]</text><text x="510" y="333" style="font-size:11.5px">分片边界可以破坏全局键序，段落也非固定</text>
+<text x="845" y="279" style="font-size:15px">按价格排列的逻辑结果</text><text x="845" y="313" style="font-size:15px">C → A → B</text><text x="845" y="333" style="font-size:11.5px">正常配置不改写数据文件或 manifest</text></g>
+<g data-s="0,1,2" stroke="none" fill="#506860" style="font-size:13px"><text x="509" y="377">这里的 A、B、C 是行标识的示意，不是固定的 fragment ID 或物理地址。</text><text x="509" y="410" style="font-size:12px">ordered_results 管排名投递；MaxBatchLengthStream 拆批不等同于重排。</text></g>
+</g></svg>
+<div class="nav"><button id="prev">上一步</button><button id="next" class="primary">下一步</button><button id="reset">重置</button><span id="stepno"></span></div>
+<p id="explain" aria-live="polite"></p>
+<script>
+var steps=[{"title":"true 改变的是扫描路线","body":"configure_scanner 设置 ordered_results、过滤计划及 scan_in_order；对于 true 后再关闭标量索引过滤路径，仍在基准数据上筛选。不是说命令发出后文件就按 A、B、C 排序。"},{"title":"默认允许优化而不建立存序","body":"未设 true 时，optimizer 可能使用能改变输出序列的过滤计划。默认不承诺固定分片抵达顺序；false 仍允许显式 order_by。"},{"title":"排序改变逻辑次序而不是存储邻接","body":"比较键以后，C → A → B 可成为所需次序。本仓没在此分支重写行或 manifest；它也不会替用户指定同一价格的两行谁先。"},{"title":"输出只是契约示意","body":"用户可消费流，也可改设拆批长度或再次加工 Arrow 记录。不能把某一批的实测先后当成 Lance 内核的稳定 guarantee，更不能把 unrelated 输出的顺序硬塞回原始数据。"}];var cur=0;
+function render(){var s=steps[cur];document.querySelectorAll('[data-s]').forEach(function(n){var a=n.getAttribute('data-s').split(',').map(Number);n.classList.toggle('on',a.includes(cur));n.classList.toggle('dim',!a.includes(cur));});document.getElementById('explain').innerHTML='<strong>'+s.title+'</strong>　'+s.body;document.getElementById('stepno').textContent='第 '+(cur+1)+' / '+steps.length+' 步';document.getElementById('prev').disabled=cur===0;document.getElementById('next').disabled=cur===steps.length-1;}
+document.getElementById('prev').onclick=function(){if(cur>0){cur--;render();}};document.getElementById('next').onclick=function(){if(cur<steps.length-1){cur++;render();}};document.getElementById('reset').onclick=function(){cur=0;render();};window.viz={go:function(i){cur=Math.max(0,Math.min(steps.length-1,i));render();},steps:steps};render();
+</script></body></html>

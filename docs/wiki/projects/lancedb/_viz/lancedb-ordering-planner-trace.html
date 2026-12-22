@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>一次带排序查询穿过请求、规划、扫描器与返回流的落点</title>
+<!-- viz: project=lancedb feature=order-by-scan-in-order
+     source: rust/lancedb/src/table/query.rs#validate_scan_in_order
+     source: rust/lancedb/src/table/query.rs#configure_scanner
+     source: rust/lancedb/src/table/query.rs#create_scanner_plan
+     source: rust/lancedb/src/remote/table.rs#apply_query_params
+     kind: trace-path
+     steps: 5 -->
+<style>
+:root{--ink:#173b37;--muted:#506860;--line:#c7d7ce;--hot:#177054;--paper:#eff6f2}*{box-sizing:border-box}body{margin:0;padding:18px;background:#fff;color:var(--ink);font:15px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}h2{font-size:20px;margin:0 0 5px}p{margin:5px 0}.sub{font-size:13px;color:var(--muted)}svg{display:block;width:100%;height:auto}.dim{opacity:.20}.on{opacity:1}.nav{display:flex;gap:9px;align-items:center;margin:12px 0 8px}button{font:inherit;padding:6px 14px;border:1px solid var(--line);border-radius:6px;background:white;color:var(--ink);cursor:pointer}button.primary{background:var(--hot);color:#fff}button:disabled{opacity:.4}#explain{min-height:76px;padding:10px 13px;background:var(--paper);border-left:4px solid var(--hot)}strong{color:var(--hot)}.note{font-size:12px;color:var(--muted)}svg text{font-family:inherit}
+</style></head><body>
+<h2>一次带排序查询穿过请求、规划、扫描器与返回流的落点</h2>
+<p class="sub">本地链路为实线描摹；底部用不同颜色的路径区分 Enterprise 请求体分支。</p>
+<svg viewBox="0 0 1060 440" role="img" aria-label="请求规划扫描及返回流的分步骤路径">
+<defs><marker id="r" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0 L8 4 L0 8 Z" fill="#74968a"/></marker></defs>
+<g text-anchor="middle" font-size="15" stroke-width="2">
+<g data-s="0"><rect x="18" y="19" width="204" height="79" rx="12" fill="#e9f3ed" stroke="#82a995"/><text x="120" y="52">构造器</text><text x="120" y="79" font-size="13">order_by 非空</text></g>
+<g data-s="1"><rect x="253" y="19" width="222" height="79" rx="12" fill="#e9f3ed" stroke="#82a995"/><text x="364" y="50">canonicalized</text><text x="364" y="79" font-size="13">validate_scan_in_order</text></g>
+<g data-s="2"><rect x="506" y="19" width="244" height="79" rx="12" fill="#e9f3ed" stroke="#82a995"/><text x="628" y="50">dataset.scan()</text><text x="628" y="79" font-size="13">配置扫描器参数</text></g>
+<g data-s="3"><rect x="781" y="19" width="260" height="79" rx="12" fill="#e9f3ed" stroke="#82a995"/><text x="911" y="50">scanner.create_plan()</text><text x="911" y="79" font-size="13">本仓接收计划</text></g>
+<g data-s="4"><rect x="505" y="155" width="536" height="69" rx="10" fill="#e9f3ed" stroke="#82a995"/><text x="773" y="182">execute_plan → 拆批 / 超时包装 → 结果流</text><text x="773" y="207" font-size="13">流消费不等于在客户端重新按列排序</text></g>
+<g data-s="0,1,2,3" stroke="#74968a" fill="none" marker-end="url(#r)"><path d="M222 58 H250"/><path d="M475 58 H503"/><path d="M750 58 H778"/><path d="M911 98 V151"/></g>
+<g data-s="2" stroke="none"><text x="630" y="133" style="font-size:13px">order_by → scanner.order_by(Some(keys))?</text><text x="630" y="147" style="font-size:12px">最后执行 create_scanner_plan</text></g>
+<g data-s="3"><path d="M627 99 V116 H317 V132 M911 116 H692" fill="none" stroke="#2e72a0" marker-end="url(#r)"/><rect x="18" y="145" width="452" height="123" rx="10" fill="#f2f8fd" stroke="#89afc6"/><text x="243" y="173">远端 prepare_query_bodies / apply_query_params</text><text x="243" y="201" style="font-size:13px">true 在此 NotSupported；false 可按支持配置</text><text x="243" y="225" style="font-size:13px">order_by 实体转为名称 / 方向 / nulls_first 的 JSON</text><text x="243" y="250" style="font-size:12px">客户端到请求体交换；服务端内部未在本仓</text></g>
+<g data-s="2,3" stroke="none"><text x="773" y="302" style="font-size:13px">create_scanner_plan 内另有字段名错误补充与 ANN 分支归一化；与排序不是同一处理。</text></g>
+<g data-s="1,4" stroke="none"><text x="773" y="351" style="font-size:13px">若需要保序，设置 scan_in_order(true) 时另调用 use_scalar_index(false)。</text><text x="773" y="383" style="font-size:12px">如果 scan_in_order(true) 已与排序冲突，前面的校验会结束此路径。</text></g>
+</g></svg>
+<div class="nav"><button id="prev">上一步</button><button id="next" class="primary">下一步</button><button id="reset">重置</button><span id="stepno"></span></div>
+<p id="explain" aria-live="polite"></p>
+<script>
+var steps=[{"title":"设置的是请求字段，而非声明一个物理算子","body":"QueryBase::order_by 把 keys 存进 QueryRequest；scan_in_order 存 Some(bool)。组合构造器支持复用，此时还没有打开数据集或生成批次。"},{"title":"执行入口先规范化与验证","body":"execute_query 判下推前先 canonicalized；create_plan 再次规范化并调用 validate_scan_in_order。强保序遇排名搜索、take、非空排序会失败；企业版对应节点另行检查。"},{"title":"create_plan 将字段送到具体接口","body":"本地 create_plan 选 base 或 RTE 等路径，得到的 Scanner 交给 configure_scanner。order_by 设到 scanner，intent 为 true 时禁用标量索引过滤规划；RTE 则先在此之外拒绝。"},{"title":"库外实现边界与远端 JSON","body":"本地写的是 scanner.create_plan，远端另有实体序列化路径。企业版扫描器不存在于这个仓库，所以只能写服务端收到带 order_by 的请求，不能补造其内部排序节点。"},{"title":"从计划到批次流","body":"拿到 Arc<dyn ExecutionPlan> 后，execute_generic_query 执行、包装最大批次与可选 timeout，并返回 DatasetRecordBatchStream。没有重新排序的包装步骤；具体批长度和资源上限由计划与执行决定。"}];var cur=0;
+function render(){var s=steps[cur];document.querySelectorAll('[data-s]').forEach(function(n){var a=n.getAttribute('data-s').split(',').map(Number);n.classList.toggle('on',a.includes(cur));n.classList.toggle('dim',!a.includes(cur));});document.getElementById('explain').innerHTML='<strong>'+s.title+'</strong>　'+s.body;document.getElementById('stepno').textContent='第 '+(cur+1)+' / '+steps.length+' 步';document.getElementById('prev').disabled=cur===0;document.getElementById('next').disabled=cur===steps.length-1;}
+document.getElementById('prev').onclick=function(){if(cur>0){cur--;render();}};document.getElementById('next').onclick=function(){if(cur<steps.length-1){cur++;render();}};document.getElementById('reset').onclick=function(){cur=0;render();};window.viz={go:function(i){cur=Math.max(0,Math.min(steps.length-1,i));render();},steps:steps};render();
+</script></body></html>

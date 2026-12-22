@@ -122,6 +122,7 @@ refs:
 - **v2 新增**：[`f37-create-plan-scanner-ann-normalize.md`](f37-create-plan-scanner-ann-normalize.md) —— create_plan：把查询装进扫描器，并在交接处统一距离尺度
 - **v2 新增**：[`f38-explain-and-analyze-diagnostics.md`](f38-explain-and-analyze-diagnostics.md) —— explain_plan 与 analyze_plan：从物理计划文本到按节点量出的指标
 - **v2 新增**：[`f39-take-offsets-row-ids.md`](f39-take-offsets-row-ids.md) —— take_offsets 与 take_row_ids：从唯一行查表到出现次数恢复
+- **v2 新增**：[`f40-order-by-scan-in-order.md`](f40-order-by-scan-in-order.md) —— order_by 与 scan_in_order：存储顺序和结果排序是两套契约
 
 ## 源码落点
 

@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>一个队列的键槽与连续分组</title>
+<!-- viz: project=weaviate feature=queue-scheduler-partitioning
+source: adapters/repos/db/queue/scheduler.go#compressTasks
+kind: collection-state
+steps: 4 -->
+<style>
+body{margin:0;padding:24px;color:#193142;background:#f4f8fa;font:16px/1.7 "Microsoft YaHei",sans-serif}main{max-width:980px;margin:auto}h1{font-size:25px;margin:0 0 8px}.lead{color:#4a6374;margin:0 0 18px}.strip{display:flex;gap:10px;flex-wrap:wrap}.cell{border:1px solid #87aebf;border-radius:9px;padding:8px 16px;min-width:150px;text-align:center;background:#fff}.cell b{display:block;color:#0d5271}.cell small{color:#537080}.cell.hit{outline:3px solid #157366;background:#e2f5ea}.cell.pale{opacity:.35;background:#eaeff2}.rail{display:grid;grid-template-columns:1fr 1fr;gap:18px;margin:18px 0}.box{border:1px solid #bdd2dc;border-radius:12px;padding:14px;background:#fff}.label{letter-spacing:1px;color:#3c6078;font-size:13px;margin-bottom:9px}.node{display:inline-block;padding:7px 13px;border-radius:7px;margin:4px;font-family:Consolas,"Microsoft YaHei",monospace;border:1px solid #84b2a9;background:#eaf6f2}.node.op{background:#fff0d7;border-color:#bb8941}.run{display:inline-block;padding:3px;border:2px dashed #418b76;border-radius:9px;margin:4px}.run span{color:#2b6856;font-size:12px;display:block;text-align:center}.run.muted{border-color:#b8c5cb}.arrows{margin:14px 0}.band{background:#17384c;color:#f0fcff;padding:12px 18px;border-radius:12px;transition:.2s}.band.pulse{background:#116b63}.bar{display:flex;align-items:center;gap:8px;margin-top:16px}button{cursor:pointer;font:inherit;border:1px solid #859eaf;border-radius:8px;padding:7px 16px;background:white;color:#153a53}button:hover{background:#dceef8}output{margin-left:auto;color:#3f5d6f}details{margin-top:13px;border-left:4px solid #238c88;padding:4px 14px;background:#e8f5f6}summary{cursor:pointer;font-weight:700}code{font-family:Consolas,monospace}p{margin:6px 0}
+</style></head><body><main><h1>一个排队批 → 键槽 → 连续操作组</h1><p class="lead">这里的「集合」是这个队列刚取出的任务集合。选中的槽内，同型连续事项才合并；不是把所有槽或所有队列拼到一条优先级队列里面去。</p><div class="strip" id="in"></div><div class="arrows"><div class="band" id="band"></div></div><div class="rail"><section class="box"><div class="label">WORKERS 个键槽 · Key % Workers</div><div id="slots"></div></section><section class="box"><div class="label">一个任务组交给一个任意 universe worker</div><div id="out"></div></section></div><div class="bar"><button id="prev">上一步</button><button id="next">下一步</button><output id="status" aria-live="polite"></output></div><details id="detail" open><summary></summary><p id="note"></p><p id="index"></p></details></main>
+<script>
+'use strict';
+const steps=[
+ {title:'01  看成一份排队任务',body:'入队批是 [插入键 0，插入键 3，删除键 3，插入键 0]。键用于分区；用 Op 表示操作类型，两者不能混为一谈。',band:'一个 DequeueBatch 回执 · 原始任务按返回次序保留'},
+ {title:'02  按 uint64(Key) % 3 得到槽',body:'键依次 0、3、3、0，向量队列 Key() 返回对象编号。在 3 个 worker 槽的假设下，这四个任务全部进入 0 号槽。题设槽数，不是运行结果。',band:'槽选择是取余，按槽聚合后，才在槽的次序上压缩'},
+ {title:'03  compressTasks 只看连续 Op',body:'槽中遍历：插入两次成为一组，删除键 3 单独成组，之后插入键 0 即使与第一组同型也被删除隔开，仍是新组。',band:'插入 [0,3] │ 删除 [3] │ 插入 [0]  = 3 个组'},
+ {title:'04  组交给有空余的执行通道',body:'槽只决定它属于哪一个分区。分组后可投递任意可用通道；没有“插入 worker 只干插入，删除 worker 只干删除”的映射。',band:'同一个 0 号槽可以拆成多次交付；worker 分配是接活时挑选'}
+];
+const kinds=[['插','0'],['插','3'],['删','3'],['插','0']];
+let i=0;
+const $=id=>document.getElementById(id);
+function short(s){return s==='插'?'ins':'del'}
+function render(){const s=steps[i];
+ $('in').innerHTML=kinds.map((k,j)=>'<span class="cell '+((i>0&&j<2)?'hit':(i>0?'pale':''))+'"><b>'+k[0]+' · 键 '+k[1]+'</b><small>Op '+short(k[0])+'</small></span>').join('');
+ $('band').textContent=s.band;$('band').classList.toggle('pulse',i>=2);
+ $('slots').innerHTML=[0,1,2].map(k=>'<div class="box" style="margin:7px 0;background:'+(k===0?'#f0faf7':'#f7fafb')+'"><b>槽 '+k+'</b> · '+(i===0?'尚未分配':k===0?'全部四项':'空')+'</div>').join('');
+ $('out').innerHTML=i<2?'<span class="node">等待压缩/分组</span>':i===2?'<span class="run"><span>'+kinds.map((k,j)=>k[0]+'·'+k[1]).slice(0,2).join(' → ')+'</span><br>'+g('插入组 [0, 3]','op')+'<span class="run muted"><span>删除</span><br>'+'<b>删除组 [3]</b></span></span>':'可用通道 A ← '+g('插入组 [0,3]','op')+'<br>可用通道 B ← <b class="node op">删除组 [3]</b><br>可用通道 C ← '+g('插入组 [0]','op');
+ $('detail').open=true;$('detail').querySelector('summary').textContent=s.title;$('note').textContent=s.body;$('index').innerHTML=i<2?'源定位：dispatchQueue 构造 partitions；sendToAvailableWorker 此步尚未派发。':'源定位：compressTasks 调 TaskGrouper.NewGroup；TaskGroup.Execute 按 op 走 AddBatch 或 Delete。组和通道编号仅为解释性示例。';
+ const prev=$('prev'),next=$('next');prev.disabled=i===0;next.disabled=i===steps.length-1;$('status').textContent=(i+1)+' / '+steps.length;
+}
+function g(t,c){return '<b class="node '+c+'">'+t+'</b>'}
+$('prev').onclick=()=>{if(i>0){i--;render()}};$('next').onclick=()=>{if(i<steps.length-1){i++;render();$('next').focus()}};
+render();
+</script></body></html>

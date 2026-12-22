@@ -204,3 +204,4 @@ Weaviate 与多模态数据库内核 `engine/db/`（PostgreSQL 风格：catalog 
 - [f63 副本客户端传输：Client/WClient/RClient 双协议与批量请求](f63-replica-transport-batch-clients.md)
 - [f64 异步复制配置：三层优先级、Effective 快照与最近一次状态](f64-async-replication-config-effective.md)
 - [f65 分片磁盘队列：chunk 任务日志、重启恢复与队列长度观测](f65-disk-queue-chunk-recovery.md)
+- [f66 队列调度器 Scheduler：键分区、同型组批与跨类并行](f66-queue-scheduler-partitioning.md)
