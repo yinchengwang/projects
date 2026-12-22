@@ -161,6 +161,7 @@ Vespa 是大规模实时搜索与向量检索平台：把文档建模、查询�
 - **v2 新增**：[`f59-map.md`](f59-map.md) —— Map 的逐格 applyAsDouble、类型只抬不换形与 MapSubspaces 分界
 
 - **v2 新增**：[`f60-rename.md`](f60-rename.md) —— Rename 的维度改名、丢维校验与零拷贝 withType 路径
+- **v2 新增**：[61-distance-calculator.md](f61-distance-calculator.md) —— DistanceCalculator 按属性度量绑定距离函数，逐候选求内部距离并换算 raw score
 
 ## 关键取舍
 
