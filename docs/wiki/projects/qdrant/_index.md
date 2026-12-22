@@ -210,6 +210,7 @@ Qdrant 的价值在于**把一条向量查询从 API 入口到磁盘的全链路
 - **v2 新增**：[`f95-search-threshold-and-params.md`](f95-search-threshold-and-params.md) —— Search 参数面：按分数方向过阈，再分开选择候选宽度、精确直扫、量化与过滤策略
 - **v2 新增**：[`f96-collection-management-api.md`](f96-collection-management-api.md) —— 集合管理 API：建、改、删的元操作走共识或单机直应用，改配置先落盘再由优化器后台追平，快照另走一条路
 - **v2 新增**：[`f97-server-side-inference.md`](f97-server-side-inference.md) —— 服务端推理：文本在请求转换阶段由 InferenceService 算成向量，攒批去重、远端与本地 BM25 分流，失败在核心之前返回
+- **v2 新增**：[`f98-auth-and-audit.md`](f98-auth-and-audit.md) —— 鉴权与审计：AuthMiddleware 验凭据并注入 Auth，各操作再按 AccessRequirements 判权；判定结果顺路写入审计事件，JWT 过期即 403 不降级
 
 ## 关键取舍
 
