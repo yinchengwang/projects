@@ -134,6 +134,7 @@ refs:
 - **v2 新增**：[`f49-index-optimize-remap.md`](f49-index-optimize-remap.md) —— 索引优化与段重映射：增量索引、延迟重映射与 SQ 分区预检
 - **v2 新增**：[`f50-fts-index-tokenizer-params.md`](f50-fts-index-tokenizer-params.md) —— 全文索引与分词参数：字段类型、块大小与构建期交接
 - **v2 新增**：[`f51-fts-query-dsl-boolean-boost.md`](f51-fts-query-dsl-boolean-boost.md) —— 全文查询 DSL：Match、Phrase、Boost 与布尔组合的表示与下发
+- **v2 新增**：[`f52-fts-table-function-query-json.md`](f52-fts-table-function-query-json.md) —— 全文检索表函数与查询 JSON：SQL 如何成为一个 FTS 扫描请求
 
 ## 源码落点
 
