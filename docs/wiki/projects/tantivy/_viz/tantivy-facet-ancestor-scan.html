@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>按编码值做范围扫描：父路径下的条目连续排布</title>
+<!-- viz: project=tantivy feature=facet-fastfield-encoding
+     source: src/schema/facet.rs#is_prefix_of
+     source: src/collector/facet_collector.rs#compute_collapse_mapping_one
+     kind: tree-ops
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--c0:#d9efe4;--c1:#bfe4d3;--c2:#f0d9a8;--hot:#d0604f;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .tree{border:1px solid #c9dcd6;border-radius:8px;background:var(--paper);padding:10px 12px;font-family:Consolas,monospace;font-size:11.5px;line-height:1.9;white-space:pre}
+  .dict{display:flex;gap:4px;flex-wrap:wrap;margin-top:10px}
+  .k{border:1px solid #b8ccc6;border-radius:5px;padding:5px 7px;font-family:Consolas,monospace;font-size:10.5px;background:#fff;text-align:center;min-width:86px}
+  .k .ord{display:block;font-size:9px;color:#728182}
+  .k.in{background:var(--c1);border-color:#8fc9b6}
+  .k.hot{outline:2px solid var(--hot);outline-offset:-2px}
+  .range{margin-top:8px;height:8px;border-radius:4px;position:relative;background:#eef4f1}
+  .range .mark{position:absolute;top:-3px;bottom:-3px;background:var(--c2);border-radius:4px}
+  .steps{display:flex;gap:6px;margin-top:10px;flex-wrap:wrap}
+  .steps button{font:inherit;font-size:11px;border:1px solid var(--line);border-radius:6px;padding:4px 9px;background:#fff;cursor:pointer;color:#3c5250}
+  .steps button.cur{background:var(--accent);border-color:var(--accent);color:#fff}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:64px;font-size:11.5px;line-height:1.7}
+  .explain b{color:var(--accent)}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>分面字典是有序的：父路径的子树是一段连续区间</h2>
+<div class="sub">上：层级树；下：按字节序排好的字典（每格 = 一个 facet 编码，方括号里是它在这个段的序数）。</div>
+<div class="tree" id="tree"></div>
+<div class="dict" id="dict"></div>
+<div class="steps" id="steps"></div>
+<div class="explain" id="explain"></div>
+<div class="note">0x00 只在图里用 ␀ 表示。迭代器从父的编码位置起顺序前进，每遇到一个以父+␀开头的键就归入；遇到更大且不匹配的键即越过子树。</div>
+<script>
+var DICT=[
+ {ord:0,enc:"a",path:"/a"},
+ {ord:1,enc:"a␀b",path:"/a/b"},
+ {ord:2,enc:"a␀b␀c",path:"/a/b/c"},
+ {ord:3,enc:"a␀d",path:"/a/d"},
+ {ord:4,enc:"ab",path:"/ab"},
+ {ord:5,enc:"b",path:"/b"},
+ {ord:6,enc:"b␀x",path:"/b/x"}
+];
+var STEPS=[
+ {hot:null,t:"字典按编码字节升序存放",b:"a、a␀b、a␀b␀c、a␀d、ab、b、b␀x：␀(0x00) 小于所有可打印字节，所以同一父下的所有后代都排在父条目的后面，并连续占据一段。"},
+ {hot:"a",t:"起点：父条目 a（序数 0）",b:"要枚举 /a 的后代，从父的编码值开始向后走：a␀b、a␀b␀c、a␀d 都以 a␀ 开头，是后代。"},
+ {hot:"ab",t:"边界：遇到 /ab，停止",b:"ab 也以 a 开头，但 a 之后是 b 不是 ␀ —— is_prefix_of 为假，这不是 /a 的后代。有序字典里它必然排在 /a 子树之后，扫到它即可断定子树结束。"},
+ {hot:"ab",t:"于是得到连续的一段",b:"/a 的后代在字典里是序数 1..3 连续一段；范围扫描（range）只覆盖这一段，不用逐键比较层级。分面收集器里 facet_dict.range().into_stream() 就是这种有序遍历，遇到越界键直接返回。"}
+];
+var cur=0;
+function paint(){
+ var s=STEPS[cur];
+ document.getElementById("tree").textContent=
+ "           root /\n           ├── a\n"+
+ "           │   ├── b        ← /a/b\n           │   │   └── c    ← /a/b/c\n"+
+ "           │   └── d        ← /a/d\n           └── ab           ← /ab（不是 a 的后代）\n"+
+ "               └── b\n                   └── x ";
+ var d=document.getElementById("dict");d.innerHTML="";
+ DICT.forEach(function(x){
+   var desc=(x.path==="/a/b"||x.path==="/a/b/c"||x.path==="/a/d"||x.path==="/a");
+   var el=document.createElement("div");el.className="k"+(desc?" in":"")+(s.hot===x.enc?" hot":"");
+   el.innerHTML='<span class="ord">ord '+x.ord+'</span>'+x.enc.replace(/␀/g,"␀");d.appendChild(el);
+ });
+ document.getElementById("explain").innerHTML="<b>"+s.t+"</b><br>"+s.b;
+ Array.prototype.forEach.call(document.getElementById("steps").children,function(b,i){b.classList.toggle("cur",i===cur)});
+}
+var sb=document.getElementById("steps");
+STEPS.forEach(function(s,i){var b=document.createElement("button");b.textContent=(i+1)+" "+s.t.slice(0,10);b.onclick=function(){cur=i;paint()};sb.appendChild(b)});
+paint();
+</script>
+</body>
+</html>

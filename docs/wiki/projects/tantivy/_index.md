@@ -108,6 +108,8 @@ Rust 全文检索库：把文档集建成「一组不可变段 + FST 词典 + �
 
 - **v2 新增**：[`f21-aggregation-segment-merge.md`](f21-aggregation-segment-merge.md) —— 聚合的分段-合并两阶段：段内中间态、同键桶归并、sketch 合并与最终化
 
+- **v2 新增**：[`f22-facet-fastfield-encoding.md`](f22-facet-fastfield-encoding.md) —— facet 作为特殊 fast field：0 字节层级编码、祖先链倒排词项与前缀范围扫描
+
 ## 源码落点
 
 | 路径 | 符号 | 作用 |
