@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>计划校验：先确认结构再执行</title>
+<!-- viz: project=qdrant feature=unified-query-plan-tree
+     source: lib/shard/src/query/validation.rs#validate
+     kind: flow-chart
+     steps: 5 -->
+<style>
+:root{--ink:#132632;--muted:#526676;--line:#c8d8e1;--paper:#f2f6f9;--blue:#d7e9fb;--green:#d5eee3;--rose:#f8d7d1;--gold:#f8e9bb;--mono:Consolas,monospace}
+*{box-sizing:border-box}body{margin:0;padding:20px;color:var(--ink);background:#fff;font:14px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h1{font-size:19px;line-height:1.4;margin:0 0 3px}.sub{font-size:12px;margin:0 0 14px;color:var(--muted)}
+.lane{display:flex;justify-content:center;align-items:center;flex-wrap:wrap;gap:8px;min-height:57px}.arrow{font-size:19px;color:#718698;min-width:24px;text-align:center}
+.box{border:1px solid #aec4d5;padding:9px 14px;border-radius:9px;background:white;text-align:center;min-width:160px;max-width:270px;font-size:13px}.box b{display:block;font-size:14px}.box small{display:block;font:11px var(--mono);color:var(--muted)}
+.box.guard{background:var(--gold)}.box.cur{background:var(--blue);border-color:#3279ae;box-shadow:0 0 0 2px #2172b766}.box.bad{background:var(--rose);border-color:#ca6f6a}.box.good{background:var(--green);border-color:#378c7c}.box.muted{opacity:.45;border-style:dashed}
+.choices{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:11px}.opt{border:1px solid var(--line);border-radius:9px;padding:9px 12px;background:var(--paper);font-size:12px}.opt strong{display:block;margin-bottom:3px;font-size:12px}.opt.hit{border-color:#a27b22;background:#fff4d7}.opt.reject{border-color:#cb706a;background:#fff0ec}
+.controls{margin-top:12px;display:flex;gap:8px;align-items:center}button{font:inherit;font-size:12px;border:1px solid #aec4d5;border-radius:6px;padding:5px 11px;background:white;cursor:pointer}button.main{background:#164466;color:#fff;border-color:#164466}button:disabled{opacity:.4;cursor:default}#n{margin-left:auto;font:12px var(--mono)}
+.explain{margin-top:11px;padding:10px 12px;border:1px solid var(--line);border-radius:9px;min-height:91px;background:#fcfdfd}.explain b{font-size:13px}.explain p{font-size:12px;margin:3px 0}
+</style></head><body><h1>拒在计划之外：结构、权重、再递归</h1><p class="sub">示意由根向下的校验路径，不是 HTTP 错误码清单。圆框里的问答是代码条件。</p>
+<div class="lane" id="lane"></div><div class="choices"><div class="opt" id="ok"><strong>通过当前检查</strong><span>进入下一项，或构造完成。</span></div><div class="opt" id="bad"><strong>发现非法结构</strong><span>走哪项看当前条件。</span></div></div>
+<div class="explain" id="explain"></div><div class="controls"><button id="prev" type="button">上一步</button><button id="next" type="button" class="main">下一步</button><span id="n"></span></div>
+<script>
+const steps=[
+ {n:'preflight',t:'先看计划生成是否已经拒绝',q:'depth 不超过上限；有预取的节点有 query；融合不在无预取的叶子。',b:'PlannedQuery::add 与 root_plan_with_prefetches 在构造 MergePlan 时拒绝这些情况。MergePlan::new 调用前，计划构造与结构校验各司其职。',bad:'超过 MAX_PREFETCH_DEPTH、缺 query 或无预取的 Fusion 在到达段前就是验证错误。'},
+ {n:'wrap',t:'节点包装，校验交给 MergePlan',q:'MergePlan::new(sources, rescore_stages)',b:'validate() 先检查当前层的融合权重，再遍历 sources，看见 Source::Prefetch 就递归验证。不能只验根。',bad:'如果失败，构造函数不会交出有效的 MergePlan。'},
+ {n:'weights',t:'先验融合权重对应当前层',q:'weights.is_none() 或 weights.len() == sources.len()',b:'这里算的是该端口直接连接的来源数，不是整棵树的叶子总数。Rrf、Dbsf 两法都先要求数量吻合。',bad:'报验证错误；长度不匹配不会等到用某一路权重时再崩溃。'},
+ {n:'finite',t:'检查每个给到的权重有限',q:'每个权重 w.is_finite()',b:'对 RRF 和 DBSF 都检查 NaN、无穷大。父层的 sum 仍由这些有限权重构成；正负 RRF 权重都可能出现。',bad:'负 RRF 权重可以合法降级，但不能据“负数”就误判错误。'},
+ {n:'finish',t:'再判 DBSF 非负，递归之后收口',q:'DBSF 权重非负？下一节点还合法？',b:'DBSF 还要检查 w < 0.0。向量、OrderBy、Formula、Sample、Mmr、Text 在这一层不会因融合权重检查被改判；它们还可能在其他阶段失败。',bad:'给负的 DBSF 权重被拒绝。最终的数据不存在、索引解析不成功仍可能在执行期发生，不表示所有错误都在这个函数发生。'}
+];
+let at=0;
+function draw(){const s=steps[at];document.getElementById('lane').innerHTML='<span class="box muted"><small>调用路径</small>请求 → 建计划</span><span class="arrow">→</span><span class="box cur"><small>'+s.n+'</small><b>'+s.q+'</b></span><span class="arrow">→</span><span class="box muted"><small>后续动作</small>下一检查 / 返回计划</span>';document.getElementById('ok').innerHTML='<strong>通过当前检查</strong><span>'+(at===3?'合法有时并不要求正权重：看融合类型。':at===4?'若还含子 Source::Prefetch，继续让它通过同样的规则。':'继续到下一项；构造层不会替执行器验证点是否真的存在。')+'</span>';document.getElementById('bad').innerHTML='<strong>拒绝当前结构</strong><span>'+s.bad+'</span>';document.getElementById('explain').innerHTML='<b>'+s.t+'</b><p>'+s.b+'</p>';document.getElementById('n').textContent=(at+1)+' / '+steps.length;document.getElementById('prev').disabled=at===0;document.getElementById('next').disabled=at===steps.length-1;}
+document.getElementById('prev').onclick=()=>{at=Math.max(0,at-1);draw()};document.getElementById('next').onclick=()=>{at=Math.min(steps.length-1,at+1);draw()};draw();
+</script></body></html>

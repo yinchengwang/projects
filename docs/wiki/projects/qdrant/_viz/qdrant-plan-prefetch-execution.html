@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>预取子树怎样给父层交出结果</title>
+<!-- viz: project=qdrant feature=unified-query-plan-tree
+     source: lib/collection/src/shards/local_shard/query.rs#recurse_prefetch
+     kind: step-machine
+     steps: 6 -->
+<style>
+:root{--ink:#152b38;--muted:#566a78;--line:#d6e0e7;--paper:#f4f7f9;--blue:#d6e8fa;--teal:#ceeae3;--amber:#f8e2a8;--pink:#f7d9cf;--mono:Consolas,monospace}
+*{box-sizing:border-box}body{margin:0;padding:20px;color:var(--ink);background:#fff;font:14px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h1{font-size:19px;margin:0 0 4px}.sub{font-size:12px;color:var(--muted);margin:0 0 13px}
+.tree{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;border-bottom:1px solid var(--line);padding:0 0 14px;margin-bottom:11px}
+.node{border:1px solid #b8cbd8;border-radius:9px;background:var(--paper);padding:9px;text-align:center;font:13px var(--mono);position:relative;transition:all .15s}.node small{font-family:"Segoe UI","Microsoft YaHei",sans-serif;display:block;font-size:11px;color:var(--muted)}.node.live{background:var(--amber);box-shadow:0 0 0 2px #cf9b20}.node.ready{background:var(--teal);border-color:#388c7b}.node.wait{opacity:.55;border-style:dashed}.node.done{background:#c6e5d6;border-color:#347968}
+.returned{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:9px;margin-bottom:11px}.source{border:1px solid var(--line);border-radius:8px;padding:9px;background:#fbfcfd;min-height:88px}.source strong{font:12px var(--mono)}.source small{color:var(--muted);font-size:11px;display:block}.source p{margin:5px 0 0;font-size:12px}.source.full{border-color:#438d7b;background:#eff8f6}.source.active{box-shadow:0 0 0 2px #145d73}
+.explain{border:1px solid var(--line);border-radius:9px;padding:11px 13px;background:#fcfdfd;min-height:110px}.explain b{font-size:13px}.explain p{font-size:12px;margin:4px 0 7px}.code{font:11px var(--mono);background:#edf3f9;border-radius:4px;padding:2px 6px;display:inline-block;max-width:100%;overflow-wrap:anywhere}
+.controls{display:flex;gap:8px;align-items:center;margin-top:11px}button{font:inherit;font-size:12px;background:white;border:1px solid #a9c1d4;border-radius:6px;padding:5px 10px;cursor:pointer}button.main{background:#164466;color:#fff;border-color:#164466}button:disabled{opacity:.4;cursor:default}#num{font:12px var(--mono);margin-left:auto}
+</style></head><body>
+<h1>先让来源可用，再让父层合并</h1><p class="sub">一张记忆表追踪递归进度；返回列表的等号只是概念标识，不是源码字段。</p>
+<div class="tree"><div class="node" id="leaf1">leaf ①<small>scores from one source</small></div><div class="node" id="leaf2">leaf ②<small>scores from one source</small></div><div class="node" id="root">root: rescore<small>uses both source lists</small></div></div>
+<div class="returned"><div class="source" id="ret1"><strong>prefetches_results[0]</strong><small>本层 source 0</small><p>尚无列表</p></div><div class="source" id="ret2"><strong>prefetches_results[1]</strong><small>本层 source 1</small><p>尚无列表</p></div><div class="source" id="ret3"><strong>prefetches_results → 上送</strong><small>父层若存在才保存</small><p>本图仅画一个根</p></div></div>
+<div class="explain" id="explain"></div><div class="controls"><button id="prev" type="button">上一步</button><button id="next" type="button" class="main">下一步</button><button id="reset" type="button">回到开头</button><span id="num"></span></div>
+<script>
+const steps=[
+ {t:'先看一份根计划',b:'root 有来源待取、有一份 rescore_stages。此时它不能直接引用尚不存在的得分。来源索引只说明去哪张表找。',code:'MergePlan { sources: […], rescore_stages }',n:0,leaf1:'idle',leaf2:'idle',root:'idle',ret1:0,ret2:0},
+ {t:'执行批已经交来叶子结果',b:'示意图把两路分数称为 sA 与 sB。它们是值，不是两个新的搜索任务；父层用源位置区分其归属。',code:'sA, sB 已在本层结果表',n:0,leaf1:'ready',leaf2:'ready',root:'idle',ret1:0,ret2:0},
+ {t:'先读第一个 source 的索引',b:'Source::SearchesIdx(0) 指向第一张结果表，拿到 sA；另一路此时仍未送到父节点的 sources 向量。',code:'sources.push(FetchedSource::Search(0))',n:1,leaf1:'ready',leaf2:'ready',root:'live',ret1:1,ret2:0},
+ {t:'第二个 source 按原来的位置补上',b:'第二路可能来自另一张表。再次取的是 scores，不是重新查询一遍；sources 现在有 [sA, sB]。',code:'sources.push(FetchedSource::Search(1))',n:2,leaf1:'ready',leaf2:'ready',root:'live',ret1:1,ret2:1},
+ {t:'进入本层重排，生成父节点的一支',b:'shard_level 重排读取两路候选，产量受该层名额及阈值约束。root 最后只把合并后的一支返回；不会把 sA、sB 原样当作两个最终答案。',code:'rescore(sources, params) → [parent_list]',n:3,leaf1:'ready',leaf2:'ready',root:'ready',ret1:1,ret2:1},
+ {t:'若不在此排，则把原本两组向上保留',b:'图末有分支：融合若推迟到集合层，分片没有可用的 shard_level，于是返回两个来源。分片级 MMR 的粗选与集合级融合规则不能仅看图就混成同一份参数。',code:'rescore_stages.collection_level → sources',n:4,leaf1:'ready',leaf2:'ready',root:'done',ret1:1,ret2:0}
+];
+const branch={t:'推迟合并不是更晚才找候选',b:'顶层融合把规则留给集合端，分片返回两组；唯一一组由最终根截取。本步示意集合级收束，不新增一次检索。',code:'intermediates_to_final_list(request) → final Vec<ScoredPoint>',n:3,leaf1:'ready',leaf2:'ready',root:'done',ret1:1,ret2:1};
+let at=0;
+function draw(){const s=steps[at];['leaf1','leaf2','root'].forEach(k=>document.getElementById(k).className='node'+(s[k]==='idle'?' wait':s[k]==='ready'?' ready':s[k]==='live'?' live':s[k]==='done'?' done':''));for(let i=1;i<=2;i++){let e=document.getElementById('ret'+i);e.className='source'+(s['ret'+i]===1?' full':'');e.querySelector('p').textContent=s['ret'+i]?'等待父层读取其来源列表':'尚无列表';}document.getElementById('ret3').querySelector('p').textContent=s.n>=3?'分片返回 1 个最终/中间列表':'分片返回 2 个中间列表';document.getElementById('explain').innerHTML=`<b>${s.t}</b><p>${s.b}</p><span class="code">${s.code}</span>`;document.getElementById('num').textContent=`${at+1} / ${steps.length}`;document.getElementById('prev').disabled=at===0;document.getElementById('next').disabled=at===steps.length-1;}
+document.getElementById('prev').onclick=()=>{at=Math.max(0,at-1);draw()};document.getElementById('next').onclick=()=>{at=Math.min(steps.length-1,at+1);draw()};document.getElementById('reset').onclick=()=>{at=0;draw()};document.getElementById('root').onclick=()=>{at=Math.min(1,Math.max(at,1));draw()};draw();
+</script></body></html>

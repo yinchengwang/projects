@@ -105,6 +105,7 @@ refs:
 - **v2 新增**：[`f36-kernel-trampoline.md`](f36-kernel-trampoline.md) —— 内核 trampoline：`invoke_scores_` 一份流程编排加载、累加、四槽定型与度量换算，`invoke_under_target_` 按 kit 目标域让全链内联
 
 - **v2 新增**：[`f38-neighbor-table-slot-zero.md`](f38-neighbor-table-slot-zero.md) —— 邻居表布局：首槽用哨兵、首边与释放写承担锁协议，正文读和重选写交错不承诺整行一致快照
+- **v2 新增**：[`f39-visited-open-address-set.md`](f39-visited-open-address-set.md) —— 已访问集合：每线程上下文自持开放寻址哈希集，全一哨兵、标记前预留与能力分档
 
 ## 关键取舍
 

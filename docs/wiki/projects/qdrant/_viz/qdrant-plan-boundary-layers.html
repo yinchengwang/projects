@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>查询请求、计划、批次：工作站在哪里</title>
+<!-- viz: project=qdrant feature=unified-query-plan-tree
+     source: lib/shard/src/query/planned_query.rs#PlannedQuery
+     kind: arch-layers
+     steps: 5 -->
+<style>
+:root{--ink:#152b38;--muted:#536978;--paper:#f6f8fa;--line:#d5e0e7;--blue:#dbebfa;--teal:#d5eeea;--gold:#fae8b9;--rose:#fae0dd;--deep:#164466;--mono:Consolas,monospace}
+*{box-sizing:border-box}body{margin:0;padding:20px;color:var(--ink);background:#fff;font:14px/1.65 "Segoe UI","Microsoft YaHei",sans-serif}
+h1{font-size:19px;line-height:1.4;margin:0 0 4px}.intro{margin:0 0 14px;color:var(--muted);font-size:12px}
+.layers{display:grid;gap:8px;grid-template-columns:repeat(4,minmax(0,1fr))}.layer{min-height:128px;border:1px solid var(--line);border-radius:10px;padding:12px;background:var(--paper);border-top:4px solid #b6c9d7}
+.layer b{font-family:var(--mono);font-size:13px;display:block;overflow-wrap:anywhere}.layer small{display:inline-block;color:var(--muted);font-size:11px;margin:3px 0 6px}.layer p{margin:0;font-size:12px}
+.layer.active{background:var(--blue);border-color:#5088bb;box-shadow:0 4px 10px #0e426d22}.layer.focus{background:var(--gold);border-color:#ae8121}.layer.done{border-top-color:#339a87}
+.footer{display:grid;grid-template-columns:1.4fr 1fr;gap:12px;margin-top:13px}.explain{border:1px solid var(--line);padding:12px;border-radius:9px;min-height:119px;background:#fcfdfd}.explain strong{font-size:14px}.explain p{font-size:12px;margin:4px 0}.legend{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px}
+.chip{display:inline-block;font:12px var(--mono);padding:2px 8px;border-radius:5px;background:#edf3f9;margin:3px 4px 0 0}.gold{background:var(--gold)}.rose{background:var(--rose)}
+.rail{display:flex;gap:6px;flex-wrap:wrap;margin-top:9px}.rail span{font-size:11px;border-bottom:2px solid #c1d1dc;padding:2px 6px;cursor:pointer}.rail span.on{color:#145c68;border-color:#145c68;font-weight:700}
+button{font:inherit;font-size:12px;background:white;border:1px solid #b7c9d7;border-radius:6px;padding:5px 11px;cursor:pointer}button:disabled{opacity:.4;cursor:default}button.main{background:#164466;color:white;border-color:#164466}#count{font:12px var(--mono);margin-left:7px}
+</style></head><body>
+<h1>统一查询：树管组合，批次管执行</h1><p class="intro">按「进入计划」推进；高亮的是当前关注的层次，并不表示一次网络往返。</p>
+<div id="layers" class="layers"></div>
+<div class="rail" id="rail" aria-label="层次选择"></div>
+<div class="footer"><div class="explain" id="explain"></div><div class="explain"><div class="legend"><strong>同一种请求的两条路径</strong><span><button type="button" id="prev">上一步</button> <button type="button" class="main" id="next">下一步</button></span></div><div style="margin-top:8px"><span class="chip">ShardQueryRequest</span><span class="chip gold">MergePlan</span><span class="chip">CoreSearchRequest</span><span class="chip gold">Source::Prefetch</span><span class="chip">ScoredPoint</span></div><p>叶子与合并动作分开记录；合并结果也要标明是哪一源的。</p><span id="count"></span></div></div>
+<script>
+const layers=[
+ {tag:'外部 / 集合',name:'Query → ShardQueryRequest',kind:'请求',body:'客户端写出最近邻、预取、融合的写法。集合层接收这种请求，按分片扇出；结果先按中间来源收齐，才谈最终页。'},
+ {tag:'计划 / 分片',name:'PlannedQuery',kind:'登记工作项',body:'PlannedQuery 的 searches、scrolls、texts 存放找候选的动作，root_plans 中留下树。平面列表本身不保存已命中点。'},
+ {tag:'执行 / 段',name:'CoreSearchRequest',kind:'读候选',body:'搜索叶子带过滤、参数、条数等。它交出带分数的点；这个批次也可含滚动或文本叶子的对应类型。'},
+ {tag:'组合 / 容器',name:'MergePlan',kind:'收束结果',body:'sources 指向该层输入。先完成子树，再决定在这里就合成分数，还是只把来源名单往上传。'}
+];
+const steps=[
+ {i:0,t:'入口是一份请求，不是隐藏的一次语义解释',b:'“两路各自找一下，再融合”是一个用户请求。Query 的分支转成 ShardQueryRequest 后，集合层仍负责选择分片、收集或做全局阶段。',h:'Query / Collection::query'},
+ {i:1,t:'先把动作登记，树和平面表同时留印',b:'PlannedQuery 的 add 把根收为 RootPlan，并递归登记叶子。Source::Prefetch 仍代表未合并子树，所以树没有在构造时消失。',h:'PlannedQuery / RootPlan / Source::Prefetch'},
+ {i:2,t:'只给叶子它认得的工作项',b:'一个向量检索通常对应搜索批里的一个 CoreSearchRequest；按字段排序、随机抽样使用滚动工作项。相同类型可放同批执行，不是一棵树只发一条请求。',h:'leaf_source_from_scoring_query → Source::SearchesIdx'},
+ {i:3,t:'组合沿着计划的引用发生',b:'分片先有各叶结果。内层可以在此合并；若父层要求融合，分片将各来源列表保留，给集合端合并同一个中间来源后再融合。结果被截短后不能回放。',h:'MergePlan / RescoreStages / ShardQueryResponse'},
+ {i:4,t:'最后交付一个列表',b:'集合做必要的最后合并与阈值检查，再用根偏移和条数切页。回传未要求的大字段则可省掉；用户拿到一页 ScoredPoint，中间列表不再出现。',h:'Collection::intermediates_to_final_list → Vec<ScoredPoint>'}
+];
+let at=0;
+const draw=()=>{const s=steps[at];document.getElementById('layers').innerHTML=layers.map((d,i)=>`<article class="layer ${s.i===i?'active':i<s.i?'done':''}"><small>${d.tag}</small><b>${d.name}</b><small>${d.kind}</small><p>${d.body}</p></article>`).join('');document.getElementById('rail').innerHTML=steps.map((q,i)=>`<span class="${i===at?'on':''}" data-i="${i}">${i+1} · ${q.i===0?'入口':'登记 / 执行'.slice(0,2)}</span>`).join('');document.getElementById('explain').innerHTML=`<strong>${s.t}</strong><p>${s.b}</p><span class="chip">${s.h}</span>`;document.getElementById('count').textContent=`步骤 ${at+1} / ${steps.length}`;document.getElementById('prev').disabled=at===0;document.getElementById('next').disabled=at===steps.length-1;};
+document.getElementById('prev').onclick=()=>{at=Math.max(0,at-1);draw()};document.getElementById('next').onclick=()=>{at=Math.min(steps.length-1,at+1);draw()};document.getElementById('rail').onclick=e=>{if(e.target.dataset.i!==undefined){at=Number(e.target.dataset.i);draw()}};draw();
+</script></body></html>
