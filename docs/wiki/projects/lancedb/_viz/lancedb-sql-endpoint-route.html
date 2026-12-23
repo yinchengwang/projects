@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>直接流、延迟结果，以及取消时的选择</title>
+<!-- viz: project=lancedb feature=sql-query-arrow-flight
+     source: rust/lancedb/src/remote/sql.rs#open_result_endpoint
+     kind: flow-chart
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--best:#176b55;--cand:#fdf3e7;--candline:#d9b98a;--skip:#eef1f0;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .wrap{display:grid;grid-template-columns:1.15fr 1fr;gap:10px}
+  .lane{border:1px solid var(--line);border-radius:10px;padding:8px;background:#fff;position:relative;min-height:190px}
+  .lane h3{margin:0 0 6px;font-size:11.5px;color:#3c5250;font-weight:600}
+  .node{border:1px solid var(--line);border-radius:7px;padding:5px 7px;margin-bottom:6px;font-size:11px;background:var(--paper);line-height:1.45}
+  .node b{font-family:Consolas,monospace;font-size:10.5px}
+  .node.main{background:var(--best);color:#fff;border-color:var(--best)}
+  .node.warm{background:var(--cand);border-color:var(--candline);color:#6b4d22}
+  .node.cold{background:var(--skip);color:#6e7f7c}
+  .node .tag{display:inline-block;margin-right:5px;font-size:9.5px;padding:0 5px;border-radius:3px;background:#fff;color:#14513f;border:1px solid var(--line)}
+  .arrow{text-align:center;color:var(--muted);font-size:10px;margin:-2px 0 4px}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:64px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>直接流、延迟结果，以及取消时的选择</h2>
+<div class="sub">两条入口都以服务端决策分流；取消只走能落地的交换请求，读者拿不到空成功。</div>
+
+<div class="wrap">
+  <div class="lane" id="entry">
+    <h3>提交入口</h3>
+    <div class="node" data-id="a"><b>execute</b> → StreamingQuery::open</div>
+    <div class="arrow">↓ 无参数 / 有参数</div>
+    <div class="node" data-id="b"><b>do_get</b> / <b>do_exchange</b></div>
+  </div>
+  <div class="lane" id="result">
+    <h3>结果与取消</h3>
+    <div class="node" data-id="c"><b>StreamingQuery</b>：response 里握着初始流</div>
+    <div class="node warm" data-id="d"><b>RemoteQuery</b>：保存 PollInfo，轮询或开端点</div>
+    <div class="node cold" data-id="e"><b>cancel</b>：换 CancelFlightInfo 应答</div>
+  </div>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+
+<script>
+var STEPS=[
+ {title:"① 入口",on:["a"],body:"execute_with_submission 校验时限与命名空间后打开 StreamingQuery；此时尚无任何数据。",sym:"execute_with_submission"},
+ {title:"② 选路",on:["a","b"],body:"无参数走 do_get 发票据，有参数走 do_exchange 发参数批次；两条都带自适应协议头。",sym:"StreamingQuery::open"},
+ {title:"③ 直接流",on:["c"],body:"没有协商决策时，初始流交给 StreamingQuery，response 持有它直到读者接管或被取消取走。",sym:"Submission::Stream"},
+ {title:"④ 延迟结果",on:["d"],body:"带出 PollInfo 时客户端换 RemoteQuery，先准备结果或按需续票，再打开端点取批次。",sym:"Submission::Deferred"},
+ {title:"⑤ 取消交换",on:["e"],body:"取消请求对延迟查询发 CancelFlightInfo 动作，按回执的状态决定本地终态。",sym:"cancel_inner / CancelFlightInfo"},
+ {title:"⑥ 歧义与拒绝",on:["c","d","e"],body:"回执未定不推进本地终态；对方拒绝则恢复到 Running 或 Ready，读者最终收到取消错误。",sym:"cancel_request_uncertain / QueryLifecycle"}
+];
+var cur=0;
+function render(){
+  var s=STEPS[cur];
+  document.querySelectorAll('.node').forEach(function(el){
+    var id=el.getAttribute('data-id');
+    el.classList.toggle('main',s.on.indexOf(id)>=0);
+  });
+  document.getElementById('explain').innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById('cur').textContent=cur+1;
+  document.getElementById('prev').disabled=cur===0;
+  document.getElementById('next').disabled=cur===STEPS.length-1;
+}
+document.getElementById('prev').addEventListener('click',function(){if(cur>0){cur--;render();}});
+document.getElementById('next').addEventListener('click',function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById('reset').addEventListener('click',function(){cur=0;render();});
+render();
+</script>
+</body>
+</html>

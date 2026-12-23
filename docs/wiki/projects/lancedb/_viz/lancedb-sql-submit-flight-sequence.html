@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>提交 SQL 到取得结果流</title>
+<!-- viz: project=lancedb feature=sql-query-arrow-flight
+     source: rust/lancedb/src/remote/sql.rs#execute_with_submission
+     kind: sequence-diagram
+     steps: 7 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--hot:#176b55;--warm:#c0563f;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  table{border-collapse:collapse;width:100%;font-size:11px}
+  th,td{border:1px solid var(--line);padding:5px 7px;text-align:left}
+  th{background:var(--paper);font-weight:600;font-size:10.5px;color:#3c5250}
+  tr.step-now{background:#fdf8f2}
+  tr.step-now td{font-weight:700}
+  tr.step-done td{color:#9aa8a5}
+  .tag{display:inline-block;padding:1px 6px;border-radius:3px;font-size:9.5px;font-family:Consolas,monospace}
+  .tag.client{background:#c3e3d6;color:#14513f}
+  .tag.server{background:#fdf3e7;color:#7a5a2a}
+  .tag.decide{background:#176b55;color:#fff}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>提交 SQL 到取得结果流</h2>
+<div class="sub">从 execute 发出命令、服务端回一个决策，到 reader 把批次送进通道；每一步标出是谁在动手。</div>
+
+<table>
+  <thead><tr><th>#</th><th>谁</th><th>动作</th><th>发出或留下什么</th><th>为什么</th></tr></thead>
+  <tbody id="rows"></tbody>
+</table>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">7</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note"><b>取舍：</b>提交一次不等同于拿全结果；续票与端点由后台按需打开，调用方只面向一个 Query。</div>
+
+<script>
+var ROWS=[
+ {n:1,who:"调用方 → SqlClient",act:"execute",tag:"client",out:"Query",why:"生成新的查询编号，校验时限与命名空间，进入 execute_with_submission。"},
+ {n:2,who:"StreamingQuery::open",act:"do_get / do_exchange",tag:"client",out:"初始流或决策",why:"无参数走票据，有参数走参数批次；两者都带自适应协议头。"},
+ {n:3,who:"服务端决策",act:"QueryResponse",tag:"decide",out:"PollInfo",why:"首条消息解出 PollInfo 就返回 Deferred；否则当作普通行流。"},
+ {n:4,who:"提交侧登记",act:"insert RegisteredQuery",tag:"client",out:"句柄",why:"按 Stream 或 Deferred 选句柄；句柄 id 是连接内编号。"},
+ {n:5,who:"RemoteQuery::prepare_result",act:"轮询或打开端点",tag:"server",out:"PreparedSqlResult",why:"先看描述里有没有结果信息，没有就 poll_continuation 拿到新续票。"},
+ {n:6,who:"run_result_stream",act:"按需打开端点",tag:"server",out:"RecordBatch",why:"读完后若有续票再轮询；端点流逐个使用并释放。"},
+ {n:7,who:"句柄收尾",act:"mark_result_completed",tag:"decide",out:"Completed",why:"流结束或取消都会改变内部生命周期，消费者看到错误而非空成功。"}
+];
+var STEPS=[
+ {title:"① 进入 execute",body:"execute_with_submission 先校验命名空间，再记下总时限；这个时限约束提交与消费合在一起的过程。",sym:"execute_with_submission / MAX_SQL_TIMEOUT"},
+ {title:"② 选路并发送",body:"没有参数就向 do_get 发带 CommandStatementQuery 的票据；有参数就把参数批次与命令描述符交给 do_exchange，并带上自适应协议头。",sym:"StreamingQuery::open / do_get / do_exchange"},
+ {title:"③ 读服务端的决策",body:"带回协商标记时先取第一条消息解 QueryResponse：带 poll_info 说明延迟执行，否则按普通行流解码。",sym:"QueryResponse / PollInfo"},
+ {title:"④ 登记句柄",body:"Stream 一臂包成 StreamingQuery，Deferred 一臂包成 RemoteQuery 并记下作业编号；两者都插入查询注册表。",sym:"Submission::Stream / Submission::Deferred"},
+ {title:"⑤ 准备结果",body:"若已有结果信息就打开首个端点，否则调用 poll_continuation 拿新续票，直到出现可用的结果或查询结束。",sym:"prepare_result / poll_continuation"},
+ {title:"⑥ 逐端点交付",body:"首批从准备结构交出，其余由后台逐端点读出并送入通道；读完仍有续票就先轮询再打开新端点。",sym:"run_result_stream / ResultEndpointStream"},
+ {title:"⑦ 收尾",body:"消费者见到流结束即 mark_result_completed；若中途取消则返回取消错误，不会悄悄变成空成功。",sym:"mark_result_completed / Lifecycle"}
+];
+var cur=0,total=STEPS.length;
+function render(){
+  var rbox=document.getElementById('rows');rbox.innerHTML='';
+  ROWS.forEach(function(r,i){
+    var tr=document.createElement('tr');
+    if(i<cur)tr.className='step-done';
+    if(i===cur)tr.className='step-now';
+    tr.innerHTML='<td>'+r.n+'</td><td>'+r.who+'</td><td>'+r.act+'</td><td><span class="tag '+r.tag+'">'+r.out+'</span></td><td>'+r.why+'</td>';
+    rbox.appendChild(tr);
+  });
+  document.getElementById('explain').innerHTML='<div class="title">'+STEPS[cur].title+'</div><div class="body">'+STEPS[cur].body+'</div><div class="sym">'+STEPS[cur].sym+'</div>';
+  document.getElementById('cur').textContent=cur+1;
+  document.getElementById('total').textContent=total;
+  document.getElementById('prev').disabled=cur===0;
+  document.getElementById('next').disabled=cur===total-1;
+}
+document.getElementById('prev').addEventListener('click',function(){if(cur>0){cur--;render();}});
+document.getElementById('next').addEventListener('click',function(){if(cur<total-1){cur++;render();}});
+document.getElementById('reset').addEventListener('click',function(){cur=0;render();});
+render();
+</script>
+</body>
+</html>

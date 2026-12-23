@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>延迟查询的结果准备：轮询、端点与收尾</title>
+<!-- viz: project=lancedb feature=sql-query-arrow-flight
+     source: rust/lancedb/src/remote/sql.rs#PreparedSqlResult
+     kind: struct-layout
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--vis:#c3e3d6;--cand:#fdf3e7;--hot:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .struct{border:1px solid var(--line);border-radius:10px;padding:10px 12px;background:var(--paper)}
+  .sname{font-weight:700;font-size:12.5px;color:#123f39;margin-bottom:6px}
+  .fields{display:grid;grid-template-columns:1fr 1fr;gap:7px}
+  .field{border:1px solid var(--line);background:#fff;border-radius:7px;padding:6px 8px;cursor:pointer;transition:.15s}
+  .field .k{font-family:Consolas,monospace;font-size:11px;color:#14513f}
+  .field .t{font-size:10.5px;color:#7a5a2a;margin-top:1px}
+  .field.on{background:var(--vis);border-color:#8fb9a9}
+  .field.dim{opacity:.55}
+  .panel{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:70px}
+  .panel .title{font-weight:700;font-size:12.5px;color:#123f39;margin-bottom:4px}
+  .panel .body{font-size:11.5px;line-height:1.7}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>延迟查询的结果准备：轮询、端点与收尾</h2>
+<div class="sub">点字段看它此刻装着什么；准备阶段只保留四个位置，逐步点亮。</div>
+
+<div class="struct">
+  <div class="sname">PreparedSqlResult</div>
+  <div class="fields">
+    <div class="field" data-f="schema"><div class="k">schema: SchemaRef</div><div class="t">准备时就定下的列结构</div></div>
+    <div class="field" data-f="next_endpoint"><div class="k">next_endpoint: usize</div><div class="t">下一个要打开的端点下标</div></div>
+    <div class="field" data-f="endpoint_stream"><div class="k">endpoint_stream: Option&lt;ResultEndpointStream&gt;</div><div class="t">当前仍打开的端点流</div></div>
+    <div class="field" data-f="buffered_batch"><div class="k">buffered_batch: Option&lt;RecordBatch&gt;</div><div class="t">首批里留下的一条批次</div></div>
+  </div>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+
+<div class="panel" id="panel"></div>
+<div class="note"><b>取舍：</b>准备只做一次，模式从此不变；每个新批的模式都必须与它相同，否则报错。</div>
+
+<script>
+var FIELDS={
+ schema:{title:"schema",body:"从首批 RecordBatch::schema 取来；首批为空时改从端点流的模式取。此后每一批都要与它一致。"},
+ next_endpoint:{title:"next_endpoint",body:"跟踪当前读到第几个公布的端点；读完一个再打开下一个，续票出现就先轮询再继续。"},
+ endpoint_stream:{title:"endpoint_stream",body:"由 open_result_endpoint 打开的一个 ResultEndpointStream，带自己的 request_id 与 read_timeout；用完释放再换下一个。"},
+ buffered_batch:{title:"buffered_batch",body:"准备阶段已经解码出来的首批，一次交给调用方，后面才轮到后台消费者从通道送批次。"}
+};
+var STEPS=[
+ {title:"① 构造",keys:["schema","next_endpoint","endpoint_stream","buffered_batch"],body:"进入准备时清点三件事：此刻有没有已公布的结果，有没有续票，查询是否已经结束。",pick:"schema"},
+ {title:"② 取端点",keys:["next_endpoint","endpoint_stream"],body:"已有结果就先打开首个端点；没有就先轮询，把最新的 PollInfo 收进状态。",pick:"next_endpoint"},
+ {title:"③ 首批与模式",keys:["schema","buffered_batch"],body:"从打开的端点取首批并留下；首批为空时用端点流的模式填 schema，已结束且无端点但带模式时也能给出空结果。",pick:"buffered_batch"},
+ {title:"④ 交付",keys:["endpoint_stream","next_endpoint"],body:"首批先交给调用方，其余批次由 run_result_stream 逐端点读出，校验模式后送进通道。",pick:"endpoint_stream"},
+ {title:"⑤ 收尾",keys:["schema"],body:"全部端点读完且没有续票时结束流；中途取消则返回取消错误，而不是空成功。",pick:"schema"}
+];
+var cur=0;
+function render(){
+  var s=STEPS[cur];
+  document.querySelectorAll('.field').forEach(function(el){
+    var k=el.getAttribute('data-f');
+    el.classList.toggle('on',s.keys.indexOf(k)>=0&&k===s.pick);
+    el.classList.toggle('dim',s.keys.indexOf(k)<0);
+  });
+  var f=FIELDS[s.pick];
+  document.getElementById('panel').innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'　<b>'+f.title+'</b>：'+f.body+'</div>';
+  document.getElementById('cur').textContent=cur+1;
+  document.getElementById('prev').disabled=cur===0;
+  document.getElementById('next').disabled=cur===STEPS.length-1;
+}
+document.querySelectorAll('.field').forEach(function(el){
+  el.addEventListener('click',function(){
+    var k=el.getAttribute('data-f');var f=FIELDS[k];
+    document.getElementById('panel').innerHTML='<div class="title">'+f.title+'</div><div class="body">'+f.body+'</div>';
+  });
+});
+document.getElementById('prev').addEventListener('click',function(){if(cur>0){cur--;render();}});
+document.getElementById('next').addEventListener('click',function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById('reset').addEventListener('click',function(){cur=0;render();});
+render();
+</script>
+</body>
+</html>
