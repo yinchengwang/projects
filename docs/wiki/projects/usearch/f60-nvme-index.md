@@ -135,7 +135,7 @@ refs:
 
 - [USearch 源码仓库](https://github.com/unum-cloud/usearch)：`include/usearch/dense/nvme_index.hpp`、`utilities/nvme_walks.hpp` 与 `nvme_device.hpp`。
 - [SafeGraphs 格式文档](https://github.com/safegraphs/SafeGraphs)：固定宽度列与头声明的背景。
-- 关联页：[f59 检查点跨驻留互通](f59-checkpoint-interop.md)讲同一份文件怎么派到各驻留；[f61 io_queue_variant](f61-io-queue-variant.md) 讲读请求在阻塞、io_uring、I/O Ring 与用户态驱动间如何被提交。
+- 关联页：[f59 检查点跨驻留互通](f59-checkpoint-interop.md) 讲同一份文件怎么派到各驻留；后面的队列页讲读请求如何在阻塞、io_uring、I/O Ring 与用户态驱动间提交。
 
 ## 与主核 / AI 的关系
 
