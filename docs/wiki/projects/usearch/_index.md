@@ -173,3 +173,4 @@ USearch 与主核（多模态数据库内核）在五个核心问题上给出同
 对 agent 工程最直接的价值：批量写入要有单一可见性水印；有损优化要配上层补偿；过滤与导航分层；并行中间状态可合并；执行路径与资源状态必须可观测——PG 的可查询状态面是现成的设计模板。
 - **v2 新增**：[`f53-clear-retired-shards.md`](f53-clear-retired-shards.md) —— 删除与清空：分片退休而非原地释放
 - **v2 新增**：[`f54-fold-interface.md`](f54-fold-interface.md) —— 过滤与多向量共用的折叠接口：a_fold 消费、重评分侧与归约路径
+- **v2 新增**：[`f55-safegraphs-file-layout.md`](f55-safegraphs-file-layout.md) —— SafeGraphs 文件：前缀、JSON 列与段内对齐，三层读前校验
