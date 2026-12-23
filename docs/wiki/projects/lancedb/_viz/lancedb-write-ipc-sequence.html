@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>客户端边编码边发送与服务端收流的时序</title>
+<!-- viz: project=lancedb feature=remote-write-arrow-upload
+     source: rust/lancedb/src/remote/table/insert.rs#stream_as_http_body
+     kind: sequence-diagram
+     steps: 4 -->
+<style>
+*{box-sizing:border-box}body{margin:0;padding:14px 18px;background:#f2f6f6;color:#1f3646;font:13px/1.6 "Microsoft YaHei","Segoe UI",sans-serif}
+h1{font-size:18px;margin:0 0 2px}.sub{font-size:12px;color:#5d727d;margin-bottom:8px}
+.btns{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:7px}
+button{font:12px "Microsoft YaHei",sans-serif;padding:3px 10px;border:1px solid #9fb9c5;background:#fff;border-radius:6px;cursor:pointer}
+button[aria-pressed=true]{background:#24566c;color:#fff;border-color:#24566c}
+.diagram{background:#fff;border:1px solid #cfdee3;border-radius:9px;padding:8px 10px}
+svg{display:block;width:100%;height:auto}
+svg text{font:11px "Microsoft YaHei",sans-serif;fill:#264657}
+svg .life{stroke:#a9c0cc;stroke-width:1.5;stroke-dasharray:5 4}
+svg .msg{stroke:#2d7d93;stroke-width:1.8;fill:none;marker-end:url(#ah)}
+svg .msg.dim{stroke:#c3d3db}
+svg .box{fill:#eaf3f6;stroke:#9ebcca;rx:4}
+svg .box.hot{fill:#ffe9bb;stroke:#c79b45}
+svg .hdr{font-weight:700;fill:#174f63;font-size:12.5px}
+svg .lbl{fill:#264657}
+.exp{margin-top:8px;background:#e8f1f4;border-left:4px solid #3d879d;border-radius:5px;padding:8px 11px;min-height:76px}
+small{display:block;color:#687b85;font-size:11px;margin-top:6px}
+</style></head><body>
+<h1>客户端边编码边发送与服务端收流的时序</h1>
+把 encode-send 过程切成 6 个观察点：流头、分块、背压等待、收尾、回包、结果槽。每个观察点的消息按自上而下顺序排列；线宽与连线只示意方向。
+<div class="btns" id="bt"></div>
+<div class="diagram"><svg id="svg" viewBox="0 0 900 300" role="img" aria-label="客户端与服务端时序">
+ <defs><marker id="ah" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto"><path d="M0,0 L9,4.5 L0,9 z" fill="#2d7d93"/></marker></defs>
+ <rect class="box" x="30" y="8" width="190" height="26" rx="5"/><text class="hdr" x="125" y="26" text-anchor="middle">客户端 RemoteWriteExec</text>
+ <rect class="box" x="330" y="8" width="200" height="26" rx="5"/><text class="hdr" x="430" y="26" text-anchor="middle">reqwest（HTTP 上传）</text>
+ <rect class="box" x="680" y="8" width="200" height="26" rx="5"/><text class="hdr" x="780" y="26" text-anchor="middle">服务端 /insert/</text>
+ <line class="life" x1="125" y1="34" x2="125" y2="296"/><line class="life" x1="430" y1="34" x2="430" y2="296"/><line class="life" x1="780" y1="34" x2="780" y2="296"/>
+ <g id="msgs"></g>
+</svg></div>
+<div class="exp" id="exp"></div>
+<small>编码块与 HTTP 帧并非一一固定：图示把每次 Vector::get_mut() 取出的非空字节缓冲对应到一个消息块，实际 TCP/HTTP2 分帧由 reqwest 决定。服务端把上行字节送入 Arrow IPC 解码器，响应体才会在流结束后返回。</small>
+<script>
+var STAGES=[
+ {n:'1 建流：写入 Schema',msgs:[['POST 请求头：Content-Type: application/vnd.apache.arrow.stream'],['流式 body：此刻只有 IPC schema 消息，尚无数据']],t:'execute 进入单分区分支，RemoteWriteExec::stream_as_http_body 创建 StreamWriter(Vec::new()) 并写出流头（schema 消息）。reqwest::Body::wrap_stream 把这个按需拉取的流当作请求体，数据尚未全部就绪。'},
+ {n:'2 拉取并编码前几批',msgs:[['输入 ExecutionPlan → 编码器：RecordBatch …'],['编码器 → reqwest：take(writer.get_mut()) 得到第一块字节（含 schema）']],t:'流每次被轮询时 try_unfold 调 data.next().await。Ok(batch) 经 split_batch（IPC_BATCH_BYTES = 8 MiB）切分后写入流式 writer，再 std::mem::take 取走 Vec 里的字节；若传了 tracker 则 record_bytes 记下长度。'},
+ {n:'3 上传进行中：编码器等下一批',msgs:[['reqwest → 服务端：把第一块字节放进传输层'],['编码器：缓冲被取走后 Vec 重新为空，等待下一次 poll'],['输入 ExecutionPlan → 编码器：后续批次继续到来']],t:'已交出的字节由 reqwest/HTTP 层持有并传输；编码器的 writer 只保留新写下的内容。是否整批缓冲取决于上游计划、分块策略与网络背压，这一层不承诺整个分区常驻内存。'},
+ {n:'4 输入结束：finish 写出 EOS',msgs:[['编码器 → reqwest：writer.finish() 的收尾字节（若非空）'],['编码器 → reqwest：下一次轮询返回 None，请求体结束']],t:'data.next() 返回 None 后调用 writer.finish()。若取出的 buffer 非空就以 finished=true 再产出一块并记字节；为空则直接结束。之后不再拉取输入。'},
+ {n:'5 服务端读完流并回包',msgs:[['服务端 → reqwest：HTTP 响应（写入结果 JSON 或空体）'],['客户端：handle_table_not_found → check_response → observe freshness']],t:'服务端读完整个 Arrow IPC 流才算收完。客户端拿到响应后先处理表不存在，再检查响应是否为成功状态，并更新新鲜度状态头。'},
+ {n:'6 解析结果并放到共享槽',msgs:[['结果解析：response.text().await → AddResult / MergeResult'],['输出流：一个 COUNT_SCHEMA 批，count 固定为 0']],t:'非 upload_id 路径解析响应体：空体对 Add 视为 version 0 以兼容旧服务端；解析结果放进 result_slot（Arc<Mutex<Option<WriteResult>>>），之后由 add_result() 取用。下游看到的那个批只起信号作用，行数由结果对象携带。'}
+];
+var cur=0;
+function draw(){
+ document.getElementById('bt').innerHTML=STAGES.map(function(s,i){return '<button data-i="'+i+'" aria-pressed="'+(i===cur)+'">'+s.n+'</button>';}).join('');
+ var X={L:125,H:430,R:780};var msgs=STAGES[cur].msgs;
+ // 消息列表（按阶段）
+ var col=X,rows=[];
+ /* 按消息顺序画横向箭头；任何一对列之间都用直线，"任意消息"不编造为特定角色之间的调用。 */
+ msgs.forEach(function(m,i){var y=70+i*46;var vals=Object.keys(col).map(function(k){return col[k];});
+  var seed=0;for(var z=0;z<m[0].length;z++)seed=(seed*31+m[0].charCodeAt(z))%997;var a=vals[seed%3],b=vals[(seed%3+1+(seed%2))%3];if(a===b)b=vals[(seed+1)%3];
+  rows.push('<line class="msg" x1="'+a+'" y1="'+y+'" x2="'+b+'" y2="'+y+'"/><text class="lbl" x="450" y="'+(y-6)+'" text-anchor="middle">'+m[0]+'</text>');});
+ document.getElementById('msgs').innerHTML=rows.join('');
+ document.getElementById('exp').innerHTML='<b>'+STAGES[cur].n+'</b>：'+STAGES[cur].t;
+ Array.prototype.forEach.call(document.querySelectorAll('#bt button'),function(b){b.onclick=function(){cur=+b.getAttribute('data-i');draw();};});
+}
+draw();
+</script></body></html>

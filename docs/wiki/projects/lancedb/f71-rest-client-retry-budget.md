@@ -27,7 +27,7 @@ refs:
 
 深夜的批量任务调用企业版建表，日志里偶尔出现 `429 Too Many Requests` 或一次 `503`。有的请求能自己恢复，有的拖了几秒后抛出 Python 的 `RetryError`，还有的第一次 400 就立刻失败。为什么同样是失败，结局不同？
 
-答案在 `rust/lancedb/src/remote/client.rs` 的 `send_with_retry`：一条循环包着一次发送，循环前新建一份 `RetryCounter`。失败先被归到三类计数中的一类——请求失败、连接失败、读失败——再由 `check_out_of_retries` 统一判断是否到顶；没到顶就休眠 `next_sleep_time()` 算出的时长重放，到顶就把三类计数和最后一次的状态码一同包进 `Error::Retry`。Python 的 `ClientConfig` 只是这组配置的薄壳，真正的默认值与规则在 Rust。
+真正的循环在 `rust/lancedb/src/remote/client.rs` 的 `send_with_retry`：一条循环包着一次发送，循环前新建一份 `RetryCounter`，Python 侧不再另有一套循环。失败先被归到三类计数中的一类——请求失败、连接失败、读失败——再由 `check_out_of_retries` 统一判断是否到顶；没到顶就休眠 `next_sleep_time()` 算出的时长重放，到顶就把三类计数和最后一次的状态码一同包进 `Error::Retry`。Python 的 `ClientConfig` 只是这组配置的薄壳，真正的默认值与规则在 Rust。
 
 可以先用一个思维实验定位问题：如果日志里 `request_failures` 一等一往上走，问题在服务端的应答本身；如果计数始终为零却立刻失败，那多半是状态码不在清单里、响应是结构化资源错误，或者请求在发送前就构建失败。把现象对到这三类计数上，比笼统地说"网络抖动"更能决定下一步是调参数还是改调用方。
 

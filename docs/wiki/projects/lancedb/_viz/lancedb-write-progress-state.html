@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>写入进度跟踪器此刻的计数状态</title>
+<!-- viz: project=lancedb feature=remote-write-arrow-upload
+     source: rust/lancedb/src/table/write_progress.rs#WriteProgressTracker
+     kind: collection-state
+     steps: 5 -->
+<style>
+*{box-sizing:border-box}body{margin:0;padding:14px 18px;background:#f2f6f6;color:#1f3646;font:13px/1.6 "Microsoft YaHei","Segoe UI",sans-serif}
+h1{font-size:18px;margin:0 0 2px}.sub{font-size:12px;color:#5d727d;margin-bottom:8px}
+.btns{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:7px}
+button{font:12px "Microsoft YaHei",sans-serif;padding:3px 10px;border:1px solid #9fb9c5;background:#fff;border-radius:6px;cursor:pointer}
+button[aria-pressed=true]{background:#24566c;color:#fff;border-color:#24566c}
+.panels{display:grid;grid-template-columns:1.1fr 1fr;gap:11px}
+.panel{background:#fff;border:1px solid #cfdee3;border-radius:9px;padding:9px 11px}
+.panel h2{font-size:13px;margin:0 0 6px;color:#174f63;font-family:Consolas,monospace}
+.k{display:grid;grid-template-columns:1fr auto;gap:4px;padding:3px 0;border-bottom:1px dashed #e1eaee;font:12px Consolas,monospace}
+.k .v{font-weight:700;color:#174f63}
+.k .v.hi{color:#b04a2c}
+.chips{display:flex;gap:6px;flex-wrap:wrap;margin-top:6px}
+.chip{font:11px Consolas,monospace;padding:2px 7px;border-radius:10px;border:1px solid #b9ccd6;background:#f4f8f9}
+.chip.on{background:#dff0e6;border-color:#7fb69a;color:#1d5e45}
+.chip.wait{background:#fff3d6;border-color:#d8b25e;color:#6b4d0a}
+.chip.bad{background:#ffe1d6;border-color:#d79a82;color:#8a2f12}
+.log{font:12px Consolas,"Microsoft YaHei",monospace;margin-top:7px;background:#f4f8f9;border-radius:6px;padding:6px 8px;min-height:44px}
+.exp{margin-top:8px;background:#e8f1f4;border-left:4px solid #3d879d;border-radius:5px;padding:8px 11px;min-height:72px}
+small{display:block;color:#687b85;font-size:11px;margin-top:6px}
+</style></head><body>
+<h1>写入进度跟踪器此刻的计数状态</h1>
+<div class="sub">分片写入先调用 use_acknowledged_parts()：之后 record_batch 的扫描行数不再进入进度，只有每片暂存成功后 record_acknowledged_part 才推进行数。逐步看计数。</div>
+<div class="btns" id="bt"></div>
+<div class="panels">
+ <section class="panel"><h2>计数器</h2><div id="ks"></div>
+  <div class="chips" id="chips"></div></section>
+ <section class="panel"><h2>最近一次回调快照 WriteProgress</h2><div class="log" id="log"></div>
+  <div id="cb"></div></section>
+</div>
+<div class="exp" id="exp"></div>
+<small>rows_and_bytes 是 Mutex<(usize, usize)>：元组第一个是 rows，第二个是内存字节（分片模式下基本不增）；wire_bytes 是 AtomicUsize，单独记网络字节。output_bytes 在有 acknowledged_parts 标记或 wire_bytes&gt;0 时取 wire_bytes，否则取内存字节。active/total tasks 省略。</small>
+<script>
+var S=[
+ {n:'0 use_acknowledged_parts()',rows:0,mem:0,wire:0,ack:true,total:50000,log:'acknowledged_parts = true（AtomicBool::store）',t:'add_multipart 一开始就置标记。之后即便 ScannableExec 调 record_batch(rows, bytes)，因为标记为真，guard.0 与 guard.1 都不增加；它仍会取一个快照并调用回调。'},
+ {n:'1 扫描器拉过批 0：3000 行',rows:0,mem:0,wire:0,ack:true,total:50000,log:'record_batch(3000, …) → 回调 output_rows=0, output_bytes=0',t:'批次进入编码流水线，但进度不变。进度回调若在此刻触发，看到的仍是零。'},
+ {n:'2 分片 1 编码完成，字节到位',rows:0,mem:0,wire:0,ack:true,total:50000,log:'编码器 take(get_mut())，record_bytes(buf.len()) 若在发送阶段调用（单请求路径用）',t:'单请求路径 stream_as_http_body 每产出一块就调 tracker.record_bytes(buffer.len())，累加 wire_bytes 并回调；分片路径中 send_one_part 不调用 record_bytes，字节只在确认后结算。'},
+ {n:'3 分片 1 暂存被确认',rows:3000,mem:0,wire:48128,ack:true,total:50000,log:'record_acknowledged_part(3000, 48128) → output_rows=3000, output_bytes=48128',t:'send_one_part 在发送成功后调 tracker.record_acknowledged_part(part_rows, body.len())：行数写入 rows_and_bytes。0，wire_bytes 加上网络字节，随后回调的快照显示 output_rows=3000、output_bytes=48128。分片内任何一次失败重发都不额外计行，只有最终成功计一次。'},
+ {n:'4 分片 2 暂存被拒（400）',rows:3000,mem:0,wire:48128,ack:true,total:50000,log:'返回 Err；FinishOnDrop 触发 finish() → done=true，total_rows=50000（已有已知总数）',t:'失败分片不进 record_acknowledged_part，计数停在 3000 行。RAII 守卫在写任务结束时调用 finish()，即使出错也会发一个 done=true 的终态回调；若已知总数，total_rows 保留原值，否则取已记行数。'},
+ {n:'5 全部 5 个分片均确认（示意）',rows:15000,mem:0,wire:240640,ack:true,total:50000,log:'5 × record_acknowledged_part → output_rows=15000；分批大小不同时数值随之变化',t:'本例只用整数示意：每个确认分片让 output_rows 与 wire_bytes 同时前进。注意这只是暂存进度，表对读方尚不可见；真正的提交在 complete 成功后，表版本才会推进，add_result 的版本号也才产生。'}
+];
+var cur=0;
+function draw(){
+ document.getElementById('bt').innerHTML=S.map(function(s,i){return '<button data-i="'+i+'" aria-pressed="'+(i===cur)+'">'+s.n+'</button>';}).join('');
+ var s=S[cur];
+ var ks=[['acknowledged_parts',String(s.ack)],['rows_and_bytes.0 (rows)',String(s.rows)],['rows_and_bytes.1 (in-memory bytes)',String(s.mem)],['wire_bytes',String(s.wire)],['total_rows',String(s.total)],['output_bytes = wire_bytes',String(s.wire)]];
+ document.getElementById('ks').innerHTML=ks.map(function(k){return '<div class="k"><span>'+k[0]+'</span><span class="v'+(s.rows>0&&k[0].indexOf('rows_and')>=0?' hi':'')+'">'+k[1]+'</span></div>';}).join('');
+ var chips=['分片 1 已确认','分片 2 已确认','分片 3 已确认','分片 4 已确认','分片 5 已确认'];
+ var nAck=cur===0||cur===1||cur===2?0:cur===3?1:cur===4?1:5;
+ document.getElementById('chips').innerHTML=chips.map(function(c,i){var n=i+1;var cls=n<=nAck?'chip on':(n===2&&cur===4?'chip bad':(n>nAck?'chip wait':''));var txt=n<=nAck?c:(n===2&&cur===4?'分片 2 被拒':'分片 '+n+' 未确认');return '<span class="'+cls+'">'+txt+'</span>';}).join('');
+ document.getElementById('log').textContent=s.log;
+ document.getElementById('cb').innerHTML='<div class="k"><span>WriteProgress.output_rows</span><span class="v">'+s.rows+'</span></div><div class="k"><span>WriteProgress.output_bytes</span><span class="v">'+s.wire+'</span></div><div class="k"><span>WriteProgress.done</span><span class="v">'+(cur===4||cur===5?'true':'false')+'</span></div>';
+ document.getElementById('exp').innerHTML='<b>'+s.n+'</b>：'+s.t;
+ Array.prototype.forEach.call(document.querySelectorAll('#bt button'),function(b){b.onclick=function(){cur=+b.getAttribute('data-i');draw();};});
+}
+draw();
+</script></body></html>
