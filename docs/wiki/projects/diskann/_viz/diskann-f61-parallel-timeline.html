@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>并行度 1 与 4 执行同一批 multi_insert 的时间轴（教学示意）</title>
+<!-- viz:
+project: diskann
+source: diskann/src/graph/index.rs#multi_insert
+kind: timeline-gantt
+steps: 4
+-->
+<style>
+html{background:#1f3550}
+body{font-family:"Segoe UI","Microsoft YaHei",sans-serif;margin:0;padding:22px;background:#eef3f9;color:#1c2733;min-height:900px;box-sizing:border-box}
+h1{font-size:19px;margin:0 0 4px}
+p.sub{margin:0 0 16px;font-size:13px;color:#4c5d70}
+.panel{background:#fff;border:1px solid #cfdae6;border-radius:10px;padding:14px 16px;margin-bottom:14px}
+.panel h2{font-size:15px;margin:0 0 10px;color:#1f5f99}
+.track{display:grid;grid-template-columns:190px 1fr;align-items:center;gap:10px;margin:8px 0;font-size:12.5px}
+.lane{position:relative;height:30px;background:#f1f5f9;border-radius:5px;overflow:hidden}
+.bar{position:absolute;top:0;height:30px;border-radius:4px;display:flex;align-items:center;padding-left:8px;font-size:11.5px;color:#fff;box-sizing:border-box;white-space:nowrap;overflow:hidden}
+.b1{background:#1f5f99}.b2{background:#2e8b57}.b3{background:#c28a1a}.b4{background:#8e44ad}.b5{background:#64748b}
+.marks{display:grid;grid-template-columns:190px 1fr;gap:10px;font-size:11.5px;color:#5d716e;margin-top:6px}
+.scale{position:relative;height:16px}
+.scale span{position:absolute;transform:translateX(-50%)}
+.read{margin-top:14px;background:#fff;border:1px solid #cfdae6;border-radius:10px;padding:12px 14px;font-size:13px;line-height:1.75;min-height:70px}
+.ctl{margin-top:12px;display:flex;gap:6px;flex-wrap:wrap}
+button{font:inherit;font-size:12px;padding:5px 10px;border-radius:6px;border:1px solid #9fb3c8;background:#fff;cursor:pointer}
+button.on{background:#1f5f99;color:#fff;border-color:#1f5f99}
+</style></head>
+<body>
+<h1>并行度 1 与 4 执行同一批 multi_insert 的时间轴（教学示意）</h1>
+<p class="sub">一批 4 个新向量，示意把每个点的一次搜索—剪枝记成 8 个单位、Set Elements 整段记 12 个单位、Graph Update 记 10 个单位。只表达结构关系，不是实测耗时。</p>
+<div class="panel"><h2>max_minibatch_par = 1（默认，完全顺序）</h2><div id="p1"></div></div>
+<div class="panel"><h2>max_minibatch_par = 4（4 路并行）</h2><div id="p4"></div></div>
+<div class="read" id="read"></div>
+<div class="ctl" id="ctl"></div>
+<script>
+const S=46;
+function b(t,start,dur,c){return {s:start/S*100,w:dur/S*100,c:c,t:t}}
+function lane(label,bars){
+ return '<div class="track"><div>'+label+'</div><div class="lane">'+bars.map(x=>'<div class="bar '+x.c+'" style="left:'+x.s+'%;width:'+x.w+'%">'+x.t+'</div>').join('')+'</div></div>';
+}
+function scale(){
+ let g='<div class="marks"><div></div><div class="scale">';
+ for(let i=0;i<=S;i+=6){g+='<span style="left:'+(i/S*100)+'%">'+i+'</span>'}
+ return g+'</div></div>';
+}
+function p1(){
+ return lane("Set Elements（4 任务各一份）",[b("set 0..3",0,12,"b5")])
+ +lane("Candidate Gen（1 个任务）",[b("点0",12,8,"b1"),b("点1",20,8,"b1"),b("点2",28,8,"b1"),b("点3",36,8,"b1")])
+ +lane("Graph Update",[b("出边 + 反边分区",44,2,"b3")])
+ +scale();
+}
+function p4(){
+ return lane("Set Elements（4 个分区）",[b("set 0..3",0,12,"b5")])
+ +lane("task 0（本地线程）",[b("点0",12,8,"b1")])
+ +lane("task 1（spawn）",[b("点1",12,8,"b2")])
+ +lane("task 2（spawn）",[b("点2",12,8,"b3")])
+ +lane("task 3（spawn）",[b("点3",12,8,"b4")])
+ +lane("Graph Update",[b("出边 + 反边分区",20,2,"b5")])
+ +scale();
+}
+document.getElementById("p1").innerHTML=p1();
+document.getElementById("p4").innerHTML=p4();
+const TX=[
+ "两套配置走同一组阶段：先 set_elements，再候选生成，再写边与反向边，最后 guard.complete。差别只在中间两段有多少任务同时推进：p=1 时 4 个点在同一任务里依次做，时间轴叠成一串；p=4 时 4 个任务各抓一个点同时做，中间段宽度缩成一份。",
+ "Candidate Generation 的并行骨架是 (0..num_tasks - 1) 个 tokio::spawn 加上本地线程直接跑最后一份 search_and_prune_batch，大家从同一个 DynamicBalancer 动态取工作项。示意图假定每个点等耗时；实际点与点耗时不等时，动态取项让先做完的任务继续领下一个。",
+ "Graph Update 先由主流程用一个 accessor 顺序 set_neighbors_bulk 写出所有新点的出边，再启动 num_tasks 个任务按 async_tools::partition(backedges.len(), num_tasks, i) 切反向边、各自 add_edge_and_prune。这两段的分片数与候选生成相同，都来自 max_minibatch_par。",
+ "并行度是上限：Config::max_minibatch_par 返回 NonZeroUsize，默认 MAX_MINIBATCH_PARALLELISM = 1。示意中 p=4 的时间轴收缩来自把互相独立的搜索与剪枝摊到 4 个任务上，但缩短比例依赖实测，不在此图量化。"
+];
+let cur=0;
+function draw(){
+ document.getElementById("read").innerHTML=TX[cur];
+ const c=document.getElementById("ctl");c.innerHTML='';
+ TX.forEach((x,i)=>{const bt=document.createElement("button");bt.textContent="步骤 "+(i+1);bt.className=(i===cur?'on':'');bt.onclick=()=>{cur=i;draw()};c.appendChild(bt)});
+}
+draw();
+</script>
+</body></html>

@@ -152,6 +152,7 @@ refs:
 - **v2 新增**：[`f58-epoch-retire-reclaim-separation.md`](f58-epoch-retire-reclaim-separation.md) —— epoch 回收：retire 让新读者停步，reclaim 等最慢的 guard 离场
 - **v2 新增**：[`f59-slot-state-machine-publish-order.md`](f59-slot-state-machine-publish-order.md) —— 槽位状态机与发布顺序：Tag 的五种取值决定谁能读，Release 与 Acquire 决定何时能读
 - **v2 新增**：[`f60-free-id-allocation-reuse.md`](f60-free-id-allocation-reuse.md) —— 自由 ID 分配与复用：Freelist 先取回收队列，空了才铸新号，再不够就合作扫描与推进纪元
+- **v2 新增**：[`f61-multithreaded-minibatch-parallel-insert.md`](f61-multithreaded-minibatch-parallel-insert.md) —— 多线程插入的 minibatch 并行：max_minibatch_par 同时管分片数、任务数与各个并行阶段
 
 ## 关键取舍
 
