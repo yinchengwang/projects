@@ -207,3 +207,4 @@ LanceDB 与主核（多模态数据库内核 `engine/db/`）在五个核心问�
 - **v2 新增**：[`f79-remote-flight-write-and-object-store-direct.md`](f79-remote-flight-write-and-object-store-direct.md) —— 远端数据通道：上传预算、http 交接与对象存储直读
 - **v2 新增**：[`f80-mirrored-object-store-write-mirror.md`](f80-mirrored-object-store-write-mirror.md) —— 镜像对象存储与写镜像
 - **v2 新增**：[`f81-blob-column-descriptors.md`](f81-blob-column-descriptors.md) —— Blob 列与描述符：大对象按描述符返回
+- **v2 新增**：[`f82-blob-fetch-ranges-and-files.md`](f82-blob-fetch-ranges-and-files.md) —— Blob 取数：整列、区间与文件句柄
