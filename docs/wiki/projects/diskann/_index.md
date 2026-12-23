@@ -137,6 +137,7 @@ refs:
 - **v2 新增**：[`f43-bfs-prefetch-cache-factory.md`](f43-bfs-prefetch-cache-factory.md) —— 缓存工厂按广度优先选盘：固定批次取盘，再切出共享缓存
 - **v2 新增**：[`f44-disk-search-mode-dispatch.md`](f44-disk-search-mode-dispatch.md) —— 磁盘搜索模式：扁平扫描与图搜索四态
 - **v2 新增**：[`f45-disk-pq-rerank.md`](f45-disk-pq-rerank.md) —— 磁盘 PQ 压缩与重排：导航用小编码，高点按需读
+- **v2 新增**：[`f46-disk-memory-to-disk-layout.md`](f46-disk-memory-to-disk-layout.md) —— 磁盘索引写出：内存图转磁盘布局
 
 ## 关键取舍
 
