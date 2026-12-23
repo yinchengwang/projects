@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>一次请求从拼装到得到响应的轨迹</title>
+<!-- viz: project=lancedb feature=rest-client-retry-budget
+     source: rust/lancedb/src/remote/client.rs#send_with_retry
+     kind: trace-path
+     steps: 7 -->
+<style>
+*{box-sizing:border-box}body{margin:0;padding:14px 18px;background:#f2f6f6;color:#1f3646;font:13px/1.6 "Microsoft YaHei","Segoe UI",sans-serif}
+h1{font-size:18px;margin:0 0 2px}.sub{font-size:12px;color:#5d727d;margin-bottom:8px}
+.wrap{display:grid;grid-template-columns:1.05fr 1fr;gap:12px}
+ol.steps{list-style:none;margin:0;padding:0}
+ol.steps li{padding:5px 8px;margin:4px 0;border-left:4px solid #b9ccd6;background:#fff;border-radius:5px;font-size:12px}
+ol.steps li.on{border-left-color:#2d7d93;background:#e3f0f4}
+ol.steps li b{font-family:Consolas,monospace;color:#174f63}
+.req{background:#fff;border:1px solid #cfdee3;border-radius:9px;padding:8px 11px;font:12px Consolas,monospace;white-space:pre-wrap;min-height:170px}
+.req .l{none}
+.req .ln{display:block;padding:1px 0}.req .ln.hi{background:#ffe9bb}
+.exp{margin-top:8px;background:#e8f1f4;border-left:4px solid #3d879d;border-radius:5px;padding:8px 11px;min-height:80px}
+.btns{display:flex;gap:6px;margin:8px 0;flex-wrap:wrap}
+button{font:12px "Microsoft YaHei",sans-serif;padding:3px 10px;border:1px solid #9fb9c5;background:#fff;border-radius:6px;cursor:pointer}
+button[aria-pressed=true]{background:#24566c;color:#fff;border-color:#24566c}
+small{display:block;color:#687b85;font-size:11px;margin-top:6px}
+</style></head><body>
+<h1>一次请求从拼装到得到响应的轨迹</h1>
+<div class="sub">以一次带 503 响应、随后成功的 GET 为例，沿着 send_with_retry 的循环走。点步骤看此刻请求上多了什么。</div>
+<div class="btns" id="bt"></div>
+<div class="wrap">
+ <section><ol class="steps" id="st"></ol></section>
+ <section><div class="req" id="rq"></div><div class="exp" id="exp"></div></section>
+</div>
+<small>请求上的默认头（x-api-key、x-lancedb-database、x-lancedb-user-id 等）由 default_headers 在构造客户端时就放进 reqwest::Client 的 default_headers，这里不逐条画出。每次重试前都重新 apply_dynamic_headers；需要脱敏的头通过 set_sensitive 标记。trace 不表示真实时序长度。</small>
+<script>
+var S=[
+ {h:'请求拼装',ln:['GET https://{db}.{region}.api.lancedb.com/v1/table/...','Host: {db}.{region}.api.lancedb.com','x-api-key: Sensitive','（+ default_headers / 调用方设置的头）'],hi:[0,1,3],t:'调用方用 client.get(uri) 等得到 RequestBuilder。reqwest::Client 的 default_headers（含 x-api-key、数据库覆盖头、user_id、extra_headers）已保存在客户端里。'},
+ {h:'克隆并提取 request_id',ln:['（内部变量）request_id = uuid v4 或沿用已有'],hi:[],t:'先用 try_clone 造一份临时请求，extract_request_id 若没有 x-request-id 头就生成一个 UUID v4。它贯穿整次重试：重放时 set_request_id 写回同一个值，日志与 Error::Http 都带它。'},
+ {h:'重建请求并挂流式 body',ln:['（make_body 可选）每次循环重新执行 make_body()'],hi:[],t:'进入 loop：再 clone 一次 req_builder；如果调用方传了 make_body，就在这里生成新的 Body 挂上。所以流式 body 必须由闭包按次重建，不能直接把 body 交给 RequestBuilder——那会让请求不可克隆而报 Error::Runtime。'},
+ {h:'动态头 + 请求 ID + 日志',ln:['x-request-id: <同一个 id>','x-... : <来自 header_provider>'],hi:[0],t:'set_request_id 写入 x-request-id；apply_dynamic_headers 调 header_provider.get_headers().await 并 extend 进请求头，再 redact_sensitive_headers。log_request 在 debug 级别打印请求；body 只在 application/json 时打印，BodyLogging::Suppressed 可强制隐藏。'},
+ {h:'第一次发送 → 503',ln:['HTTP/1.1 503 Service Unavailable','响应体由 check_response 读取用于构造错误'],hi:[],t:'sender.send(&c, request).await 得到状态 503。retry_5xx 为真且 statuses 含 503 → check_response 读取响应体并造出 HttpErrorSource，http_error_details() 为空 → increment_request_failures 使 request_failures=1 < 3 → 计算退避并 sleep。'},
+ {h:'第二次发送 → 200 OK',ln:['HTTP/1.1 200 OK','x-request-id: <仍是同一个 id>'],hi:[0],t:'回到循环顶部重新克隆构建器、再挂 body、再 apply_dynamic_headers。这次 sender 返回 status.is_success() → 直接 Ok((request_id, response))。注意 send_with_retry 不做 check_response 成功判断；200 响应体原样交回调用方。'}
+];
+var cur=0;
+function draw(){
+ document.getElementById('bt').innerHTML=S.map(function(s,i){return '<button data-i="'+i+'" aria-pressed="'+(i===cur)+'">'+(i+1)+'. '+s.h.split(' ')[0]+'</button>';}).join('');
+ document.getElementById('st').innerHTML=S.map(function(s,i){return '<li class="'+(i===cur?'on':'')+'"><b>'+(i+1)+'. '+s.h+'</b></li>';}).join('');
+ document.getElementById('rq').innerHTML=S[cur].ln.map(function(l){return '<span class="ln">'+l+'</span>';}).join('');
+ document.getElementById('exp').innerHTML='<b>'+S[cur].h+'</b><br>'+S[cur].t;
+ Array.prototype.forEach.call(document.querySelectorAll('#bt button'),function(b){b.onclick=function(){cur=+b.getAttribute('data-i');draw();};});
+}
+draw();
+</script></body></html>

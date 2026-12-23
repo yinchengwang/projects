@@ -196,3 +196,4 @@ LanceDB 与主核（多模态数据库内核 `engine/db/`）在五个核心问�
 - **v2 新增**：[`f68-streaming-elastic-dataset.md`](f68-streaming-elastic-dataset.md) —— StreamingDataset：弹性可恢复训练加载
 - **v2 新增**：[`f69-permutation-split-reader.md`](f69-permutation-split-reader.md) —— 置换与切分读取
 - **v2 新增**：[`f70-python-index-config-types.md`](f70-python-index-config-types.md) —— Python 索引配置类型与原生校验
+- **v2 新增**：[`f71-rest-client-retry-budget.md`](f71-rest-client-retry-budget.md) —— REST 客户端与重试预算

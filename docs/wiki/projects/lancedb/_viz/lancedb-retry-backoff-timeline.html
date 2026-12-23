@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>多次重试在时间轴上的退避间隔</title>
+<!-- viz: project=lancedb feature=rest-client-retry-budget
+     source: rust/lancedb/src/remote/retry.rs#next_sleep_time
+     kind: timeline-gantt
+     steps: 5 -->
+<style>
+*{box-sizing:border-box}body{margin:0;padding:14px 18px;background:#f2f6f6;color:#1f3646;font:13px/1.6 "Microsoft YaHei","Segoe UI",sans-serif}
+h1{font-size:18px;margin:0 0 2px}.sub{font-size:12px;color:#5d727d;margin-bottom:8px}
+.ctl{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:8px}
+.ctl label{font-size:12px;color:#3f5b6b}.ctl input[type=number]{width:62px;font:12px Consolas,monospace;padding:2px 4px}
+.ctl input[type=range]{width:180px}
+.chart{background:#fff;border:1px solid #cfdee3;border-radius:9px;padding:10px 12px}
+.g{display:grid;grid-template-columns:118px 1fr;align-items:center;gap:6px;margin:5px 0;font:12px Consolas,monospace}
+.track{position:relative;height:22px;background:#eef3f5;border-radius:4px;overflow:hidden}
+.seg{position:absolute;top:0;height:22px;display:flex;align-items:center;justify-content:center;font:11px Consolas,monospace;color:#fff;overflow:hidden;white-space:nowrap}
+.seg.att{background:#7d9aa8}.seg.wait{background:#3d879d}.seg.waitj{background:#86b6c4}.seg.fail{background:#c2622e}
+.g .lbl{display:flex;align-items:center;gap:5px;color:#3f5563}
+.sw{display:inline-block;width:10px;height:10px;border-radius:2px}
+.out{margin-top:9px;background:#e8f1f4;border-left:4px solid #3d879d;border-radius:5px;padding:8px 11px;min-height:58px}
+table{border-collapse:collapse;width:100%;margin-top:7px;font:12px Consolas,monospace}th,td{border-bottom:1px solid #d9e4e8;padding:2px 5px;text-align:right}th{color:#4a6474;font-weight:600}th:first-child,td:first-child{text-align:left}
+small{display:block;color:#687b85;font-size:11px;margin-top:6px}
+</style></head><body>
+<h1>多次重试在时间轴上的退避间隔</h1>
+<div class="sub">默认 backoff_factor=0.25、backoff_jitter=0.25、三类上限均为 3。拖动滑块看抖动对等待区间的影响，输入更大的 factor 看 60 秒封顶。</div>
+<div class="ctl">
+ <label>backoff_factor <input id="f" type="number" step="0.25" min="0" value="0.25"></label>
+ <label>jitter 上限 <input id="j" type="range" min="0" max="1" step="0.05" value="0.25"> <span id="jv">0.25</span></label>
+ <label>失败次数上限 <input id="n" type="number" min="1" max="8" value="3"></label>
+</div>
+<div class="chart" id="ch"></div>
+<div class="out" id="out"></div>
+<table id="tb"></table>
+<small>示意不按真实耗时针绘制：每次尝试画成固定宽度的灰块，不是时间比例。计算为 backoff = factor × 2^request_failures，jitter 在 [0, 上限) 取随机值相加；next_sleep_time 用 Duration::try_from_secs_f32 转换，溢出时饱和到 MAX_RETRY_SLEEP = 3600 秒。指数用的是 request_failures，所以只有读或连接失败时第一次退避为 factor × 1。</small>
+<script>
+function draw(){
+ var f=Math.max(0,parseFloat(document.getElementById('f').value)||0),j=parseFloat(document.getElementById('j').value),n=Math.max(1,Math.min(8,parseInt(document.getElementById('n').value)||3));
+ document.getElementById('jv').textContent=j.toFixed(2);
+ var sleeps=[];for(var k=1;k<=n;k++){var b=f*Math.pow(2,k);var s=Math.min(3600,b+j);sleeps.push({b:b,base:b,max:s});}
+ // 用对数刻度显示宽度，避免 60 秒把 0.25 秒压没了
+ function w(x){return x<=0?0:Math.log10(1+x*4)/Math.log10(1+Math.max.apply(null,[4].concat(sleeps.map(function(s){return s.max*4;})))*4)*88;}
+ var html='<div class="g"><span></span><div style="display:flex;justify-content:space-between;font-size:11px;color:#6b7f89"><span>第 1 次失败</span><span>时间（对数宽度示意）</span></div></div>';
+ var rows=[];
+ for(var k=1;k<=n;k++){
+  var s=sleeps[k-1],base=2.5,wb=w(s.base),wm=w(s.max),maxw=w(3600);
+  // 尝试点落在退避前
+  var segs='<span class="seg att" style="left:0;width:3%">t'+k+'</span>'+
+           '<span class="seg wait" style="left:4%;width:'+wb.toFixed(2)+'%;">'+s.base.toFixed(2)+'s</span>'+
+           '<span class="seg waitj" style="left:'+(4+wb).toFixed(2)+'%;width:'+Math.max(0,wm-wb).toFixed(2)+'%;">'+(wm-wb>1.2?'+jitter':'')+'</span>';
+  if(k===n){segs+='<span class="seg fail" style="left:'+(4+wm+0.4).toFixed(2)+'%;width:11%;">Retry 错误</span>';}
+  else{segs+='<span class="seg att" style="left:'+(4+wm+0.4).toFixed(2)+'%;width:3%;">t'+(k+1)+'</span>';}
+  rows.push('<div class="g"><span class="lbl"><i class="sw" style="background:'+(k===n?'#c2622e':'#3d879d')+'"></i>第 '+k+' 次失败</span><div class="track">'+segs+'</div></div>');
+ }
+ html+=rows.join('');
+ if(sleeps[n-1].max>=3600){html+='<div style="font-size:12px;color:#b03a1c;margin-top:6px">第 '+n+' 次退避触发 MAX_RETRY_SLEEP 封顶（3600 秒）。</div>';}
+ document.getElementById('ch').innerHTML=html;
+ var tot=0;sleeps.forEach(function(s){tot+=s.base;});
+ document.getElementById('out').innerHTML='<b>默认 factor=0.25：</b>三次失败后等待分别约 '+[0.25,0.5,1].map(function(x){return x+' 秒';}).join('、')+'，加抖动后上限 '+[0.5,0.75,1.25].map(function(x){return x+' 秒';}).join('、')+'。达到上限的那次失败不再等待——计数器先加一、发现已满，直接返回 Error::Retry。当前设置下各次纯退避之和为 '+tot.toFixed(2)+' 秒（不含抖动、不含网络耗时）。';
+ var t='<tr><th>第 k 次失败</th><th>2^k</th><th>纯退避</th><th>抖动后的上界</th></tr>';
+ sleeps.forEach(function(s,i){t+='<tr><td>'+ (i+1) +'</td><td>'+Math.pow(2,i+1)+'</td><td>'+s.base.toFixed(3)+' s</td><td>'+s.max.toFixed(3)+' s</td></tr>';});
+ document.getElementById('tb').innerHTML=t;
+}
+['f','j','n'].forEach(function(id){document.getElementById(id).oninput=draw;});draw();
+</script></body></html>

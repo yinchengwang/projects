@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>超时、重试与 TLS 配置字段的布局</title>
+<!-- viz: project=lancedb feature=rest-client-retry-budget
+     source: rust/lancedb/src/remote/client.rs#ClientConfig
+     kind: struct-layout
+     steps: 5 -->
+<style>
+*{box-sizing:border-box}body{margin:0;padding:14px 18px;background:#f2f6f6;color:#1f3646;font:13px/1.6 "Microsoft YaHei","Segoe UI",sans-serif}
+h1{font-size:18px;margin:0 0 2px}.sub{font-size:12px;color:#5d727d;margin-bottom:8px}
+.blocks{display:grid;grid-template-columns:repeat(3,1fr);gap:9px}
+.blk{background:#fff;border:1px solid #cfdee3;border-radius:9px;padding:8px 10px;border-top:4px solid #3d879d}
+.blk h2{font-size:13px;margin:0 0 4px;color:#174f63;font-family:Consolas,monospace}
+.blk.t{border-top-color:#c8843a}.blk.r{border-top-color:#3d879d}.blk.c{border-top-color:#7d70b0}.blk.o{border-top-color:#7c919c}
+.row{display:flex;justify-content:space-between;gap:6px;padding:2px 0;border-bottom:1px dashed #e1eaee;font-size:12px}
+.row:last-child{border-bottom:none}
+.row .k{font-family:Consolas,monospace}.row .v{color:#5b717d;font-family:Consolas,monospace;font-size:11px;text-align:right}
+.panel{margin-top:9px;background:#fff;border:1px solid #cfdee3;border-radius:9px;padding:8px 11px}
+.btns{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:7px}
+button{font:12px "Microsoft YaHei",sans-serif;padding:3px 10px;border:1px solid #9fb9c5;background:#fff;border-radius:6px;cursor:pointer}
+button[aria-pressed=true]{background:#24566c;color:#fff;border-color:#24566c}
+.dim{opacity:.3}
+.life{display:grid;grid-template-columns:150px 1fr;gap:6px 9px;font-size:12px;margin-top:4px}
+.life b{font-family:Consolas,monospace;color:#174f63}
+small{display:block;color:#687b85;font-size:11px;margin-top:6px}
+</style></head><body>
+<h1>超时、重试与 TLS 配置字段的布局</h1>
+<div class="sub">ClientConfig 是连接级配置：一次 connect 解析成一个 RestfulLanceDbClient，连接上的所有表共享它的 timeout_config、retry_config 与 tls_config。</div>
+<div class="btns" id="bt"></div>
+<div class="blocks" id="bk"></div>
+<div class="panel" id="exp"></div>
+<small>Options 默认值以 Rust 侧 Resolution 为准：timeout_config、retry_config 默认 None 表示走环境变量或内置默认；tls_config None 表示不配置 mTLS。实际生效值写入客户端的 ResolvedRetryConfig 与 reqwest::Client，之后每个请求只读取它们。blob_request_concurrency、max_bytes_per_request、max_request_duration 属于同级的其他连接级字段，这里从略。</small>
+<script>
+var B=[
+ {cls:'t',h:'TimeoutConfig',rows:[['timeout','None → 不设总超时'],['connect_timeout','None → 120 秒'],['read_timeout','None → 300 秒'],['pool_idle_timeout','None → 300 秒（响应连接池）']],grp:0},
+ {cls:'r',h:'RetryConfig',rows:[['retries','None → 3'],['connect_retries','None → 3'],['read_retries','None → 3'],['backoff_factor','None → 0.25'],['backoff_jitter','None → 0.25'],['statuses','None → 6 个状态码']],grp:1},
+ {cls:'o',h:'ClientConfig 其他',rows:[['extra_headers','默认空'],['header_provider','默认 None'],['user_id','None → 环境变量'],['id_delimiter','None 或 "$"']],grp:2},
+ {cls:'c',h:'TlsConfig（可选）',rows:[['cert_file','None'],['key_file','None'],['ssl_ca_cert','None'],['assert_hostname','true']],grp:2},
+ {cls:'c',h:'RestfulLanceDbClient（解析后）',rows:[['client','reqwest::Client'],['object_store_client','独立实例'],['retry_config','ResolvedRetryConfig'],['retry_config','共享给所有请求']],grp:3}
+];
+var P=[
+ {n:'一份配置，一条连接共享',g:[0,1,2,3,4],txt:'ClientConfig 在 try_new 里被读取一次：Timeouts 变成 reqwest 构建参数，RetryConfig 被 resolve 成 ResolvedRetryConfig 存进 RestfulLanceDbClient，TlsConfig 决定是否加载证书。之后该连接上的表、句柄都持同一个客户端。'},
+ {n:'每请求可覆写的是 RetryConfig 的拷贝',g:[1,4],txt:'with_retries(retries) 克隆客户端后把 retries、connect_retries、read_retries 三个值同时改成同一数字；这只是对本次操作生效的拷贝，不改变共享客户端。部分表方法把 params.retries 传给它。'},
+ {n:'超时在连接级定型，但每次尝试都受它约束',g:[0,4],txt:'connect_timeout、read_timeout、timeout 送进 reqwest::Client::builder。因为重试用的是同一个客户端，每次重放都各自受这些超时约束；但总时长是若干次尝试之和加退避，没有一个“整体请求总预算”字段。'},
+ {n:'TLS 只在构建时读取',g:[3],txt:'TlsConfig 只有被使用（如 mTLS）时才需要 cert_file 与 key_file 同时给出；ssl_ca_cert 单独追加根证书；assert_hostname=false 会调用 danger_accept_invalid_hostnames(true)。object_store_client 不继承企业默认请求头。'},
+ {n:'独立对象存储客户端另有一套连接池',g:[0,3,4],txt:'object_store_client 使用同一个 timeout/connect/read 设置和独立的池（默认空闲 30 秒），且 reqwest::retry::never()。它的重试走自己的 send_object_store 逻辑，与主客户端的 RetryCounter 不是同一套。'}
+];
+var cur=0;
+function draw(){
+ document.getElementById('bt').innerHTML=P.map(function(p,i){return '<button data-i="'+i+'" aria-pressed="'+(i===cur)+'">'+p.n+'</button>';}).join('');
+ document.getElementById('bk').innerHTML=B.map(function(b){return '<div class="blk '+b.cls+(P[cur].g.indexOf(b.grp)<0?' dim':'')+'"><h2>'+b.h+'</h2>'+b.rows.map(function(r){return '<div class="row"><span class="k">'+r[0]+'</span><span class="v">'+r[1]+'</span></div>';}).join('')+'</div>';}).join('');
+ document.getElementById('exp').innerHTML='<b style="color:#174f63">'+P[cur].n+'</b><br>'+P[cur].txt;
+ Array.prototype.forEach.call(document.querySelectorAll('#bt button'),function(b){b.onclick=function(){cur=+b.getAttribute('data-i');draw();};});
+}
+draw();
+</script></body></html>
