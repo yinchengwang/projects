@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<title>同一批向量在建索引过程中的三个位置：队列、待加缓冲、核心索引</title>
+<!-- viz: project=vald feature=faiss-create-index-gate
+     source: pkg/agent/core/faiss/service/faiss.go#CreateIndex
+     kind: arch-layers
+     steps: 4 -->
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>*{box-sizing:border-box}body{margin:0;padding:22px;font:14px/1.65 "Segoe UI","Microsoft YaHei",sans-serif;background:#eef4f6;color:#16303a}
+h1{font-size:22px;margin:0 0 4px}.sub{color:#4d6a74;font-size:13px;margin-bottom:12px}
+.panel{background:#fff;border:1px solid #b3ccd4;border-radius:10px;padding:14px;min-height:300px}
+.controls{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}button{font:inherit;border:1px solid #9fbcc6;border-radius:6px;background:#fff;padding:5px 11px;cursor:pointer;color:#173b45}
+button.on,button[aria-pressed="true"]{background:#0f6070;color:#fff;border-color:#0f6070}
+button:hover{border-color:#0f6070}
+#note{margin-top:12px;padding:10px 13px;background:#122f38;color:#eaf7f9;border-radius:6px;min-height:46px;font-size:13px}
+.legend{font-size:12px;color:#56717a;display:flex;gap:16px;flex-wrap:wrap;margin-top:8px}
+.sw{display:inline-block;width:11px;height:11px;border-radius:2px;margin-right:5px;vertical-align:-1px}
+table{border-collapse:collapse;width:100%;font-size:13px}th,td{border:1px solid #c6d9de;padding:6px 8px;text-align:center}th{background:#e4eff2}
+td.cap{text-align:left;background:#f5f9fa}td.over{background:#fde9de;color:#8a3417;font-weight:600}td.ok{background:#dff2e8;color:#145536}
+svg{display:block;width:100%;height:auto}
+.flex{display:flex;gap:10px;flex-wrap:wrap;align-items:stretch}.card{flex:1;min-width:150px;border:1px solid #a8c6cf;border-radius:8px;padding:10px;background:#eef7f9;transition:.15s}
+.card b{display:block;font-size:14px}.card small{display:block;color:#45636c;font-size:12px;font-family:Consolas,monospace}
+.card.hot{background:#ffe7d3;border-color:#d3914f;box-shadow:0 2px 0 #d3914f}.card.cool{background:#dff0fb;border-color:#6fa0c4}.card.ghost{background:#f1f3f4;border-style:dashed}
+.card.dim{opacity:.4}.arrow{align-self:center;color:#567b87;font-size:20px}
+.mono{font-family:Consolas,monospace}.tag{display:inline-block;padding:1px 8px;border-radius:10px;background:#dcf0f4;margin-right:4px;font-size:12px}
+.cols{display:grid;grid-template-columns:1fr 1fr;gap:12px}.box{border:1px solid #b6cfd6;border-radius:8px;padding:9px 11px;background:#f6fafb}
+.box h3{margin:0 0 5px;font-size:14px}.box p{margin:0;font-size:13px}.warn{background:#fff5e1;border-color:#e0bd7b}
+</style></head><body>
+<h1>同一批向量在建索引过程中的三个位置：队列、待加缓冲、核心索引</h1>
+<div class="sub">一批向量的“位置”随建索引推进而变。点选一个阶段，看每一层里它留下了什么、谁按什么条件把它往下一层搬。</div>
+<div class="controls" id="pick"></div>
+<div class="panel"><div id="layers"></div></div>
+<div id="note"></div>
+<script>
+const S=id=>document.getElementById(id);
+function esc(x){return String(x)}
+const steps=[
+ {id:'queued',label:'① 写入之后：还在队列',
+  layers:[['vq 插入子队列','uuid X · 向量 v · 时间戳 ts —— 尚未分配内部编号'],['待加缓冲（addVecs/addIds、待决定）','空：没有 X'],['kvs 双向映射','没有 X'],['core 核心索引','没有 X']],
+  note:'写入只压入队列。此时 X 对 Exists 而言存在（memstore 查队列），但对 Search 不可见；icnt 尚未因此自增。',hot:0},
+ {id:'buffered',label:'② 插入相之后：在待加缓冲',
+  layers:[['vq 插入子队列','已弹出：X 不在任何队列'],['待加缓冲 addVecs / addIds / addLen','有一段浮点 v 与一个编号 oid；addIds 和 addVecs 分段一一对应；addLen 加一'],['kvs 映射','UUID X → oid，时间戳 = ts；若之前有旧映射，旧编号的缓冲项或核心项已被摘掉'],['core 核心索引','没有 oid（除非已训练过，则本轮末尾 Add 才把它放进去）']],
+  note:'未到门槛时流程停在这里：isTrained 为假，跳过 Train 与 Add。X 已在 kvs 与缓冲里，但 Search 查不到它；下一轮插入相继续往同一缓冲追加。',hot:1},
+ {id:'trained',label:'③ Train 成功、Add 之前',
+  layers:[['vq 队列','已清空本轮范围内条目'],['待加缓冲','整批（含之前各轮攒下的）作为 nb 条训练样本送入 core.Train'],['kvs 映射','各 UUID 仍指向各自 oid（Add 尚未发生，映射不需变）'],['core 核心索引','量化器已训练（isTrained=true，trainSize=nb），但向量本身还没加入']],
+  note:'训练与加向量在同一次 CreateIndex 中相邻：Train 成功后只置标志，不在这里清缓冲；紧接着的条件检查会让 Add 立刻发生。',hot:2},
+ {id:'added',label:'④ Add 成功之后：在核心索引',
+  layers:[['vq 队列','空'],['待加缓冲','addVecs=nil、addIds=nil、addLen=0：已清空'],['kvs 映射','UUID 仍指向 oid，等查询时用它逆映射回去'],['core 核心索引','向量以 oid 为标签加入；Search（非 indexing 期间）能命中']],
+  note:'同一轮里 isTrained 为真且缓冲非空触发 Add；成功后清空缓冲、nocie 加一。若 Add 失败，清空不会发生，缓冲留待下一轮重试。',hot:3}
+];
+let cur=0;
+function show(i){cur=i;const d=steps[i];
+ S('pick').innerHTML=steps.map((c,k)=>'<button data-i="'+k+'" class="'+(k===i?'on':'')+'">'+c.label+'</button>').join('');
+ let s='';d.layers.forEach((l,k)=>{s+='<div class="card '+(k===d.hot?'hot':(k<d.hot?'cool':'ghost'))+'" style="margin-bottom:8px;display:flex;gap:12px;align-items:baseline"><b style="flex:0 0 200px">'+l[0]+'</b><span style="font-size:13px">'+l[1]+'</span></div>';});
+ S('layers').innerHTML=s;S('note').textContent=d.note;
+ [...S('pick').querySelectorAll('button')].forEach(b=>b.onclick=()=>show(+b.dataset.i));
+}
+show(0);
+</script>
+</body></html>

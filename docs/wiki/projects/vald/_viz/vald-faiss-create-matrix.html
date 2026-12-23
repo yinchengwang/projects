@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<title>缓冲、训练结果、上下文三种条件组合下的后段动作</title>
+<!-- viz: project=vald feature=faiss-create-index-gate
+     source: pkg/agent/core/faiss/service/faiss.go#CreateIndex
+     kind: matrix-grid
+     steps: 3 -->
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>*{box-sizing:border-box}body{margin:0;padding:22px;font:14px/1.65 "Segoe UI","Microsoft YaHei",sans-serif;background:#eef4f6;color:#16303a}
+h1{font-size:22px;margin:0 0 4px}.sub{color:#4d6a74;font-size:13px;margin-bottom:12px}
+.panel{background:#fff;border:1px solid #b3ccd4;border-radius:10px;padding:14px;min-height:300px}
+.controls{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}button{font:inherit;border:1px solid #9fbcc6;border-radius:6px;background:#fff;padding:5px 11px;cursor:pointer;color:#173b45}
+button.on,button[aria-pressed="true"]{background:#0f6070;color:#fff;border-color:#0f6070}
+button:hover{border-color:#0f6070}
+#note{margin-top:12px;padding:10px 13px;background:#122f38;color:#eaf7f9;border-radius:6px;min-height:46px;font-size:13px}
+.legend{font-size:12px;color:#56717a;display:flex;gap:16px;flex-wrap:wrap;margin-top:8px}
+.sw{display:inline-block;width:11px;height:11px;border-radius:2px;margin-right:5px;vertical-align:-1px}
+table{border-collapse:collapse;width:100%;font-size:13px}th,td{border:1px solid #c6d9de;padding:6px 8px;text-align:center}th{background:#e4eff2}
+td.cap{text-align:left;background:#f5f9fa}td.over{background:#fde9de;color:#8a3417;font-weight:600}td.ok{background:#dff2e8;color:#145536}
+svg{display:block;width:100%;height:auto}
+.flex{display:flex;gap:10px;flex-wrap:wrap;align-items:stretch}.card{flex:1;min-width:150px;border:1px solid #a8c6cf;border-radius:8px;padding:10px;background:#eef7f9;transition:.15s}
+.card b{display:block;font-size:14px}.card small{display:block;color:#45636c;font-size:12px;font-family:Consolas,monospace}
+.card.hot{background:#ffe7d3;border-color:#d3914f;box-shadow:0 2px 0 #d3914f}.card.cool{background:#dff0fb;border-color:#6fa0c4}.card.ghost{background:#f1f3f4;border-style:dashed}
+.card.dim{opacity:.4}.arrow{align-self:center;color:#567b87;font-size:20px}
+.mono{font-family:Consolas,monospace}.tag{display:inline-block;padding:1px 8px;border-radius:10px;background:#dcf0f4;margin-right:4px;font-size:12px}
+.cols{display:grid;grid-template-columns:1fr 1fr;gap:12px}.box{border:1px solid #b6cfd6;border-radius:8px;padding:9px 11px;background:#f6fafb}
+.box h3{margin:0 0 5px;font-size:14px}.box p{margin:0;font-size:13px}.warn{background:#fff5e1;border-color:#e0bd7b}
+</style></head><body>
+<h1>缓冲、训练结果、上下文三种条件组合下的后段动作</h1>
+<div class="sub">选取三个条件的真假，看 CreateIndex 的后半段分别发生什么。上下文是否已结束决定是否还有机会处理插入；isTrained 决定能否 core.Add；缓冲非空决定 Add 有没有东西可送。</div>
+<div class="panel"><table id="tbl"><tr><th>缓冲非空？</th><th>未训练时本轮 Train 的结果</th><th>ctx 结束？</th><th>后段动作</th></tr></table>
+<div class="legend"><span><a class="sw" style="background:#c96a2b"></a>遇错返回，缓冲未清</span><span><a class="sw" style="background:#c9d7db"></a>跳过</span><span><a class="sw" style="background:#2a8a6a"></a>执行 Add 并清空</span></div></div>
+<div id="note"></div>
+<script>
+const S=id=>document.getElementById(id);
+function esc(x){return String(x)}
+const rows=[
+ ['是','未达门槛或 Train 失败 → 仍为假','否','跳过 Add，缓冲保留，返回 nil，nocie 加一'],
+ ['是','达到门槛且成功 → isTrained 变真','否','core.Add(整批)；成功后缓冲清空，返回 nil，nocie 加一'],
+ ['否','—（本无训练）','否','Add 分支因 len(addVecs)==0 不进入；正常结束'],
+ ['是','—（本轮插入相跳过，不做 Train）','是','先删除才到此处时：已有缓冲照常走训练门槛与 Add，最后仍返回 ctx.Err()'],
+ ['否','—','是','本轮已有删除则跳过插入相后返回 ctx.Err()；删除数为零则入口附近直接返回']
+];
+let sel='1-否';
+const note={ '1-否':'未达门槛或 Train 失败都停在这里：区别是成功跳过返回 nil 并计一轮，失败则返回错误。两种情况下缓冲内容都留在内存。','2-否':'达到门槛并 Train 成功的这一轮，isTrained 在本轮被置真，所以紧接着的 Add 条件成立，整批（含此前积累）加入索引并清空缓冲。','3-否':'缓冲为空时即使已训练也不会进入 Add；函数正常结束并把 nocie 加一。','4-是':'取消发生在删除相之后时，插入相被跳过但函数不停：此前已在缓冲的数据仍会 Train（够门槛时）并 Add，删除也被计为已应用；返回值是 ctx.Err()，更新插入仍留在队列。','5-是':'若没有删除先被应用，则直接返回错误，队列全部保留（测试 doesNotApplyInsertsAfterPartialDeletes 覆盖取消后下一轮继续完成的情况）。' };
+function draw(){
+ S('tbl').innerHTML='<tr><th>已训练 / 本轮 Train 成功？</th><th>缓冲有数据？</th><th>取消后仍有删除已应用（skipped≠nil 且 dcnt&gt;0）？</th><th>后段动作</th></tr>'+rows.map((r,i)=>{const id=r[0]+'-'+r[2];return '<tr data-id="'+id+'" style="cursor:pointer;'+(id===sel?'outline:2px solid #0f6070;outline-offset:-2px':'')+'"><td>'+r[0]+'</td><td>'+r[1]+'</td><td>'+r[2]+'</td><td class="cap">'+r[3]+'</td></tr>'}).join('');
+ [...S('tbl').querySelectorAll('tr[data-id]')].forEach(tr=>tr.onclick=()=>{sel=tr.dataset.id;draw()});
+ S('note').textContent=note[sel];
+}
+draw();
+</script>
+</body></html>

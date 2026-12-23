@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<title>删除相、插入缓冲、训练门槛、加向量：四步推进与停止点</title>
+<!-- viz: project=vald feature=faiss-create-index-gate
+     source: pkg/agent/core/faiss/service/faiss.go#CreateIndex
+     kind: step-machine
+     steps: 6 -->
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>*{box-sizing:border-box}body{margin:0;padding:22px;font:14px/1.65 "Segoe UI","Microsoft YaHei",sans-serif;background:#eef4f6;color:#16303a}
+h1{font-size:22px;margin:0 0 4px}.sub{color:#4d6a74;font-size:13px;margin-bottom:12px}
+.panel{background:#fff;border:1px solid #b3ccd4;border-radius:10px;padding:14px;min-height:300px}
+.controls{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}button{font:inherit;border:1px solid #9fbcc6;border-radius:6px;background:#fff;padding:5px 11px;cursor:pointer;color:#173b45}
+button.on,button[aria-pressed="true"]{background:#0f6070;color:#fff;border-color:#0f6070}
+button:hover{border-color:#0f6070}
+#note{margin-top:12px;padding:10px 13px;background:#122f38;color:#eaf7f9;border-radius:6px;min-height:46px;font-size:13px}
+.legend{font-size:12px;color:#56717a;display:flex;gap:16px;flex-wrap:wrap;margin-top:8px}
+.sw{display:inline-block;width:11px;height:11px;border-radius:2px;margin-right:5px;vertical-align:-1px}
+table{border-collapse:collapse;width:100%;font-size:13px}th,td{border:1px solid #c6d9de;padding:6px 8px;text-align:center}th{background:#e4eff2}
+td.cap{text-align:left;background:#f5f9fa}td.over{background:#fde9de;color:#8a3417;font-weight:600}td.ok{background:#dff2e8;color:#145536}
+svg{display:block;width:100%;height:auto}
+.flex{display:flex;gap:10px;flex-wrap:wrap;align-items:stretch}.card{flex:1;min-width:150px;border:1px solid #a8c6cf;border-radius:8px;padding:10px;background:#eef7f9;transition:.15s}
+.card b{display:block;font-size:14px}.card small{display:block;color:#45636c;font-size:12px;font-family:Consolas,monospace}
+.card.hot{background:#ffe7d3;border-color:#d3914f;box-shadow:0 2px 0 #d3914f}.card.cool{background:#dff0fb;border-color:#6fa0c4}.card.ghost{background:#f1f3f4;border-style:dashed}
+.card.dim{opacity:.4}.arrow{align-self:center;color:#567b87;font-size:20px}
+.mono{font-family:Consolas,monospace}.tag{display:inline-block;padding:1px 8px;border-radius:10px;background:#dcf0f4;margin-right:4px;font-size:12px}
+.cols{display:grid;grid-template-columns:1fr 1fr;gap:12px}.box{border:1px solid #b6cfd6;border-radius:8px;padding:9px 11px;background:#f6fafb}
+.box h3{margin:0 0 5px;font-size:14px}.box p{margin:0;font-size:13px}.warn{background:#fff5e1;border-color:#e0bd7b}
+</style></head><body>
+<h1>删除相、插入缓冲、训练门槛、加向量：四步推进与停止点</h1>
+<div class="sub">四个阶段按固定次序推进。点选底部的一种状态，看当前停在哪一步、哪些前提满足、哪些动作会被执行。</div>
+<div class="controls" id="pick"></div>
+<div class="panel"><div id="machine"></div></div>
+<div id="note"></div>
+<script>
+const S=id=>document.getElementById(id);
+function esc(x){return String(x)}
+const phases=['① 删除相 RangePopDelete','② 插入缓冲 addVecs/addIds/kvs','③ 训练门槛 max(nlist,2^m)×39','④ 加向量 core.Add 并清缓冲'];
+const docs=['按时间戳跳过较旧删除；命中本地缓冲则摘掉，否则 core.Remove','写入 addVecs/addIds/kvs，addLen 增加；旧映射被替换时移除旧项','达到门槛且成功则 Train，置 isTrained 为真并记录 trainSize','isTrained 为真且缓冲非空才 core.Add，成功后整批清空'];
+
+const cases=[
+ {id:'empty',label:'队列与缓冲皆空',bad:true,stop:0,ok:[false,false,false,false],rows:[['前置检查','ic = IVQLen + DVQLen + addLen；为 0 直接 ErrUncommittedIndexNotFound'],['删除相','不进入']],note:'先把最便宜的空判断放在最前面；与锁内复查共用同一个错误，避免把空跑记成一代索引。'},
+ {id:'first',label:'首次运行：未训练、缓冲不足门槛',stop:3,ok:[true,true,false,false],rows:[['删除相','delete 队列清空'],['插入缓冲','kvs 登记、addVecs/addIds 追加，icnt 自增；缓冲未到门槛 → 不 Train'],['训练门槛','!isTrained 且条数 < max×39：不调用 Train'],['加向量','isTrained 仍为假 → 跳过 core.Add，缓冲继续保留'],['收尾','nocie 加一；CreateIndex 返回 nil；下一轮从删除相重新开始'],['例：门槛 6 条','第一轮后缓冲 3 条，暂存着；再来一批 3 条 → 本轮进入 Train']],note:'训练前不丢缓冲：没到门槛就原样留到下一轮，所以小批量写不会触及未训练的 Faiss 核心；前提是门槛最终被跨过。'},
+ {id:'train',label:'本轮跨过门槛：Train 成功',stop:4,ok:[true,true,true,true],rows:[['删除相','处理排队删除'],['插入缓冲','新插入追加；若旧 UUID 已有映射，摘掉旧项'],['Train','nb = len(addVecs)/dim = 当前总条数（含之前留在缓冲中的），成功则 isTrained=true，trainSize 记下条数'],['Add','立刻把整批缓冲送入核心；成功则 addVecs/addIds 置 nil、addLen 归零']],note:'同一轮里 Train 成功后马上 Add：训练用的整批样本加入索引，之前多轮积累的缓冲一次性清空。'},
+ {id:'trained',label:'已训练，再来一批新写入',stop:4,ok:[true,true,false,true],rows:[['删除相','处理排队删除（包括已入核心标签的删除）'],['插入缓冲','追加新条；旧的已入索引标签不经过缓冲'],['Train','isTrained 已为真 → 跳过'],['Add','只把新缓冲送入 core.Add，成功后清空'],['如 Train 失败','返回错误，Add 不执行；已训练标志仍为假，缓冲保留'],['如 Add 失败','返回错误；addVecs/addIds/addLen 未清，下次整批重试']],note:'一旦训练过，后续每轮都是“缓冲积攒 → 一次 Add”。训练失败与加向量失败都不清缓冲。'},
+ {id:'fail',label:'本轮达到门槛但 Train 失败',stop:4,ok:[true,true,false,false],rows:[['Train','返回错误，CreateIndex 立即返回；isTrained 仍为假'],['Add','不执行；缓冲原样保留'],['下一次','从删除相重新开始，再追加插入后仍会尝试 Train'],['结果','重试成功后，之前所有缓冲同批 Train 并 Add']],note:'训练失败与未达门槛的区别是返回值：前者返回错误，后者返回 nil 并完成一轮、nocie 加一。'}
+];
+let cur=0;
+function show(i){cur=i;const d=cases[i];
+ S('pick').innerHTML=cases.map((c,k)=>'<button data-i="'+k+'" class="'+(k===i?'on':'')+'">'+c.label+'</button>').join('');
+ let s='<div class="flex">';phases.forEach((p,k)=>{const on=d.ok[k];const active=d.stop===k+1&&!d.bad;const blocked=d.stop===k+1&&d.bad;
+  s+='<div class="card '+(active?'hot ':(!on&&!blocked?'ghost':''))+'"><b>'+(k+1)+'. '+p.replace(/^[①②③④] /,'')+'</b><small>'+docs[k]+'</small></div>';if(k<3)s+='<div class="arrow">→</div>';});
+ s+='</div><table style="margin-top:12px"><tr><th style="width:180px">动作</th><th>说明</th></tr>'+d.rows.map(r=>'<tr><td class="cap" style="font-weight:600">'+r[0]+'</td><td class="cap">'+r[1]+'</td></tr>').join('')+'</table>';
+ S('machine').innerHTML=s;S('note').textContent=d.note;
+ [...S('pick').querySelectorAll('button')].forEach(b=>b.onclick=()=>show(+b.dataset.i));
+}
+show(0);
+</script>
+</body></html>
