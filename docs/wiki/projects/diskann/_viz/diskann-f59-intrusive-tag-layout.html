@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>槽位里数据区与紧随其后的原子状态标记</title>
+<!-- viz:
+project: diskann
+source: diskann-inmem/src/store/intrusive.rs#bytes_plus_tag
+kind: struct-layout
+steps: 4
+-->
+<style>
+body{font-family:"Segoe UI","Microsoft YaHei",sans-serif;margin:0;padding:18px;background:#f4f7fb;color:#1c2733}
+h1{font-size:18px;margin:0 0 4px}
+p.sub{margin:0 0 14px;font-size:13px;color:#4c5d70}
+.bar{display:flex;height:92px;border:1.5px solid #9fb3c8;border-radius:8px;overflow:hidden;background:#fff}
+.seg{position:relative;display:flex;flex-direction:column;justify-content:center;padding:8px 12px;cursor:pointer;border-right:1.5px dashed #9fb3c8;font-size:12px;transition:background .2s}
+.seg:last-child{border-right:0}
+.seg b{font-size:13px;margin-bottom:3px}
+.seg.on{background:#dff0e4;box-shadow:inset 0 0 0 2px #2e8b57}
+.seg.tag{background:#fff1cf}
+.seg.pad{background:repeating-linear-gradient(45deg,#eef2f6,#eef2f6 6px,#e3e9ef 6px,#e3e9ef 12px)}
+.slotrow{display:flex;align-items:center;gap:10px;margin:10px 0;font-size:13px}
+.tagctl{margin-top:10px;display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+button{font:inherit;font-size:12px;padding:5px 10px;border-radius:6px;border:1px solid #9fb3c8;background:#fff;cursor:pointer}
+button.on{background:#1f5f99;color:#fff;border-color:#1f5f99}
+.detail{margin-top:12px;border:1px solid #d5e3e7;border-radius:8px;background:#fff;padding:10px 12px;font-size:12.5px;line-height:1.7;min-height:96px}
+.detail b{color:#1f5f99}
+.legend{display:flex;gap:16px;font-size:11.5px;color:#5d716e;margin-top:10px;flex-wrap:wrap}
+.sw{display:inline-block;width:13px;height:13px;border-radius:3px;vertical-align:-2px;margin-right:4px;border:1px solid #c7d3e0}
+.foot{margin-top:10px;font-size:11.5px;color:#6a7c8e}
+</style></head>
+<body>
+<h1>一条槽位记录：数据区 + 尾部 1 字节 AtomicTag</h1>
+<p class="sub">intrusive 后端把 AtomicU8 状态标记放在每条记录末尾（偏移 bytes()，即 unpadded - 1），与向量字节同一段缓冲；另三种后端的标签各在别处。点段查看。</p>
+<div class="slotrow"><span>槽位 i 的记录：</span><span style="flex:1;height:8px;background:#cfe0f2;border-radius:4px"></span></div>
+<div class="bar" id="bar"></div>
+<div class="detail" id="detail"></div>
+<div class="tagctl" id="tagctl"><span style="font-size:12px;color:#4c5d70">示例标签值：</span></div>
+<div class="foot" id="foot"></div>
+<div class="legend">
+  <span><i class="sw" style="background:#dff0e4"></i>向量数据字节</span>
+  <span><i class="sw" style="background:#fff1cf"></i>AtomicTag（1 字节，Acquire/Release）</span>
+  <span><i class="sw" style="background:#e3e9ef"></i>stride 对齐填充</span>
+</div>
+<script>
+const SEG=[
+ {k:"data",w:70,t:"数据区 · unpadded 字节",b:"向量 / 槽内容",
+  d:"<b>data：unpadded 字节</b>读者从同一缓冲切片得到这段字节；只有在同一记录末尾的 tag 读出 can_read()=true 之后才返回 Some(&amp;[u8])。"},
+ {k:"tag",w:8,t:"AtomicTag · 1 字节",b:"AtomicU8 (Ordering)",
+  d:"<b>AtomicTag(AtomicU8)：紧贴数据末尾</b>偏移是 unpadded - AtomicTag::SIZE（store/intrusive.rs 的 read_in_bounds 用 split_unchecked 在 unpadded - size 处切开）。字节装的是 Tag(u8) 的数值：0 AVAILABLE、1 OWNED、2 RETIRING、254 PUBLISHED、255 FROZEN。"},
+ {k:"pad",w:22,t:"stride 填充",b:"对齐到缓冲步长",
+  d:"<b>填充：不属于 unpadded 字节</b>缓冲每条记录按 stride 排布，unpadded ≤ stride；填充不计入切片，只影响相邻记录的间距。"}
+];
+const TAGS=[
+ {v:0,n:"AVAILABLE",r:false,d:"可被 CAS 认领：OWNED 之前只有 CAS(AVAILABLE→OWNED) 能赢。"},
+ {v:1,n:"OWNED",r:false,d:"某个 Exclusive 独占，只有持有者能写数据；外人不可读。"},
+ {v:2,n:"RETIRING",r:false,d:"退休中；新读者读到该值拒绝，旧读者由 epoch guard 保护。"},
+ {v:254,n:"PUBLISHED",r:true,d:"已发布；publish 先完成槽内收尾再用 Release 写它，读者 Acquire 读到即拿到全部写入。"},
+ {v:255,n:"FROZEN",r:true,d:"永久只读；freeze 同样用 Release 写，没有迁出路径。"}
+];
+let cur=0,tv=3;
+const bar=document.getElementById("bar"),detail=document.getElementById("detail");
+function draw(){
+ bar.innerHTML='';
+ SEG.forEach((s,i)=>{const d=document.createElement("div");d.className='seg '+s.k+(i===cur?' on':'');d.style.flex=s.w;d.innerHTML='<b>'+s.t+'</b><span>'+s.b+'</span>';d.onclick=()=>{cur=i;draw()};bar.appendChild(d)});
+ const t=TAGS[tv];
+ detail.innerHTML=SEG[cur].d+'<div style="margin-top:8px;padding-top:8px;border-top:1px dashed #d5e3e7">当前示例 tag = <b>'+t.v+' ('+t.n+')</b> · can_read()='+t.r+'（Tag::can_read 只做一次 self >= PUBLISHED）。'+t.d+'</div>';
+ const tc=document.getElementById("tagctl");tc.innerHTML='<span style="font-size:12px;color:#4c5d70">示例标签值：</span>';
+ TAGS.forEach((x,i)=>{const b=document.createElement("button");b.textContent=x.v+' '+x.n;b.className=(i===tv?'on':'');b.onclick=()=>{tv=i;draw()};tc.appendChild(b)});
+ document.getElementById("foot").textContent='对照：packed 后端把可读位压成另一张 Box<[AtomicU64]> 位图（1 位/槽）；simple 后端读者先查 Store 按槽号索引的 Authoritative 标签表；checked 后端每个 Entry 自带 AtomicBool readable。';
+}
+draw();
+</script>
+</body></html>

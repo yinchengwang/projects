@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>槽位生命周期：认领、发布、退休、回收</title>
+<!-- viz:
+project: diskann
+source: diskann-inmem/src/tag.rs#Tag::can_read
+kind: step-machine
+steps: 6
+-->
+<style>
+body{font-family:"Segoe UI","Microsoft YaHei",sans-serif;margin:0;padding:18px;background:#f4f7fb;color:#1c2733}
+h1{font-size:18px;margin:0 0 4px}
+p.sub{margin:0 0 12px;font-size:13px;color:#4c5d70}
+.states{display:flex;gap:8px;flex-wrap:wrap}
+.st{border:1.5px solid #c7d3e0;border-radius:8px;padding:8px 10px;background:#fff;min-width:118px;font-size:12px;flex:1}
+.st b{display:block;font-size:13px}
+.st.on{border-color:#2e8b57;background:#e8f6ee}
+.st.dim{opacity:.55}
+.panel{margin-top:14px;border:1px solid #d5e3e7;border-radius:8px;background:#fff;padding:12px 14px;font-size:12.5px;line-height:1.75;min-height:150px}
+.panel code{background:#eef3fa;padding:1px 5px;border-radius:4px}
+.eq{margin-top:10px;padding:8px 10px;border-left:3px solid #1f5f99;background:#eaf1f9;font-size:12px;font-family:Consolas,"Microsoft YaHei",monospace}
+.ctl{margin-top:12px;display:flex;gap:6px;flex-wrap:wrap}
+button{font:inherit;font-size:12px;padding:5px 10px;border-radius:6px;border:1px solid #9fb3c8;background:#fff;cursor:pointer}
+button.on{background:#1f5f99;color:#fff;border-color:#1f5f99}
+</style></head>
+<body>
+<h1>槽位状态机：Tag(u8) 的五种取值与四条合法迁移</h1>
+<p class="sub">Store::exclusive 持着的 Exclusive（存有 &AtomicTag）收尾时走 publish / freeze / drop(abort)；retire 只允许从 PUBLISHED 出发。</p>
+<div class="states" id="states"></div>
+<div class="panel" id="panel"></div>
+<div class="eq" id="eq"></div>
+<div class="ctl" id="ctl"></div>
+<script>
+const STS=[["AVAILABLE",0],["OWNED",1],["PUBLISHED",254],["RETIRING",2],["FROZEN",255]];
+const STEPS=[
+ {t:"认领 Available→Owned",on:["AVAILABLE","OWNED"],cur:"OWNED",
+  d:"<code>Store::try_acquire</code> 先 Relaxed 读标签，不是 AVAILABLE 就返回 None；然后 <code>compare_exchange(AVAILABLE, OWNED, Acquire, Relaxed)</code>。成功后才调用 <code>Slots::acquire</code> 交付写句柄。Acquire 让后续写入看到上一次实例化释放槽位时的写入。",
+  eq:"CAS(AVAILABLE=0 → OWNED=1, success=Acquire, failure=Relaxed)：独占权由成功的 CAS 产生。"},
+ {t:"发布 Owned→Published",on:["OWNED","PUBLISHED"],cur:"PUBLISHED",
+  d:"<code>Exclusive::publish(self)</code> 先 <code>ManuallyDrop::take</code> 取出内部槽句柄并调用 <code>slots::Exclusive::publish</code>（由具体后端完成，如置位或释放 RwLock 写锁），之后 <code>me.tag.store(Tag::PUBLISHED, Ordering::Release)</code>。数据写入必须先于这次 Release 存储。",
+  eq:"write data → backend publish → tag.store(PUBLISHED, Release)"},
+ {t:"冻结 Owned→Frozen",on:["OWNED","FROZEN"],cur:"FROZEN",
+  d:"<code>Exclusive::freeze(self)</code> 与 publish 同形，只是写入 <code>Tag::FROZEN</code>（同样 Release）。FROZEN 是终态：没有迁出。Store::retire 见到 is_reserved 为真就拒绝；representations 借它保护预加载数据不被退休。",
+  eq:"write data → backend freeze → tag.store(FROZEN=255, Release)"},
+ {t:"中止 Owned→Available",on:["OWNED","AVAILABLE"],cur:"AVAILABLE",
+  d:"Exclusive 未调 publish/freeze 就被 Drop（例如写一半出错）：Drop 调用 <code>slots::Exclusive::abort</code>，再 <code>me.tag.store(Tag::AVAILABLE, Ordering::Release)</code>。槽位回到 Available，内容不可见。",
+  eq:"backend abort → tag.store(AVAILABLE=0, Release)：下一次 CAS 谁先赢谁写。"},
+ {t:"退休 Published→Retiring",on:["PUBLISHED","RETIRING"],cur:"RETIRING",
+  d:"<code>Store::retire(i)</code> 先读 tags[i]，若 <code>current.is_reserved()</code>（≤ RETIRING 或 == FROZEN）拒绝；向 <code>registry.retire()</code> 要一个 WriteGuard，再 <code>compare_exchange(current, RETIRING, Relaxed, Relaxed)</code>。成功后调 <code>Slots::retire</code> 镜像位，最后 <code>guard.retire(i)</code> 入回收队列。",
+  eq:"CAS(current → RETIRING=2, Relaxed)：新读者立即拒绝，旧读者靠 epoch 保底。"},
+ {t:"回收 Retiring→Available",on:["RETIRING","AVAILABLE"],cur:"AVAILABLE",
+  d:"<code>Store::try_drain</code> 遍历 <code>Drain</code> 弹入的编号：先 <code>Slots::reclaim</code> 复位镜像（如清 packed 的位、冻结清零），断言标签仍为 RETIRING，再 <code>tag.store(AVAILABLE, Release)</code>，最后 <code>freelist.push(i)</code>。",
+  eq:"backend reclaim → assert(RETIRING) → tag.store(AVAILABLE, Release) → freelist.push(i)"}
+];
+let cur=0;
+function draw(){
+ const s=STEPS[cur];
+ document.getElementById("states").innerHTML=STS.map(x=>'<div class="st '+(x[0]===s.cur?'on':(s.on.includes(x[0])?'':'dim'))+'"><b>'+x[0]+'</b>value = '+x[1]+(x[0]===s.cur?' · 此刻':'')+'</div>').join('');
+ document.getElementById("panel").innerHTML=s.d;
+ document.getElementById("eq").textContent=s.eq;
+ const c=document.getElementById("ctl");c.innerHTML='';
+ STEPS.forEach((x,i)=>{const b=document.createElement("button");b.textContent=(i+1)+". "+x.t;b.className=(i===cur?'on':'');b.onclick=()=>{cur=i;draw()};c.appendChild(b)});
+}
+draw();
+</script>
+</body></html>

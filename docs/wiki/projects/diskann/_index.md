@@ -150,6 +150,7 @@ refs:
 - **v2 新增**：[`f56-soft-hard-delete-two-phase-semantics.md`](f56-soft-hard-delete-two-phase-semantics.md) —— 软删除与硬删除两阶段语义：delete 只让结果退场，release 要等入边归零
 - **v2 新增**：[`f57-vertex-consolidate-deleted-marker-reclaim.md`](f57-vertex-consolidate-deleted-marker-reclaim.md) —— 顶点 consolidate 与删除标记回收：只对一个点重组邻接表，借来两跳候选再剪枝
 - **v2 新增**：[`f58-epoch-retire-reclaim-separation.md`](f58-epoch-retire-reclaim-separation.md) —— epoch 回收：retire 让新读者停步，reclaim 等最慢的 guard 离场
+- **v2 新增**：[`f59-slot-state-machine-publish-order.md`](f59-slot-state-machine-publish-order.md) —— 槽位状态机与发布顺序：Tag 的五种取值决定谁能读，Release 与 Acquire 决定何时能读
 
 ## 关键取舍
 
