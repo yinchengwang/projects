@@ -191,3 +191,4 @@ LanceDB 与主核（多模态数据库内核 `engine/db/`）在五个核心问�
 - **v2 新增**：[`f63-query-result-metadata.md`](f63-query-result-metadata.md) —— QueryResult 与延迟元数据
 - **v2 新增**：[`f64-lance-model-pydantic-schema.md`](f64-lance-model-pydantic-schema.md) —— LanceModel 与 Pydantic schema 映射
 - **v2 新增**：[`f65-embedding-registry-function-resolution.md`](f65-embedding-registry-function-resolution.md) —— Embedding 注册表与函数解析
+- **v2 新增**：[`f66-embedding-trust-boundary.md`](f66-embedding-trust-boundary.md) —— Embedding 基类与远程代码信任边界
