@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>加载上下文：建工厂、BFS 预热、构造 DiskProvider 三个时刻</title>
+<!-- viz: project=diskann feature=disk-index-load-context-prefetch
+     source: diskann-disk/src/search/provider/disk_provider.rs#load_with
+     kind: sequence-diagram
+     steps: 5 -->
+<style>
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:#f4f8f6;color:#1b2f31;font:14px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:16px;margin:0 0 4px}
+.sub{color:#5d716e;font-size:12.5px;margin-bottom:10px}
+svg{display:block;width:100%;height:auto;background:#fff;border:1px solid #d9e5e2;border-radius:10px}
+.life{stroke:#c9dcd6;stroke-width:1.2;stroke-dasharray:4 4;fill:none}
+.actor rect{fill:#eef4f2;stroke:#b8ccc6;stroke-width:1.2;rx:5}
+.actor text{font-size:11px;fill:#173d37;font-weight:600}
+.msg{stroke:#8aa8a2;stroke-width:1.4;fill:none;marker-end:url(#arrow)}
+.msg.back{stroke:#d0604f;stroke-dasharray:5 3;marker-end:url(#arrow-back)}
+.msg.hot{stroke:#176b55;stroke-width:2.6}
+.msg-lab{font-size:11px;fill:#456863}
+.msg-lab.hot{fill:#176b55;font-weight:700}
+.band{fill:rgba(23,107,85,.06)}
+.phase-lab{font-size:10.5px;fill:#17a;fill:#2a7a63;font-weight:700}
+.controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:12.5px;border:1px solid #c9dcd6;border-radius:7px;padding:6px 12px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+.controls button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:12.5px;color:#5d716e}
+.stepno b{color:#14705a;font-size:14px}
+.explain{margin-top:12px;border:1px solid #d9e5e2;border-radius:9px;background:#f7faf9;padding:11px 14px;min-height:96px}
+.explain .title{font-weight:700;color:#123f39;font-size:13.5px;margin-bottom:4px}
+.explain .body{font-size:13px;line-height:1.72}
+.explain .sym{margin-top:7px;font-size:12px;color:#416959;font-family:Consolas,monospace;background:#fff;border:1px solid #d9e5e2;border-radius:5px;padding:4px 8px;display:inline-block}
+.note{margin-top:10px;font-size:12.5px;color:#5d716e;line-height:1.65}
+.note b{color:#2c4a44}
+code{font-family:Consolas,monospace;font-size:12.5px}
+</style>
+</head>
+<body>
+<h2>加载上下文：建工厂、BFS 预热、构造 DiskProvider 三个时刻</h2>
+<div class="sub">实线向右 = 调用；虚线向左 = 返回。预热发生在 <code>DiskProvider</code> 构造完成之前，首查开始之前。</div>
+<svg id="seq" viewBox="0 0 860 330">
+  <defs>
+    <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#8aa8a2"/></marker>
+    <marker id="arrow-back" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#d0604f"/></marker>
+  </defs>
+</svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="current">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>要点</b>：<code>num_nodes_to_cache</code> 只在工厂构造阶段被消费，<code>search_io_limit</code> 被原样写进 <code>DiskProvider</code>，两者互不约束。</div>
+<script>
+var ACTORS = [
+  { id: "caller", label: "调用方" },
+  { id: "load", label: "DiskProvider::load_with" },
+  { id: "factory", label: "DiskVertexProviderFactory" },
+  { id: "bfs", label: "build_cache_via_bfs" },
+  { id: "provider", label: "DiskProvider::new" }
+];
+var MSGS = [
+  { from: "caller", to: "load", label: "load_with(ctx: AsyncDiskLoadContext)", kind: "fwd", step: 0 },
+  { from: "load", to: "factory", label: "from_disk_index_path(path, StaticCacheWithBfsNodes(n))", kind: "fwd", step: 0 },
+  { from: "factory", to: "bfs", label: "new → setup_cache → 钳制 n → build_cache_via_bfs", kind: "fwd", step: 1 },
+  { from: "bfs", to: "factory", label: "Cache<Data> 装入 Arc", kind: "back", step: 1 },
+  { from: "load", to: "load", label: "get_header()；构造 DiskIndexReader 读 PQ", kind: "fwd", step: 2 },
+  { from: "load", to: "provider", label: "Self::new(..., num_points, ctx.search_io_limit)", kind: "fwd", step: 3 },
+  { from: "provider", to: "caller", label: "Ok(DiskProvider) 可用", kind: "back", step: 4 }
+];
+var STEPS = [
+  { title: "先由数字决定策略", body: "load_with 把 ctx.num_nodes_to_cache 转换成缓存策略：大于零用 StaticCacheWithBfsNodes，等于零用 None。这一步只是选择，不发任何一次盘读。", sym: "if ctx.num_nodes_to_cache > 0 { StaticCacheWithBfsNodes(ctx.num_nodes_to_cache) } else { None }" },
+  { title: "工厂构造时预热，还没到 DiskProvider", body: "工厂 new 在策略非空时调用 setup_cache，setup_cache 再调用 build_cache_via_bfs。整批 BFS 读盘发生在这里；返回的 Arc<Cache<Data>> 被存进扇区映射的静态内存。", sym: "DiskVertexProviderFactory::from_disk_index_path(...)?" },
+  { title: "然后才取图头、构造量化表", body: "工厂返回之后 load_with 调 VertexProviderFactory::get_header 取图头，并构造 DiskIndexReader 读 PQ 枢轴与压缩数据。预热缓存与这些步骤互不影响。", sym: "VertexProviderFactory::get_header(&vertex_provider_factory)?" },
+  { title: "把上限写进 provider，不做换算", body: "Self::new 的最后一个实参是 ctx.search_io_limit，直接写入结构体字段。num_points 也在此传入，只用于之后校验 PQ 数据行数。", sym: "Self::new(&index_reader, graph_header, metric, num_points, ctx.search_io_limit)" },
+  { title: "就绪：预热已经付过账", body: "load_with 返回后共享缓存一直在，首查可以直接命中。此后每次搜索新建的 IOTracker 与 search_io_limit 才生效；上限不会回溯限制预热。", sym: "Ok(DiskProvider { ..., search_io_limit })" }
+];
+var X0 = 86, DX = 172, TOP = 12, AH = 34, Y0 = 76, DY = 32;
+var svg = document.getElementById("seq"), NS = "http://www.w3.org/2000/svg", cur = 0;
+function el(tag, attrs, text) { var e = document.createElementNS(NS, tag); for (var k in attrs) e.setAttribute(k, attrs[k]); if (text != null) e.textContent = text; return e; }
+function ax(i) { return X0 + i * DX; }
+function render() {
+  var defs = svg.querySelector("defs");
+  while (svg.lastChild && svg.lastChild !== defs) svg.removeChild(svg.lastChild);
+  var H = Y0 + MSGS.length * DY + 40, s = STEPS[cur];
+  svg.setAttribute("viewBox", "0 0 860 " + H);
+  ACTORS.forEach(function (a, i) {
+    svg.appendChild(el("line", { x1: ax(i), y1: TOP + AH, x2: ax(i), y2: H - 12, "class": "life" }));
+    var g = el("g", { "class": "actor" });
+    var w = 132, h = AH;
+    g.appendChild(el("rect", { x: ax(i) - w / 2, y: TOP, width: w, height: h }));
+    var fs = a.label.length > 17 ? 9.5 : 11;
+    g.appendChild(el("text", { x: ax(i), y: TOP + h / 2 + 4, "text-anchor": "middle", "font-size": fs }, a.label));
+    svg.appendChild(g);
+  });
+  MSGS.forEach(function (m, i) {
+    var y = Y0 + i * DY, on = i === m.step, x1 = ax(ACTORS.findIndex(a => a.id === m.from)), x2 = ax(ACTORS.findIndex(a => a.id === m.to));
+    if (m.from === m.to) {
+      svg.appendChild(el("path", { d: "M" + (x1 - 30) + "," + y + " h-24 v-14 h24", "class": "msg" + (on ? " hot" : "") }));
+      svg.appendChild(el("text", { x: x1 - 60, y: y - 20, "class": "msg-lab" + (on ? " hot" : ""), "text-anchor": "middle" }, m.label));
+    } else {
+      var dir = x2 > x1 ? 1 : -1;
+      svg.appendChild(el("line", { x1: x1 + dir * 8, y1: y, x2: x2 - dir * 10, y2: y, "class": "msg " + m.kind + (on ? " hot" : ""), "opacity": on ? 1 : .35 }));
+      svg.appendChild(el("text", { x: (x1 + x2) / 2, y: y - 6, "class": "msg-lab" + (on ? " hot" : ""), "text-anchor": "middle", opacity: on ? 1 : .5 }, m.label));
+    }
+  });
+  document.getElementById("explain").innerHTML = '<div class="title">' + s.title + '</div><div class="body">' + s.body + '</div><div class="sym">' + s.sym + '</div>';
+  document.getElementById("current").textContent = cur + 1;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").onclick = function () { if (cur > 0) { cur--; render(); } };
+document.getElementById("next").onclick = function () { if (cur < STEPS.length - 1) { cur++; render(); } };
+document.getElementById("reset").onclick = function () { cur = 0; render(); };
+render();
+window.__viz = { set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); }, get: function () { return cur; }, steps: STEPS };
+</script>
+</body>
+</html>

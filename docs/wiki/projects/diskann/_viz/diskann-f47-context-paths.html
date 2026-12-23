@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>上下文四个字段各流向哪里，谁不在搜索路径上</title>
+<!-- viz: project=diskann feature=disk-index-load-context-prefetch
+     source: diskann-disk/src/storage/api.rs#AsyncDiskLoadContext
+     kind: graph-relate
+     steps: 4 -->
+<style>
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:#f4f8f6;color:#1b2f31;font:14px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:16px;margin:0 0 4px}
+.sub{color:#5d716e;font-size:12.5px;margin-bottom:10px}
+.boxes{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
+@media(max-width:760px){.boxes{grid-template-columns:repeat(2,1fr)}}
+.field{border:1.5px solid #c9dcd6;border-radius:9px;background:#fff;padding:9px 10px;cursor:pointer;transition:all .15s}
+.field .name{font:12px Consolas,monospace;font-weight:700;color:#173d37;word-break:break-all}
+.field .ty{font:11px Consolas,monospace;color:#5d716e}
+.field .role{font-size:12px;color:#3c5250;margin-top:5px;min-height:36px}
+.field.on{border-color:#176b55;box-shadow:0 0 0 3px #bfe4d7;background:#eef7f2}
+.field.off{opacity:.4}
+.arrow{text-align:center;color:#7ea69a;font-size:18px;line-height:1.2;margin:4px 0}
+.targets{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
+@media(max-width:760px){.targets{grid-template-columns:1fr}}
+.target{border:1.5px solid #c9dcd6;border-radius:10px;background:#fff;padding:11px 13px;min-height:120px;transition:all .15s}
+.target .t{font-weight:700;font-size:13px;color:#123f39;margin-bottom:3px}
+.target .k{font:11px Consolas,monospace;color:#5d716e;margin-bottom:5px;word-break:break-all}
+.target .u{font-size:12.5px;line-height:1.6;color:#3c5250}
+.target.on{border-color:#176b55;background:#eef7f2;box-shadow:0 0 0 3px #bfe4d7}
+.target.off{opacity:.45}
+.explain{margin-top:12px;border:1px solid #d9e5e2;border-radius:9px;background:#f7faf9;padding:10px 13px;min-height:70px}
+.explain .title{font-weight:700;color:#123f39;font-size:13px;margin-bottom:4px}
+.explain .body{font-size:12.5px;line-height:1.7}
+.controls{display:flex;align-items:center;gap:9px;margin-top:10px}
+.controls button{font:inherit;font-size:12.5px;border:1px solid #c9dcd6;border-radius:7px;padding:6px 12px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+.stepno{margin-left:auto;font-size:12px;color:#5d716e}
+</style>
+</head>
+<body>
+<h2>上下文四个字段各流向哪里，谁不在搜索路径上</h2>
+<div class="sub">点卡片或按下一步：高亮当前字段流向的目标。<code>num_nodes_to_cache</code> 只到工厂，<code>search_io_limit</code> 只到 provider。</div>
+<div class="boxes" id="fields"></div>
+<div class="arrow">↓　四个字段的去向　↓</div>
+<div class="targets" id="targets">
+  <div class="target" data-t="quant"><div class="t">DiskIndexReader</div><div class="k">quant_load_context.metadata.prefix()</div><div class="u">读 PQ 枢轴与压缩数据；不参与预热。</div></div>
+  <div class="target" data-t="factory"><div class="t">DiskVertexProviderFactory</div><div class="k">StaticCacheWithBfsNodes / None</div><div class="u">构造期做 BFS 预热并保存 Arc&lt;Cache&gt;。</div></div>
+  <div class="target" data-t="provider"><div class="t">DiskProvider</div><div class="k">search_io_limit · num_points</div><div class="u">上限与点数写进字段；点数在首次查询时校验 PQ 行数。</div></div>
+</div>
+<div class="controls"><button id="prev">上一步</button><button id="next" class="primary">下一步</button><span class="stepno">第 <b id="current">1</b> / 4 步</span></div>
+<div class="explain"><div class="title" id="et"></div><div class="body" id="eb"></div></div>
+<script>
+var FIELDS = [
+  { id: "quant", name: "quant_load_context", ty: "AsyncQuantLoadContext", role: "度量与路径前缀", hit: ["quant"] },
+  { id: "cache", name: "num_nodes_to_cache", ty: "usize", role: ">0 时预热 n 个节点", hit: ["factory"] },
+  { id: "limit", name: "search_io_limit", ty: "usize", role: "每次搜索的读节点上限", hit: ["provider"] },
+  { id: "points", name: "num_points", ty: "usize", role: "索引向量总数", hit: ["provider"] }
+];
+var STEPS = [
+  { f: "quant", t: "量化上下文去读数据文件", b: "quant_load_context 的 metadata.prefix() 被拼成图文件与 PQ 枢轴/压缩文件路径。它不接触缓存，也不决定预读数。" },
+  { f: "cache", t: "num_nodes_to_cache 只到工厂", b: "load_with 把这个数变成缓存策略，工厂构造时用掉就丢；返回的 DiskProvider 不保存它。预热发生在磁盘读取阶段。" },
+  { f: "limit", t: "search_io_limit 只到 provider", b: "它作为字段存在 DiskProvider 上，被每个查询的 DiskAccessor 在 terminate_early 和 expand_beam 里读取；加载期没有任何消费者。" },
+  { f: "points", t: "num_points 到 provider，查询时才校验", b: "DiskAccessor::new 用它与 PQ 压缩数据行数比较。给错点数会在首次建立 accessor 时报 IndexError，而不是加载时报错。" }
+];
+var cur = 0;
+function render() {
+  var s = STEPS[cur];
+  document.getElementById("fields").innerHTML = FIELDS.map(function (f) {
+    var cls = "field" + (f.id === s.f ? " on" : " off");
+    return '<div class="' + cls + '" data-f="' + f.id + '"><div class="name">' + f.name + '</div><div class="ty">' + f.ty + '</div><div class="role">' + f.role + '</div></div>';
+  }).join("");
+  var f = FIELDS.find(function (x) { return x.id === s.f; });
+  Array.prototype.forEach.call(document.querySelectorAll(".target"), function (el) {
+    var t = el.getAttribute("data-t");
+    el.className = "target" + (f.hit.indexOf(t) >= 0 ? " on" : " off");
+  });
+  document.getElementById("et").textContent = s.t;
+  document.getElementById("eb").textContent = s.b;
+  document.getElementById("current").textContent = cur + 1;
+  Array.prototype.forEach.call(document.querySelectorAll(".field"), function (el) {
+    el.onclick = function () { var i = STEPS.findIndex(function (x) { return x.f === el.getAttribute("data-f"); }); if (i >= 0) { cur = i; render(); } };
+  });
+}
+document.getElementById("prev").onclick = function () { if (cur > 0) { cur--; render(); } };
+document.getElementById("next").onclick = function () { if (cur < STEPS.length - 1) { cur++; render(); } };
+render();
+window.__viz = { set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); }, get: function () { return cur; }, steps: STEPS };
+</script>
+</body>
+</html>
