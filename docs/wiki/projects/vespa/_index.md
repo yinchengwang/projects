@@ -245,5 +245,6 @@ Vespa 是大规模实时搜索与向量检索平台：把文档建模、查询�
 - **v2 新增**：[f89-document-protocol.md](f89-document-protocol.md) —— DocumentProtocol 的消息和回执、分布器路由的版本与重试，以及内容副本确认。
 - **v2 新增**：[f90-cluster-reconfiguration.md](f90-cluster-reconfiguration.md) —— 集群重配置的待处理状态、版本激活屏障与桶表过渡读视图。
 - **v2 新增**：[f91-config-model-derivation.md](f91-config-model-derivation.md) —— 应用包解析为模型树，配置生产者按地址装配值，以及 schema 派生边界的说明。
+- **v2 新增**：[f92-config-model-pipeline.md](f92-config-model-pipeline.md) —— 准备的模型结果、动作清单和链与查询档案的配置交付边界。
 - **v2 新增**：[f93-storage-node-ownership.md](f93-storage-node-ownership.md) —— 存储节点状态、分发器归属、副本账本与挂起操作取消的边界。
 - **v2 新增**：[f94-search-chain-assembly.md](f94-search-chain-assembly.md) —— 搜索器、链和查询档案的注册，以及处理器按请求选择链与推进执行的边界。
