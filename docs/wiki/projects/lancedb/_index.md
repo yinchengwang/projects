@@ -199,3 +199,4 @@ LanceDB 与主核（多模态数据库内核 `engine/db/`）在五个核心问�
 - **v2 新增**：[`f71-rest-client-retry-budget.md`](f71-rest-client-retry-budget.md) —— REST 客户端与重试预算
 - **v2 新增**：[`f72-remote-write-arrow-upload.md`](f72-remote-write-arrow-upload.md) —— 远端写入执行计划与 Arrow IPC 上传
 - **v2 新增**：[`f73-ipc-stream-incremental-decode.md`](f73-ipc-stream-incremental-decode.md) —— IPC 流增量解码与帧切分
+- **v2 新增**：[`f74-remote-table-handle-dispatch.md`](f74-remote-table-handle-dispatch.md) —— 远端表句柄与方法分派
