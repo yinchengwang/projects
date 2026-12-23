@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>consolidate_vector 的三种返回</title>
+<!-- viz:
+project: diskann
+source: diskann/src/graph/misc.rs#ConsolidateKind
+kind: flow-chart
+steps: 4
+-->
+<style>
+body{font-family:"Segoe UI","Microsoft YaHei",sans-serif;margin:0;padding:18px;background:#f5f7fa;color:#1c2733}
+h1{font-size:18px;margin:0 0 4px}
+p.sub{margin:0 0 12px;font-size:13px;color:#4c5d70}
+.diag{display:grid;grid-template-columns:250px 1fr 300px;gap:14px;align-items:start}
+.nodes{display:flex;flex-direction:column;gap:10px}
+.node{border:1.5px solid #c7d3e0;border-radius:8px;padding:8px 12px;background:#fff;font-size:13px;transition:all .2s}
+.node.on{border-color:#1f5f99;box-shadow:0 0 0 2px rgba(31,95,153,.18);background:#eaf1f9}
+.node b{display:block;margin-bottom:2px}
+.outs{display:flex;flex-direction:column;gap:8px}
+.out{border:1.5px solid #c7d3e0;border-radius:8px;padding:8px 12px;background:#fff;font-size:13px;cursor:pointer;transition:all .2s}
+.out.ok{border-color:#2e8b57;background:#e8f6ee}
+.out.dead{border-color:#b34747;background:#fbeaea}
+.out.retry{border-color:#c28a1a;background:#fff6e2}
+.out.on{box-shadow:0 0 0 2px rgba(31,95,153,.25)}
+.out b{font-family:Consolas,monospace;font-size:13px}
+.side{border-left:3px solid #9fb3c8;padding:4px 12px;font-size:13px;min-height:150px}
+.ctl{margin-top:14px;display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+button{font:inherit;font-size:12px;padding:5px 10px;border-radius:6px;border:1px solid #9fb3c8;background:#fff;cursor:pointer}
+button.on{background:#1f5f99;color:#fff;border-color:#1f5f99}
+</style></head>
+<body>
+<h1>三个返回值，三条路径</h1>
+<p class="sub">consolidate_vector 返回 ANNResult&lt;ConsolidateKind&gt;。Err 可能来自状态查询、读邻接表或写回；Kind 区分的是“顶点本身不该处理”和“处理途中取数失败”。点任一支查看触发条件。</p>
+<div class="diag">
+ <div class="nodes">
+  <div class="node on"><b>consolidate_vector(strategy, ctx, vector_id)</b>status_by_internal_id 读到 Deleted → 分支</div>
+  <div class="node" id="n2"><b>读邻接表 → on_neighbors</b>deleted_neighbors 为空 &amp; pool.len() ≤ degree</div>
+  <div class="node" id="n3"><b>补候选 → robust_prune_list</b>fill 取不到 location 或候选向量</div>
+ </div>
+ <div class="outs" id="outs"></div>
+ <div class="side" id="side"></div>
+</div>
+<div class="ctl" id="ctl"></div>
+<script>
+const outs=[
+ {c:'ok',k:'ConsolidateKind::Complete',t:'目标存活。两种到达方式：读到不需要修的邻接表立即返回；或走完剪枝与 set_neighbors 写回后返回。调用方不能只看 Complete 就断言“已改过表”。',
+  cond:'若 deleted_neighbors.is_empty() 且 pool.len() <= pruned_degree，tracing 记一条 Nothing to do 后返回 Complete。',n:0},
+ {c:'dead',k:'ConsolidateKind::Deleted',t:'只能在入口的首次状态检查出现：provider 说该内部编号已是 Deleted（.is_deleted() 为真）。此路径不拿 prune accessor。',
+  cond:'源码注释：Called consolidate on deleted vector。返回 Ok(ConsolidateKind::Deleted)。',n:0},
+ {c:'retry',k:'ConsolidateKind::FailedVectorRetrieval',t:'只在 pool.len() ≥ degree 进入 robust_prune_list 后出现：fill 没把 location 或某个候选向量放进视图，robust_prune_list 以 prune::ListError::failed_retrieval 报告，这里 allow_transient 后映射为 None。',
+  cond:'consolidate_vector 在 None 时 return Ok(FailedVectorRetrieval)；此前的 set_neighbors 尚未发生。测试 flaky_consolidate_returns_failed_retrieval 用 transient id 0 复现。',n:2},
+ {c:'ok',k:'ANNError（传播的 Err）',t:'status_by_internal_id、fill 之外的 accessor.get_neighbors / set_neighbors、on_neighbors 状态查询的硬错误走上层 ANNResult::Err。ES 行为：escalate 把“不该在有效编号上出的错”升级。',
+  cond:'不是 Kind 的取值；调用方需要处理 Result 的 Err 分支，不能把 Ok(Kind) 当成所有成功。',n:1}
+];
+let cur=0;
+function draw(){
+ const o=outs[cur];
+ document.getElementById('outs').innerHTML=outs.map((x,i)=>'<div class="out '+x.c+(i===cur?' on':'')+'"><b>'+x.k+'</b></div>').join('');
+ document.getElementById('side').innerHTML='<b>'+o.k+'</b><br><br>'+o.t+'<br><br><span style="color:#42566b">'+o.cond+'</span>';
+ ['n2','n3'].forEach(id=>document.getElementById(id).classList.remove('on'));
+ if(o.n===1)document.getElementById('n2').classList.add('on');
+ if(o.n===2)document.getElementById('n3').classList.add('on');
+ const c=document.getElementById('ctl');c.innerHTML='';
+ outs.forEach((x,i)=>{const b=document.createElement('button');b.textContent=x.k.replace('ConsolidateKind::','');if(i===cur)b.className='on';b.onclick=()=>{cur=i;draw()};c.appendChild(b)});
+}
+document.getElementById('outs').addEventListener('click',e=>{const i=[...document.querySelectorAll('.out')].indexOf(e.target.closest('.out'));if(i>=0){cur=i;draw()}});
+draw();
+</script>
+</body></html>

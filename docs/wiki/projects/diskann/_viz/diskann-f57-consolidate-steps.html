@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>consolidate_vector 的推进与返回</title>
+<!-- viz:
+project: diskann
+source: diskann/src/graph/index.rs#pub fn consolidate_vector
+kind: step-machine
+steps: 6
+-->
+<style>
+body{font-family:"Segoe UI","Microsoft YaHei",sans-serif;margin:0;padding:18px;background:#f4f7fb;color:#1c2733}
+h1{font-size:18px;margin:0 0 4px}
+p.sub{margin:0 0 12px;font-size:13px;color:#4c5d70}
+.stage{display:grid;grid-template-columns:repeat(6,1fr);gap:6px;margin-bottom:12px}
+.stage div{border:1.5px solid #c7d3e0;border-radius:8px;padding:6px 8px;background:#fff;font-size:12px;text-align:center;transition:all .2s}
+.stage div.on{border-color:#1f5f99;background:#eaf1f9;box-shadow:0 0 0 2px rgba(31,95,153,.15);font-weight:700}
+.stage div.bad{border-color:#b34747;background:#fbeaea}
+.views{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+.v{border:1.5px solid #c7d3e0;border-radius:8px;padding:8px 10px;background:#fff;min-height:120px}
+.v h2{font-size:12px;margin:0 0 6px;color:#33465c}
+.row{display:flex;align-items:center;gap:4px;font-size:12px;margin:4px 0;flex-wrap:wrap}
+.chip{font-family:Consolas,monospace;padding:1px 6px;border-radius:4px;border:1px solid #9fb3c8;background:#f8fafc}
+.chip.del{background:#fbeaea;border-color:#b34747;color:#7f1d1d}
+.chip.ok{background:#e8f6ee;border-color:#2e8b57}
+.arrow{color:#64748b}
+.state{margin-top:12px;padding:8px 12px;background:#eaf1f9;border-left:3px solid #1f5f99;font-size:13px}
+.ctl{margin-top:10px;display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+button{font:inherit;font-size:12px;padding:5px 10px;border-radius:6px;border:1px solid #9fb3c8;background:#fff;cursor:pointer}
+button.on{background:#1f5f99;color:#fff;border-color:#1f5f99}
+</style></head>
+<body>
+<h1>对一个存活点合并：只读它的邻域，重新拼候选池再剪枝</h1>
+<p class="sub">示例图：点 0 的邻接表是 [1, 3]，点 1 已标删除（其邻接表 [2, 4] 还留着），点 2、3、4 存活且互不相邻。pruned_degree 设为 2。点选阶段推进。</p>
+<div class="stage" id="st"></div>
+<div class="views" id="vw"></div>
+<div class="ctl" id="ctl"></div>
+<div class="state" id="state"></div>
+<script>
+const stages=['① 状态检查','② 分区邻点','③ 两跳补候选','④ 去自环/建表','⑤ robust_prune_list','⑥ set_neighbors'];
+const out=[
+ {pool:'—',twohop:'—',edge:'[1, 3]（不变）',msg:'status_by_internal_id(0)：存活 → 继续。pruned_degree = min(target, max_degree)=2。',note:'这里只看被合并的目标点本身；它是已删点则立即返回 Deleted。'},
+ {pool:'{1(删), 3(存)}',twohop:'—',edge:'[1, 3]',msg:'on_neighbors 读访问器的 get_neighbors(0) 得 [1,3]，逐个问状态：1 判删 → deleted_neighbors；3 存活 → pool。',note:'存活邻居先入池；这是唯一一次由目标点自己的邻接表决定入池的步骤。'},
+ {pool:'{3, 2, 4}',twohop:'从已删邻点 1 的表读到 [2, 4]',edge:'[1, 3]',msg:'对 deleted_neighbors 里每个 id 再走 on_neighbors：1 的邻接表 [2,4] 里的所有 id 都 pool.insert，不区分它们自己的状态。',note:'池中去掉了 1 自己：清理标记的做法，是从被删邻居的邻接表里“借”二阶候选，而不是把 1 拿回列表。'},
+ {pool:'{3, 2, 4}（去重后 3 项 > 2）',twohop:'同上',edge:'[1, 3]',msg:'pool.remove(&0) 去掉可能混入的自环；AdjacencyList::from_iter_unique 唯一化后 len=3，不小于 degree(2) → 需要剪枝。',note:'构造 prune::Scratch；robust_prune_list 的选项 force_saturate=false —— 合并路径不强制饱和补边。'},
+ {pool:'{2, 3, 4} 按距 0 的相似度取最近',twohop:'fill(location=0, list) 取向量',edge:'[1, 3]',msg:'robust_prune_list：fill 一次取回 0 与候选向量；view.get(0) 若 None → Err(failed_retrieval(0))；其余被 occlude_list 剪成不超过 2 条。',note:'剪枝只重排这批候选，不重新搜索整张图；再往后对 4 的去留取决于遮挡与 alpha。'},
+ {pool:'剪枝结果写回邻接表 0',twohop:'—',edge:'[1, 3] → 例如 [2, 3]',msg:'set_neighbors(vector_id, &adj_list) 写回目标点 0 的表，返回 Complete。已删邻居 1 的删除标记没有被动过。',note:'邻居 1 自己的标位仍可查，仍是 RETIRING；consolidate 只让 0 不再指向它。“补实空洞”是侧面效果。'}
+];
+let cur=0;
+function draw(){
+ document.getElementById('st').innerHTML=stages.map((s,i)=>'<div class="'+(i===cur?'on':'')+'">'+s+'</div>').join('');
+ const o=out[cur];
+ document.getElementById('vw').innerHTML='<div class="v"><h2>候选池 pool（HashSet）</h2><div>'+o.pool+'</div></div>'+'<div class="v"><h2>deleted_neighbors / 补候选</h2><div>'+o.twohop+'</div></div>'+'<div class="v"><h2>点 0 的邻接表（图上）</h2><div>'+o.edge+'</div></div>';
+ document.getElementById('state').innerHTML=o.msg+'<br><span style="color:#42566b">'+o.note+'</span>';
+ const c=document.getElementById('ctl');c.innerHTML='';
+ stages.forEach((s,i)=>{const b=document.createElement('button');b.textContent=(i+1)+' '+s;if(i===cur)b.className='on';b.onclick=()=>{cur=i;draw()};c.appendChild(b)});
+}
+draw();
+</script>
+</body></html>
