@@ -203,3 +203,4 @@ LanceDB 与主核（多模态数据库内核 `engine/db/`）在五个核心问�
 - **v2 新增**：[`f75-read-freshness-min-timestamp.md`](f75-read-freshness-min-timestamp.md) —— 读新鲜度头与最小时间戳
 - **v2 新增**：[`f76-sql-query-arrow-flight.md`](f76-sql-query-arrow-flight.md) —— SQL 查询与 Arrow Flight 通道
 - **v2 新增**：[`f77-job-handle-terminal-polling.md`](f77-job-handle-terminal-polling.md) —— 作业句柄与终态轮询
+- **v2 新增**：[`f78-remote-error-mapping-diagnostics.md`](f78-remote-error-mapping-diagnostics.md) —— 远端错误映射与诊断信息

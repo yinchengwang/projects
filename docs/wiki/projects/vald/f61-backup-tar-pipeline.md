@@ -81,7 +81,7 @@ refs:
 
 ### writer 创建失败与压缩层
 
-`o.storage.Writer(wctx)` 若返回错误，函数在建 `sw` 这一步就返回；`storage.Writer` 内部先向桶要一个写入器，再在该写入器外包一层压缩器（如果配置了算法）。`ReadWriter` 的配对关系由 `Reader` 与 `Writer` 各自按配置决定，备份只用 Writer。对备份函数而言压缩层的 Close 也承载“把缓冲写完并关闭底层写入器”的语义，所以先取消上下文再 Close 依然能阻止底层提交。这就是为什么该页把“先取消再关”称为协议的一部分，而不是一般的清理顺序。
+`o.storage.Writer(wctx)` 若返回错误，函数在建 `sw` 这一步就返回；`storage.Writer` 内部先向桶要一个写入器，再在该写入器外包一层压缩器（如果配置了算法）。`Reader` 与 `Writer` 各自按配置决定是否包一层压缩器，备份只使用 `Writer`。对备份函数而言压缩层的 Close 也承载“把缓冲写完并关闭底层写入器”的语义，所以先取消上下文再 Close 依然能阻止底层提交。这就是为什么该页把“先取消再关”称为协议的一部分，而不是一般的清理顺序。
 
 ### 为什么不等，而靠前后两次 stat
 
@@ -137,7 +137,7 @@ refs:
 - [observer 钩子定义：BackupInfo 与 BeforeProcess/AfterProcess](https://github.com/vdaas/vald/blob/master/pkg/agent/sidecar/service/observer/hook.go)
 - [storage：写入器与压缩层、Reader 与 Writer 的配对](https://github.com/vdaas/vald/blob/master/pkg/agent/sidecar/service/storage/storage.go)
 - [observer 测试：失败中止、tar 关闭、元数据变化与并发写入](https://github.com/vdaas/vald/blob/master/pkg/agent/sidecar/service/observer/observer_test.go)
-- [sidecar 用量装配：把备份周期、关闭等待与存储传给 observer](https://github.com/vdaas/vald/blob/master/pkg/agent/sidecar/usecase/sidecar/sidecar.go)
+- [sidecar 用量装配：把备份周期、关闭等待与存储传给 observer 的 sidecar 装配用例](https://github.com/vdaas/vald/blob/master/pkg/agent/sidecar/usecase/sidecar/sidecar.go)
 
 ## 与主核 / AI 的关系
 

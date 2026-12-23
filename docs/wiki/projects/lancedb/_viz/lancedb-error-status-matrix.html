@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>状态码与错误码决定客户端异常类别</title>
+<!-- viz: project=lancedb feature=remote-error-mapping-diagnostics
+     source: python/python/lancedb/remote/errors.py#_http_error_class
+     kind: matrix-grid
+     steps: 6 -->
+<style>
+*{box-sizing:border-box}
+body{margin:0;padding:16px 18px;background:#f3f8f6;color:#1b2f31;font:13px/1.6 "微软雅黑","Segoe UI",sans-serif}
+h1{font-size:17px;margin:0 0 3px;color:#0f3d33}
+.sub{font-size:12px;color:#5c706f;margin-bottom:10px}
+table{border-collapse:separate;border-spacing:0;width:100%;font-size:12px}
+th{font-size:11.5px;background:#25455d;color:#fff;padding:6px 8px;text-align:left}
+td{padding:6px 8px;border-bottom:1px solid #d1dce3;background:#fff;vertical-align:top}
+tr:nth-child(even) td{background:#eff4f7}
+tr.sel td{background:#fff0d6;color:#5e4019}
+td:first-child{font-family:Consolas,monospace;font-weight:700;font-size:11.5px}
+td.n{font-family:Consolas,monospace;font-size:11.5px;color:#14513f}
+.controls{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
+.controls button{font:12px "微软雅黑",sans-serif;padding:6px 12px;border:1px solid #9badbc;border-radius:7px;background:#fff;color:#25455d;cursor:pointer}
+.controls button.on{background:#176b55;border-color:#176b55;color:#fff}
+.explain{margin-top:9px;border:1px solid #9dc4b6;border-radius:10px;background:#dcefe8;padding:11px 13px;min-height:84px}
+.explain .title{font-weight:700;font-size:12.5px;color:#123f39;margin-bottom:3px}
+.explain .body{font-size:11.5px;line-height:1.7}
+.note{margin-top:8px;font-size:10.5px;color:#5c706f;line-height:1.6}
+</style>
+</head>
+<body>
+<h1>状态码与错误码决定客户端异常类别</h1>
+<div class="sub">同一个 <b>HttpError</b> 在构造时按 <b>error_code</b> 与 <b>status_code</b> 选出子类；消息文本不参与。点行看判定依据。</div>
+<table>
+  <thead><tr><th>status_code</th><th>error_code</th><th>resource_kind</th><th>选中的类</th><th>依据</th></tr></thead>
+  <tbody id="rows"></tbody>
+</table>
+<div class="controls" id="controls"></div>
+<div class="explain" id="explain"></div>
+<div class="note">SQL 通道另有一套：只有 gRPC 5 + not_found 或 gRPC 6 + already_exists 且有 resource 时，才换算成 HTTP 风格状态码并重用这些资源类；其余保持 SqlError。</div>
+
+<script>
+var ROWS=[
+ {s:400,e:"column_not_found",k:"—",cls:"ColumnNotFoundError",why:"400 配 column_not_found 映射到输入列缺失类。"},
+ {s:400,e:"schema_mismatch",k:"—",cls:"SchemaMismatchError",why:"400 配 schema_mismatch 映射到模式不匹配类。"},
+ {s:404,e:"table_not_found",k:"—",cls:"TableNotFoundError",why:"404 配 table_not_found 映射到表未找到类，同时还兼容旧类型。"},
+ {s:404,e:"reference_not_found",k:"—",cls:"ReferenceNotFoundError",why:"404 配 reference_not_found 映射到引用未找到类。"},
+ {s:"任意",e:"already_exists",k:"—",cls:"AlreadyExistsError",why:"只要错误码是 already_exists，无论状态码都选已存在类。"},
+ {s:409,e:"（任意）",k:"—",cls:"ConflictError",why:"状态码 409 在其它条件之前就返回冲突类。"},
+ {s:"（任意）",e:"not_found",k:"secret",cls:"SecretNotFoundError",why:"错误码 not_found 且有资源类型时，按 secret 选类。"},
+ {s:"（任意）",e:"not_found",k:"function",cls:"FunctionNotFoundError",why:"not_found 加 function 选函数未找到类。"},
+ {s:"（任意）",e:"not_found",k:"namespace",cls:"NamespaceNotFoundError",why:"not_found 加 namespace 选命名空间未找到类。"},
+ {s:"其它",e:"其它 / 缺失",k:"缺失或不在名单",cls:"HttpError（不细分）",why:"没有命中任何规则时保持泛化的 HttpError，但 request_id、status_code、错误码仍带着。"}
+];
+var NOTES=[
+ "① 400 段：错误码是 column_not_found 或 schema_mismatch 时给出各自的输入类。",
+ "② 404 段：错误码是 table_not_found 或 reference_not_found 时给出资源未找到类。",
+ "③ already_exists：不看状态码，直接选 AlreadyExistsError。",
+ "④ 409：不看错误码，直接选 ConflictError。",
+ "⑤ not_found：必须有 resource_kind，再按 secret、function、namespace 细分；否则停在 HttpError。",
+ "⑥ 未命中：原始字段仍保存在错误对象上，没有猜；调用方可以拿 request_id 去查日志。"
+];
+var PICK=[0,2,4,5,7,9];
+function render(i){
+  var box=document.getElementById('rows');box.innerHTML='';
+  ROWS.forEach(function(r,k){
+    var tr=document.createElement('tr');if(k===PICK[i])tr.className='sel';
+    tr.innerHTML='<td class="n">'+r.s+'</td><td class="n">'+r.e+'</td><td class="n">'+r.k+'</td><td><b>'+r.cls+'</b></td><td>'+r.why+'</td>';
+    tr.addEventListener('click',function(){render(PICK.indexOf(k)>=0?PICK.indexOf(k):5)});
+    box.appendChild(tr);
+  });
+  document.getElementById('explain').innerHTML='<div class="title">'+NOTES[i]+'</div><div class="body">选中行：'+ROWS[PICK[i]].s+' + '+ROWS[PICK[i]].e+' → '+ROWS[PICK[i]].cls+'。'+ROWS[PICK[i]].why+'</div>';
+  var c=document.getElementById('controls');c.innerHTML='';
+  NOTES.forEach(function(_,k){var b=document.createElement('button');b.textContent='第 '+(k+1)+' 步';if(k===i)b.className='on';b.addEventListener('click',function(){render(k)});c.appendChild(b)});
+}
+render(0);
+</script>
+</body>
+</html>

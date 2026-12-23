@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>一次失败请求的错误信息生成轨迹</title>
+<!-- viz: project=lancedb feature=remote-error-mapping-diagnostics
+     source: rust/lancedb/src/remote/client.rs#check_response
+     kind: trace-path
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#5c706f;--line:#cfdcd8;--bg:#f3f8f6;--hot:#176b55;--warm:#b4593f;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px 18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h1{font-size:17px;margin:0 0 3px;color:#0f3d33}
+  .sub{font-size:12px;color:var(--muted);margin-bottom:10px}
+  .path{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:9px}
+  .hop{flex:1;min-width:118px;border:1px solid var(--line);border-radius:9px;padding:6px 9px;background:#fff;cursor:pointer;transition:.15s}
+  .hop .n{font-size:10px;color:#7a8c88;font-family:Consolas,monospace}
+  .hop .t{font-size:12px;font-weight:700;color:#163f36}
+  .hop .s{font-size:10px;color:#5c706f}
+  .hop.done{background:#eef5f2;border-color:#a9c7bc}
+  .hop.now{background:#176b55;border-color:#176b55}
+  .hop.now .t,.hop.now .n,.hop.now .s{color:#fff}
+  .hop.err{border-color:#c97a63}
+  .hop.now.err{background:#a8452b;border-color:#a8452b}
+  .grid{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+  .box{border:1px solid var(--line);border-radius:8px;background:#fff;padding:7px 10px;font-size:11px}
+  .box .h{font-weight:700;font-size:11.5px;color:#14513f;font-family:Consolas,monospace;margin-bottom:2px}
+  .box pre{margin:0;white-space:pre-wrap;font:10.5px/1.55 Consolas,monospace;color:#3c5250}
+  .box .strike{color:#b4593f;text-decoration:line-through}
+  .box .keep{color:#14513f;font-weight:700}
+  .box.green{background:#e8f3ee;border-color:#9dc4b6}
+  .exit{display:flex;gap:8px;margin-top:8px;flex-wrap:wrap}
+  .exit div{flex:1;min-width:140px;border:1px solid var(--line);border-radius:8px;padding:5px 9px;background:#fff;font-size:11px;cursor:pointer}
+  .exit div.on{background:#fff0d6;border-color:#d9b98a}
+  .panel{margin-top:9px;border:1px solid #9dc4b6;border-radius:10px;background:#dcefe8;padding:11px 13px;min-height:86px}
+  .panel .title{font-weight:700;font-size:12.5px;color:#123f39;margin-bottom:3px}
+  .panel .body{font-size:11.5px;line-height:1.7}
+  .panel .sym{margin-top:5px;font-size:10.5px;color:#4c6661;font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:3px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 12px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+</style>
+</head>
+<body>
+<h1>一次失败请求的错误信息生成轨迹</h1>
+<div class="sub">从请求头就绪到异常抛出，六步里错误对象换了几次名字；右侧看此刻带走的字段。</div>
+
+<div class="path" id="path"></div>
+<div class="grid">
+  <div class="box"><div class="h">错误对象此刻的样子</div><pre id="obj"></pre></div>
+  <div class="box green"><div class="h">日志与消息：什么被遮，什么保留</div><pre id="msg"></pre></div>
+</div>
+<div class="exit" id="exit"></div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="panel" id="panel"></div>
+
+<script>
+var STEPS=[
+ {t:"① 加头",sub:"send_logging",body:"请求构建出来，apply_dynamic_headers 加上动态头，redact_sensitive_headers 把 authorization、cookie、x-api-key 等标成敏感。",obj:"headers: [authorization … 已标记敏感]\nrequest_id: 尚未生成\n错误: 还没有",msg:"<span class='strike'>authorization=***</span> 只是 Debug 里显示成 <span class='keep'>Sensitive</span>；实际发送值不变。",sym:"redact_sensitive_headers / apply_dynamic_headers"},
+ {t:"② 取编号",sub:"extract_request_id",body:"已有 x-request-id 就沿用，否则生成 v4 UUID 写回请求头；之后打印日志与最终错误里的 request_id 都是它。",obj:"request_id: <一个 v4 UUID>\nheaders: x-request-id = 同值\n错误: 还没有",msg:"Debug 日志里出现 request_id=…；同一编号贯穿重试。",sym:"extract_request_id / set_request_id"},
+ {t:"③ 收到响应",sub:"check_response",body:"状态非成功，先读头得到 RemoteErrorMetadata；这一步必须在读正文之前。",obj:"status_code: 404 (例如)\nmetadata: error_code, server, job_id …\nmessage: 尚未组装",msg:"error_code 存在时会改用正文的 error 字段作更精简的消息。",sym:"check_response / RemoteErrorMetadata::from_headers"},
+ {t:"④ 读出正文",sub:"HttpErrorSource::new",body:"响应正文被 JSON 解析，取出 HttpErrorDetails；若元数据里没有 server，用正文的 server 字段补上。",obj:"details: resource_kind / name / namespace_path\nmetadata.error_code 原样保留",msg:"老服务端没有结构化字段时，消息就是『状态行: 正文』，细节为空。",sym:"HttpErrorSource::new / parse_http_error_details"},
+ {t:"⑤ 成错误",sub:"Error::Http",body:"把 request_id、status_code 与该来源装进 Error::Http；响应体里的诊断消息原样保留，只可能追加 [server: …]。",obj:"Error::Http {\n  request_id, status_code,\n  source → HttpErrorSource { message, details, metadata }\n}",msg:"消息原样保留，不做敏感词过滤；[server: build] 只在拿到构建信息时追加。",sym:"Error::Http { source, request_id, status_code }"},
+ {t:"⑥ 出边界",sub:"infer_error",body:"Python 侧把状态码、错误码、资源三字段、作业编号一起传进 HttpError 构造器；__new__ 按状态码与错误码选子类。",obj:"异常类: 例如 FunctionNotFoundError\nrequest_id / status_code / error_code\nresource_name / namespace_path / job_request_id",msg:"request_id 供调用方去服务端日志对号；resource_name 用来核对是不是自己发的资源。",sym:"infer_error / new_py_http_error / HttpError.__new__"}
+];
+var OBJ_EXTRA="";
+function render(){
+  var p=document.getElementById('path');p.innerHTML='';
+  STEPS.forEach(function(s,i){
+    var d=document.createElement('div');d.className='hop'+(i<cur?' done':'')+(i===cur?' now':'');
+    d.innerHTML='<div class="n">'+s.sub+'</div><div class="t">'+s.t+'</div><div class="s">'+(i<cur?'已过':(i===cur?'这里':''))+'</div>';
+    d.addEventListener('click',function(){cur=i;render()});
+    p.appendChild(d);
+  });
+  var s=STEPS[cur];
+  document.getElementById('obj').textContent=s.obj;
+  document.getElementById('msg').innerHTML=s.msg;
+  document.getElementById('panel').innerHTML='<div class="title">'+s.t+' — '+s.sub+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById('cur').textContent=cur+1;
+  document.getElementById('prev').disabled=cur===0;
+  document.getElementById('next').disabled=cur===STEPS.length-1;
+  document.getElementById('exit').innerHTML='';
+  [["check_response 放行：没有错误","check_response 直接构造 Error::Http"],["send_with_retry：重试耗尽时包成 Error::Retry","表/作业调用点：装进 TableNotFound 的来源"],["Python__new__：按错误码选子类或停在 HttpError","调用方用 request_id 查服务端日志"]].forEach(function(pair){
+    pair.forEach(function(label){
+      var d=document.createElement('div');d.textContent=label;d.addEventListener('click',function(){cur=cur===5?4:5;render()});document.getElementById('exit').appendChild(d);
+    });
+  });
+}
+document.getElementById('prev').addEventListener('click',function(){if(cur>0){cur--;render();}});
+document.getElementById('next').addEventListener('click',function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById('reset').addEventListener('click',function(){cur=0;render();});
+render();
+</script>
+</body>
+</html>
