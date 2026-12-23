@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GPU 能力档位与内核加载</title>
+<!-- viz: project=usearch feature=vram-residency
+     source: src/classes.hpp#pick_gpu_class
+     kind: matrix-grid
+     title: 厂商梯队、设备代码的编译档位与父档位回落
+     steps: 3 -->
+<style>
+*{box-sizing:border-box}body{margin:0;background:#edf4f3;color:#1c333e;font:15px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+main{max-width:1000px;margin:auto;padding:22px 24px}.eyebrow{color:#16736a;font-weight:700;font-size:12px;letter-spacing:1.5px}
+h1{font-size:25px;margin:5px 0 6px;color:#17394a}.sub{margin:0 0 14px;color:#44656d}
+.view{background:#fff;border:1px solid #b9d2d1;border-radius:13px;min-height:300px;padding:20px}
+nav{display:flex;gap:7px;flex-wrap:wrap;margin:12px 0}button{font:inherit;font-size:13px;border:1px solid #8bb9b2;border-radius:7px;background:#fff;color:#22625c;padding:5px 12px;cursor:pointer}
+button[aria-pressed="true"]{background:#156c64;color:#fff;border-color:#156c64}
+.note{margin-top:10px;padding:11px 14px;background:#e3f3ef;border-left:5px solid #1d8d80;border-radius:5px;min-height:48px;color:#214d50}
+table{border-collapse:collapse;width:100%;font-size:13px}th,td{padding:6px 9px;border:1px solid #b9d4d1;text-align:left}th{background:#e9f4f3;color:#23555a}
+.mono{font-family:Consolas,monospace}.yes{background:#d9f2e3;color:#165d3a;font-weight:700}.no{background:#f7f0ed;color:#875e53}.cond{background:#fff0c9;color:#75551b;font-weight:600}
+.small{font-size:12px;color:#557078;margin:8px 0 0}.box{border:1px solid #a6c9ca;border-radius:8px;padding:9px 12px;margin:8px 0;background:#f0f8fb;font-size:13px}
+.box.hot{background:#fff1d9;border-color:#d9a75d}.box.ok{background:#e3f4e6;border-color:#8dbf99}
+</style></head><body><main>
+<div class="eyebrow">USEARCH · f66 · VRAM 驻留</div>
+<h1>哪份设备代码能在你的卡上跑</h1><p class="sub">档位是构建时编进设备的代码目标；运行期由驱动加载与 GPU 梯队选择，不是重编 C++ 源码。</p>
+<div class="view" id="view"></div>
+<nav id="nav" aria-label="步骤"></nav>
+<aside class="note" id="note"></aside>
+</main><script>
+const STEPS = [
+ '<h3>三家的梯队：由新到旧</h3><table><tr><th>厂商</th><th>梯队顺序（新 → 旧）</th></tr><tr><td>NVIDIA</td><td class="mono">rubin → blackwellrtx / blackwell → hopper → ada → ampere</td></tr><tr><td>AMD</td><td class="mono">cdna5 · cdna4 → cdna3（cdna5 另立谱系，只回落到 ROCm 基线）</td></tr><tr><td>Apple</td><td class="mono">metal10(M5) → metal9(M3/M4) → metal7(M1/M2)</td></tr></table><div class="box"><b>gpu_class_serves</b>：厂商一致且当前构建编了该档；NVIDIA/AMD 用探测模块的加载结果判定，Apple 用 family 数值判定。</div>',
+ '<h3>某次构建加载后的样例（示意）</h3><table><tr><th>设备报告</th><th>候选档位</th><th>已加载？</th><th>选取</th></tr><tr><td class="mono">较新 NVIDIA（示意）</td><td class="mono">nvidia_hopper_k</td><td class="yes">加载成功</td><td class="yes">hopper 内核表</td></tr><tr><td class="mono">同上</td><td class="mono">nvidia_ada_k</td><td class="yes">加载成功</td><td>较旧父档位，备用</td></tr><tr><td class="mono">未知 Apple 新代</td><td class="mono">apple_metal9_k</td><td class="no">family 不足</td><td>逐级向下找</td></tr><tr><td class="mono">未知 Apple 新代</td><td class="mono">apple_metal7_k</td><td class="yes">family ≥ 7</td><td class="yes">metal7</td></tr></table><p class="small">“示意”仅表示选择规则；实际已加载集合取决于构建与驱动，源码不保证任何一代设备总是可选。</p>',
+ '<h3>选定档位之后：内核表与寄存器槽位</h3><table><tr><th>内核</th><th>槽位档位 slots</th><th>说明</th></tr><tr><td class="mono">insert_k / search_k</td><td class="mono">0, 2, 4, 8, 16</td><td>走图宽度由每行片段与碰撞决定，占用随档位变化</td></tr><tr><td class="mono">search_indexer_k / multiply_k</td><td class="mono">0, 2, 4, 8, 16</td><td>索引化检索与乘法的稠密内核</td></tr><tr><td class="mono">gather_neighborhoods_k 等</td><td class="mono">0</td><td>单一实例，无需槽位梯级</td></tr></table><div class="box hot"><b>cuda_dense_kernel_speller_t</b>：按 (kernel, capability, dtype, slots) 拼出模板实例名，到已加载的 fatbin 表里查函数句柄。</div><div class="box ok"><b>结论</b>：多份 fatbin 让运行时能挑档；但新架构若无任何可加载档位，仍会定位失败，需构建支持。</div>'
+];
+const NOTES=['档位由厂商与代际定义；只选择当前构建真的编译且驱动接受的。','选择的是已加载档位中最新的，邻居档位作为后备；上表的设备行是示意。','槽位是寄存器和并行宽度之间的取舍，实例在编译期决定。'];
+let i=0;
+function paint(){document.getElementById('view').innerHTML=STEPS[i];document.getElementById('note').textContent=NOTES[i];document.querySelectorAll('nav button[data-k]').forEach((b,k)=>b.setAttribute('aria-pressed',String(k===i)));}
+function go(k){i=(k+STEPS.length)%STEPS.length;paint();}
+document.getElementById('nav').innerHTML='<button onclick="go(i-1)">上一步</button>'+STEPS.map((s,k)=>'<button data-k onclick="go('+k+')">'+(k+1)+'</button>').join('')+'<button onclick="go(i+1)">下一步</button>';
+paint();
+</script></body></html>

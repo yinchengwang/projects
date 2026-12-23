@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>一次批量查询：上传、走图、回读</title>
+<!-- viz: project=usearch feature=vram-residency
+     source: include/usearch/dense/vram_nvidia_index.hpp#submit_search_
+     kind: sequence-diagram
+     title: 查询向量与结果各一次搬运；走图在设备上，完成模式决定主机何时可读
+     steps: 4 -->
+<style>
+*{box-sizing:border-box}body{margin:0;background:#edf4f3;color:#1c333e;font:15px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+main{max-width:1000px;margin:auto;padding:22px 24px}.eyebrow{color:#16736a;font-weight:700;font-size:12px;letter-spacing:1.5px}
+h1{font-size:25px;margin:5px 0 6px;color:#17394a}.sub{margin:0 0 14px;color:#44656d}
+.view{background:#fff;border:1px solid #b9d2d1;border-radius:13px;min-height:300px;padding:20px}
+nav{display:flex;gap:7px;flex-wrap:wrap;margin:12px 0}button{font:inherit;font-size:13px;border:1px solid #8bb9b2;border-radius:7px;background:#fff;color:#22625c;padding:5px 12px;cursor:pointer}
+button[aria-pressed="true"]{background:#156c64;color:#fff;border-color:#156c64}
+.note{margin-top:10px;padding:11px 14px;background:#e3f3ef;border-left:5px solid #1d8d80;border-radius:5px;min-height:48px;color:#214d50}
+.lanes{display:grid;grid-template-columns:125px 1fr;gap:10px;align-items:center;margin:10px 0}.lanes .lane{height:30px;position:relative;background:repeating-linear-gradient(90deg,#e2eeee 0,#e2eeee 48px,#c4dbdb 49px)}
+.span{position:absolute;top:3px;bottom:3px;display:flex;align-items:center;justify-content:center;border-radius:5px;font-size:12px;color:#214e50;overflow:hidden;white-space:nowrap;border:1px solid #91bdb6;background:#b8e1d4}
+.span.hot{background:#ffd69a;border-color:#d4a35a}.span.cool{background:#c9def5;border-color:#8daed0}
+.step{font-size:13px;padding:6px 9px;margin:7px 0;background:#f2f7f7;border:1px solid #d3e2e2;border-radius:6px}
+.step b{font-family:Consolas,monospace;color:#174e58}
+</style></head><body><main>
+<div class="eyebrow">USEARCH · f66 · VRAM 驻留</div>
+<h1>每条查询只走一次过路费</h1><p class="sub">图的列一直在设备上；每批查询把查询送上去、把结果送回来；回读由设备端的拷贝在流上排队完成。</p>
+<div class="view" id="view"></div>
+<nav id="nav" aria-label="步骤"></nav>
+<aside class="note" id="note"></aside>
+</main><script>
+const STEPS = [
+ '<h3>提交阶段 · 设备上的图不动</h3><div class="lanes"><div>设备：驻留图</div><div class="lane"><div class="span cool" style="left:1%;width:98%">vectors · norms · neighbors · keys：整批调用期间常驻显存</div></div><div>主机 → 设备</div><div class="lane"><div class="span hot" style="left:1%;width:30%">import_rows_：查询一次拷入</div></div><div>上下文</div><div class="lane"><div class="span" style="left:1%;width:55%">ensure_staging：清零、预留窗口和输出区</div></div></div><div class="step"><b>rows_refusal_ → import_rows_</b>：同标量走 copy_2d_async；异标量经 4096 行窗口加设备 cast；查询先零填充。</div>',
+ '<h3>走图阶段 · 设备内完成</h3><div class="lanes"><div>设备流</div><div class="lane"><div class="span hot" style="left:2%;width:60%">launch_search_：候选、距离、邻接展开</div><div class="span" style="left:64%;width:34%">launch_scan_ 或内核结束</div></div><div>设备显存</div><div class="lane"><div class="span cool" style="left:2%;width:96%">中间状态：候选前沿、已访问集合、每条查询的暂存</div></div><div>主机</div><div class="lane"><div class="span" style="left:2%;width:96%">不参与走图计算</div></div></div><div class="step"><b>settle_</b> 在 blocking 时等待；deferred 时只 <b>context.record()</b> 后返回。</div>',
+ '<h3>回读阶段 · 内核结束后的二维拷贝已在流上</h3><div class="lanes"><div>设备 → 主机</div><div class="lane"><div class="span hot" style="left:2%;width:46%">device_ids / device_distances</div></div><div>输出矩阵</div><div class="lane"><div class="span cool" style="left:52%;width:45%">result_ids / result_distances：按行距写回</div></div><div>遥测</div><div class="lane"><div class="span" style="left:2%;width:60%">vram_telemetry_block_t → search_result_t</div></div></div><div class="step"><b>cuda_copy_2d_async</b> 的目标若在主机：这就是设备到主机回读；若在设备：主机全程不读。</div>',
+ '<h3>完成之后</h3><div class="lanes"><div>blocking_k</div><div class="lane"><div class="span" style="left:2%;width:46%">context.wait() → 结果可信</span></div></div><div>deferred_k</div><div class="lane"><div class="span hot" style="left:2%;width:56%">context.finished 查完成；排空前不可读输出</div></div><div>下一批</div><div class="lane"><div class="span cool" style="left:2%;width:96%">新的查询再走一次上传/回读；常驻图不重传</div></div></div><div class="step">批量越大，固定的往返与启动开销越被摊薄；单查询走 search_ 的正确性路径，不填满设备。</div>'
+];
+const NOTES=['上传的只有查询，图为常驻状态；暂存缓冲属于上下文。','主机不参与走图；扫描只在实现的厂商上可用。','回读与走图在同一条流上排队，无须等到主机阻塞才发起。','两种完成方式影响主机何时能读结果，不减少设备端拷贝。'];
+let i=0;
+function paint(){document.getElementById('view').innerHTML=STEPS[i];document.getElementById('note').textContent=NOTES[i];document.querySelectorAll('nav button[data-k]').forEach((b,k)=>b.setAttribute('aria-pressed',String(k===i)));}
+function go(k){i=(k+STEPS.length)%STEPS.length;paint();}
+document.getElementById('nav').innerHTML='<button onclick="go(i-1)">上一步</button>'+STEPS.map((s,k)=>'<button data-k onclick="go('+k+')">'+(k+1)+'</button>').join('')+'<button onclick="go(i+1)">下一步</button>';
+paint();
+</script></body></html>

@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VRAM 驻留的分层：共享核心与三家实现</title>
+<!-- viz: project=usearch feature=vram-residency
+     source: include/usearch/dense/vram_index.hpp#vram_shard_core
+     kind: arch-layers
+     title: 主机侧的共享核心、厂商注入的模板参数与设备内核
+     steps: 4 -->
+<style>
+*{box-sizing:border-box}body{margin:0;background:#edf4f3;color:#1c333e;font:15px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+main{max-width:1000px;margin:auto;padding:22px 24px}.eyebrow{color:#16736a;font-weight:700;font-size:12px;letter-spacing:1.5px}
+h1{font-size:25px;margin:5px 0 6px;color:#17394a}.sub{margin:0 0 14px;color:#44656d}
+.view{background:#fff;border:1px solid #b9d2d1;border-radius:13px;min-height:300px;padding:20px}
+nav{display:flex;gap:7px;flex-wrap:wrap;margin:12px 0}button{font:inherit;font-size:13px;border:1px solid #8bb9b2;border-radius:7px;background:#fff;color:#22625c;padding:5px 12px;cursor:pointer}
+button[aria-pressed="true"]{background:#156c64;color:#fff;border-color:#156c64}
+.note{margin-top:10px;padding:11px 14px;background:#e3f3ef;border-left:5px solid #1d8d80;border-radius:5px;min-height:48px;color:#214d50}
+.layer{padding:11px 15px;border-radius:9px;display:flex;gap:15px;align-items:center;justify-content:space-between;border:1px solid #a7c9c9;background:#ecf6f6;margin:8px 0}
+.layer b{min-width:220px}.layer small{font-family:Consolas,monospace;color:#3d5f68;text-align:right}
+.layer.hot{background:#fff1d9;border-color:#d9a75d}.layer.ok{background:#e3f4e6;border-color:#8dbf99}.layer.cool{background:#e9f3f9}
+.down{text-align:center;color:#338d81;font-weight:700}
+.small{font-size:12px;color:#557078;margin:8px 0 0}.mono{font-family:Consolas,monospace}
+@media(max-width:640px){main{padding:12px}.layer{flex-direction:column;align-items:flex-start}.layer small{text-align:left}}
+</style></head><body><main>
+<div class="eyebrow">USEARCH · f66 · VRAM 驻留</div>
+<h1>一套主机核心，三份厂商实现</h1><p class="sub">模板参数把运行时类型、内核算子和分配器交给共享核心；设备侧代码由构建时编译的档位提供。</p>
+<div class="view" id="view"></div>
+<nav id="nav" aria-label="步骤"></nav>
+<aside class="note" id="note"></aside>
+</main><script>
+const STEPS = [
+ '<h3>上层动词：三种索引各有入口</h3><div class="layer ok"><b>vram_nvidia_index</b><small>core_ = vram_shard_core&lt;cuda_vendor_t, vram_nvidia_kernels, ...&gt;</small></div><div class="layer cool"><b>vram_amd_index</b><small>core_ = vram_shard_core&lt;hip_vendor_t, vram_amd_kernels, ...&gt;</small></div><div class="layer hot"><b>vram_apple_index</b><small>统一内存共享缓冲：独立实现，共用概念与类别梯级</small></div><p class="small">NVIDIA 与 AMD 的索引把动词转发给同一个主机核心；Apple 不使用此核心。</p>',
+ '<h3>共享主机核心（一组模板参数）</h3><div class="layer ok"><b>vram_shard_core</b><small>vendor_type_ · kernels_type_ · vector_dtype_ · allocators · key_type_</small></div><div class="layer cool"><b>显存列与主机键表</b><small>vectors_matrix_ · norms_column_ · neighbors_matrix_ · keys_column_ · keyed_</small></div><div class="layer"><b>动词</b><small>insert · search · multiply · reserve · plan_save · plan_load · refine</small></div><div class="down">↓ 通过 vendor_t:: / kernels_type_:: 调用</div>',
+ '<h3>厂商注入：类型与动作</h3><div class="layer ok"><b>cuda_vendor_t</b><small>select · copy · copy_2d · fill · follow · kernel_table_t</small></div><div class="layer cool"><b>hip_vendor_t</b><small>同样的形状：HIP 驱动表、流、事件、虚拟内存</small></div><div class="layer hot"><b>vram_nvidia_kernels / vram_amd_kernels</b><small>kernel_table_of · submit_search_ · launch_* · lanes_per_row</small></div><p class="small">gpu_driver_extensions_t 把虚存、TMA 编码、cuFile 等可选入口与共享驱动表分开解析，缺失不拖垮基础表。</p>',
+ '<h3>设备侧：按内核与能力实例化的代码</h3><div class="layer"><b>NVIDIA：fatbin</b><small>cuda_kernel / cuda_dense_kernel&lt;kernel, capability, dtype, slots&gt;</small></div><div class="layer"><b>AMD：HIP 代码对象</b><small>src/dense/vram_kernels_amd_*.hip</small></div><div class="layer hot"><b>Apple：MSL 源码</b><small>metal_context_source_k + metal_shared_source_k，#embed 进主机二进制</small></div><p class="small">每个厂商文件由各自编译器产出设备代码；主机侧可按任意 C++ 编译器编译。</p>'
+];
+const NOTES=['三家上层有同名动词，但 NVIDIA/AMD 共享核心、Apple 自有一套。','核心保存设备列与主机键映射；具体拷贝与启动动作由参数里的类型提供。','厂商类型收拢驱动差别；主机不直接拼驱动调用。','内核是编译时实例：能力、标量、槽位档位一起决定符号。'];
+let i=0;
+function paint(){document.getElementById('view').innerHTML=STEPS[i];document.getElementById('note').textContent=NOTES[i];document.querySelectorAll('nav button[data-k]').forEach((b,k)=>b.setAttribute('aria-pressed',String(k===i)));}
+function go(k){i=(k+STEPS.length)%STEPS.length;paint();}
+document.getElementById('nav').innerHTML='<button onclick="go(i-1)">上一步</button>'+STEPS.map((s,k)=>'<button data-k onclick="go('+k+')">'+(k+1)+'</button>').join('')+'<button onclick="go(i+1)">下一步</button>';
+paint();
+</script></body></html>
