@@ -139,6 +139,7 @@ refs:
 
 - **v2 新增**：[`f45-agent-upsert-exists-then-write.md`](f45-agent-upsert-exists-then-write.md) —— agent Upsert 的先探后写：Exists 返回布尔值，路由、并发与时间戳各自决定结果
 - **v2 新增**：[`f46-ngt-cgo-capi-boundary.md`](f46-ngt-cgo-capi-boundary.md) —— NGT 的 Cgo 边界：Go 的 ngt 管句柄与缓冲，CAPI 管图索引和对象存储
+- **v2 新增**：[`f47-ngt-error-buffer-pool.md`](f47-ngt-error-buffer-pool.md) —— NGT 错误对象池：`epool` 借用、读出并清空，再归还；错误对象的销毁与池限制分开理解
 
 ## 源码落点
 

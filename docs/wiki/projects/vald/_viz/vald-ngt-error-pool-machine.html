@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>借不出、还池与 CAS 销毁</title>
+<!-- viz: project=vald feature=ngt-error-buffer-pool
+     source: internal/core/algorithm/ngt/ngt.go#PutErrorBuffer
+     kind: step-machine
+     steps: 4 -->
+<style>
+body{margin:0;padding:20px;background:#f8faf8;color:#203131;font:14px/1.6 "Microsoft YaHei",sans-serif}h2{font-size:18px;margin:0 0 3px}.sub{color:#647876;margin-bottom:12px}.bar{display:flex;gap:8px;margin:9px 0}button{padding:5px 13px;border:1px solid #a6c4bb;border-color:#a6c4bb;border-radius:4px;background:#fff;color:#14584c;cursor:pointer}button:disabled{opacity:.35}.nodes{display:grid;grid-template-columns:1fr 1fr;gap:12px}.node{border:2px solid #c4d8d2;border-radius:8px;background:#fff;padding:12px}.node.on{border-color:#166d5b;background:#e7f4ee}.node b{display:block;font-size:15px}.hint{border-left:4px solid #658c83;background:#e9f2ef;padding:10px;margin-top:14px}.g{display:grid;grid-template-columns:1fr 1fr;gap:12px}.tag{font:12px Consolas,monospace;color:#32685d}
+</style></head><body>
+<h2>销毁路径上的两次 close：CAS 只让一次成功</h2><div class="sub">这是外壳销毁视角，不代表正常 Put 的流程，也不代表请求成败。</div>
+<div class="bar"><button id="prev">上一步</button><button id="next">下一步</button><button id="auto">播放</button></div>
+<div class="nodes">
+<div class="node" id="a"><b>待借出 / 在池中</b><span class="tag">destroyed=false；该壳暂不被某次调用使用</span><div>普通 Put 只把对象放回池。</div></div>
+<div class="node" id="b"><b>本次借出</b><span class="tag">GetErrorBuffer 返回 ne</span><div>调用写入诊断，其他路径不得再操作同一槽。</div></div>
+<div class="node" id="c"><b>外壳被 close 标记销毁</b><span class="tag">CAS(false → true) 成功</span><div>调用一次 C.ngt_destroy_error_object；节点只演示 close 这条路径。</div></div>
+<div class="node" id="d"><b>终结器不再销毁</b><span class="tag">CAS(false → true) 失败</span><div>已进入销毁状态的外壳不会再通过 close 重复执行 C 销毁。完整生命周期必须区分池借用和销毁。</div></div>
+</div>
+<div class="hint" id="note"></div>
+<div class="g"><div class="hint">Get 命中未空？借出。<br>Get 拿不到？<b>调用 newNGTError</b> 创建新壳，设 destroyed=false，注册终结器。</div><div class="hint"><b>newGoError(null 入参)</b>复制消息 → 清 C 文本 → 还壳；若消息为空，返回 nil。<br><b>成功分支：</b>Put 一次；不要再为了“清理”额外 Put 已经交还的壳。</div></div>
+<script>
+const s=[
+ [[], '<b>借出：</b>sync.Pool 命中时是同一外壳的再次使用权，而不是新建一个 Go 结构体；未命中时走 new 工厂。'],
+ [[1], '<b>使用：</b>ngtError.err 指向一个 C 侧错误对象；这里没有按 destroyed 做 Get 检查，因此不能把已经发布的销毁外壳再交回池。'],
+ [[2], '<b>第一次 close：</b>假设 destroyed 原为 false，原子 CAS(true) 成功，走 C.ngt_destroy_error_object。普通 Put 没有这个条件，不能从这一步推导所有重复归还会被拦截。'],
+ [[3], '<b>第二次 close：</b>destroyed 已经是 true，CAS(false → true) 失败，因此不再销毁。C 对象的销毁与 Go 外壳的普通还池是两个动作；epl 未在此图充当计数闸门。']
+];let i=0,tm=null;const $=id=>document.getElementById(id);
+function paint(){for(const x of ['a','b','c','d'])$(x).className='node';for(const x of s[i][0])$(['a','b','c','d'][x]).className+=' on';$('note').innerHTML=s[i][1];$('prev').disabled=i===0;$('next').disabled===s.length-1;}
+$('prev').onclick=()=>{i--;paint()};$('next').onclick=()=>{i++;paint()};$('auto').onclick=()=>{if(tm){clearInterval(tm);tm=null;$('auto').textContent='播放'}else{$('auto').textContent='暂停';tm=setInterval(()=>{i=(i+1)%s.length;paint()},1800)}};paint();
+</script></body></html>
