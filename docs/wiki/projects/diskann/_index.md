@@ -143,6 +143,7 @@ refs:
 - **v2 新增**：[`f49-disk-index-reader-per-query-handles.md`](f49-disk-index-reader-per-query-handles.md) —— 磁盘索引读取器按查询新建：文件句柄随读取器归属，随 Drop 关闭
 - **v2 新增**：[`f50-label-expression-parse-depth-limit.md`](f50-label-expression-parse-depth-limit.md) —— 标签表达式解析与嵌套深度上限：把 JSON 过滤对象建成语法树，逻辑嵌套最多两层
 - **v2 新增**：[`f51-label-encoder-and-roaring-bitmap-store.md`](f51-label-encoder-and-roaring-bitmap-store.md) —— 标签编码与位图属性存储：字符串属性先编成 u64，再用 Roaring 位集合按内部 id 存取
+- **v2 新增**：[`f52-inverted-index-posting-list-intersection.md`](f52-inverted-index-posting-list-intersection.md) —— 倒排索引与 posting list 求交：字段值编码成 KV 键，值下挂文档位图，AND 时把位图逐项求交
 
 ## 关键取舍
 
