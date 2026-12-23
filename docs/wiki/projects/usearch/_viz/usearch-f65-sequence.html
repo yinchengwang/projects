@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>写新清单与并发读旧清单</title>
+<!-- viz: project=usearch feature=manifest-atomic-replace
+     source: include/usearch/utilities/safegraphs_format.hpp#safegraphs_manifest_lock_t
+     kind: sequence-diagram
+     title: 写者在 .tmp 上落盘时读者拿到的仍是旧映射；改名后新读者拿新版
+     steps: 4 -->
+<style>
+*{box-sizing:border-box}body{margin:0;background:#edf4f3;color:#1c333e;font:15px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+main{max-width:1000px;margin:auto;padding:22px 24px}.eyebrow{color:#16736a;font-weight:700;font-size:12px;letter-spacing:1.5px}
+h1{font-size:25px;margin:5px 0 6px;color:#17394a}.sub{margin:0 0 14px;color:#44656d}
+.view{background:#fff;border:1px solid #b9d2d1;border-radius:13px;min-height:300px;padding:20px}
+nav{display:flex;gap:7px;flex-wrap:wrap;margin:12px 0}button{font:inherit;font-size:13px;border:1px solid #8bb9b2;border-radius:7px;background:#fff;color:#22625c;padding:5px 12px;cursor:pointer}
+button[aria-pressed="true"]{background:#156c64;color:#fff;border-color:#156c64}
+.note{margin-top:10px;padding:11px 14px;background:#e3f3ef;border-left:5px solid #1d8d80;border-radius:5px;min-height:48px;color:#214d50}
+.lanes{display:grid;grid-template-columns:120px 1fr;gap:10px;align-items:center;margin:10px 0}.lanes .lane{height:30px;position:relative;background:repeating-linear-gradient(90deg,#e2eeee 0,#e2eeee 48px,#c4dbdb 49px)}
+.span{position:absolute;top:3px;bottom:3px;display:flex;align-items:center;justify-content:center;border-radius:5px;font-size:12px;color:#214e50;overflow:hidden;white-space:nowrap;border:1px solid #91bdb6;background:#b8e1d4}
+.span.hot{background:#ffd69a;border-color:#d4a35a}.span.cool{background:#c9def5;border-color:#8daed0}
+.step{font-size:13px;padding:6px 9px;margin:7px 0;background:#f2f7f7;border:1px solid #d3e2e2;border-radius:6px}
+.step b{font-family:Consolas,monospace;color:#174e58}.small{font-size:12px;color:#557078}
+</style></head><body><main>
+<div class="eyebrow">USEARCH · f65 · 清单的原子替换</div>
+<h1>读者不取锁，也不会读到半份</h1><p class="sub">四条泳道：写者、正式路径、读者、暂存文件。每次读的都是某一颗已经完整的文件。</p>
+<div class="view" id="view"></div>
+<nav id="nav" aria-label="步骤"></nav>
+<aside class="note" id="note"></aside>
+</main><script>
+const STEPS = [
+ '<h3>阶段 1 · 写者在暂存文件上工作</h3><div class="lanes"><div>写者</div><div class="lane"><div class="span hot" style="left:2%;width:96%">打开 .tmp → 写 JSON → flush → close（正式路径未触碰）</div></div><div>正式路径</div><div class="lane"><div class="span cool" style="left:2%;width:96%">path → 旧清单</div></div><div>读者</div><div class="lane"><div class="span" style="left:40%;width:55%">open / mmap(path) → 读到完整旧清单</div></div></div><div class="step"><b>mapped_file_t::read(path)</b> 取到旧文件句柄，不取 safegraphs_manifest_lock_t。</div>',
+ '<h3>阶段 2 · 读者拿着旧句柄，写者还在写</h3><div class="lanes"><div>写者</div><div class="lane"><div class="span hot" style="left:30%;width:65%">仍只写 .tmp</div></div><div>旧文件</div><div class="lane"><div class="span cool" style="left:2%;width:96%">旧句柄／映射 → 旧字节完整不变</div></div><div>读者</div><div class="lane"><div class="span" style="left:2%;width:28%">拿旧句柄解析</div></div></div><div class="step">写者没有打开过正式文件；旧读者看到的内容不会被任何写操作改动。</div>',
+ '<h3>阶段 3 · 改名瞬间：正式路径跳到新版</h3><div class="lanes"><div>写者</div><div class="lane"><div class="span hot" style="left:2%;width:24%">rename(.tmp, path)</div><div class="span" style="left:30%;width:66%">sync_directory</div></div><div>正式路径</div><div class="lane"><div class="span cool" style="left:2%;width:45%">此前 → 旧</div><div class="span hot" style="left:50%;width:48%">此后 → 新</div></div><div>读者</div><div class="lane"><div class="span" style="left:55%;width:42%">新读者 open(path) → 完整新清单</div></div></div><div class="step">改名原子；旧名字消失，但阶段 2 的读者手里的映射继续指向旧文件字节。</div>',
+ '<h3>阶段 4 · 带锁写者：锁从旧文件转到新文件</h3><div class="lanes"><div>路径上的锁</div><div class="lane"><div class="span cool" style="left:2%;width:56%">旧文件的锁（writer.lock.file）</div><div class="span hot" style="left:60%;width:38%">新文件的锁</div></div><div>文件对象</div><div class="lane"><div class="span hot" style="left:2%;width:40%">.tmp 建好即锁</div><div class="span" style="left:44%;width:54%">改名后 std::swap(file, staged_file)：旧句柄析构释放旧锁</div></div></div><div class="step">任意时刻路径所指清单都有锁；只有写者参与，读者仍不取锁。</div>'
+];
+const NOTES=['读者不取锁；此时正式路径的旧文件没被写者碰过。','旧句柄只对应旧文件；新读者现在来也还是完整旧版。','正式路径跳到已落盘的新文件，新读者拿到新版，旧读者继续用旧版。','带锁替换把互斥扩展到换名之后，同时不阻挡读者。'];
+let i=0;
+function paint(){document.getElementById('view').innerHTML=STEPS[i];document.getElementById('note').textContent=NOTES[i];document.querySelectorAll('nav button[data-k]').forEach((b,k)=>b.setAttribute('aria-pressed',String(k===i)));}
+function go(k){i=(k+STEPS.length)%STEPS.length;paint();}
+document.getElementById('nav').innerHTML='<button onclick="go(i-1)">上一步</button>'+STEPS.map((s,k)=>'<button data-k onclick="go('+k+')">'+(k+1)+'</button>').join('')+'<button onclick="go(i+1)">下一步</button>';
+paint();
+</script></body></html>

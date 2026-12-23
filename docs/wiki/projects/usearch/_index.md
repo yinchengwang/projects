@@ -183,3 +183,4 @@ USearch 与主核（多模态数据库内核）在五个核心问题上给出同
 - **v2 新增**：[`f62-storage-walk.md`](f62-storage-walk.md) —— 存储游走：请求与完成的纯状态机
 - **v2 新增**：[`f63-nvme-reshard.md`](f63-nvme-reshard.md) —— NVMe 重分片：把行换成新布局，把提交留给清单
 - **v2 新增**：[`f64-blocking-files.md`](f64-blocking-files.md) —— 阻塞文件工具：偏移寻址与内存映射两种读法
+- **v2 新增**：[`f65-manifest-atomic-replace.md`](f65-manifest-atomic-replace.md) —— 清单的原子替换：写满一份新文件，再用一次改名换名

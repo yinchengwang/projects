@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>清单替换的三步：暂存、刷新、改名</title>
+<!-- viz: project=usearch feature=manifest-atomic-replace
+     source: include/usearch/utilities/blocking_files.hpp#replace_file_durably
+     kind: flow-chart
+     title: 写满暂存文件、刷盘、改名与目录同步：失败时谁留下
+     steps: 4 -->
+<style>
+*{box-sizing:border-box}body{margin:0;background:#edf4f3;color:#1c333e;font:15px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+main{max-width:1000px;margin:auto;padding:22px 24px}.eyebrow{color:#16736a;font-weight:700;font-size:12px;letter-spacing:1.5px}
+h1{font-size:25px;margin:5px 0 6px;color:#17394a}.sub{margin:0 0 14px;color:#44656d}
+.view{background:#fff;border:1px solid #b9d2d1;border-radius:13px;min-height:300px;padding:20px}
+nav{display:flex;gap:7px;flex-wrap:wrap;margin:12px 0}button{font:inherit;font-size:13px;border:1px solid #8bb9b2;border-radius:7px;background:#fff;color:#22625c;padding:5px 12px;cursor:pointer}
+button[aria-pressed="true"]{background:#156c64;color:#fff;border-color:#156c64}
+.note{margin-top:10px;padding:11px 14px;background:#e3f3ef;border-left:5px solid #1d8d80;border-radius:5px;min-height:48px;color:#214d50}
+.row{display:flex;flex-wrap:wrap;align-items:stretch;gap:9px}.arrow{align-self:center;color:#338d81;font-size:22px;font-weight:bold}
+.card{flex:1;min-width:150px;border:1px solid #a6c9ca;border-radius:9px;padding:11px 12px;background:#f0f8fb}
+.card b{display:block;font-size:14px;color:#174e58}.card small{font-size:12px;display:block;margin-top:5px;color:#476771;font-family:Consolas,"Microsoft YaHei",monospace}
+.card.hot{background:#fff1d9;border-color:#d9a75d}.card.ok{background:#e3f4e6;border-color:#8dbf99}.card.ghost{background:#f2f4f6;border-style:dashed}
+.small{font-size:12px;margin:10px 0 0;color:#557078}
+.fail{margin-top:10px;padding:8px 10px;border-left:4px solid #c07e72;background:#fff0e8;font-size:13px}
+</style></head><body><main>
+<div class="eyebrow">USEARCH · f65 · 清单的原子替换</div>
+<h1>正式名字只在最后一步变</h1><p class="sub">replace_file_durably：写同级 .tmp → 写满 → 刷新 → 关闭 → 改名覆盖 → 同步父目录。</p>
+<div class="view" id="view"></div>
+<nav id="nav" aria-label="步骤"></nav>
+<aside class="note" id="note"></aside>
+</main><script>
+const STEPS = [
+ '<h3>写暂存：不碰正式名字</h3><div class="row"><div class="card"><b>replace_file_durably(path, bytes)</b><small>拼 target / staged(.tmp) / directory 三个名字</small></div><span class="arrow">→</span><div class="card hot"><b>open_native_file(staged, truncate_read_write_k, buffered_k)</b><small>存在则截断、不存在则新建</small></div><span class="arrow">→</span><div class="card"><b>write_native_file(..., bytes, 0)</b><small>返回值 == bytes.size() 才继续</small></div></div><div class="fail">失败分支：删除 staged，返回 io_k；正式文件从未被打开写入。</div>',
+ '<h3>刷新并关闭暂存文件</h3><div class="row"><div class="card hot"><b>flush_native_file(file)</b><small>FlushFileBuffers / fdatasync / F_FULLFSYNC→fsync</small></div><span class="arrow">→</span><div class="card"><b>close_native_file(file)</b><small>关闭错误照样向外报</small></div><span class="arrow">→</span><div class="card ok"><b>.tmp 内容已落盘</b><small>正式名字仍指向旧文件</small></div></div><div class="fail">失败分支：此时还没改名，旧文件原样有效，删除 .tmp。</div>',
+ '<h3>改名：唯一的切换点</h3><div class="row"><div class="card"><b>.tmp（完整新内容）</b><small>已经关闭</small></div><span class="arrow">→</span><div class="card hot"><b>rename_file(staged, target)</b><small>MoveFileExA(REPLACE_EXISTING|WRITE_THROUGH) / std::rename</small></div><span class="arrow">→</span><div class="card ok"><b>path 指向新文件</b><small>旧目录项消失；旧句柄仍可读旧内容</small></div></div><p class="small">同一文件系统内的改名原子：要么还是旧名，要么已是完整新文件。</p>',
+ '<h3>同步父目录，失败清单保留</h3><div class="row"><div class="card hot"><b>sync_directory(directory)</b><small>目录句柄 flush（Windows）或 fsync 目录（Unix）</small></div><span class="arrow">→</span><div class="card ok"><b>返回 success_k</b><small>改名已持久</small></div><span class="arrow">→</span><div class="card ghost"><b>若这里失败</b><small>返回 io_k；新文件已经占据正式名字，不回滚</small></div></div><div class="fail">失败分支：不再尝试删除 staged——它已经是正式文件。</div>'
+];
+const NOTES=['暂存文件与正式文件同在父目录，之后的改名才可能是原子的。','写满、刷新、关闭三层错误都会中断，不会进入改名。','旧名字在这次调用里消失，但已经被读者打开或映射的旧文件仍可读。','目录落盘是最后一道；它失败时状态是新文件已就位但持久性未确认。'];
+let i=0;
+function paint(){document.getElementById('view').innerHTML=STEPS[i];document.getElementById('note').textContent=NOTES[i];document.querySelectorAll('nav button[data-k]').forEach((b,k)=>b.setAttribute('aria-pressed',String(k===i)));}
+function go(k){i=(k+STEPS.length)%STEPS.length;paint();}
+document.getElementById('nav').innerHTML='<button onclick="go(i-1)">上一步</button>'+STEPS.map((s,k)=>'<button data-k onclick="go('+k+')">'+(k+1)+'</button>').join('')+'<button onclick="go(i+1)">下一步</button>';
+paint();
+</script></body></html>
