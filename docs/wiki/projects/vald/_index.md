@@ -149,6 +149,7 @@ refs:
 - **v2 新增**：[`f54-faiss-training-threshold.md`](f54-faiss-training-threshold.md) —— Faiss 训练门槛：max(nlist, 2^m)×39，首次 Train、失败保留与清理
 - **v2 新增**：[`f55-faiss-add-buffer-swap.md`](f55-faiss-add-buffer-swap.md) —— addVecs 缓冲与 removeBuffered：分段对应、尾部交换、未命中才调底层 Remove
 - **v2 新增**：[`f56-faiss-search-k-bounds.md`](f56-faiss-search-k-bounds.md) —— searchK 上界钳制：min(k, max(n,1), MaxInt32)，空库按 1 算，nprobe 零值补一
+- **v2 新增**：[`f57-faiss-save-persist.md`](f57-faiss-save-persist.md) —— SaveIndex 落盘：索引与双 KVS 并发写出、metadata 后写、COW 下切目录才提交
 
 ## 源码落点
 

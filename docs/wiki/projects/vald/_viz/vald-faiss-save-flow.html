@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<title>KVS 为空与非空的两条落盘分叉</title>
+<!-- viz: project=vald feature=faiss-save-persist
+     source: pkg/agent/core/faiss/service/faiss.go#saveKVS
+     kind: flow-chart
+     steps: 4 -->
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>*{box-sizing:border-box}body{margin:0;padding:22px;font:14px/1.65 "Segoe UI","Microsoft YaHei",sans-serif;background:#eef4f6;color:#16303a}
+h1{font-size:22px;margin:0 0 4px}.sub{color:#4d6a74;font-size:13px;margin-bottom:12px}
+.panel{background:#fff;border:1px solid #b3ccd4;border-radius:10px;padding:14px;min-height:300px}
+.controls{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}button{font:inherit;border:1px solid #9fbcc6;border-radius:6px;background:#fff;padding:5px 11px;cursor:pointer;color:#173b45}
+button.on,button[aria-pressed="true"]{background:#0f6070;color:#fff;border-color:#0f6070}
+button:hover{border-color:#0f6070}
+#note{margin-top:12px;padding:10px 13px;background:#122f38;color:#eaf7f9;border-radius:6px;min-height:46px;font-size:13px}
+.legend{font-size:12px;color:#56717a;display:flex;gap:16px;flex-wrap:wrap;margin-top:8px}
+.sw{display:inline-block;width:11px;height:11px;border-radius:2px;margin-right:5px;vertical-align:-1px}
+table{border-collapse:collapse;width:100%;font-size:13px}th,td{border:1px solid #c6d9de;padding:6px 8px;text-align:center}th{background:#e4eff2}
+td.cap{text-align:left;background:#f5f9fa}td.over{background:#fde9de;color:#8a3417;font-weight:600}td.ok{background:#dff2e8;color:#145536}
+svg{display:block;width:100%;height:auto}
+.flex{display:flex;gap:10px;flex-wrap:wrap;align-items:stretch}.card{flex:1;min-width:150px;border:1px solid #a8c6cf;border-radius:8px;padding:10px;background:#eef7f9;transition:.15s}
+.card b{display:block;font-size:14px}.card small{display:block;color:#45636c;font-size:12px;font-family:Consolas,monospace}
+.card.hot{background:#ffe7d3;border-color:#d3914f;box-shadow:0 2px 0 #d3914f}.card.cool{background:#dff0fb;border-color:#6fa0c4}.card.ghost{background:#f1f3f4;border-style:dashed}
+.card.dim{opacity:.4}.arrow{align-self:center;color:#567b87;font-size:20px}
+.mono{font-family:Consolas,monospace}.tag{display:inline-block;padding:1px 8px;border-radius:10px;background:#dcf0f4;margin-right:4px;font-size:12px}
+.cols{display:grid;grid-template-columns:1fr 1fr;gap:12px}.box{border:1px solid #b6cfd6;border-radius:8px;padding:9px 11px;background:#f6fafb}
+.box h3{margin:0 0 5px;font-size:14px}.box p{margin:0;font-size:13px}.warn{background:#fff5e1;border-color:#e0bd7b}
+</style></head><body>
+<h1>KVS 为空与非空的两条落盘分叉</h1>
+<div class="sub">saveIndex 启动两路（或三路）协程后都要等 eg.Wait() 才往下走。点击卡片切换：有没有数据、索引写是否成功。</div>
+<div class="controls" id="pick"></div>
+<div class="panel"><div id="flow"></div></div>
+<div id="note"></div>
+<script>
+const S=id=>document.getElementById(id);
+function esc(x){return String(x)}
+const cases=[
+ {id:'both',label:'kvs 非空 · 都成功',boxes:[['path 准备','path = tmpPath(COW) 或 f.path；MkdirAll(path)'],['saveKVS 协程','kvs.Len()>0 才起：快照→faiss-meta.kvsdb→Sync→faiss-timestamp.kvsdb→Sync，kvsLen 累加'],['索引协程','core.SaveIndexWithPath(path/faiss.index)'],['invalid 协程','fmap 非空时写 invalid-faiss-meta.kvsdb；否则什么也不做'],['eg.Wait()','三路都有返回，err==nil'],['metadata.Store','Faiss{IndexCount: kvsLen}'],['切目录','只有 COW 开启才执行；失败则回滚到 backup']],note:'KVS 与索引同时写，彼此没有先后；元数据在全部完成之后才写，它记录的是 KVS 快照的条数。'},
+ {id:'empty',label:'kvs 为空 · 都成功',boxes:[['path 准备','目录仍然创建，索引与元数据都要写进去'],['saveKVS','不起协程：两个 kvsdb 不产生（旧的同名文件若存在会留在原目录）'],['索引协程','空库也会写 faiss.index'],['eg.Wait()','kvsLen 保持 0'],['metadata.Store','Faiss{IndexCount: 0}'],['切目录','照常执行']],note:'跳过 KVS 写不是跳过保存：索引文件与 metadata.json 仍然写出。kvs 没有数据的索引计数为 0，下次 load 走空库/兜底分支。'},
+ {id:'fail',label:'kvs 非空 · 索引写失败',boxes:[['path 准备','先建目录'],['saveKVS 协程','可能已把两个文件写完'],['索引协程','返回错误（写文件失败）'],['eg.Wait()','非 nil：直接 return'],['metadata.Store / 切目录','不执行'],['defer','saving=false，解锁 smu；lastNocie 回滚为旧代次']],note:'失败时不写 metadata、不切目录；已写出的 kvsdb 与索引文件可能是新内容，但整轮被视为未提交，下一次 SaveIndex 因代次回滚会再试。'},
+ {id:'skip',label:'同一代已保存或未训练',boxes:[['入口判断','nocie := f.nocie.Load(); lastNocie==nocie 或 !isTrained'],['return nil','没有任何文件动作']],note:'CreateIndex 成功才会 nocie.Add(1)；没有新代次或尚未训练完成的保存直接返回，不触碰磁盘。'}
+];
+let cur=0;
+function show(i){cur=i;const d=cases[i];
+ S('pick').innerHTML=cases.map((c,k)=>'<button data-i="'+k+'" class="'+(k===i?'on':'')+'">'+c.label+'</button>').join('');
+ let s='<div class="flex">';d.boxes.forEach((b,k)=>{const hot=/fail|return/.test(b[1])||/失败|跳过|不起协程|不执行/.test(b[1]);const ghost=/不起|跳过|不执行/.test(b[1]);
+   s+='<div class="card '+(ghost?'ghost':(hot?'hot':'cool'))+'"><b>'+(k+1)+'. '+b[0]+'</b><small style="white-space:normal">'+b[1]+'</small></div>';if(k<d.boxes.length-1)s+='<div class="arrow">→</div>';});
+ s+='</div>';S('flow').innerHTML=s;S('note').textContent=d.note;
+ [...S('pick').querySelectorAll('button')].forEach(b=>b.onclick=()=>show(+b.dataset.i));
+}
+show(0);
+</script>
+</body></html>

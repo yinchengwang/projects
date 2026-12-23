@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<title>一次保存里索引写、KVS 写与元数据写的先后</title>
+<!-- viz: project=vald feature=faiss-save-persist
+     source: pkg/agent/core/faiss/service/faiss.go#saveIndex
+     kind: timeline-gantt
+     steps: 3 -->
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>*{box-sizing:border-box}body{margin:0;padding:22px;font:14px/1.65 "Segoe UI","Microsoft YaHei",sans-serif;background:#eef4f6;color:#16303a}
+h1{font-size:22px;margin:0 0 4px}.sub{color:#4d6a74;font-size:13px;margin-bottom:12px}
+.panel{background:#fff;border:1px solid #b3ccd4;border-radius:10px;padding:14px;min-height:300px}
+.controls{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}button{font:inherit;border:1px solid #9fbcc6;border-radius:6px;background:#fff;padding:5px 11px;cursor:pointer;color:#173b45}
+button.on,button[aria-pressed="true"]{background:#0f6070;color:#fff;border-color:#0f6070}
+button:hover{border-color:#0f6070}
+#note{margin-top:12px;padding:10px 13px;background:#122f38;color:#eaf7f9;border-radius:6px;min-height:46px;font-size:13px}
+.legend{font-size:12px;color:#56717a;display:flex;gap:16px;flex-wrap:wrap;margin-top:8px}
+.sw{display:inline-block;width:11px;height:11px;border-radius:2px;margin-right:5px;vertical-align:-1px}
+table{border-collapse:collapse;width:100%;font-size:13px}th,td{border:1px solid #c6d9de;padding:6px 8px;text-align:center}th{background:#e4eff2}
+td.cap{text-align:left;background:#f5f9fa}td.over{background:#fde9de;color:#8a3417;font-weight:600}td.ok{background:#dff2e8;color:#145536}
+svg{display:block;width:100%;height:auto}
+.flex{display:flex;gap:10px;flex-wrap:wrap;align-items:stretch}.card{flex:1;min-width:150px;border:1px solid #a8c6cf;border-radius:8px;padding:10px;background:#eef7f9;transition:.15s}
+.card b{display:block;font-size:14px}.card small{display:block;color:#45636c;font-size:12px;font-family:Consolas,monospace}
+.card.hot{background:#ffe7d3;border-color:#d3914f;box-shadow:0 2px 0 #d3914f}.card.cool{background:#dff0fb;border-color:#6fa0c4}.card.ghost{background:#f1f3f4;border-style:dashed}
+.card.dim{opacity:.4}.arrow{align-self:center;color:#567b87;font-size:20px}
+.mono{font-family:Consolas,monospace}.tag{display:inline-block;padding:1px 8px;border-radius:10px;background:#dcf0f4;margin-right:4px;font-size:12px}
+.cols{display:grid;grid-template-columns:1fr 1fr;gap:12px}.box{border:1px solid #b6cfd6;border-radius:8px;padding:9px 11px;background:#f6fafb}
+.box h3{margin:0 0 5px;font-size:14px}.box p{margin:0;font-size:13px}.warn{background:#fff5e1;border-color:#e0bd7b}
+</style></head><body>
+<h1>一次保存里索引写、KVS 写与元数据写的先后</h1>
+<div class="sub">点选下方的一次保存，看同一轮里各条写入在哪一步开始、在哪一步收尾。时间为示意，长度不代表真实耗时；着色越深表示已经落定。</div>
+<div class="controls" id="pick"></div>
+<div class="panel"><svg id="chart" viewBox="0 0 760 300" role="img" aria-label="索引写、kvs 写、元数据写在时间轴上的顺序"></svg></div>
+<div id="note"></div>
+<div class="legend"><span><i class="sw" style="background:#0f6070"></i>成功</span><span><i class="sw" style="background:#c96a2b"></i>失败/被跳过</span><span>只有 Copy-on-Write 开启时才出现最右侧的目录切换；关闭时文件直接写在 path 下。</span></div>
+<script>
+const S=id=>document.getElementById(id);
+function esc(x){return String(x)}
+const cases=[
+ {id:'ok',label:'正常保存 · COW',title:'三路并发写入（SaveIndexWithPath、kvsdb、时间戳、invalid 可选）→ 都成功 → metadata → 切目录',rows:[
+  {n:'目录准备 + 抢占标志',s:0,e:1,c:'#0f6070',t:'smu 加锁；MkdirAll(path)；kvs.Len()>0 才起 KVS 协程'},
+  {n:'索引写入 core.SaveIndex',s:1,e:6,c:'#0f6070',t:'SaveIndexWithPath(path/faiss.index)：faiss_write_index 先把内容写进文件'},
+  {n:'KVS 写入',s:1,e:7,c:'#0f6070',t:'saveKVS：快照 → gob 编 faiss-meta.kvsdb → Sync → gob 编 faiss-timestamp.kvsdb → Sync'},
+  {n:'invalid 映射（仅 fmap 非空）',s:1,e:4,c:'#0f6070',t:'gob 写 invalid-faiss-meta.kvsdb 并 Sync；为空则不起'},
+  {n:'eg.Wait() 汇合',s:7,e:7.3,c:'#0f6070',t:'任一协程报错，整体立刻返回，不写 metadata'},
+  {n:'metadata.Store(.tmp → rename)',s:7.3,e:8.5,c:'#0f6070',t:'写 metadata.json.tmp、Sync、Rename、syncDir；IndexCount = kvsLen'},
+  {n:'moveAndSwitchSavedData',s:8.5,e:10,c:'#0f6070',t:'path→backup，tmp→path，mktmp 给下一次备好新临时目录'}]},
+ {id:'fail',label:'索引写入失败 · COW',title:'索引协程报错 → 不写 metadata，也不切目录',rows:[
+  {n:'目录准备 + 抢占标志',s:0,e:1,c:'#0f6070',t:'未训练或同一代已保存时，这里就已经直接返回 nil 了'},
+  {n:'索引写入 core.SaveIndex',s:1,e:4,c:'#c96a2b',t:'写文件失败返回错误'},
+  {n:'KVS 写入',s:1,e:6,c:'#9bb3bb',t:'可能已经写完，也可能写到一半；结果被整轮丢弃'},
+  {n:'eg.Wait()',s:6,e:6.3,c:'#c96a2b',t:'返回非 nil 错误'},
+  {n:'metadata / 切目录',s:6.3,e:9,c:'#e3e9eb',t:'不会执行；defer 把 lastNocie 回滚到保存前的值，下一次 SaveIndex 会重新尝试'}]},
+ {id:'empty',label:'KVS 为空 · COW',title:'跳过 KVS 写入，但索引文件与 metadata 照写',rows:[
+  {n:'目录准备',s:0,e:1,c:'#0f6070',t:'MkdirAll(path) 在起协程之前'},
+  {n:'索引写入 core.SaveIndex',s:1,e:6,c:'#0f6070',t:'空库也会写出一个索引文件'},
+  {n:'KVS 写入',s:1,e:3,c:'#c96a2b',t:'f.kvs.Len() == 0：不启动 saveKVS 协程，两个 kvsdb 都不写'},
+  {n:'metadata.Store',s:6,e:7,c:'#0f6070',t:'IndexCount 保持零值 0'},
+  {n:'目录切换',s:7,e:9,c:'#0f6070',t:'照常换目录并 mktmp'}]}
+];
+let cur=0;
+const R=n=>'<span class="row" style="display:inline-block;margin-right:6px"><i style="display:inline-block;width:10px;height:10px;border-radius:2px;background:'+n.c+';margin-right:4px"></i>'+n.n+'</span>';
+function show(i){cur=i;const d=cases[i];
+ S('pick').innerHTML=cases.map((c,k)=>'<button data-i="'+k+'" class="'+(k===i?'on':'')+'">'+c.label+'</button>').join('');
+ let s='';const L=205,W=760,H=300,T=14,rowH=30,B=28;
+ [0,2,4,6,8,10].forEach(x=>{const px=L+(W-L-20)*x/10;s+='<line x1="'+px+'" x2="'+px+'" y1="'+T+'" y2="'+(H-B)+'" stroke="#e1ebee"/><text x="'+px+'" y="'+(H-8)+'" text-anchor="middle" font-size="11" fill="#56717a">t'+x+'</text>'});
+ d.rows.forEach((r,k)=>{const y=T+k*rowH;s+='<text x="'+(L-8)+'" y="'+(y+16)+'" text-anchor="end" font-size="12" fill="#23414b">'+r.n+'</text>';
+   const x1=L+(W-L-20)*r.s/10,x2=L+(W-L-20)*Math.max(r.e,r.s+.35)/10;
+   s+='<rect data-k="'+k+'" x="'+x1+'" y="'+y+'" width="'+(x2-x1)+'" height="20" rx="3" fill="'+r.c+'" style="cursor:pointer"><title>'+r.t+'</title></rect>';
+ });
+ S('chart').innerHTML=s;
+ S('note').textContent=d.title+'。鼠标悬停任一色条可看该步具体动作。';
+ [...S('pick').querySelectorAll('button')].forEach(b=>b.onclick=()=>show(+b.dataset.i));
+}
+show(0);
+</script>
+</body></html>
