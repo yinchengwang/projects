@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>保存与装载：映射写、偏移写与直读</title>
+<!-- viz: project=usearch feature=blocking-files
+     source: include/usearch/utilities/blocking_files.hpp#copy_bytes
+     kind: flow-chart
+     title: 一次搬运走哪条路：长度、对齐与直读能力决定分支
+     steps: 4 -->
+<style>
+*{box-sizing:border-box}body{margin:0;background:#edf4f3;color:#1c333e;font:15px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+main{max-width:1000px;margin:auto;padding:22px 24px}.eyebrow{color:#16736a;font-weight:700;font-size:12px;letter-spacing:1.5px}
+h1{font-size:25px;margin:5px 0 6px;color:#17394a}.sub{margin:0 0 14px;color:#44656d}
+.view{background:#fff;border:1px solid #b9d2d1;border-radius:13px;min-height:300px;padding:20px}
+nav{display:flex;gap:7px;flex-wrap:wrap;margin:12px 0}button{font:inherit;font-size:13px;border:1px solid #8bb9b2;border-radius:7px;background:#fff;color:#22625c;padding:5px 12px;cursor:pointer}
+button[aria-pressed="true"]{background:#156c64;color:#fff;border-color:#156c64}
+.note{margin-top:10px;padding:11px 14px;background:#e3f3ef;border-left:5px solid #1d8d80;border-radius:5px;min-height:48px;color:#214d50}
+.row{display:flex;flex-wrap:wrap;align-items:stretch;gap:9px}.arrow{align-self:center;color:#338d81;font-size:22px;font-weight:bold}
+.card{flex:1;min-width:150px;border:1px solid #a6c9ca;border-radius:9px;padding:11px 12px;background:#f0f8fb}
+.card b{display:block;font-size:14px;color:#174e58}.card small{font-size:12px;display:block;margin-top:5px;color:#476771;font-family:Consolas,"Microsoft YaHei",monospace}
+.card.hot{background:#fff1d9;border-color:#d9a75d}.card.ok{background:#e3f4e6;border-color:#8dbf99}.card.ghost{background:#f2f4f6;border-style:dashed}
+.small{font-size:12px;margin:10px 0 0;color:#557078}
+</style></head><body><main>
+<div class="eyebrow">USEARCH · f64 · 阻塞文件工具</div>
+<h1>选择由数据形状决定</h1><p class="sub">保存只有两条：整份写用映射，小改或按区间写用偏移；装载多一条：能从设备直读就绕开映射的零头。</p>
+<div class="view" id="view"></div>
+<nav id="nav" aria-label="步骤"></nav>
+<aside class="note" id="note"></aside>
+</main><script>
+const STEPS = [
+ '<h3>保存整份检查点：大小先量好</h3><div class="row"><div class="card hot"><b>mapped_file_t::write(path, bytes)</b><small>创建/截断，设长度，建可写映射</small></div><span class="arrow">→</span><div class="card"><b>safegraphs_write_index(view)</b><small>头、键、值、邻接全写在这段内存</small></div><span class="arrow">→</span><div class="card ok"><b>sync()</b><small>落盘并解除映射</small></div></div><p class="small">safegraphs_write_index 先量所需字节，再映射；整份数据都在映射视图里完成。</p>',
+ '<h3>按区间写：清单、头、布局补写</h3><div class="row"><div class="card"><b>file_span_t {file, begin, end}</b><small>file_span_t 是写区间</small></div><span class="arrow">→</span><div class="card hot"><b>copy_bytes</b><small>校验长度、文件非空、写满</small></div><span class="arrow">→</span><div class="card"><b>write_at</b><small>byte_base_ + begin → pwrite/WriteFile</small></div></div><p class="small">小文件替换走 replace_file_durably：写同级 .tmp、flush、改名、同步父目录，见 f65。</p>',
+ '<h3>装载一列：页对齐的整页先走设备</h3><div class="row"><div class="card"><b>copy_entries(source, first, count, ...)</b><small>算 leading、paged、尾部</small></div><span class="arrow">→</span><div class="card hot"><b>有 direct 且目标页对齐？</b><small>是：整页 copy_bytes 直读</small></div><span class="arrow">→</span><div class="card ok"><b>零头 memcpy 自映射</b><small>前导和尾部从 mapped 取</small></div></div><p class="small">对齐单位是 fu::ram_page_size()；整页范围由 absolute offset 对齐到页界后算出。</p>',
+ '<h3>不能直读：退回映射拷贝</h3><div class="row"><div class="card ghost"><b>direct 为空 / 目标未对齐</b><small>in_place 为假</small></div><span class="arrow">→</span><div class="card ghost"><b>copy_bytes(destination, entries)</b><small>内核替调用者把页带进缓存</small></div><span class="arrow">→</span><div class="card ok"><b>成功</b><small>本次搬运不留设备直读痕迹</small></div></div><p class="small">两条路结果一致；区别是页缓存参与程度和这是否算“直读”。</p>'
+];
+const NOTES=['映射写的适用范围是一次成形的整份文件。','偏移写没有映射对象，每次写都是位置写系统调用。','整页是直读的天然单位，前后零头仍由映射提供。','直读失败或未对齐时，copy_entries 用映射视图整段拷贝。'];
+let i=0;
+function paint(){document.getElementById('view').innerHTML=STEPS[i];document.getElementById('note').textContent=NOTES[i];document.querySelectorAll('nav button[data-k]').forEach((b,k)=>b.setAttribute('aria-pressed',String(k===i)));}
+function go(k){i=(k+STEPS.length)%STEPS.length;paint();}
+document.getElementById('nav').innerHTML='<button onclick="go(i-1)">上一步</button>'+STEPS.map((s,k)=>'<button data-k onclick="go('+k+')">'+(k+1)+'</button>').join('')+'<button onclick="go(i+1)">下一步</button>';
+paint();
+</script></body></html>

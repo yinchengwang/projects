@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>映射写与偏移写触及的存储层</title>
+<!-- viz: project=usearch feature=blocking-files
+     source: include/usearch/utilities/blocking_files.hpp#mapped_file_t
+     kind: state-diff
+     title: 写入落到哪一层：共享映射的脏页、裸盘的匿名暂存与位置写
+     steps: 3 -->
+<style>
+*{box-sizing:border-box}body{margin:0;background:#edf4f3;color:#1c333e;font:15px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+main{max-width:1000px;margin:auto;padding:22px 24px}.eyebrow{color:#16736a;font-weight:700;font-size:12px;letter-spacing:1.5px}
+h1{font-size:25px;margin:5px 0 6px;color:#17394a}.sub{margin:0 0 14px;color:#44656d}
+.view{background:#fff;border:1px solid #b9d2d1;border-radius:13px;min-height:300px;padding:20px}
+nav{display:flex;gap:7px;flex-wrap:wrap;margin:12px 0}button{font:inherit;font-size:13px;border:1px solid #8bb9b2;border-radius:7px;background:#fff;color:#22625c;padding:5px 12px;cursor:pointer}
+button[aria-pressed="true"]{background:#156c64;color:#fff;border-color:#156c64}
+.note{margin-top:10px;padding:11px 14px;background:#e3f3ef;border-left:5px solid #1d8d80;border-radius:5px;min-height:48px;color:#214d50}
+.split{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.panel{border:1px solid #bcd5d3;border-radius:9px;padding:12px;background:#f8fbfb}
+.panel h3{margin:0 0 8px;font-size:15px;color:#215462}
+.tier{border:1px solid #a6c9ca;border-radius:7px;padding:8px 10px;margin:7px 0;font-size:13px;background:#f0f8fb}
+.tier b{display:block;color:#174e58}.tier small{color:#4b6b74}
+.tier.hot{background:#fff1d9;border-color:#d9a75d}.tier.ok{background:#e3f4e6;border-color:#8dbf99}.tier.ghost{background:#f2f4f6;border-style:dashed}
+@media(max-width:640px){main{padding:12px}.split{grid-template-columns:1fr}}
+</style></head><body><main>
+<div class="eyebrow">USEARCH · f64 · 阻塞文件工具</div>
+<h1>同一份字节，不同的落点</h1><p class="sub">对照三类写：普通文件共享映射、裸块设备匿名暂存、位置写系统调用。</p>
+<div class="view" id="view"></div>
+<nav id="nav" aria-label="步骤"></nav>
+<aside class="note" id="note"></aside>
+</main><script>
+const STEPS = [
+ '<div class="split"><div class="panel"><h3>文件上的写映射（mmap/PAGE_READWRITE）</h3><div class="tier ghost"><b>调用的目的地</b><small>data_ 指向的地址空间页</small></div><div class="tier hot"><b>页缓存 —— 整份文件可能驻留</b><small>写入的页变成脏页，回写时机由内核决定</small></div><div class="tier"><b>磁盘文件</b><small>sync()：msync 或 FlushViewOfFile + 句柄 flush</small></div></div><div class="panel"><h3>偏移写（pwrite / WriteFile）</h3><div class="tier ghost"><b>调用者的缓冲</b><small>copy_bytes 提供的 source</small></div><div class="tier"><b>页缓存 —— 只有被写的字节位置</b><small>buffered 打开；没有整文件映射指针</small></div><div class="tier"><b>磁盘文件</b><small>write_at 直接指定 byte_base_ + offset</small></div></div></div>',
+ '<div class="split"><div class="panel"><h3>裸盘：对齐时不用共享映射</h3><div class="tier ghost"><b>write() 选的地址空间</b><small>MAP_PRIVATE | MAP_ANONYMOUS，staged_bytes_ 向上取整</small></div><div class="tier ok"><b>匿名内存</b><small>不经过文件页，裸盘没有空洞可借</small></div><div class="tier hot"><b>sync() → write_staged_</b><small>write_native_file 按块直写，再 flush_native_file</small></div><div class="tier"><b>块设备</b><small>基址与块大小对齐时才会进入这条路</small></div></div><div class="panel"><h3>读映射先开直读文件</h3><div class="tier"><b>mapped_file_t::read</b><small>映射本身仍是共享只读页</small></div><div class="tier ok"><b>open_direct()</b><small>ReOpenFile / 无缓冲重开，得到独立 seekable_file_t</small></div><div class="tier hot"><b>copy_entries</b><small>整页范围可走 direct，零头仍从 mapped 拷贝</small></div></div></div>',
+ '<div class="split"><div class="panel"><h3>对照总结</h3><div class="tier hot"><b>映射写的缓存成本与目标类型有关</b><small>可用存储比想象的多：一句“别映射大文件”不够，要看写的是文件还是裸盘，读还是写</small></div><div class="tier ghost"><b>映射写仍是按整份工作</b><small>一旦写满整份索引，修改就分布在所有页上</small></div></div><div class="panel"><h3>检查本题</h3><div class="tier ok"><b>想避免整文件脏页？</b><small>普通文件上选偏移写；若在裸盘上，映射写本身已切到匿名暂存</small></div><div class="tier"><b>想避免每次读都过页缓存？</b><small>用 open_direct 重开的文件做整页直读</small></div></div></div>'
+];
+const NOTES=['普通文件写映射的脏页在 sync 前一直可以累积到整份文件。','裸盘没有页空洞；对齐时用匿名内存暂存后再按块直写。','读路径可以两条同时用：映射供零头，直读供整页。'];
+let i=0;
+function paint(){document.getElementById('view').innerHTML=STEPS[i];document.getElementById('note').textContent=NOTES[i];document.querySelectorAll('nav button[data-k]').forEach((b,k)=>b.setAttribute('aria-pressed',String(k===i)));}
+function go(k){i=(k+STEPS.length)%STEPS.length;paint();}
+document.getElementById('nav').innerHTML='<button onclick="go(i-1)">上一步</button>'+STEPS.map((s,k)=>'<button data-k onclick="go('+k+')">'+(k+1)+'</button>').join('')+'<button onclick="go(i+1)">下一步</button>';
+paint();
+</script></body></html>
