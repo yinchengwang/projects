@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>epoch：retire 与 reclaim 的可见性</title>
+<!-- viz:
+project: diskann
+source: diskann-inmem/src/epoch.rs#Registry::try_advance
+kind: state-diff
+steps: 4
+-->
+<style>
+body{font-family:"Segoe UI","Microsoft YaHei",sans-serif;margin:0;padding:18px;background:#f4f7fb;color:#1c2733}
+h1{font-size:18px;margin:0 0 4px}
+p.sub{margin:0 0 12px;font-size:13px;color:#4c5d70}
+.row{display:grid;grid-template-columns:150px 1fr 250px;gap:10px;align-items:center;margin:8px 0}
+.lbl{font-size:13px;font-weight:600;color:#33465c}
+.cells{display:flex;gap:8px}
+.cell{flex:1;border:1.5px solid #c7d3e0;border-radius:8px;padding:8px 10px;background:#fff;font-size:12px;transition:all .25s}
+.cell b{display:block;font-size:13px;margin-bottom:2px}
+.cell .id{font-family:Consolas,monospace;color:#24364b}
+.hit{border-color:#2e8b57;background:#e8f6ee}
+.miss{border-color:#b34747;background:#fbeaea;opacity:.9}
+.pend{border-color:#c28a1a;background:#fff6e2}
+.note{font-size:12px;color:#42566b}
+.ctl{margin-top:14px;display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+button{font:inherit;font-size:12px;padding:5px 10px;border-radius:6px;border:1px solid #9fb3c8;background:#fff;cursor:pointer}
+button.on{background:#1f5f99;color:#fff;border-color:#1f5f99}
+.step{margin-left:auto;font-size:12px;color:#42566b}
+.eq{margin-top:10px;padding:8px 10px;border-left:3px solid #1f5f99;background:#eaf1f9;font-size:12px;font-family:Consolas,"Microsoft YaHei",monospace}
+</style></head>
+<body>
+<h1>同一份数据，在三段时刻里的可见性</h1>
+<p class="sub">选中步骤，比较新读者、退休前的旧读者、退休后的旧读者以及回收动作对槽 id=3 的结果。首个读者在纪元 5 通过检查。</p>
+<div id="rows"></div>
+<div class="ctl" id="ctl"></div>
+<div class="eq" id="eq"></div>
+<script>
+const R=[
+ {t:"① 活跃期",why:"旧读者已通过检查并持有 guard；新读者读到当前纪元同样放行。",s:["hit","hit",null],why2:["用 ReadGuard::share 共享该槽的登记","已登记在纪元 5 的槽位"],eq:"old.epoch(5) === current(5) → try_advance 可推进；但此刻 id=3 尚未退休。"},
+ {t:"② 已退休·纪元 5 未推进",why:"Store::retire 把 id=3 送入当前纪元队列，标位变 RETIRING；推进请求因旧读者返回 None。",s:["miss","hit","pend"],why2:["新读者读到 RETIRING，read 返回 None","仍持有纪元 5 的 guard，已拿到的引用继续可读","尚未被 Drain 交出；try_advance 返回 None"],eq:"该队列还要等一轮：can_advance 发现 min=5 < current=6。"},
+ {t:"③ 已退休·纪元 6 可推进",why:"一次推进让 current=6 并取走纪元 4 的队列；id=3 登记在纪元 5 的队列里，仍不放出。",s:["miss","hit","pend"],why2:["无任何 guard 时也能推进一次，但本次 Drain 给的只是旧一代","仍可能持有纪元 5 的 guard（此步假设未改），继续能读","id=3 在 queue(5)=1 号队列，本次 Drain 是 last_queue(6)=queue(4)=0 号"],eq:"retired_at=5，current=6：距离 reclaim 还差下一次推进。"},
+ {t:"④ 回收：id=3 出队",why:"所有 guard 都在纪元 6 或更高（本例已释放），再次推进使 current=7，Drain 交出 queue(5) 的 id。",s:["miss","miss","miss"],why2:["标位仍 RETIRING，新读者拒绝","旧读者 guard 已 Drop，槽位清零","Store::try_drain 遍历 Drain：先 Slots::reclaim，再把 tag 置 AVAILABLE 并入 freelist"],eq:"queue(current-2)=queue(5)。之后新写者获配到 id=3 也只能在旧引用全部结束后覆写。"}
+];
+let cur=0;
+function draw(){
+ const r=R[cur];
+ document.getElementById('rows').innerHTML=
+  '<div class="row"><div class="lbl">新读者<br>（当前纪元）</div><div class="cells"><div class="cell '+r.s[0]+'"><b>'+({hit:'可读',miss:'拒绝',pend:'等待'})[r.s[0]]+'</b>'+r.why2[0]+'</div></div><div class="note">'+r.why+'</div></div>'+
+  '<div class="row"><div class="lbl">退休前已于纪元 5<br>通过检查的旧读者</div><div class="cells"><div class="cell '+r.s[1]+'"><b>'+({hit:'可读',miss:'不可读',pend:'等待'})[r.s[1]]+'</b>'+(cur===3?'其 guard 已 Drop、登记槽归零；此时所有 guard 都在 current(=7) 或更高。':'只读纪元不放宽：仍旧登记在 5，can_advance 会看见它。')+'</div></div><div class="note">'+(cur===3?'释放顺序：旧读者先 Drop，推进到 7 的 Drain 才交出这个 id。':'guard 没有被“撤销”；它的存在只是在推迟推进。')+'</div></div>'+
+  '<div class="row"><div class="lbl">id=3 本体<br>与回收动作</div><div class="cells"><div class="cell '+r.s[2]+'"><b>'+({miss:'未回收',pend:'等待'})[r.s[2]]+'</b>'+r.why2[2]+'</div></div><div class="note">'+(cur===3?'此时才可复用该槽。':'此前写者仍不能把 id=3 分给新向量。')+'</div></div>';
+ document.getElementById('eq').textContent=r.eq;
+ const ctl=document.getElementById('ctl');ctl.innerHTML='';
+ R.forEach((x,i)=>{const b=document.createElement('button');b.textContent=x.t;if(i===cur)b.className='on';b.onclick=()=>{cur=i;draw()};ctl.appendChild(b)});
+ const sp=document.createElement('span');sp.className='step';sp.textContent='步骤 '+(cur+1)+' / '+R.length+' · 示意图：实际还受同步栅栏与弹出顺序影响';ctl.appendChild(sp);
+}
+draw();
+</script>
+</body></html>

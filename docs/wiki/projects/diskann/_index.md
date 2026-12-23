@@ -147,6 +147,7 @@ refs:
 - **v2 新增**：[`f53-beta-filter-label-distance-offset.md`](f53-beta-filter-label-distance-offset.md) —— Beta 过滤：只对命中标签的候选乘折扣，借优先队列改变图搜索方向
 - **v2 新增**：[`f54-inline-beta-document-strategy.md`](f54-inline-beta-document-strategy.md) —— 内联 Beta 文档策略：外层放缩并筛选结果，内层算分数与决定导航
 - **v2 新增**：[`f55-inplace-delete-neighbor-repair.md`](f55-inplace-delete-neighbor-repair.md) —— 就地删除与邻居修复：只改局部入边，用近似候选补边，再交由剪枝与整理收尾
+- **v2 新增**：[`f58-epoch-retire-reclaim-separation.md`](f58-epoch-retire-reclaim-separation.md) —— epoch 回收：retire 让新读者停步，reclaim 等最慢的 guard 离场
 
 ## 关键取舍
 
