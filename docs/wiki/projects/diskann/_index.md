@@ -145,6 +145,7 @@ refs:
 - **v2 新增**：[`f51-label-encoder-and-roaring-bitmap-store.md`](f51-label-encoder-and-roaring-bitmap-store.md) —— 标签编码与位图属性存储：字符串属性先编成 u64，再用 Roaring 位集合按内部 id 存取
 - **v2 新增**：[`f52-inverted-index-posting-list-intersection.md`](f52-inverted-index-posting-list-intersection.md) —— 倒排索引与 posting list 求交：字段值编码成 KV 键，值下挂文档位图，AND 时把位图逐项求交
 - **v2 新增**：[`f53-beta-filter-label-distance-offset.md`](f53-beta-filter-label-distance-offset.md) —— Beta 过滤：只对命中标签的候选乘折扣，借优先队列改变图搜索方向
+- **v2 新增**：[`f54-inline-beta-document-strategy.md`](f54-inline-beta-document-strategy.md) —— 内联 Beta 文档策略：外层放缩并筛选结果，内层算分数与决定导航
 
 ## 关键取舍
 
