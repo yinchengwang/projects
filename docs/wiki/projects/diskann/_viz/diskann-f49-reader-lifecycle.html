@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>一次查询里读取器从工厂 build 出来、被借用读盘、随 scratch 释放的时序</title>
+<!-- viz: project=diskann feature=disk-index-reader-per-query-handles
+     source: diskann-disk/src/search/provider/aligned_file_reader/traits/aligned_reader_factory.rs#build
+     kind: sequence-diagram
+     steps: 5 -->
+<style>
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:#eef3f0;color:#1b2f31;font:14px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:16px;margin:0 0 4px}
+.sub{color:#4e6660;font-size:12.5px;margin-bottom:10px}
+svg{display:block;width:100%;height:auto;background:#f4f8f6;border:1px solid #c9dcd6;border-radius:10px}
+.life{stroke:#b9cfc9;stroke-width:1.2;stroke-dasharray:4 4;fill:none}
+.actor rect{fill:#e3ede9;stroke:#94b3aa;stroke-width:1.3;rx:6}
+.actor text{font-size:10.5px;fill:#173d37;font-weight:600}
+.msg{stroke:#6f9388;stroke-width:1.7;fill:none;marker-end:url(#ar)}
+.msg.back{stroke:#c05a48;stroke-dasharray:5 3;marker-end:url(#arb)}
+.msg.hot{stroke:#176b55;stroke-width:2.8}
+.msg-lab{font-size:11px;fill:#3f5a54}
+.msg-lab.hot{fill:#176b55;font-weight:700}
+.Af{fill:#cfdcd7;stroke:#6f9388;stroke-width:1.3}
+.band{fill:rgba(23,107,85,.07)}
+.explain{margin-top:11px;border:1px solid #c9dcd6;border-radius:9px;background:#f7faf9;padding:10px 13px;min-height:92px}
+.explain .title{font-weight:700;color:#123f39;font-size:13.5px;margin-bottom:4px}
+.explain .body{font-size:13px;line-height:1.72}
+.explain .sym{margin-top:6px;font:12px Consolas,monospace;color:#3f6259;background:#fff;border:1px solid #c9dcd6;border-radius:5px;padding:3px 8px;display:inline-block;word-break:break-all}
+.controls{display:flex;align-items:center;gap:9px;margin-top:10px}
+.controls button{font:inherit;font-size:12.5px;border:1px solid #c9dcd6;border-radius:7px;padding:6px 12px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+.stepno{margin-left:auto;font-size:12px;color:#4e6660}
+.note{margin-top:9px;font-size:12px;color:#4e6660;line-height:1.65}
+code{font-family:Consolas,monospace;font-size:12.5px}
+</style>
+</head>
+<body>
+<h2>一次查询里读取器从工厂 build 出来、被借用读盘、随 scratch 释放的时序</h2>
+<div class="sub">实线 = 调用 / 返回；虚线左 = 返回。读取器不是借还池：<code>build</code> 产生新对象，谁持有它谁负责生命周期。</div>
+<svg id="seq" viewBox="0 0 880 430">
+  <defs>
+    <marker id="ar" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#6f9388"/></marker>
+    <marker id="arb" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#c05a48"/></marker>
+  </defs>
+</svg>
+<div class="controls"><button id="prev">上一步</button><button id="next" class="primary">下一步</button><button id="reset">重来</button><span class="stepno">第 <b id="current">1</b> / 5 步</span></div>
+<div class="explain"><div class="title" id="et"></div><div class="body" id="eb"></div><div class="sym" id="es"></div></div>
+<div class="note"><b>关键</b>：句柄在 <code>WindowsAlignedFileReader::new</code> / <code>LinuxAlignedFileReader::new</code> 里打开；查询结束后是否关闭取决于该读取器所属供给器是否随对象释放，而不是一个显式的 <code>close()</code> 调用。</div>
+<script>
+var ACTORS = [
+  { id: "q", label: "查询 / DiskAccessor" },
+  { id: "pool", label: "scratch pool" },
+  { id: "factory", label: "DiskVertexProviderFactory" },
+  { id: "reader", label: "AlignedFileReader" }
+];
+var MSGS = [
+  { from: "q", to: "pool", label: "pooled_for_query(pool, ...)", kind: "fwd", step: 0 },
+  { from: "pool", to: "q", label: "未命中 → try_create", kind: "back", step: 0 },
+  { from: "q", to: "factory", label: "create_vertex_provider(0, &header)", kind: "fwd", step: 0 },
+  { from: "factory", to: "reader", label: "build() → new(path)：打开文件、注册完成端口/ring", kind: "fwd", step: 1 },
+  { from: "reader", to: "factory", label: "Ok(reader)，句柄装入 IOContext", kind: "back", step: 1 },
+  { from: "factory", to: "q", label: "Ok(scratch.vertex_provider)", kind: "back", step: 2 },
+  { from: "q", to: "reader", label: "read(&mut requests)：按批提交", kind: "fwd", step: 2 },
+  { from: "reader", to: "q", label: "批次完成", kind: "back", step: 2 },
+  { from: "q", to: "q", label: "搜索结束：Drop scratch → vertex_provider.clear()", kind: "fwd", step: 3 },
+  { from: "q", to: "pool", label: "try_modify 后归还；不重建 reader", kind: "fwd", step: 3 },
+  { from: "pool", to: "reader", label: "scratch 被清出池时 Drop → CloseHandle / 关 fd", kind: "fwd", step: 4 }
+];
+var STEPS = [
+  { t: "取 scratch：先看池里有没有空闲的", b: "DiskAccessor::new 调 DiskSearchScratch::pooled_for_query。池未命中时 try_create 调工厂的 create_vertex_provider，这时还没有请求打开文件。", s: "PoolOption::try_pooled(pool, &DiskSearchScratchArgs { ... })" },
+  { t: "build 新建：句柄在 new 里打开", b: "AlignedFileReaderFactory::build 按平台调用 WindowsAlignedFileReader::new 或 LinuxAlignedFileReader::new。前者 CreateFileA 拿 HANDLE 并挂完成端口，后者 O_DIRECT 打开 fd 并注册 io_uring。", s: "io_context.file_handle = unsafe { FileHandle::new(fname) }?;" },
+  { t: "读取器被持有，读盘时直接使用", b: "读取器放进 CachedDiskVertexProvider → DiskVertexProvider → DiskSectorGraph.sector_reader。每次 expand_beam 的读盘都调用这个读取器的 read，不重新打开文件。", s: "self.sector_reader.read(&mut read_requests)?;" },
+  { t: "查询结束：clear 不等于关闭", b: "DiskAccessor 丢弃后 scratch 归还池，try_modify 清 distance_cache 并调用 vertex_provider.clear()。底层 clear 只清缓冲与计数，读取器与其句柄仍在。", s: "fn clear(&mut self) { self.clear_before_next_read(); self.vector_provider.clear(); self.vertices_loaded_count = 0; }" },
+  { t: "对象真正销毁才到 Drop", b: "池中 scratch 一直留着读取器；当其被丢弃、searcher 销毁或对应对象离开作用域，Windows 的 FileHandle::drop 调 CloseHandle。Linux 的 File 析构关闭 fd。", s: "impl Drop for FileHandle { fn drop(&mut self) { unsafe { CloseHandle(self.handle) }; } }" }
+];
+var X0 = 90, DX = 233, TOP = 12, AH = 36, Y0 = 78, DY = 31;
+var cur = 0, NS = "http://www.w3.org/2000/svg";
+var svg = document.getElementById("seq");
+function E(tag, attrs, text) { var e = document.createElementNS(NS, tag); for (var k in attrs) e.setAttribute(k, attrs[k]); if (text != null) e.textContent = text; return e; }
+function ax(i) { return X0 + i * DX; }
+function render() {
+  var defs = svg.querySelector("defs");
+  while (svg.lastChild && svg.lastChild !== defs) svg.removeChild(svg.lastChild);
+  var H = Y0 + MSGS.length * DY + 36;
+  svg.setAttribute("viewBox", "0 0 880 " + H);
+  ACTORS.forEach(function (a, i) {
+    svg.appendChild(E("line", { x1: ax(i), y1: TOP + AH, x2: ax(i), y2: H - 14, "class": "life" }));
+    var g = E("g", { "class": "actor" });
+    g.appendChild(E("rect", { x: ax(i) - 84, y: TOP, width: 168, height: AH }));
+    g.appendChild(E("text", { x: ax(i), y: TOP + AH / 2 + 4, "text-anchor": "middle", "font-size": a.label.length > 20 ? 9.5 : 10.5 }, a.label));
+    svg.appendChild(g);
+  });
+  MSGS.forEach(function (m, i) {
+    var on = i === m.step, y = Y0 + i * DY;
+    var a = ACTORS.findIndex(function (x) { return x.id === m.from; }), b = ACTORS.findIndex(function (x) { return x.id === m.to; });
+    var x1 = ax(a), x2 = ax(b);
+    if (a === b) {
+      svg.appendChild(E("path", { d: "M" + (x1 + 12) + "," + y + " h28 v-13 h-28", "class": "msg" + (on ? " hot" : ""), opacity: on ? 1 : .35 }));
+      svg.appendChild(E("text", { x: x1 + 46, y: y - 12, "class": "msg-lab" + (on ? " hot" : ""), opacity: on ? 1 : .5 }, m.label));
+    } else {
+      var dir = x2 > x1 ? 1 : -1;
+      svg.appendChild(E("line", { x1: x1 + dir * 10, y1: y, x2: x2 - dir * 12, y2: y, "class": "msg " + m.kind + (on ? " hot" : ""), opacity: on ? 1 : .32 }));
+      svg.appendChild(E("text", { x: (x1 + x2) / 2, y: y - 6, "class": "msg-lab" + (on ? " hot" : ""), "text-anchor": "middle", opacity: on ? 1 : .5 }, m.label));
+    }
+  });
+  document.getElementById("et").textContent = STEPS[cur].t;
+  document.getElementById("eb").textContent = STEPS[cur].b;
+  document.getElementById("es").textContent = STEPS[cur].s;
+  document.getElementById("current").textContent = cur + 1;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").onclick = function () { if (cur > 0) { cur--; render(); } };
+document.getElementById("next").onclick = function () { if (cur < STEPS.length - 1) { cur++; render(); } };
+document.getElementById("reset").onclick = function () { cur = 0; render(); };
+render();
+window.__viz = { set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); }, get: function () { return cur; }, steps: STEPS };
+</script>
+</body>
+</html>
