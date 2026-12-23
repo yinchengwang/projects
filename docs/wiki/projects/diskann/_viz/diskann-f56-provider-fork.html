@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>删除请求在 provider 那一层分叉</title>
+<!-- viz:
+project: diskann
+source: diskann-providers/src/model/graph/provider/async_/table_delete_provider.rs#TableDeleteProviderAsync
+kind: flow-chart
+steps: 4
+-->
+<style>
+body{font-family:"Segoe UI","Microsoft YaHei",sans-serif;margin:0;padding:18px;background:#f5f7fa;color:#1c2733}
+h1{font-size:18px;margin:0 0 4px}
+p.sub{margin:0 0 12px;font-size:13px;color:#4c5d70}
+.diag{display:flex;flex-direction:column;gap:5px;max-width:900px}
+.box{border:1.5px solid #c7d3e0;border-radius:8px;padding:8px 12px;background:#fff;font-size:13px;transition:all .2s}
+.box.hi{border-color:#1f5f99;background:#eaf1f9;box-shadow:0 0 0 2px rgba(31,95,153,.12)}
+.box.ok{border-color:#2e8b57;background:#e8f6ee}
+.box.warn{border-color:#b45309;background:#fff6e2}
+.arrow{color:#64748b;font-size:12px;padding-left:26px}
+.ctl{margin-top:12px;display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+button{font:inherit;font-size:12px;padding:6px 12px;border-radius:6px;border:1px solid #9fb3c8;background:#fff;cursor:pointer}
+button.on{background:#1f5f99;color:#fff;border-color:#1f5f99}
+.note{margin-top:10px;padding:8px 12px;background:#fff8e6;border-left:3px solid #c28a1a;font-size:13px}
+</style></head>
+<body>
+<h1>同一个 <code>delete(context, gid)</code>，落到不同的 provider 就是不同的事</h1>
+<p class="sub">已确认的三种实现行为。点选看每条路径对“编号是否可复用”的答复。</p>
+<div class="diag" id="diag"></div>
+<div class="ctl" id="ctl"></div>
+<div class="note" id="note"></div>
+<script>
+const P=[
+ {name:'DefaultProvider + TableDeleteProviderAsync',steps:[
+   'DiskANNIndex::inplace_delete_inner → data_provider.delete(context, id)',
+   'TableDeleteProviderAsync::delete(gid)：fetch_or(mask, AcqRel) 置位',
+   'status_by_internal_id → Deleted；搜索 post-process 会过滤',
+   'inplace_delete 继续：补边、剪枝，最后 drop_adj_list(vector_id) 清空它的邻接表',
+   '编号仍占着；真正释放要等无入边后显式 release（见 f56 正文）'
+ ],note:'软删除的字面落点：delete_table 的一位原子忙，内存里只占一位（32 个编号共用 AtomicU32）。不搬动向量、不解映射，只让查询与 provider 从此看到 Deleted。'},
+ {name:'BfTreeProvider',steps:[
+   'inplace_delete_inner → data_provider.delete(context, id)',
+   'BfTreeProvider::delete：full_vectors.delete_vector(id) + quant_vectors.delete_vector(id)',
+   '向量字节本身被移除；注释说邻接清理由 drop_adj_list 负责',
+   'status_by_internal_id 由底层存储是否还含该条目决定',
+   'release 是空实现：没有额外复用登记，编号是否重来取决于底层对象'
+ ],note:'同一个 trait 文档里“编号仍可能可达”的前提在本 provider 不成立：traits 说 delete 可以马上抹掉数据，这正是 VisitedAndTopK 要先 get_delete_element 捕获再删的原因。'},
+ {name:'diskann-inmem Provider（R）',steps:[
+   'inplace_delete_inner → data_provider.delete(context, id)',
+   'mapping.occupied_entry(gid) 预留映射条目，拿不到就返回“id already deleted”',
+   'Representation::retire(internal)：槽位标 RETIRING、清可读位、编号进 EBR 队列',
+   '映射 entry.delete() 才释放外部编号（两个动作都成功才提交）',
+   'release(_context, _id) → Ok(())：无操作；真正复用由 Store::try_drain 回收'
+ ],note:'与内存别的 provider 不同：inmem 把“不可读”和“可复用”交给 epoch 回收系统；软删不丢向量，可复用要等所有旧 guard 离开。外部是软删还是硬删取决于这一层的实现。'}
+];
+let cur=0;
+function draw(){
+ const p=P[cur];const d=document.getElementById('diag');d.innerHTML='';
+ p.steps.forEach((s,i)=>{if(i>0){const a=document.createElement('div');a.className='arrow';a.textContent='▼';d.appendChild(a)}const b=document.createElement('div');b.className='box '+(i===p.steps.length-1?(cur===0?'warn':'ok'):'hi');b.textContent=s;d.appendChild(b)});
+ document.getElementById('note').textContent=p.note;
+ const c=document.getElementById('ctl');c.innerHTML='';
+ P.forEach((x,i)=>{const b=document.createElement('button');b.textContent=x.name;if(i===cur)b.className='on';b.onclick=()=>{cur=i;draw()};c.appendChild(b)});
+}
+draw();
+</script>
+</body></html>
