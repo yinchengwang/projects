@@ -57,7 +57,7 @@ refs:
 
 ### 二是基线与间隔各自计算，再用 max 选更近下界
 
-函数根据 `(interval_based, state.checkout_baseline)` 组合。两者都没有值则返回 `None`；只有其中一个就用它；两个都有则 `a.max(b)`。这表示取较新的下界，而不是“把两个时间相加”“取较短间隔”、或者时间主张越新就一定重新扫描更多数据。例如发送时 `now` 是 T3，配置允许陈旧二十秒，窗口项是 `T3 - 20s`；先前的显式最新视图基线是 `T2`，且 `T2` 更晚于这个计算结果，就以 `T2` 为准。反过来，间隔取零时它等于当前时刻，比过去的基线新，所以更要按当前时刻要求。测试直接验证上述组合，且 `checkout_latest()` 在间隔为 `None` 时仍让读取有头。
+函数根据 `(interval_based, state.checkout_baseline)` 组合。两者都没有值则返回 `None`；只有其中一个就用它；两个都有则 `a.max(b)`。这表示取较新的下界，而不是“把两个时间相加”“取较短间隔”、或者时间主张越新就一定重新扫描更多数据。例如发送时 `now` 是 T3，配置允许陈旧二十秒，窗口项是 `T3 - 20s`；若先前显式最新视图的基线是 `T2` 且 `T2` 晚于窗口项，则以 `T2` 为准。反过来，间隔取零时它等于当前时刻，比过去的基线新，所以更要按当前时刻要求。测试直接验证上述组合，且 `checkout_latest()` 在间隔为 `None` 时仍让读取有头。
 
 ### 三是 checkout_latest 特殊：清掉此前的版本追踪，但保留一个时间基线
 
@@ -75,23 +75,23 @@ generation 是另一个轴。异步请求在发出前拍到 `FreshnessHeaders`�
 
 `track_write_version` 在写入成功回包中得到一个已提交版本，若是非零，用 `update_if_current` 在同一代将 `state.min_version` 更新为已有值与新值的较大者。`FreshnessHeaders::apply` 才将它送出。事务或更新等不同写入路径并非都只有一个统一结构，但其中的适配器会按各自返回版本追踪；构造新快照不是仅根据“发生一次成功 HTTP 调用”自动猜数，数据版本来源和返回类型在较广的实现中有独立处理。
 
-`track_read_version` 和 `track_read_version_for_generation` 管理的是 `min_read_version`，由成功表响应里的数据版本或其它强类型数据版本字段获得，总体也是已有最大值。源码明确区分两类目的：写结果证明自己写过，可以要求读见此写；读响应又证明服务方当前可见另一个已提交版本，后续读要求至少看见这个版本，从而帮助跨负载均衡节点的读不回退。服务器可能发出一个版本比自己刚写的更高，读取它之后的后续要求就应包含那个更高的已观察提交版本。此处不以 WAL 条目 id 充数，也没有把请求追踪 id 转成新增的版本要求。`0` 和缺失头被忽略，以保持同旧服务器的互通，避免把无效值变为永不满足的约束。
+`track_read_version` 和 `track_read_version_for_generation` 管理的是 `min_read_version`，由成功表响应里的数据版本或其它强类型数据版本字段获得，总体也是已有最大值。源码明确区分两类目的：写结果证明自己写过，可以要求读见此写；读响应又证明服务方当前可见另一个已提交版本，后续读要求至少看见这个版本，从而帮助跨负载均衡节点的读不回退。若服务端发出的版本比本句柄刚写入的更大，后续要求也应包含那个更高的已观察提交版本。此处不以 WAL 条目 id 充数，也没有把请求追踪 id 转成新增的版本要求。`0` 和缺失头被忽略，以保持同旧服务器的互通，避免把无效值变为永不满足的约束。
 
 ### 六是一次实际查询在什么时刻拍快照、什么时候挂上
 
-`execute_query` 先构建请求和超时头，调 `snapshot_read_state().await`；它把其中 `version` 交给 `prepare_query_bodies` 决定有着版本体还是 latest，再让每个请求通过 `send_with_freshness(req, true, read_snapshot.freshness)`。这里 `read_snapshot.freshness` 在构造多个查询请求时复用，不是每条分别取一个新时刻。即使多向量请求共用最初的写/读要求，服务端各返回的版本仍通过请求携带的代号参与后续状态更新；不能仅因一次响应说版本已高，就替另一个还在执行的请求重写请求头。
+`execute_query` 先构建请求和超时头，调 `snapshot_read_state().await`；它把其中 `version` 交给 `prepare_query_bodies` 决定有无版本体还是 latest，再让每个请求通过 `send_with_freshness(req, true, read_snapshot.freshness)`。这里 `read_snapshot.freshness` 在构造多个查询请求时复用，不是每条分别取一个新时刻。即使多向量请求共用最初的写/读要求，响应版本仍通过请求携带的代号参与后续状态更新；不能仅因一次响应说版本已高，就替另一个还在执行的请求重写请求头。
 
 `FreshnessHeaders::apply` 对头只有存在时才加：时间用 `dt.to_rfc3339()`，版本使用十进制字符串。通用 `send` 同样会在调用处拍头快照；`send_with_retry` 收到的是已构造好的请求，重试仍带同一份头，而不是每次尝试拿更新版本或新的发送时间。如果调用过程里里外正在推进状态，构造前拿到哪一代、版本上界只看相应快照何时发出和回包何时被认；因此计时统计需要观测发送请求头与回包，而不是用本地紧邻两次调用的时刻代替线上取头时点。
 
 ### 七是响应观察不是自动兑现读要求
 
-`send_with_freshness` 在发送成功后，仅当 `status().is_success()` 才调用 `freshness_request.observe_headers(&self.freshness, res.1.headers())`。传输失败、错误状态或无法解析的版本号不应凭空将水位前移。查询会用另一些路径，将响应头或已知的强类型版本再回填到状态；不能由此推出每一种错误尝试都登记版本。`observe_headers` 仅从可解析的 `x-lancedb-version` 取数字；存在一个尚未读取数据的成功响应，也只说明该响应对该版本有承诺，并不代表所有分片都已交付、所有读要求已经完整满足。
+`send_with_freshness` 在发送成功后，仅当 `status().is_success()` 才调用 `freshness_request.observe_headers(&self.freshness, res.1.headers())`。传输失败、错误状态或无法解析的版本号不应凭空将水位前移。查询会用另一些路径，将响应头或已知的强类型版本再回填到状态；不能由此推出每一种错误尝试都登记版本。`observe_headers` 仅从可解析的 `x-lancedb-version` 读取版本数字；存在一个尚未读取数据的成功响应，只说明该响应带出版本信息，不表示所有分片都已交付或所有读要求已经完整满足。
 
-另外，读响应回报可以对 `min_read_version` 进行另外的更新，但 `min_timestamp` 不会因为一次响应到达就自动变成那次的本地当前时间；本页代码中的时间来自 interval 和 `checkout_baseline` 的组合。把服务端所给版本、时间头、新墙钟和旧 checkout 时间视为六种不同量，有助于解释为什么没有时间头也可能存在可用的版本约束，以及为何有头也不会保证下一次调用总得到同一个对象。
+另外，读响应回报可以更新 `min_read_version`，但 `min_timestamp` 不会因为一次响应到达就自动变成那次的本地当前时间；本页代码中的时间来自 interval 和 `checkout_baseline` 的组合。把服务端所给版本、时间头、新墙钟和旧 checkout 时间视为六种不同量，有助于解释为什么没有时间头也可能存在可用的版本约束，以及为何有头也不会保证下一次调用总得到同一个对象。
 
 ### 八是读一致性对外显示、默认值和客户端返回的边界
 
-`RestfulLanceDbClient` 的 `read_consistency_interval` 是 `Option<Duration>`，远端数据库选项可带入，连接处也有公开查询间隔的接口。而远端 `Database::read_consistency` 在本仓直接返回 `Error::NotSupported`，消息是拿读取一致性尚不受 LanceDB Enterprise 支持。**能配置并发送这一个头部，不等于远端调用能够返回通用 `ReadConsistency` 枚举的完整状态。** 也不要因为默认没有头，就把 `RemoteDatabase::read_consistency` 的返回值当作 `Manual`：它返回的是错误。远端配置、其他后端和该 trait 方法的继承层次要分开看。
+`RestfulLanceDbClient` 的 `read_consistency_interval` 是 `Option<Duration>`，远端数据库选项可带入，连接处也有公开查询间隔的接口。而远端 `Database::read_consistency` 在本仓直接返回 `Error::NotSupported`，消息是拿读取一致性尚不受 LanceDB Enterprise 支持。**能配置并发送这一个头部，不等于远端调用能够返回通用 `ReadConsistency` 枚举的完整状态。** 也不要因为默认没有头，就把它当作 `RemoteDatabase::read_consistency` 成功返回的某个枚举值；该方法在这里直接返回错误。远端配置、其他后端和该 trait 方法的继承层次要分开看。
 
 应对读要求，需要端到端核对发送头和服务端能力。客户端适配器的结构只有请求侧新鲜度字段，没有给服务端缓存的命中年龄留一个回包槽；也不应该从此处推导出统一的缓存年龄检查公式。这里可信的做法是解释本端怎样确定和附上要求，以及什么会阻止旧回复把结果写入状态；对服务端读新鲜度必须承认仓库边界，不补写未见的原始代码。
 

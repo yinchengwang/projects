@@ -44,7 +44,7 @@ refs:
 - **能力与缓存**：`server_version: ServerVersion`、`sql_client: Option<SqlClient>`、`schema_cache`、`blob_ranges_supported`、`blob_locations_supported`。命名空间路径同时影响列表所在的位置、名称组装的标识和后续响应的归属。这些字段只在相应请求构造中使用，分支选择与版本钉住不是同一个无条件的查询筛选器。缓存中的数值只是响应或先前请求所得的元信息，不能替代本次处理输入和执行检查。
 
 `server_version` 用来决定某些可选协议能否走，不应与一次查询目标的 `version` 混成一个数字。`sql_client` 的存在影响哪些 SQL 相关方法可达，也是能力拒绝的分支。后两个原子布尔从成功描述响应更新，属于可由服务端选择的协议；有 schema 缓存，也不意味着有同名表的权威存在性缓存。业务结果如 `OpenTableRequest` 和 `CreateTableRequest` 是解析后的调用输入，不是 HTTP 报文本身；同样，方法返回的 `IndexConfig` 要经适配器按协议解释，远程协议 JSON 字段和客户端结构不可一一按名字对齐。清楚这些结构各自的角色，才能判断一个拒绝到底发生在输入封装、能力判定还是服务器执行阶段。
-- **一致性**：`freshness: Arc<Mutex<FreshnessState>>`。它在不同请求间共享同一句柄时间线，写回和 checkout 的规则由另一页展开，不属于远程方法的网址表。
+在 `freshness: Arc<Mutex<FreshnessState>>` 之外，还有用于区分句柄视图与能力的状态。它在不同请求间共享同一句柄时间线，这一约束记录在其结构体字段中，由另一页展开。，不属于远程方法的网址表。
 
 `RemoteDatabase` 持有 `client`、`sql_client`、`table_cache` 和版本等状态。`table_cache` 中可查到版本；`open_table` 却明确注释每次打开都要有自己的 checkout、模式缓存和新鲜度状态，缓存命中不能把旧 `RemoteTable` 对象整个复给调用者，而是新建适配器。泛型 `S: HttpSend` 可替换发送器；`RestfulLanceDbClient::send` 返回 `(request_id, Response)`，由方法适配器继续调用 `check_response` 或 `RequestResultExt` 的错误转换。
 
@@ -58,13 +58,13 @@ refs:
 
 `RemoteDatabase::list_tables` 从请求 `id` 取命名空间切片，通过 `namespace_identifier` 生成标识，拼 `/v1/namespace/{}/table/list`。设置 `limit` 与 `page_token` 时把参数放入 query，发送后 `check_response`、解析服务器版本并读 JSON。返回 `ListTablesResponse` 之前，还逐一验证能构造表标识，把“键路径”和获取的版本放入 `table_cache`。因此路由不在一个底层万能 `send_rpc` 里按名字查字典；每个接口把字段如何展示成 HTTP 的动作写清。
 
-`RemoteDatabase::create_table` 分两步。第一，先在请求入口检查 `write_options.lance_write_params` 的显式限制，尤其指出 `initial_bases` 与 `allow_external_blob_outside_bases`；再检查通用 `write_options`、`location`、`namespace_client`。分析源码可见注释说明这是为了防止服务器静默采用另一套格式或忽略数据放置意图。随后才读取 `request.data.schema()`、用 `create_body(request.data.scan_as_stream()).await?` 构造上传体、拼名称与 mode。校验不接受为什么某些值是 `Some`，所以“选对所有后端支持参数”也不应保证原样远传。
+`RemoteDatabase::create_table` 的第一层是在请求入口检查 `write_options.lance_write_params` 的限制，明确指出 `initial_bases` 与 `allow_external_blob_outside_bases`；第二层检查通用 `write_options`、`location`、`namespace_client`。源码注释说明这是为了防止服务器静默采用另一套格式或忽略数据放置意图。随后才读取 `request.data.schema()`、用 `create_body(request.data.scan_as_stream()).await?` 构造上传体并拼名称与 mode。校验不接受“相应选项缺省”，所以选对后端所支持的主体参数，也不应推断所有本地选项能原样输送。
 
-### 三是 open_table 校验先于任何访问，再从证书式响应装配新句柄
+### 三是 open_table：先校验，再以 describe 响应装配新句柄
 
 `RemoteDatabase::open_table` 对 `index_cache_size`、`lance_read_params`、`location`、`namespace_client`、`managed_versioning` 中已提供的选项逐一报 `Error::NotSupported`，并指名字段。源码特意在 table_cache 查找前做这一步，已存在的缓存不是绕过本句柄参数的借口。通过后构造 identifier、cache_key，按缓存是否命中选支路：两边都发 `POST /v1/table/{identifier}/describe/`，但准备与消费不同。
 
-命中分支带 `{}` JSON 请求、走 `send_with_retry`，专拿响应头更新的协议能力；版本取缓存里的值。未命中分支不带同样的空 JSON、确认存在之后解析版本，先复制描述头再把响应体转文本，交给 `seed_schema` 预热模型；若创建标识/表标识不符协议，照样会在响应检查中失败。某版本缓存存在也不能省去 describe：响应仍要解释，被其他连接删除后的表也不该因为旧缓存继续给出看似有效的新句柄。表名查询、克隆和创建等分支在各自的版本一致/存在性规则下写缓存。两类 describe 都走 `handle_table_not_found` 与 `check_response`，结果类型从这一层扩展出来，错误不是用字符串拼装判断。
+命中分支带 `{}` JSON 请求、走 `send_with_retry`，专拿响应头更新的协议能力；版本取缓存里的值。未命中分支不带同样的空 JSON、确认存在之后解析版本，先复制描述头再把响应体转文本，交给 `seed_schema` 预热模型；若创建标识/表标识不符协议，照样会在响应检查中失败。未命中分支先确认存在并解析响应版本，再复制描述头并把响应体转文本，交给 `seed_schema` 预热模式。两条支路都先确认表存在，缓存命中仅省略版本获取与首次 schema 解析，随后各自建立带目录缓存能力位的新对象；缓存里的版本不替代实际 describe 的检查。
 
 ### 四是读查询有专属的请求路径，表句柄固定了选择
 

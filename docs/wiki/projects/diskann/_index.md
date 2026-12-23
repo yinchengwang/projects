@@ -146,6 +146,7 @@ refs:
 - **v2 新增**：[`f52-inverted-index-posting-list-intersection.md`](f52-inverted-index-posting-list-intersection.md) —— 倒排索引与 posting list 求交：字段值编码成 KV 键，值下挂文档位图，AND 时把位图逐项求交
 - **v2 新增**：[`f53-beta-filter-label-distance-offset.md`](f53-beta-filter-label-distance-offset.md) —— Beta 过滤：只对命中标签的候选乘折扣，借优先队列改变图搜索方向
 - **v2 新增**：[`f54-inline-beta-document-strategy.md`](f54-inline-beta-document-strategy.md) —— 内联 Beta 文档策略：外层放缩并筛选结果，内层算分数与决定导航
+- **v2 新增**：[`f55-inplace-delete-neighbor-repair.md`](f55-inplace-delete-neighbor-repair.md) —— 就地删除与邻居修复：只改局部入边，用近似候选补边，再交由剪枝与整理收尾
 
 ## 关键取舍
 

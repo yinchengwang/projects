@@ -35,7 +35,7 @@ refs:
 
 ## 数据结构长什么样
 
-`IpcStreamBody` 的核心不是结果数组，而是四类可以同时存在的东西。最外层是 `Arc<Mutex<FreshnessState>>`、`expected_query_snapshot` 等表状态所属的对象，它们不参与单个批次的切帧。这里看到的结构体的关系如下，名称不是 C 布局或字段偏移表。
+`IpcStreamBody` 的核心不是结果数组，而是四类可以同时存在的东西。最外层还关联表状态所属对象，如 `Arc<Mutex<FreshnessState>>`、`expected_query_snapshot`，它们不参与单个批次的切帧。这里看到的结构体的关系如下，名称不是 C 布局或字段偏移表。
 
 - `IpcFraming`：持有 `chunks: BoxStream<'static, Result<Bytes, BoxError>>`、自己的 `chunk: Buffer`、当前 `frame: Frame`。`filling_chunk` 在 chunk 为空时拉取下一段。这里的箭头只表示“当前正在等下一段”；一个正常批次返回之后，下一次由流消费者 poll，而不是后台线程自己清空结果。
 - `IpcStreamBody`：持有 `framing`、尚待解码的 `chunk: Buffer`、Arrow 的 `StreamDecoder`，以及 `finished: bool`、`request_id: String`、`table_version: Option<u64>`、`batches: u64`、`rows: u64`。最后两个数是截至目前交付的批次和行数，不是即将读完才发现的总数。中断错误借它们说明已读多少。
