@@ -141,6 +141,8 @@ refs:
 - **v2 新增**：[`f47-disk-index-load-context-prefetch.md`](f47-disk-index-load-context-prefetch.md) —— 磁盘索引加载上下文：加载期预取与搜索期 IO 上限分属两个阶段
 - **v2 新增**：[`f48-search-io-limit-expand-budget.md`](f48-search-io-limit-expand-budget.md) —— 搜索 IO 上限：每次扩展按剩余额度取节点，超限在下一轮前停
 - **v2 新增**：[`f49-disk-index-reader-per-query-handles.md`](f49-disk-index-reader-per-query-handles.md) —— 磁盘索引读取器按查询新建：文件句柄随读取器归属，随 Drop 关闭
+- **v2 新增**：[`f50-label-expression-parse-depth-limit.md`](f50-label-expression-parse-depth-limit.md) —— 标签表达式解析与嵌套深度上限：把 JSON 过滤对象建成语法树，逻辑嵌套最多两层
+- **v2 新增**：[`f51-label-encoder-and-roaring-bitmap-store.md`](f51-label-encoder-and-roaring-bitmap-store.md) —— 标签编码与位图属性存储：字符串属性先编成 u64，再用 Roaring 位集合按内部 id 存取
 
 ## 关键取舍
 

@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>f51 RoaringAttributeStore 的字段排布：编码器、正向索引、反向索引三个共享状态</title>
+<!-- viz: project=diskann feature=label-encoder-and-roaring-bitmap-store
+     source: diskann-label-filter/src/encoded_attribute_provider/roaring_attribute_store.rs#RoaringAttributeStore
+     kind: struct-layout
+     steps: 4 -->
+<style>
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:#eef3f0;color:#1b2f31;font:14px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:16px;margin:0 0 4px;color:#173d37}
+.sub{color:#4e6660;font-size:12.5px;margin-bottom:10px}
+svg{display:block;width:100%;height:auto;background:#f4f8f6;border:1px solid #c9dcd6;border-radius:10px}
+.box{fill:#dcebe6;stroke:#4f8a7b;stroke-width:1.4}
+.subbox{fill:#f4f8f6;stroke:#7fa398;stroke-width:1.2}
+.inner{fill:#fbefe0;stroke:#c98a3d;stroke-width:1.2}
+.t{font-size:12.5px;fill:#173d37;font-weight:600}
+.t2{font-size:11px;fill:#4e6660}
+.t3{font-size:11px;fill:#7a4a12;font-weight:600;text-anchor:middle}
+.mono{font-family:Consolas,monospace;font-size:11.5px;fill:#173d37;font-weight:600}
+.note{font-size:11.5px;fill:#1b4a40;text-anchor:middle}
+</style>
+</head>
+<body>
+<h2>三个 Arc&lt;RwLock&lt;…&gt;&gt; 字段并排</h2>
+<div class="sub">RoaringAttributeStore&lt;IT&gt;：编码器把 Attribute 映成 u64；正向索引存“一个向量有哪些属性 id”，反向索引存“一个属性 id 被哪些向量命中”。</div>
+<svg viewBox="0 0 920 400" role="img" aria-label="结构体布局">
+  <!-- outer struct -->
+  <rect class="box" x="20" y="20" width="880" height="352" rx="12"/>
+  <text class="t" x="36" y="44">RoaringAttributeStore&lt;IT: VectorId + IntoUsize + AsyncFriendly&gt;</text>
+  <!-- col 1 -->
+  <rect class="subbox" x="40" y="62" width="270" height="292" rx="10"/>
+  <text class="mono" x="54" y="84">attribute_map: Arc&lt;RwLock&lt;AttributeEncoder&gt;&gt;</text>
+  <rect class="inner" x="56" y="96" width="238" height="72" rx="8"/>
+  <text class="t3" x="175" y="116">HashMap&lt;InternalAttribute, u64&gt;</text>
+  <text class="t2" x="68" y="136">键 = (field_name, attr_value)</text>
+  <text class="t2" x="68" y="154">值 = 分配的整数 id</text>
+  <rect class="inner" x="56" y="180" width="238" height="54" rx="8"/>
+  <text class="t" x="68" y="202">running_index: u64</text>
+  <text class="t2" x="68" y="222">下一个未分配的 id，从 0 起</text>
+  <text class="t2" x="56" y="258">· insert 返回已有或新分配的 id</text>
+  <text class="t2" x="56" y="276">· get 只查不增，未注册返回 None</text>
+  <text class="t2" x="56" y="294">· 按完整属性（名+值）哈希</text>
+  <text class="t2" x="56" y="312">· 注释：仅覆盖无关系运算符的查询</text>
+  <!-- col 2 -->
+  <rect class="subbox" x="325" y="62" width="270" height="292" rx="10"/>
+  <text class="mono" x="339" y="84">index: Arc&lt;RwLock&lt;RoaringTreemapSetProvider&lt;IT&gt;&gt;&gt;</text>
+  <rect class="inner" x="341" y="96" width="238" height="72" rx="8"/>
+  <text class="t3" x="460" y="116">HashMap&lt;IT, RoaringTreemap&gt;</text>
+  <text class="t2" x="353" y="136">键 = 向量内部 id（vec_id）</text>
+  <text class="t2" x="353" y="154">值 = 该向量属性 id 的位集合</text>
+  <text class="t2" x="341" y="192">· set_element：主题给 id 重新插入</text>
+  <text class="t2" x="341" y="210">· delete：按 vec_id 删掉整行</text>
+  <text class="t2" x="341" y="228">· AttributeAccessor 读的就是它</text>
+  <text class="t2" x="341" y="246">  （EncodedAttributeAccessor::new(index.clone())）</text>
+  <text class="t2" x="341" y="264">· IdentityHasher：u64 键直接当哈希</text>
+  <text class="t2" x="341" y="282">· RoaringTreemap 支持 u64 元素</text>
+  <!-- col 3 -->
+  <rect class="subbox" x="610" y="62" width="270" height="292" rx="10"/>
+  <text class="mono" x="624" y="84">inv_index: Arc&lt;RwLock&lt;RoaringTreemapSetProvider&lt;u64&gt;&gt;&gt;</text>
+  <rect class="inner" x="626" y="96" width="238" height="72" rx="8"/>
+  <text class="t3" x="745" y="116">HashMap&lt;u64, RoaringTreemap&gt;</text>
+  <text class="t2" x="638" y="136">键 = 属性 id（attr_id）</text>
+  <text class="t2" x="638" y="154">值 = 命中该属性的 vec_id 集合</text>
+  <text class="t2" x="626" y="192">· 写入时 insert(attr_id, vec_id)</text>
+  <text class="t2" x="626" y="210">· 覆盖前按旧集合逐 attr_id 擦除</text>
+  <text class="t2" x="626" y="228">· 注意：元素亦是 u64（vec_id 转来）</text>
+  <text class="t2" x="626" y="246">· 未在删除时清空空条目</text>
+  <text class="t2" x="626" y="264">· 与 index 共用同一把锁型，不共用锁</text>
+  <!-- notes -->
+  <text class="note" x="460" y="384">三个字段各自独立加锁：attribute_map → index → inv_index 固定顺序；查询侧只持 index 的读锁。</text>
+</svg>
+</body>
+</html>
