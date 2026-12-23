@@ -117,6 +117,8 @@ refs:
 - **v2 新增**：[`f48-attend-online-softmax.md`](f48-attend-online-softmax.md) —— attend：在线 softmax 与跨分片注意力合并；同一最大与分母同步重标度，RAM 延续 carry，GPU 归一分支另行合并
 - **v2 新增**：[`f49-maxsim-late-interaction.md`](f49-maxsim-late-interaction.md) —— maxsim：晚交互评分与多词行聚合；每查询词在文档词行中取最大，再跨查询词求和；走图提名与扫描各有范围
 - **v2 新增**：[`f50-shared-key-multivector.md`](f50-shared-key-multivector.md) —— 共享键的多向量条目；每行独立节点，导出按行计而折叠按键聚合；`get` 的预算不等于命中数
+- **v2 新增**：[`f51-key-width-uuid.md`](f51-key-width-uuid.md) —— 键宽与 128 位 UUID；统一键、整数尾部大端与单向宽化。
+- **v2 新增**：[`f52-key-lookup-fanout.md`](f52-key-lookup-fanout.md) —— 键查找扇出；分片枚举、按预算回读、真实总数与导出槽分离。
 
 ## 关键取舍
 
