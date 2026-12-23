@@ -185,3 +185,4 @@ USearch 与主核（多模态数据库内核）在五个核心问题上给出同
 - **v2 新增**：[`f64-blocking-files.md`](f64-blocking-files.md) —— 阻塞文件工具：偏移寻址与内存映射两种读法
 - **v2 新增**：[`f65-manifest-atomic-replace.md`](f65-manifest-atomic-replace.md) —— 清单的原子替换：写满一份新文件，再用一次改名换名
 - **v2 新增**：[`f66-vram-residency.md`](f66-vram-residency.md) —— VRAM 驻留：整张图放上显卡，查询向量传上去、结果读回来
+- **v2 新增**：[`f67-checkpoint-residency-consistency.md`](f67-checkpoint-residency-consistency.md) —— 分片检查点在显存与磁盘上的一致性
