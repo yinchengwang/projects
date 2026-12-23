@@ -153,6 +153,9 @@ refs:
 - **v2 新增**：[`f59-slot-state-machine-publish-order.md`](f59-slot-state-machine-publish-order.md) —— 槽位状态机与发布顺序：Tag 的五种取值决定谁能读，Release 与 Acquire 决定何时能读
 - **v2 新增**：[`f60-free-id-allocation-reuse.md`](f60-free-id-allocation-reuse.md) —— 自由 ID 分配与复用：Freelist 先取回收队列，空了才铸新号，再不够就合作扫描与推进纪元
 - **v2 新增**：[`f61-multithreaded-minibatch-parallel-insert.md`](f61-multithreaded-minibatch-parallel-insert.md) —— 多线程插入的 minibatch 并行：max_minibatch_par 同时管分片数、任务数与各个并行阶段
+- **v2 新增**：[`f62-bftree-provider-assembly.md`](f62-bftree-provider-assembly.md) —— Bf-Tree Provider 装配：一套算法、三种存储、各自的键空间
+- **v2 新增**：[`f63-bftree-provider-id-mapping.md`](f63-bftree-provider-id-mapping.md) —— 外部 ID 与内部 ID：BfTreeProvider 选的是身份映射，不建映射表
+- **v2 新增**：[`f64-bftree-adjacency-striped-locks.md`](f64-bftree-adjacency-striped-locks.md) —— Bf-Tree 邻接表与条带锁：n+1 个单元的条目、一把乘法哈希、读无锁写加锁
 
 ## 关键取舍
 
