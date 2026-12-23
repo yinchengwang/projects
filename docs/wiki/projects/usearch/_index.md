@@ -192,3 +192,4 @@ USearch 与主核（多模态数据库内核）在五个核心问题上给出同
 - **v2 新增**：[`f71-python-deferred-polling.md`](f71-python-deferred-polling.md) —— Python 延迟调用与协程友好轮询
 - **v2 新增**：[`f72-javascript-native-addon.md`](f72-javascript-native-addon.md) —— JavaScript 原生附加模块与包装层
 - **v2 新增**：[`f73-rust-cmake-binding.md`](f73-rust-cmake-binding.md) —— Rust crate：构建脚本驱动 CMake，接收器与竞技场约束输出所有权
+- **v2 新增**：[`f74-shared-binding-contract.md`](f74-shared-binding-contract.md) —— 多语言绑定共享同一 C 契约，覆盖范围与错误出口各自核对
