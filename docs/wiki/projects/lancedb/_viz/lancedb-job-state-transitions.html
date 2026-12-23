@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>从提交到终态：未知状态与等待超时怎么走</title>
+<!-- viz: project=lancedb feature=job-handle-terminal-polling
+     source: rust/lancedb/src/remote/job.rs#wait_with_progress
+     kind: step-machine
+     steps: 7 -->
+<style>
+*{box-sizing:border-box}
+body{margin:0;padding:14px 16px;background:#f3f8f6;color:#1b2f31;font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h1{font-size:17px;margin:0 0 3px;color:#0f3d33}
+.sub{font-size:12.5px;color:#415f5a;margin-bottom:10px;font-weight:600}
+.chart{display:flex;gap:10px;flex-wrap:wrap;align-items:stretch}
+.node{border:1px solid #cfdcd8;border-radius:10px;padding:7px 11px;background:#f7faf9;min-width:110px;cursor:pointer;transition:.15s}
+.node .k{font-family:Consolas,monospace;font-size:10.5px;color:#48706a}
+.node .v{font-weight:700;font-size:12.5px}
+.node.on{background:#176b55;border-color:#176b55;color:#fff}
+.node.on .k{color:#c9e7dd}
+.node.dim{opacity:.45}
+.node.err{border-style:dashed;border-color:#c97a63}
+.node.err.on{background:#a8452b;border-color:#a8452b}
+.edge{display:flex;align-items:center;color:#8a9a98;font-size:12px}
+.steps{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+.steps button{font:inherit;font-size:11.5px;border:1px solid #cfdcd8;border-radius:7px;padding:5px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.steps button.primary{background:#176b55;border-color:#176b55;color:#fff;font-size:12.5px;padding:7px 14px}
+.steps button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:#6c7d7f}
+.stepno b{color:#14705a;font-size:13px}
+.explain{margin-top:9px;border:1px solid #cfdcd8;border-radius:8px;background:#f7faf9;padding:10px 12px;min-height:66px}
+.explain .title{font-weight:700;font-size:12.5px;color:#123f39;margin-bottom:3px}
+.explain .body{font-size:11.5px;line-height:1.7}
+.explain .sym{margin-top:6px;font-size:10.5px;color:#6c7d7f;font-family:Consolas,monospace;background:#fff;border:1px solid #cfdcd8;border-radius:5px;padding:3px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h1>从提交到终态：未知状态与等待超时怎么走</h1>
+<div class="sub">实心表示此刻所在的状态；点任意方框可查看它的含义。</div>
+<div class="chart">
+  <div class="node" data-id="start"><div class="k">Job::new / opened</div><div class="v">尚未观察</div></div>
+  <div class="edge">→</div>
+  <div class="node" data-id="describe"><div class="k">/v1/jobs/describe</div><div class="v">取一份描述</div></div>
+  <div class="edge">→</div>
+  <div class="node" data-id="active"><div class="k">IN_PROGRESS / Other</div><div class="v">继续等待</div></div>
+  <div class="edge">→</div>
+  <div class="node" data-id="done"><div class="k">DONE / succeeded</div><div class="v">TerminalResult</div></div>
+</div>
+<div class="chart" style="margin-top:8px">
+  <div class="node err" data-id="failed"><div class="k">FAILED / TIMED_OUT</div><div class="v">JobFailed</div></div>
+  <div class="edge">·</div>
+  <div class="node err" data-id="cancelled"><div class="k">CANCELLED</div><div class="v">JobCancelled</div></div>
+  <div class="edge">·</div>
+  <div class="node err" data-id="timeout"><div class="k">JobWaitOptions.timeout</div><div class="v">Error::Timeout</div></div>
+</div>
+<div class="steps">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">7</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+
+<script>
+var NODES={
+ start:{t:"尚未观察",b:"句柄刚建好，缓存里没有状态；第一次描述以前既不知道状态也不知道类型。"},
+ describe:{t:"取一份描述",b:"fetch_description 向 /v1/jobs/describe 发一次 POST，带同一个 job_id 和一个新的 request_id；后续每个动作都从这份描述重新判断。"},
+ active:{t:"继续等待",b:"IN_PROGRESS（以及未知的 Other 字符串）都不是终态；回调先看这份描述，然后睡一段时间再取下一份。"},
+ done:{t:"TerminalResult",b:"DONE 立刻用这一次的 request_id 与 result 构造 TerminalResult；类型化句柄再把它解码成 T。"},
+ failed:{t:"JobFailed",b:"FAILED 把服务端 failure 转成 JobFailure，并在有 terminal_server 时把构建信息补进消息。"},
+ cancelled:{t:"JobCancelled",b:"CANCELLED 形成取消终态；取消请求本身只负责发出，是否取消由后面的描述确认。"},
+ timeout:{t:"Error::Timeout",b:"wait_with_options 的截止到期时整个等待返回 Timeout：轮询停止，作业不改状态，可以再等或重新挂接。"}
+};
+var STEPS=[
+ {on:["start","describe"],title:"① 发起第一次描述",body:"没有先等满一个间隔，直接向 describe 接口要第一份记录。",sym:"wait_with_progress / fetch_description"},
+ {on:["describe","active"],title:"② 遇到运行中",body:"把描述交给进度回调，判定仍为运行中，跳过终态出口。",sym:"JobState::InProgress"},
+ {on:["describe","active"],title:"③ 遇到未知字符串",body:"旧式折叠把它归为 Other 并原样上报，循环照走，绝不当作成功。",sym:"JobState::Other"},
+ {on:["describe","active","timeout"],title:"④ 退避与截止",body:"睡 INITIAL_POLL_INTERVAL，之后翻倍到 MAX_POLL_INTERVAL 封顶；若调用方设了截止，睡到一半也会返回 Timeout。",sym:"INITIAL_POLL_INTERVAL / MAX_POLL_INTERVAL / timeout_at"},
+ {on:["describe","done"],title:"⑤ 到达成功",body:"状态为 DONE 时取 result 与 request_id，返回 TerminalResult，解码交给类型化句柄。",sym:"DescribeJobResponse::state / TerminalResult::remote"},
+ {on:["describe","failed","cancelled"],title:"⑥ 到达失败或取消",body:"失败保留 JobFailure 并尽量标注持久终态的服务器版本；取消直接返回 JobCancelled。",sym:"ReportedFailure / JobFailed / JobCancelled"},
+ {on:["timeout"],title:"⑦ 超时不是终态",body:"截止只是结束这一次等待：不调取消、不标失败、不丢缓存，保留句柄或编号重新来。",sym:"JobWaitOptions::timeout / Error::Timeout"}
+];
+var cur=0;
+function render(){
+  var s=STEPS[cur];
+  document.querySelectorAll('.node').forEach(function(el){
+    var id=el.getAttribute('data-id');
+    el.classList.toggle('on',s.on.indexOf(id)>=0);
+    el.classList.toggle('dim',s.on.indexOf(id)<0);
+  });
+  document.getElementById('explain').innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById('cur').textContent=cur+1;
+  document.getElementById('prev').disabled=cur===0;
+  document.getElementById('next').disabled=cur===STEPS.length-1;
+}
+document.querySelectorAll('.node').forEach(function(el){
+  el.addEventListener('click',function(){
+    var n=NODES[el.getAttribute('data-id')];
+    document.getElementById('explain').innerHTML='<div class="title">'+n.t+'</div><div class="body">'+n.b+'</div>';
+  });
+});
+document.getElementById('prev').addEventListener('click',function(){if(cur>0){cur--;render();}});
+document.getElementById('next').addEventListener('click',function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById('reset').addEventListener('click',function(){cur=0;render();});
+render();
+</script>
+</body>
+</html>

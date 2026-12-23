@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>轮询等待、事件历史与取消三条通路</title>
+<!-- viz: project=lancedb feature=job-handle-terminal-polling
+     source: rust/lancedb/src/remote/job.rs#RemoteJob
+     kind: sequence-diagram
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--hot:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  table{border-collapse:collapse;width:100%;font-size:11px}
+  th,td{border:1px solid var(--line);padding:5px 7px;text-align:left}
+  th{background:var(--paper);font-weight:600;font-size:10.5px;color:#3c5250}
+  tr.step-now{background:#fdf8f2}
+  tr.step-now td{font-weight:700}
+  tr.step-done td{color:#9aa8a5}
+  .tag{display:inline-block;padding:1px 6px;border-radius:3px;font-size:9.5px;font-family:Consolas,monospace}
+  .tag.client{background:#c3e3d6;color:#14513f}
+  .tag.server{background:#fdf3e7;color:#7a5a2a}
+  .tag.decide{background:#176b55;color:#fff}
+  .lane{display:flex;gap:8px;margin-bottom:9px;flex-wrap:wrap}
+  .lane div{flex:1;min-width:150px;border:1px solid var(--line);border-radius:7px;padding:5px 8px;font-size:11px;background:var(--paper)}
+  .lane b{font-family:Consolas,monospace;font-size:10.5px;color:#14513f}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+</style>
+</head>
+<body>
+<h2>轮询等待、事件历史与取消三条通路</h2>
+<div class="sub">同一个句柄、同一个 job_id，却走三个不同的接口；读一份描述不会顺手取回事件，发出取消也不会立刻变成终态。</div>
+
+<div class="lane">
+  <div><b>Job::wait_with_options</b><br>轮询 describe，直到终态或超时</div>
+  <div><b>Job::events / history</b><br>取一页或翻完整个游标链</div>
+  <div><b>Job::cancel</b><br>发一次取消请求</div>
+</div>
+
+<table>
+  <thead><tr><th>#</th><th>谁</th><th>动作</th><th>发出或留下什么</th><th>为什么</th></tr></thead>
+  <tbody id="rows"></tbody>
+</table>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<script>
+var ROWS=[
+ {n:1,who:"Job::wait",act:"POST /v1/jobs/describe",tag:"client",out:"request_id",why:"每轮新生成请求编号，载荷只有 job_id；描述回来才决定走哪条出口。"},
+ {n:2,who:"job.rs 循环",act:"判状态 + 回调",tag:"decide",out:"继续或终态",why:"运行中与未知值继续；成功、失败、取消立刻结束本次等待。"},
+ {n:3,who:"退避",act:"sleep(interval)",tag:"client",out:"200ms→1s",why:"先读后睡；每轮翻倍到一秒封顶，超时会在睡眠中打断。"},
+ {n:4,who:"Job::events",act:"POST /v1/jobs/query_events",tag:"client",out:"RecordBatch",why:"一次请求返回一节 Arrow 批次；无匹配时补一个带 schema 的空批次。"},
+ {n:5,who:"Job::history",act:"读 schema 游标翻页",tag:"server",out:"page_token",why:"从首批 schema 元数据取下一页令牌；重复出现同一令牌就报错。"},
+ {n:6,who:"Job::cancel",act:"POST /v1/jobs/cancel",tag:"client",out:"是否生效看下次描述",why:"请求成功 ≠ 作业已取消；接下来的 describe 才会报 cancelled。"}
+];
+var STEPS=[
+ {title:"① 轮询等待只发 describe",body:"Job::wait_with_options 调后端 wait_with_progress，远端循环每一轮都是一次新的 describe 请求，带同一个 job_id。",sym:"wait_with_progress / fetch_description"},
+ {title:"② 读到状态就分流",body:"进度回调收到整份描述；运行中与未知值继续，成功装成 TerminalResult，失败与取消各成 JobFailed、JobCancelled。",sym:"DescribeJobResponse::state / wait_with_progress"},
+ {title:"③ 退避与截止",body:"调度上下一次描述前先睡一个间隔，从 200 毫秒翻倍到 1 秒封顶；截止到期时直接返回 Timeout。",sym:"INITIAL_POLL_INTERVAL / MAX_POLL_INTERVAL"},
+ {title:"④ 事件另一条通路",body:"events 单独请求 /v1/jobs/query_events，过滤、每页大小、游标都在请求体里；返回的是解码后的 Arrow 批次。",sym:"Job::events / fetch_job_events"},
+ {title:"⑤ 历史沿游标收集",body:"history 反复调用 events，用首批 schema 元数据里的游标翻页，直到拿到没有下一页的返回；之后清掉暂存游标。",sym:"Job::history / job_event_page_token"},
+ {title:"⑥ 取消也是独立请求",body:"cancel 只发一次 /v1/jobs/cancel；有没有生效要看下一轮描述状态，不能把它当作取消即时发生的证明。",sym:"RemoteJob::cancel"}
+];
+var cur=0,total=STEPS.length;
+function render(){
+  var rbox=document.getElementById('rows');rbox.innerHTML='';
+  ROWS.forEach(function(r,i){
+    var tr=document.createElement('tr');
+    if(i<cur)tr.className='step-done';
+    if(i===cur)tr.className='step-now';
+    tr.innerHTML='<td>'+r.n+'</td><td>'+r.who+'</td><td>'+r.act+'</td><td><span class="tag '+r.tag+'">'+r.out+'</span></td><td>'+r.why+'</td>';
+    rbox.appendChild(tr);
+  });
+  document.getElementById('explain').innerHTML='<div class="title">'+STEPS[cur].title+'</div><div class="body">'+STEPS[cur].body+'</div><div class="sym">'+STEPS[cur].sym+'</div>';
+  document.getElementById('cur').textContent=cur+1;
+  document.getElementById('total').textContent=total;
+  document.getElementById('prev').disabled=cur===0;
+  document.getElementById('next').disabled=cur===total-1;
+}
+document.getElementById('prev').addEventListener('click',function(){if(cur>0){cur--;render();}});
+document.getElementById('next').addEventListener('click',function(){if(cur<total-1){cur++;render();}});
+document.getElementById('reset').addEventListener('click',function(){cur=0;render();});
+render();
+</script>
+</body>
+</html>
