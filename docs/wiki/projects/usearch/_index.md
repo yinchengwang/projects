@@ -179,3 +179,4 @@ USearch 与主核（多模态数据库内核）在五个核心问题上给出同
 - **v2 新增**：[`f58-load-plan.md`](f58-load-plan.md) —— 加载计划：按 part 开分片与水印发布
 - **v2 新增**：[`f59-checkpoint-interop.md`](f59-checkpoint-interop.md) —— 检查点跨驻留互通：一份文件三种开法
 - **v2 新增**：[`f60-nvme-index.md`](f60-nvme-index.md) —— nvme_index：只读图的按块读取
+- **v2 新增**：[`f61-io-queue-variant.md`](f61-io-queue-variant.md) —— io_queue_variant：同一套读请求，不同的运输工具
