@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>旧式关键字参数与新式索引对象两条调用路径</title>
+<!-- viz: project=lancedb feature=python-index-config-types
+     source: python/python/lancedb/table.py#_is_legacy_create_index_call
+     kind: flow-chart
+     steps: 5 -->
+<style>
+*{box-sizing:border-box}body{margin:0;padding:14px 18px;background:#f2f6f6;color:#1f3646;font:13px/1.6 "Microsoft YaHei","Segoe UI",sans-serif}
+h1{font-size:18px;margin:0 0 3px}.sub{font-size:12px;color:#5d727d;margin-bottom:9px}
+.bx{display:grid;grid-template-columns:270px 1fr;gap:10px}
+.left,.right{background:#fff;border:1px solid #cfdee3;border-radius:9px;padding:9px 11px}
+.diag{font-family:Consolas,monospace;font-size:12px;background:#eef4f6;border-radius:6px;padding:5px 7px;margin-bottom:4px}
+.diag.on{background:#ffe9bb;border:1px solid #c79b45}
+.step{margin:6px 0;padding:6px 9px;border-radius:6px;border-left:4px solid #9fb6c1;background:#f5f8f9;font-size:12px}
+.step.on{border-left-color:#2d7d93;background:#e3f0f4;font-weight:600}
+.step.no{opacity:.45}
+.btns{display:flex;gap:6px;align-items:center;margin:8px 0;flex-wrap:wrap}
+button{font:12px "Microsoft YaHei",sans-serif;padding:4px 11px;border:1px solid #9fb9c5;background:#fff;border-radius:6px;cursor:pointer}
+button[aria-pressed=true]{background:#24566c;color:#fff;border-color:#24566c}
+.exp{background:#e8f1f4;border-left:4px solid #3d879d;border-radius:5px;padding:8px 12px;min-height:62px}
+small{display:block;color:#687b85;font-size:11px;margin-top:6px}
+</style></head><body>
+<h1>旧式关键字参数与新式索引对象两条调用路径</h1>
+<div class="sub">同一个 Table.create_index：先判断是不是旧式调用，再分别落到 Python 配置对象或原生表句柄。点下方按钮逐步走。</div>
+<div class="btns" id="bt"></div>
+<div class="bx">
+ <section class="left"><b>分支判定（依次检查）</b>
+  <div class="diag" id="d0">config 不为 None → 新式</div>
+  <div class="diag" id="d1">num_partitions / num_sub_vectors / accelerator / index_cache_size 任一显式给出 → 旧式</div>
+  <div class="diag" id="d2">vector_column_name 不是默认 "vector" → 旧式</div>
+  <div class="diag" id="d3">首参小写后属于 KNOWN_METRICS → 旧式</div>
+  <div class="diag" id="d4">否则 → 新式</div>
+ </section>
+ <section class="right"><b>两条路径</b>
+  <div class="step" id="s0">warnings.warn(DeprecationWarning)：提示迁到 config=IvfPq(distance_type=...)</div>
+  <div class="step" id="s1">column = vector_column_name；_build_vector_config_from_legacy_params 按 index_type 造 IvfFlat / IvfSq / IvfPq / IvfRq / HnswPq / HnswSq / HnswFlat，未知则 ValueError</div>
+  <div class="step" id="s2">accelerator 非空：走 pylance 的 _create_accelerated_index 后 checkout_latest 返回</div>
+  <div class="step" id="s3">否则 config 若是带 accelerator 的对象同样分流 pylance；最终 LOOP.run(self._table.create_index(column, config=config, ...))</div>
+  <div class="step" id="s4">原生 create_index：extract_index_params，再 create_index_with_timeout 并挂 exist_ok / replace / name / train</div>
+ </section>
+</div>
+<div class="exp" id="exp"></div>
+<small>旧式只覆盖向量索引的七种 index_type；标量索引和 FTS 没有旧式关键字写法。判定不以首参是不是已知度量优先：先看 config 与显式旧参数。</small>
+<script>
+var cases=[
+ {name:'新式：config=IvfPq(...)',steps:[[0,'config 非空 -> 直接返回 False，不看后面的条件'],[1,''],[2,'跳过'],[3,'跳过'],[4,'跳过']],exp:'新式路径：column = metric（形参名仍叫 metric，但含义是列名）。config 原样交给 self._table.create_index。'},
+ {name:'旧式：create_index("l2", num_partitions=10)',steps:[[0,'config 为 None -> 继续'],[1,'num_partitions 非 None -> 立即判旧式，后面不看'],[2,''],[3,''],[4,'跳过']],exp:'旧式路径：warnings.warn 后，按 index_type（默认 IVF_PQ）用 metric="l2" 与 num_partitions 造出 IvfPq 对象；再交给原生表。'},
+ {name:'旧式：create_index("l2", vector_column_name="emb")',steps:[[0,'继续'],[1,'都没有显式给出 -> 继续'],[2,'不是 "vector" -> 旧式'],[3,''],[4,'跳过']],exp:'给了别的列名即旧式；列名取 vector_column_name，首参当度量。'},
+ {name:'新式：create_index("tags", config=BTree())',steps:[[0,'config 非空 -> 新式'],[1,''],[2,''],[3,''],[4,'']],exp:'标量索引只有新式：column="tags"，config=BTree() 经原生 extract_index_params 匹配类名 "BTree" -> LanceDbIndex::BTree(BTreeIndexBuilder::default())。'},
+ {name:'旧式且带 accelerator="cuda"',steps:[[0,'继续'],[1,'accelerator 非 None -> 旧式'],[2,''],[3,'',''],[4,'']],exp:'造完 config 后见 accelerator 非空：不走原生表，改走 pylance 的 _create_accelerated_index，再 checkout_latest。新式 config 带 accelerator 属性也进 pylance 分支。'}
+];
+var cur=0,bt=document.getElementById('bt');
+function draw(){
+ bt.innerHTML=cases.map(function(c,i){return '<button data-i="'+i+'" aria-pressed="'+(i===cur)+'">'+c.name+'</button>';}).join('');
+ var c=cases[cur];
+ for(var k=0;k<5;k++){var d=document.getElementById('d'+k),m=c.steps[k][1];d.className='diag'+(k===0?'':' ')+(k===0?'':'');d.style.opacity=k===0?1:(k<=2?'0.85':'0.6');}
+ document.getElementById('d0').className='diag'+(cur===0||cur===3?' on':'');
+ document.getElementById('d1').className='diag'+(cur===1||cur===4?' on':'');
+ document.getElementById('d2').className='diag'+(cur===2?' on':'');
+ document.getElementById('d3').className='diag';
+ document.getElementById('d4').className='diag'+(cur===0||cur===3?' on':'');
+ ['s0','s1','s2','s3','s4'].forEach(function(id){document.getElementById(id).className='step';});
+ if(cur===0||cur===3){document.getElementById('s3').classList.add('on');document.getElementById('s4').classList.add('on');}
+ if(cur===1||cur===2){document.getElementById('s0').classList.add('on');document.getElementById('s1').classList.add('on');document.getElementById('s3').classList.add('on');document.getElementById('s4').classList.add('on');}
+ if(cur===4){document.getElementById('s0').classList.add('on');document.getElementById('s1').classList.add('on');document.getElementById('s2').classList.add('on');}
+ document.getElementById('exp').innerHTML='<b>'+c.name+'</b>：'+c.exp;
+ Array.prototype.forEach.call(bt.querySelectorAll('button'),function(b){b.onclick=function(){cur=+b.getAttribute('data-i');draw();};});
+}
+draw();
+</script></body></html>

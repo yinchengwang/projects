@@ -195,3 +195,4 @@ LanceDB 与主核（多模态数据库内核 `engine/db/`）在五个核心问�
 - **v2 新增**：[`f67-table-write-sanitization.md`](f67-table-write-sanitization.md) —— 表写入口径与数据清洗
 - **v2 新增**：[`f68-streaming-elastic-dataset.md`](f68-streaming-elastic-dataset.md) —— StreamingDataset：弹性可恢复训练加载
 - **v2 新增**：[`f69-permutation-split-reader.md`](f69-permutation-split-reader.md) —— 置换与切分读取
+- **v2 新增**：[`f70-python-index-config-types.md`](f70-python-index-config-types.md) —— Python 索引配置类型与原生校验
