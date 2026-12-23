@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<title>k × nq 决定预分配；nprobe=0 在进核心前被抬为 1</title>
+<!-- viz: project=vald feature=faiss-search-k-bounds
+     source: pkg/agent/core/faiss/service/faiss.go#Search
+     kind: matrix-grid
+     steps: 3 -->
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>*{box-sizing:border-box}body{margin:0;padding:22px;font:14px/1.65 "Segoe UI","Microsoft YaHei",sans-serif;background:#eef4f6;color:#16303a}
+h1{font-size:22px;margin:0 0 4px}.sub{color:#4d6a74;font-size:13px;margin-bottom:12px}
+.panel{background:#fff;border:1px solid #b3ccd4;border-radius:10px;padding:14px;min-height:300px}
+.controls{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}button{font:inherit;border:1px solid #9fbcc6;border-radius:6px;background:#fff;padding:5px 11px;cursor:pointer;color:#173b45}
+button.on,button[aria-pressed="true"]{background:#0f6070;color:#fff;border-color:#0f6070}
+button:hover{border-color:#0f6070}
+#note{margin-top:12px;padding:10px 13px;background:#122f38;color:#eaf7f9;border-radius:6px;min-height:46px;font-size:13px}
+.legend{font-size:12px;color:#56717a;display:flex;gap:16px;flex-wrap:wrap;margin-top:8px}
+.sw{display:inline-block;width:11px;height:11px;border-radius:2px;margin-right:5px;vertical-align:-1px}
+table{border-collapse:collapse;width:100%;font-size:13px}th,td{border:1px solid #c6d9de;padding:6px 8px;text-align:center}th{background:#e4eff2}
+td.cap{text-align:left;background:#f5f9fa}td.over{background:#fde9de;color:#8a3417;font-weight:600}td.ok{background:#dff2e8;color:#145536}
+svg{display:block;width:100%;height:auto}
+.flex{display:flex;gap:10px;flex-wrap:wrap;align-items:stretch}.card{flex:1;min-width:150px;border:1px solid #a8c6cf;border-radius:8px;padding:10px;background:#eef7f9;transition:.15s}
+.card b{display:block;font-size:14px}.card small{display:block;color:#45636c;font-size:12px;font-family:Consolas,monospace}
+.card.hot{background:#ffe7d3;border-color:#d3914f;box-shadow:0 2px 0 #d3914f}.card.cool{background:#dff0fb;border-color:#6fa0c4}.card.ghost{background:#f1f3f4;border-style:dashed}
+.card.dim{opacity:.4}.arrow{align-self:center;color:#567b87;font-size:20px}
+.mono{font-family:Consolas,monospace}.tag{display:inline-block;padding:1px 8px;border-radius:10px;background:#dcf0f4;margin-right:4px;font-size:12px}
+.cols{display:grid;grid-template-columns:1fr 1fr;gap:12px}.box{border:1px solid #b6cfd6;border-radius:8px;padding:9px 11px;background:#f6fafb}
+.box h3{margin:0 0 5px;font-size:14px}.box p{margin:0;font-size:13px}.warn{background:#fff5e1;border-color:#e0bd7b}
+</style></head><body>
+<h1>k × nq 决定预分配；nprobe=0 在进核心前被抬为 1</h1>
+<div class="sub">选一组 k 与 nq，表格每格是核心里 <b>I</b> 与 <b>D</b> 各自要分配的元素数 k×nq（8 字节 + 4 字节/槽）。索引规模 n=10。</div>
+<div class="controls"><span>客户端 k：</span><button data-k="5" class="on">5</button><button data-k="10">10</button><button data-k="100">100</button><button data-k="1000">1000</button><button data-k="4294967295">MaxUint32</button></div>
+<div class="panel"><div id="grid"></div>
+<div class="cols" style="margin-top:12px"><div class="box"><h3>nq 谁来定</h3><p>服务层签名 <span class="mono">Search(k, nprobe, nq uint32, xq)</span>；核心 <span class="mono">Search(k, nprobe, nq int, xq)</span> 按 <span class="mono">k*nq</span> 分配。gRPC 单查询处理器目前传 nq=1，批量场景另算。</p></div>
+<div class="box"><h3>nprobe 是另一个参数</h3><p>在 <span class="mono">Search</span> 内 <span class="mono">if nprobe==0 {nprobe=1}</span>，它决定扫几个倒排桶，不进入 k 的钳制，也不在本表乘积里。</p></div></div></div>
+<div id="note"></div>
+<script>
+const S=id=>document.getElementById(id);
+const n=10,qs=[1,2,4,8],kmax=4294967295;let K=5;
+function esc(x){return String(x)}
+function fmt(x){return x.toLocaleString('en-US')}
+function draw(){
+ const kk=Math.min(K,Math.max(n,1),2147483647);
+ let s='<table><tr><th>nq ↓ / k →</th>'+qs.map(q=>'<th>k = '+K+'（客户端）'+' × nq='+q+'</th>').join('')+'</tr>';
+ [1,2,4,8].forEach(q=>{s+='<tr><th>nq = '+q+'</th>';qs.forEach(()=>{const p=kk*q,raw=K*q;s+='<td class="'+(raw>p?'over':'ok')+'">'+fmt(p)+' 槽</td>'});s+='</tr>'});
+ s+='</table>';S('grid').innerHTML=s;
+ const b=kk*(8+4);
+ S('note').textContent='客户端 k='+K+' → 送进核心 k='+Math.min(K,n===0?1:n,2147483647)+'（n=10）。nq=1 时 I 与 D 各 '+fmt(kk)+' 个元素，合计约 '+fmt(kk*12)+' 字节；nq 翻倍，内存线性翻倍。图中高亮格是钳制未生效（k≤n）的原始乘积。';
+ [...document.querySelectorAll('button[data-k]')].forEach(btn=>{const eq=+btn.dataset.k===K;btn.classList.toggle('on',eq)});
+}
+[...document.querySelectorAll('button[data-k]')].forEach(btn=>btn.onclick=()=>{K=+btn.dataset.k;draw()});draw();
+</script>
+</body></html>
