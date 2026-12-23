@@ -143,6 +143,7 @@ refs:
 - **v2 新增**：[`f48-search-into-buffer-stack.md`](f48-search-into-buffer-stack.md) —— NGT 检索复用：64 格内联数值数组、慢路结果集与调用方缓冲的边界，以及 agent 结果池的容量限制
 - **v2 新增**：[`f49-ngt-graph-statistics.md`](f49-ngt-graph-statistics.md) —— NGT 图统计：度数分布与规模字段、singleflight 并发取数，以及 agent 缓存和网关合并的时效与口径
 - **v2 新增**：[`f50-ngt-index-property.md`](f50-ngt-index-property.md) —— IndexProperty：读已加载图而非回显配置，区分空字符串与缺值，以及按实例归集
+- **v2 新增**：[`f51-ngt-bulk-insert-commit.md`](f51-ngt-bulk-insert-commit.md) —— BulkInsert：按成功数分块建图并保存，核心返回值不是事务回执，区别于 agent 待建图队列
 
 ## 源码落点
 
