@@ -189,3 +189,4 @@ LanceDB 与主核（多模态数据库内核 `engine/db/`）在五个核心问�
 - **v2 新增**：[`f61-async-connection-sync-wrapper.md`](f61-async-connection-sync-wrapper.md) —— AsyncConnection 与同步包装
 - **v2 新增**：[`f62-python-query-builders.md`](f62-python-query-builders.md) —— Python 查询构建器家族与查询对象
 - **v2 新增**：[`f63-query-result-metadata.md`](f63-query-result-metadata.md) —— QueryResult 与延迟元数据
+- **v2 新增**：[`f64-lance-model-pydantic-schema.md`](f64-lance-model-pydantic-schema.md) —— LanceModel 与 Pydantic schema 映射
