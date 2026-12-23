@@ -145,6 +145,7 @@ refs:
 - **v2 新增**：[`f50-ngt-index-property.md`](f50-ngt-index-property.md) —— IndexProperty：读已加载图而非回显配置，区分空字符串与缺值，以及按实例归集
 - **v2 新增**：[`f51-ngt-bulk-insert-commit.md`](f51-ngt-bulk-insert-commit.md) —— BulkInsert：按成功数分块建图并保存，核心返回值不是事务回执，区别于 agent 待建图队列
 - **v2 新增**：[`f52-ngt-linear-search.md`](f52-ngt-linear-search.md) —— LinearSearch 精确对照：共同 C 包装按标志分派，区分空库与零结果，复用缓冲，召回须同版本实测
+- **v2 新增**：[`f53-faiss-cgo-ivfpq.md`](f53-faiss-cgo-ivfpq.md) —— Faiss 的 Cgo 封装：窄接口、CAPI 方法分派、度量透传差异与句柄所有权
 
 ## 源码落点
 
