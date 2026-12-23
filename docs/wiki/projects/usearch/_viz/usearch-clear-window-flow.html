@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>清空与并发读取：纪元最多验证两次</title>
+<!-- viz: project=usearch feature=clear-retired-shards
+     source: include/usearch/utilities/ram_shards.hpp#read_retrying_once
+     kind: flow-chart
+     steps: 5 -->
+<style>
+:root{--ink:#1c2939;--muted:#57667c;--line:#c7d5e8;--blue:#225e98;--pale:#edf4fb;--amber:#a6650c;--green:#117264}*{box-sizing:border-box}body{margin:0;padding:20px;background:#fff;color:var(--ink);font:14px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}h1{font-size:23px;margin:0 0 4px}p{margin:0 0 12px}.sub{color:var(--muted);font-size:12px}.matrix{display:grid;grid-template-columns:45px 1fr 1fr;gap:10px;align-items:stretch}.axis{display:grid;place-items:center;font:12px Consolas,monospace;color:var(--muted);padding:4px}.box{border:1px solid var(--line);border-radius:9px;background:var(--pale);padding:11px 12px}.box.live{border:2px solid var(--blue);background:#dcebfa}.box.good{border-color:#7ebdae;background:#e7f5f1}.box.warn{border-color:#e2c58e;background:#fff6e8}.box b{display:block;font-size:14px}.box small{display:block;color:var(--muted);line-height:1.55}.cell-tag{font-size:11px;color:var(--blue);text-transform:uppercase;display:block;margin-bottom:5px}nav{display:flex;gap:7px;flex-wrap:wrap;margin:14px 0 10px}button{font:inherit;font-size:12px;border-radius:7px;border:1px solid var(--line);background:#fff;padding:6px 10px;cursor:pointer}button.active{background:var(--blue);border-color:var(--blue);color:#fff}.decision{border-left:4px solid var(--amber);padding:11px 15px;background:#fff7e8;border-radius:6px;min-height:57px}.decision strong{color:var(--amber)}.state{font:12px Consolas,monospace;color:var(--muted);margin-top:8px}@media(max-width:650px){.matrix{grid-template-columns:1fr}.axis{display:none}}
+</style></head><body>
+<h1>清空与并发读取：纪元最多验证两次</h1>
+<p class="sub">按阅读器甲的时间线推进。清空不靠等待读者结束来释放；读者靠入口检查判断结果还能不能接受。</p>
+<div class="matrix">
+<div class="axis">起点</div><div class="box" id="start"><b>集合已有数据</b><small>偶数纪元 e = 0；旧代水印为 64。</small></div><div class="box" id="open"><b>独占维护准备</b><small>先取得 gate_，再封闭旧代的发放。</small></div>
+<div class="axis">尝试</div><div class="box" id="read"><b>读者甲开始第一遍</b><small>read_epoch() 读到偶数 0，进入读体。</small></div><div class="box warn" id="switch"><b>清空者打开窗口</b><small>窗口内退休旧代；奇数 = 1。</small></div>
+<div class="axis">检查</div><div class="box" id="probe"><b>用获取栅栏做末尾核验</b><small>核验读取是否仍属于起始纪元。</small></div><div class="box good" id="return"><b>接受或重做</b><small>只有纪元仍相等才接受结果。</small></div>
+</div>
+<div class="state" id="state">起点 · 一位读者，一次清空，不带其他写入。</div>
+<p class="decision" id="decision"></p>
+<nav aria-label="时序阶段"><button type="button" data-step="0" class="active">01 读者起步</button><button type="button" data-step="1">02 窗口重叠</button><button type="button" data-step="2">03 核验并重试</button><button type="button" data-step="3">04 重试再冲突</button><button type="button" data-step="4">05 清空成功</button></nav>
+<p class="sub">图中“重试”是可见性检查的结果，不是清空调用替读者重放搜索。保持读体无写入副作用，才能把拒绝当作一次纯读取。</p>
+<script>
+var stages=[
+['起点 · 一位读者，一次清空，不带其他写入。','读者仍持有旧代视图；清空准备做独占检查，读者无需释放它。'],
+['读者甲第一次执行 read_epoch() 时读到 e = 0。读体可能已经读过旧水位和旧邻居。','窗口可以随即打开；读者没有取得锁，也不阻止清空往前走。'],
+['清空者执行 begin_window()，以 1 发布奇数纪元；旧片水印置零、退休前缀推进。','读者读到的每个字节仍落在被保留的旧存储上；下一步验证会发现这次结果已过期。'],
+['读者执行 still_valid(0)：现在读到 1，于是丢弃第一次结果。尝试号变为二，重新 read_epoch()；若窗口未结束就等待。','清空结束使窗口关闭，纪元递增到 2。读者以 e = 2 从新代开始。'],
+['第二遍的开头仍是偶数 e = 2；读体再次启动。如果这是另一个清空者的首次任务，则从下一轮判断重新开始。','两遍都被重叠则 read_retrying_once 返回 contended_k；上限不是“无限等到没有维护”。'],
+['结束窗口 release 递增到偶数 2；接着 reopen 让新代承接写入。清空返回 success_k。','读者甲的旧结果作废；清空成功与一次读取成功可以分别成立。']
+];
+var open=document.querySelectorAll('#open,#switch,#return');var buttons=[...document.querySelectorAll('button')];function draw(n){buttons.forEach(function(b){b.classList.toggle('active',+b.dataset.step===n)});['start','open','read','switch','probe','return'].forEach(function(id){document.getElementById(id).classList.remove('live')});['start','open','read','switch','probe','return'][Math.min(5,n)].classList.remove('live'); ['start','open','read','switch','probe','return'][Math.min(5,n)].classList.add('live');document.getElementById('state').textContent=stages[n][0];document.getElementById('decision').innerHTML='<strong>本阶段</strong>　'+stages[n][1];if(n>=3){document.getElementById('open').classList.add('good');document.getElementById('switch').classList.add('good');document.getElementById('return').classList.add('live');document.getElementById('read').querySelector('b').textContent=n===3?'第二遍由 e = 2 起步':'第一遍 e = 0 → 作废';document.getElementById('probe').querySelector('b').textContent=n===3?'stable(0) = false → 进入重试':'最后有重叠 → contended_k';}else{document.getElementById('read').querySelector('b').textContent='读者甲开始第一遍';document.getElementById('probe').querySelector('b').textContent='用获取栅栏做末尾核验';}}buttons.forEach(function(b){b.onclick=function(){draw(+b.dataset.step)}});draw(0);
+</script></body></html>

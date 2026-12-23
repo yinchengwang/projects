@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>并存的分片：逻辑位次、tags 与生命周期</title>
+<!-- viz: project=usearch feature=clear-retired-shards
+     source: include/usearch/utilities/ram_shards.hpp#shard_iterator
+     kind: collection-state
+     steps: 4 -->
+<style>
+:root{--ink:#223a32;--muted:#566b61;--line:#cddfd7;--green:#166e56;--amber:#946010;--coral:#ba5750}*{box-sizing:border-box}body{margin:0;padding:20px;background:#fff;color:var(--ink);font:14px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}h1{font-size:23px;margin:0 0 4px}p{margin:0 0 11px}.sub{color:var(--muted);font-size:12px}.slots{display:grid;grid-template-columns:repeat(4,1fr);gap:13px}.slot{border-radius:11px;border:1px solid var(--line);background:#f3faf7;padding:12px;min-height:180px}.slot:nth-child(-n+2){background:#fcefed;border-color:#e3b2ad}.slot h2{font-size:15px;margin:0}.id{font:49px/1.1 Consolas,monospace;color:var(--green);display:block;margin:8px 0}.slot:nth-child(-n+2) .id{color:var(--coral)}.tag{display:inline-block;font-size:11px;padding:2px 8px;border:1px solid var(--line);border-radius:15px;margin-bottom:7px}.facts{font:12px Consolas,monospace;word-break:break-word}.instructions{padding:12px 15px;margin:14px 0;background:#f4f7fd;border-left:4px solid #3c64a4;border-radius:6px}.position{display:flex;gap:6px;margin:11px 0}.pos{flex:1;border-radius:6px;padding:8px;background:#edf0f2;text-align:center;font-family:Consolas,monospace}.pos.retired{background:#f8dedd;color:#a44545}.pos.live{background:#d1eee1;color:#13583f}.pos.inactive{background:#f8f4e9;outline:1px dashed #bb9450;color:#91620c}.arrow{font-size:12px;color:var(--muted)}nav{display:flex;gap:8px;flex-wrap:wrap}button{font:inherit;font-size:12px;padding:7px 12px;border:1px solid var(--line);border-radius:7px;background:white;cursor:pointer}button.active{color:white;background:var(--green);border-color:var(--green)}.legend{display:flex;flex-wrap:wrap;gap:14px;font-size:12px;margin-top:12px}.dot{display:inline-block;width:9px;height:9px;border-radius:50%;background:var(--green);margin-right:4px}.dot.red{background:var(--coral)}.dot.yellow{background:var(--amber)}@media(max-width:600px){.slots{grid-template-columns:1fr 1fr}}
+</style></head><body>
+<h1>并存的分片：逻辑位次、标签与生命周期</h1>
+<p class="sub">用同一排的四个位置展示“物理仍在、逻辑不再候选”。这是基本路线的初始清空演示；不同分片对象的地址不会因新增分片而挪动。</p>
+<div class="position" id="position"></div><div class="arrow" id="arrow"></div>
+<div class="slots" id="slots"></div>
+<div class="instructions" id="instructions"></div>
+<nav aria-label="选择集合状态"><button type="button" data-step="0" class="active">已发布初代</button><button type="button" data-step="1">构建新代</button><button type="button" data-step="2">退休旧代</button><button type="button" data-step="3">析构释放</button></nav>
+<div class="legend"><span><i class="dot red"></i>退休：计数为 0，永不重新开放</span><span><i class="dot"></i>当前代：开放承接写入</span><span><i class="dot yellow"></i>未构造或空闲：不自动进入迭代</span></div>
+<script>
+var states=[
+{count:2,retired:0,mode:'initial',info:'迭代器 begin 指向 0，end 指向 2；两片都是当前代。路由从初代开始轮转。'},
+{count:4,retired:0,mode:'build',info:'新代 2、3 出生时关闭；仍受集合的封闭态保护。已发布的 0、1 保持计数不变，不能提前释放。'},
+{count:4,retired:2,mode:'retire',info:'退休前缀 2 把 begin 推至 2。总 size() 仍是 4，但 entries() 只数当前代：已清空不是物理片数归零。'},
+{count:0,retired:0,mode:'gone',info:'析构先结束 built_shards_ 范围内的分片寿命，再释放分片桶。此后不再有 API 能通过持有者访问它们。'}
+];
+var labels=['退休前缀','当前代','物理后缀'];var buttons=[...document.querySelectorAll('button')];function draw(n){var s=states[n];buttons.forEach(function(b){b.classList.toggle('active',+b.dataset.step===n)});document.getElementById('slots').innerHTML=Array.from({length:4},(_,i)=>{var status,details;if(n===3){status='无对象';details='chunks：已无有效分片';}else if(n===1){status=i<2?'已发布旧代':'出生即关闭';details=i<2?'直接访问仍保留旧边界':'已完成构造，待计数发布';}else if(i<2){status=i<2&&n===2?'已退休':'已发布';details=i<2&&n===2?'水印 0；存储保留':'普通可见条目；头读者仍在用';}else{status=i<4?'当前代':'—';details='插入的现实落点在 2、3';}return '<div class="slot"><span class="tag">物理下标 '+i+'</span><h2>'+status+'</h2><span class="id">'+(n===3?'—':i)+'</span><div class="facts">'+details+'</div></div>';}).join('');var tags=['已退休 · logical hidden','当前代 · tries 2, 3','物理仍在 · begin 2 / end 4'];document.getElementById('position').innerHTML=[0,1,2,3].map(function(x){return '<div class="pos '+(n<3?((n>=1&&x>=2)?'live':(n===2?'retired':'')):'inactive')+'">'+(n===3?'分片已回收':'slot '+x)+'</div>';}).join('');document.getElementById('arrow').textContent='size(): '+s.count+'  ·  retired_shards(): '+s.retired+'  ·  '+ (n===2?'迭代器跳过前两位；写入也只见后两位。':n===0?'初代取块，不移动已有槽位。':'计数是空间所有权账，不等于业务条目数。');document.getElementById('instructions').textContent=s.info;}buttons.forEach(function(b){b.onclick=function(){draw(+b.dataset.step)}});draw(0);
+</script></body></html>
