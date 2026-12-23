@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>置换索引数组按批次切分的布局</title>
+<!-- viz: project=lancedb feature=permutation-split-reader
+     source: python/python/lancedb/permutation.py#Permutation
+     kind: array-segments
+     steps: 5 -->
+<style>
+*{box-sizing:border-box}body{margin:0;padding:16px 20px;background:#f5f6f1;color:#243948;font:14px/1.65 "Microsoft YaHei","Segoe UI",sans-serif}h1{font-size:19px;margin:0 0 3px}.sub{font-size:12px;color:#64747c;margin-bottom:10px}
+.lane{display:grid;grid-template-columns:148px 1fr;gap:9px;align-items:center;margin:8px 0}.label{font-weight:700;font-size:13px;color:#264c60}.slots{display:flex;gap:0;width:100%}.slot{min-width:0;flex:1;border:1px solid #9ab9c8;text-align:center;background:#eaf2f6;padding:11px 5px;font:15px Consolas,monospace;position:relative;transition:.16s}.slot.hit{background:#ffe7b5;border-color:#b78c44;color:#6c4819;font-weight:700}.slot.off{background:#eff0ef;border-color:#cbd3d4;color:#8d999c;opacity:.58}.slot.other{border-style:dashed}.seg{border-top:5px solid #315e75;margin-top:3px;font-size:11px;line-height:1.45;text-align:center;color:#25566e;font-weight:700}.segs{display:flex;margin-left:157px;margin-top:4px}.seg{flex:1}.seg.f{background:#e9f0f0;color:#495c69;border-top-color:#9cafae}.seg .sub{font-weight:400;font-size:11px;color:#536970}
+.ctrl{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-top:13px}.ctrl button{font:12px "Microsoft YaHei",sans-serif;border:1px solid #93adb9;background:#fff;border-radius:6px;padding:4px 11px;cursor:pointer}.ctrl button[aria-pressed=true]{background:#264e66;color:#fff;border-color:#264e66}.ctrl .n{margin-left:auto;font-size:12px;color:#5b717e}.box{margin-top:10px;background:#e9f2f4;border-left:4px solid #4a8291;border-radius:5px;padding:9px 12px;min-height:80px}.box b{color:#185865}small{display:block;font-size:11px;color:#657882;margin-top:8px}
+</style></head><body>
+<h1>置换索引数组按批次切分的布局</h1><div class="sub">示意八行原始行号的一条置换数组 p，每个格只保存行号；行内容不在这里。索引是零基位置，切换窗口看同一数组怎样变成片段。</div>
+<div class="lane"><span class="label">持久计划中的行地址</span><div class="slots" id="rowids"></div></div>
+<div class="lane"><span class="label">置换下标 p（选择后）</span><div class="slots" id="perm"></div></div>
+<div class="segments segs" id="segs"><div class="seg">批次 0 : p[0:3]</div><div class="seg">批次 1 : p[3:6]</div><div class="seg">批次 2 : p[6:8]</div></div>
+<div class="ctrl" id="mode"><button data-c="all" aria-pressed="true">全部</button><button data-c="2">取批次 1（3 项）</button><button data-c="2a">同批任意取位置</button><button data-c="skip">偏移 3 后从位置 0 取</button><button data-c="window">子序列选择</button></div><div class="ctrl" id="step"><button data-d="-1">上一步</button><button data-d="1">下一步</button><span class="n">第 <b id="num">1</b> / 5 阶段</span></div>
+<div class="box" id="exp"></div><small>行号 0..7 仅作演示；真实行标识由系统产生，取回后还要按保存顺序还原。表中索引和现实行号不一定相等。</small>
+<script>
+var P=[5,0,7,2,4,1,3,6],R=P.map(function(x,i){return x*137+11}),A=P.map(function(x,i){return 'r'+(x*3+2)});
+var T=[
+ {m:'all',h:'全部',t:'<b>这是一条逻辑序列。</b> 上方保存计划每位置的原始行号，下面展示把这些行号取回后所产生的置换序列。为便于辨识，行标识用 r 值作示意；真实 row_id 单调或非单调不应靠你本次看到的编号形状判断。'},
+ {m:'2',h:'批次 1',t:'<b>批次切片对应位置区间。</b> 默认批次大小 3 时，批次 1 是位置 3、4、5，取到 r2、r4、r1，而不是对表中原始行号排序后的前三名。保存的是底层行地址，交给读器转换成这些行内容。'},
+ {m:'2a',h:'同批任意取位置',t:'<b>take_offsets 保序处理任意位置。</b> 以 5、3、4 为例，得到的是批次内的重排 r1、r2、r4；take_offsets 不会自动按原始编号排序。同位置重复出现也会保留重复，结果不是由行地址集合去重。'},
+ {m:'skip',h:'偏移 3 后取 0..2',t:'<b>skip 先截掉窗口前缀。</b> 窗口 [3,8) 有 5 项；其位置 0 指原置换第 3 项，得到的还是 r2、r4、r1。读器传入底层取数时要用正确偏移，不要把调用者窗口的 0 误当原表首行。'},
+ {m:'window',h:'子序列选择',t:'<b>选出 [4,1,6] 三项。</b> 这里示例先选定行号位置再按新顺序读取：第一项取 r4，第二项取 r1，第三项取 r6。不是把原数组按原始行号升序排。保留的数据值取决于源版本与选择，不取决于 API 叫不叫置换。'}
+];var cur=0;
+function render(){var s=T[cur];var pm=s.m==='2a'?[3,4,5]:s.m==='skip'?[3,4,5]:s.m==='window'?[4,5,7]:[0,1,2,3,4,5,6,7];
+ var left=["<tr>"].join('');document.getElementById('rowids').innerHTML=[0,1,2,3,4,5,6,7].map(function(i){return '<div class="slot '+(pm.indexOf(i)<0?'off':'')+'">'+R[i]+'</div>'}).join('');
+ document.getElementById('perm').innerHTML=P.map(function(x,i){return '<div class="slot '+(pm.indexOf(i)<0?'off':'hit')+'">'+A[i]+'<span style="font-size:10px;display:block;color:#526a7a">p['+i+']</span></div>'}).join('');
+ var cut=[0,3,6,8];for(var j=0;j<4;j++){var z=document.getElementById('segs').children[j], v=(pm[0]>=cut[j]&&pm[0]<cut[j+1]), path=s.m==='skip'||s.m==='window'?'子序列位置 '+j:'批次 '+j;z.className='seg '+(v?'':'f');z.innerHTML=path+' · ['+cut[j]+', '+cut[j+1]+')<br><span class="sub">'+(s.m==='skip'||s.m==='window'?'等价映射的简化示意':'p[x:x + 3] / 末段 p[6:8]')+'</span>'}
+ document.getElementById('exp').innerHTML=s.t;document.getElementById('num').textContent=cur+1;document.querySelectorAll('#mode button').forEach(function(b){b.setAttribute('aria-pressed',String(b.dataset.c===s.m))});
+ }
+document.querySelectorAll('#mode button').forEach(function(b){b.onclick=function(){var i=T.findIndex(function(s){return s.m===b.dataset.c});if(i>=0){cur=i;render()}}});document.querySelectorAll('#step button').forEach(function(b){b.onclick=function(){cur=(cur+(+b.dataset.d)+T.length)%T.length;render()}});render();
+</script></body></html>

@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>置换生成时按种子逐批次打乱的推进</title>
+<!-- viz: project=lancedb feature=permutation-split-reader
+     source: rust/lancedb/src/dataloader/permutation/shuffle.rs#Shuffler
+     kind: step-machine
+     steps: 5 -->
+<style>
+*{box-sizing:border-box}body{margin:0;padding:15px 20px;background:#f8f5ee;color:#263947;font:14px/1.65 "Microsoft YaHei","Segoe UI",sans-serif}h1{font-size:19px;margin:0 0 3px}.sub{font-size:12px;color:#61717a;margin-bottom:10px}
+.core{background:#fff;border:1px solid #d2dadb;border-radius:9px;padding:9px 13px}.row{display:flex;gap:7px;align-items:center;flex-wrap:wrap;margin:4px 0}.key{min-width:127px;font-size:12px;color:#315a6c;font-weight:700}.val{border:1px solid #bbcbd1;background:#eaf2f5;padding:2px 8px;border-radius:4px;font:12px Consolas,monospace}.val.warm{background:#fff0d5;border-color:#c8ab76}.val.alt{background:#e3f0e0;color:#255e39;border-color:#9bb99c}.val.mut{background:#f4e6e6;color:#944d55;border-color:#c8a0a6}.arrow{font-size:16px;color:#5a7a8e}
+.chips{display:flex;gap:6px;margin:9px 0 7px;flex-wrap:wrap}.chips button{border:1px solid #9eb8c5;border-radius:15px;padding:4px 13px;background:#fff;font:12px "Microsoft YaHei",sans-serif}.chips button[aria-pressed=true]{background:#21536d;color:#fff;border-color:#21536d}
+.explain{background:#ebf3f4;border-left:4px solid #4e8392;padding:9px 12px;min-height:87px;border-radius:4px}.explain b{color:#1d5b71}small{font-size:11px;color:#66767f;display:block;margin-top:7px}
+</style></head><body>
+<h1>置换生成时按种子逐批次打乱的推进</h1><div class="sub">教学轨迹（非某次 RNG 的实测输出）。先看同一批六个位置的“团块”，再看随机种子与实际取行。</div>
+<div class="core"><div class="row"><span class="key">固定切分 ids</span><b class="val">split_id</b><span>一个切分由多个团块构成；块内行保持相邻</span></div><div class="row"><span class="key">团块 0..5</span><span id="blocks" class="chips"></span></div><div class="row"><span class="key">输出样本编号</span><span id="a"></span><span class="arrow">→</span><span id="b"></span></div></div>
+<div class="chips" id="picks"><button data-i="0" aria-pressed="true">种子 42 · 团块 2</button><button data-i="1">种子 42 · 重复</button><button data-i="2">种子 43 · 团块 2</button></div><div class="explain" id="exp"></div>
+<div class="chips" id="steps"><button data-d="-1">上一步</button><button data-d="1">下一步</button><span style="align-self:center;font-size:12px">第 <b id="n">1</b> / 5 步</span></div>
+<small>Gen 式展示不是 StandardBench 排名：不声称某一随机种子一定生成这里的排列。按一次 run 内调用顺序前进，才是原生 Shuffler；单独为每个块重新建同一种子 rng 不是它的行为。</small>
+<script>
+var order=[[2,0,3,1,5,4],[0,1,2,4,3,5],[4,2,1,1,3,0]];var pick=0,step=0;
+var txt=[
+ {in:[0,1,2,3,4],t:'<b>先打切分、再看旧团块。</b> 分片的数据沿输出流按批抵达，每个团块由原始相邻位置组成；示例只画五个团块，不把它们当成五条互换的独立随机数流。当 clump_size=1 时内部就是单行索引，而不是团块重新排序。'},
+ {in:[0,1,2,3,4],t:'<b>单个批次非末批须对齐团块。</b> 输入批只有完整团块才不跨批；若在中间批截断一个团块，会报后续可连续的排列受影响。最后一目的批可以有短团块，且 num_rows 须与预先计数一致。'},
+ {in:[0,1,2,3,4],t:'<b>每个在内存处理的批次重新抽索引。</b> 示例位置在下一轮再变一次：同一切分、同一块内的相对顺序暂时保留，但整块会搬走。seed 驱动连续 RNG 状态，同配置的 build 可重现内部调用顺序；单凭保存一个种子不足以跳过实际生成步骤。'},
+ {in:[0,1,2,3,4],t:'<b>分裂或排序收敛为地址计划。</b> Shuffler 给出团块级顺序，后续按 split_id 排序，使切分筛选可按固定逻辑区间；内部生成的置换计划不是数据副本。置换对数以最终切分有效行号为序列对象，也不应只以持久化文件的个数推断。'},
+ {in:[0,1,2,3,4],t:'<b>读器只按保存位号取对应行。</b> 更改 fetch 的批次大小将换掉访问的分组边界，不会重排计划的相对顺序；历史计划存的是固定快照的地址，源表版本不匹配时不该硬取同号原始行。'}
+];
+function render(){var arr=order[pick];
+ document.getElementById('blocks').innerHTML=[0,1,2,3,4].map(function(i){return '<span class="val warm">c'+i+'</span>'}).join('<span>→</span>');
+ function seq(inner){return inner.map(function(blk){return '<span class="val '+(pick<2?'alt':'warm')+'">t'+blk+' [ '+[0,1].map(function(i){return (blk*2+i)}).join(' ')+' ]</span>'}).join('');}
+ var s=txt[step];var inBlocks=s.in;var ids=inBlocks.map(function(k){return '<span class="val">'+k+'</span>'}).join(' ');
+ document.getElementById('a').innerHTML=(step<4?ids:'<span class="val">位置 0,16,32…</span>')+'<span>→</span>';document.getElementById('b').innerHTML=seq(arr);
+ document.getElementById('exp').innerHTML=s.t;document.getElementById('n').textContent=step+1;document.querySelectorAll('#picks button').forEach(function(b,i){b.setAttribute('aria-pressed',String(i===pick))})}
+document.querySelectorAll('#picks button').forEach(function(b){b.onclick=function(){pick=+b.dataset.i;render()}});document.querySelectorAll('#steps button').forEach(function(b){b.onclick=function(){step=(step+(+b.dataset.d)+txt.length)%txt.length;render()}});render();
+</script></body></html>
