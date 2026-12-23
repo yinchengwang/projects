@@ -1,0 +1,26 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>图统计请求：同键合并、执行和有限回退</title>
+<!-- viz: project=vald feature=ngt-graph-statistics
+     source: internal/core/algorithm/ngt/ngt.go#getGraphStatistics
+     kind: flow-chart
+     steps: 5 -->
+<style>
+body{margin:0;padding:20px;background:#f8fbfa;color:#1c3434;font:14px/1.5 "Microsoft YaHei",sans-serif}h2{font-size:18px;margin:0}.sub{color:#627974;margin:4px 0 10px}.bar{display:flex;gap:7px;margin:8px 0}button{background:#fff;border:1px solid #9dc1b5;border-radius:5px;padding:5px 13px}button:disabled{opacity:.35}.g{display:grid;grid-template-columns:1fr 1fr;gap:13px}.card{border:1px solid #bdd6cd;border-radius:8px;padding:12px;background:#fff}.card h3{font-size:15px;margin:0 0 5px}.card.active{background:#e4f5ec;border:2px solid #237b61}.card.no{background:#f1f5f3;border-style:dashed}.hint{background:#edf5f1;border-left:4px solid #388772;padding:10px;margin-top:12px}.wide{margin-top:12px;display:flex;gap:10px;flex-wrap:wrap}.chip{border:1px solid #c3d7ce;border-radius:5px;padding:5px 10px;background:#fff;font-size:12px}.chip.on{background:#fff0d6;border-color:#c69545}.code{font-family:Consolas,monospace;background:#edf4f0;padding:2px 5px}
+</style></head><body>
+<h2>同键统计合并：哪些调用共用一次遍历</h2><div class="sub">五个阶段是分支示意，不是时间轴。下层 mode 与 shared 不能互相替代。</div><div class="bar"><button id="prev">上一阶段</button><button id="next">下一阶段</button><button id="auto">自动演示</button></div>
+<div class="g"><div class="card" id="a"><h3>A：先到同一 key</h3><div><span class="code">Do(ctx, "GetGraphStatistics", ...)</span></div><div>建立登记，再执行 fn。</div></div><div class="card" id="b"><h3>B、C：同键的后到者</h3><div>写入等待关系，等待 A 完成。</div><div>后到者不会再次执行图遍历。</div></div></div>
+<div class="wide"><div class="chip" id="lock">拿 smu</div><div class="chip" id="scan">持 mu.RLock 调 CAPI</div><div class="chip" id="copy">读 error → 复制 C 结果 → 销毁 C 集</div><div class="chip" id="waiters">shared 等待者一起收到结果</div></div>
+<div class="g wide"><div class="card" id="e"><h3>错误与还有机会的政策</h3><div id="retry"></div></div><div class="card" id="f"><h3>图的观察边界</h3><div>可复用但不抄回历史；读完 C 数据才释放；上层仍可选择只读取 agent 的自有缓存。</div></div></div>
+<div class="hint" id="note"></div>
+<script>
+const $=id=>document.getElementById(id),ids=['a','b','lock','scan','copy','waiters','e','f'];
+const text=[
+ [['a'],'共享登记按键查找。此时还没有图结果。若另一次请求已登记，它成为等待者，而不是新执行者。',''],
+ [['a','b'],'登记内只有这一次执行。B、C 可能共享 A 的统计结果，仍要等对应任务结束；不能把尚未完成的统计当零。',''],
+ [['a','lock','scan'],'执行者先拿 smu 再拿 mu 读锁，调 ngt_get_graph_statistics；统计模式作为字符 mode 传入，不参与 singleflight 键。',''],
+ [['a','copy','waiters'],'读出错误后正常路径重做字段与分布数组复制，释放 C 统计。成功后键会删除，晚到的 D 可再次执行。下游缓存不属于这一步。',''],
+ [['e','waiters'],'仅 shared、err 非空、cnt>0，且错误不是 ErrNGTIndexStatisticsNotReady 时，还允许减 cnt 再调用。ctx 不作为 C 扫描的取消令牌。','']
+];
+let i=0,tm=null;
+function paint(){ids.forEach(k=>$(k).classList.remove('active'));for(const k of text[i][0])$(k).classList.add('active');$('note').textContent=text[i][2];$('retry').textContent=i===4?'首个执行者未必是 shared；同样，只要等待者返回仍应先查 error。':'shared 只说明这次返回值被合并；不会自动把普通失败转成重算。';$('prev').disabled=i===0;$('next').disabled===4;}
+$('prev').onclick=()=>{i--;paint()};$('next').onclick=()=>{i++;paint()};$('auto').onclick=()=>{if(tm){clearInterval(tm);tm=null;return}tm=setInterval(()=>{i=(i+1)%5;paint()},1450)};paint();
+</script></body></html>
