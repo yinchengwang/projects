@@ -187,3 +187,4 @@ USearch 与主核（多模态数据库内核）在五个核心问题上给出同
 - **v2 新增**：[`f66-vram-residency.md`](f66-vram-residency.md) —— VRAM 驻留：整张图放上显卡，查询向量传上去、结果读回来
 - **v2 新增**：[`f67-checkpoint-residency-consistency.md`](f67-checkpoint-residency-consistency.md) —— 分片检查点在显存与磁盘上的一致性
 - **v2 新增**：[`f68-checkpoint-version-refusal.md`](f68-checkpoint-version-refusal.md) —— 文件格式的版本与拒绝策略
+- **v2 新增**：[`f69-c-abi-contract.md`](f69-c-abi-contract.md) —— C ABI：结构体、状态码与完成模式
