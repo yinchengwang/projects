@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>任意输入到可扫描批次的规范化推进</title>
+<!-- viz: project=lancedb feature=table-write-sanitization
+     source: python/python/lancedb/table.py#_sanitize_data
+     kind: step-machine
+     steps: 6 -->
+<style>
+*{box-sizing:border-box}body{margin:0;padding:16px 20px;background:#f7f5ef;color:#263447;font:14px/1.65 "Microsoft YaHei","Segoe UI",sans-serif}
+h1{font-size:19px;margin:0 0 3px;color:#172f45}.sub{font-size:12px;color:#5b6c7c;margin-bottom:12px}
+ol{display:flex;gap:6px;list-style:none;padding:0;margin:0 0 12px;flex-wrap:wrap}
+li{font-size:12px;padding:5px 11px;border-radius:16px;border:1px solid #c3cfd8;background:#fff;color:#546778}
+li.on{background:#174d65;color:#fff;border-color:#174d65;font-weight:700}li.done{background:#dce8e7;color:#265b56;border-color:#9ebdbb}
+.stage{display:grid;grid-template-columns:1fr 1fr;gap:12px;min-height:218px}
+.panel{background:#fff;border:1px solid #cfdbe1;border-radius:10px;padding:12px 14px}
+.panel h2{font-size:14px;margin:0 0 7px;color:#1d435a}.badge{display:inline-block;padding:2px 8px;border-radius:4px;margin:2px 4px 2px 0;background:#dcecf0;color:#164e61;border:1px solid #9cbcc8;font:12px Consolas,monospace}
+.badge.warm{background:#fdf1d9;border-color:#dbbd82;color:#78561f}.badge.bad{background:#f8e0df;border-color:#ce9c97;color:#7c3030}.badge.ok{background:#deefde;border-color:#9bc49e;color:#265b39}
+.path{font:12px Consolas,monospace;background:#eff3f5;padding:7px 9px;border-radius:5px;margin-top:9px;color:#365260;overflow-wrap:anywhere}
+.arrowline{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:11px 0 0}.arrowline span{padding:4px 9px;border:1px solid #b7cad2;border-radius:5px;background:#f1f6f8;font-size:12px}
+.res{background:#f0f5f4;border-left:4px solid #267a70;padding:10px 12px;margin-top:12px;border-radius:4px}.res b{color:#165951}
+.foot{margin-top:12px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}.foot button{font:12px "Microsoft YaHei",sans-serif;border:1px solid #91aab9;border-radius:6px;background:#fff;padding:5px 14px;cursor:pointer}.foot button:disabled{opacity:.4}.foot .num{margin-left:auto;color:#5b6c7c;font-size:12px}
+.note{font-size:11.5px;color:#667782;margin-top:8px}
+</style></head><body>
+<h1>任意输入到可扫描批次的规范化推进</h1>
+<div class="sub">同一条表写入口，按形状选择适配和清洗；图中的值是说明性单行示例，不是实测输出。</div>
+<ol id="rail"></ol>
+<div class="stage"><section class="panel"><h2 id="lt"></h2><div id="left"></div></section><section class="panel"><h2 id="rt"></h2><div id="right"></div></section></div>
+<div class="res" id="out"></div>
+<div class="foot"><button id="prev">上一步</button><button id="next">下一步</button><button id="reset">重来</button><span class="num">第 <b id="at">1</b> / <span id="total">6</span> 步</span></div>
+<div class="note">按钮可逐步查看同一行在摘要字段、向量宽度和交付形态上的变化。前五阶段是读取与整理，最后一步才是原生计划和分区。</div>
+<script>
+var STEPS=[
+ {name:"识别输入",l:"收到的 Python 对象",lt:"按具体种类取读器",r:"共同约定：字段有名字、每列有 Arrow 类型",rt:"先获得形状",
+  L:'<span class="badge">[dict, dict]</span><button class="badge" data-a="list">列表</button><button class="badge" data-a="arrow">Arrow</button><button class="badge warm" data-a="iter">迭代器</button><div class="path">_into_pyarrow_reader → _iterator_to_reader</div>',
+  R:'<span class="badge" id="t0">id: int64　vector: list&lt;float&gt;</span><div class="path">单个 dict 不是一行；空列表/生成器无 schema 时拒绝。</div>',out:"输入可迭代不等同于已经知道列类型；迭代器会先取首项。"},
+ {name:"对齐形状",l:"目标字段：id、score、vector",lt:"按名称对齐字段，不重排整个输入",r:"字段定义改变，值还要后续转换",rt:"目标蓝图",
+  L:'<span class="badge ok">id: int64</span><span class="badge ok">score: float32</span><span class="badge ok">vector: fixed_size_list[3]</span><div class="path">target_schema → _align_field_types → _align_field</div>',
+  R:'<span class="badge warm">输入 score: int64</span><span class="badge">目标 score: float32</span><div class="path">目标多出可空字段时，不在这里虚构每行一个 None；原生层可处理缺失列。</div>',out:"把它叫作对齐蓝图，而非已经向每条记录补上零值。"},
+ {name:"清洗向量",l:"原向量 [1.0, NaN, 4.0]",lt:"异常在变为固定向量前识别",r:"只对识别为可清洗的向量列行为",rt:"处理坏分量",
+  L:'<span class="badge bad">NaN 为向量分量</span><span class="badge">策略：fill / drop / null / error</span><button class="badge" data-a="fill">fill 0.0</button><button class="badge" data-a="drop">drop</button><div class="path">_handle_bad_vectors → _handle_bad_vector_column</div>',
+  R:'<span class="badge ok" id="t1">[1.0, 0.0, 4.0]</span><div class="path" id="t2">宽度为 3，父行仍交付；其他列未改写。</div>',out:"fill 默认 0.0 为说明示例；drop 或 null 不能当作没有改变行数。"},
+ {name:"读取值",l:"将准备好的列生成 Arrow 批次",lt:"由读器逐批交出",r:"scannable 保留来源能否重读",rt:"包装给绑定",
+  L:'<span class="badge ok" id="t3">score: 7.0</span><span class="badge" id="t4">reader 每次消费一批</span><div class="path">to_scannable → Scannable(schema, num_rows, reader, rescannable)</div>',
+  R:'<span class="badge ok">Arrow 表：可重造读器</span><button class="badge warm" data-a="once">Reader：一次性</button><span class="badge warm">迭代器：不可重扫</span><div class="path">rescannable 是能力声明，不把一次性来源变成可回放文件。</div>',out:"值和字段形状已经可读，不代表新增版本已可见。"},
+ {name:"原生计划",l:"绑定收到 Arrow 可扫描源",lt:"按 mode 创建写入计划",r:"追加检查字段，覆盖为新蓝图",rt:"计划构建",
+  L:'<span class="badge" id="t5">mode: append</span><div class="path">Table.add(binding) → AddDataBuilder.execute → into_plan → cast_to_table_schema / reject_nan_vectors</div>',
+  R:'<span class="badge">ScannableExec → 字段投影 → 可选 NaN 检查</span><div class="path">投影为输入拥有且目标需要的字段；缺失业务列交存储层判断。</div>',out:"Python 已做的工作和绑定内的保守检查不必使用完全相同的算法。"},
+ {name:"分版提交",l:"本轮写计划已经准备",lt:"按数据量估算分区，再执行",r:"版本号在本次提交后返回",rt:"该层所见结果",
+  L:'<span class="badge warm">估算示例：2 分区</span><span class="badge">RoundRobinBatch → InsertExec</span><button class="badge" data-a="small">小批 → 1 分区</button><div class="path">estimate_write_partitions：约 1,000,000 行或 64 MiB； ≤ CPU 上限</div>',
+  R:'<span class="badge ok">返回 AddResult</span><div class="path">manifest.version 是版本观测；输入行数、分区数、实际读回行数不应混为一谈。</div>',out:"此示例只说明分区估算，不是性能测得的耗时或写文件数。"}
+];
+var cur=0;
+function R(){var s=STEPS[cur];document.getElementById("rail").innerHTML=STEPS.map(function(x,i){return '<li class="'+(i==cur?'on':i<cur?'done':'')+'">'+(i+1)+' '+x.name+'</li>'}).join('');document.getElementById("lt").textContent=s.lt;document.getElementById("rt").textContent=s.rt;document.getElementById("left").innerHTML=s.l;document.getElementById("right").innerHTML=s.r;document.getElementById("out").innerHTML='<b>解释：</b>'+s.out;document.getElementById("at").textContent=cur+1;document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+document.querySelectorAll("button.badge").forEach(function(b){b.onclick=function(){var k=b.dataset.a;if(k==="drop"){document.getElementById("t1").textContent="vector: null（父行仍交付）";document.getElementById("t2").textContent="drop 把该向量对象置空；具体交付形状由该策略实现。";}if(k==="fill"){document.getElementById("t1").textContent="[1.0, 0.0, 4.0]";document.getElementById("t2").textContent="宽度为 3，父行仍交付；其他列未改写。";}}})}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;R()}};document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;R()}};document.getElementById("reset").onclick=function(){cur=0;R()};R();
+</script></body></html>

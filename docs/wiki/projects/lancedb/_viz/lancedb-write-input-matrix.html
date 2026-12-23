@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>输入种类与是否需要显式 schema 的对应矩阵</title>
+<!-- viz: project=lancedb feature=table-write-sanitization
+     source: python/python/lancedb/table.py#_into_pyarrow_reader
+     kind: matrix-grid
+     steps: 5 -->
+<style>
+*{box-sizing:border-box}body{margin:0;padding:16px 20px;background:#f5f7f8;color:#203140;font:14px/1.65 "Microsoft YaHei","Segoe UI",sans-serif}
+h1{font-size:19px;margin:0 0 2px}.sub{font-size:12px;color:#5b6b79;margin-bottom:10px}
+table{border-collapse:separate;border-spacing:0;width:100%;font-size:13px}th{font-size:12px;background:#25455d;color:#fff;padding:7px 9px;text-align:left}td{padding:7px 9px;border-bottom:1px solid #d1dce3;background:#fff;vertical-align:top}tr:nth-child(even) td{background:#eff4f7}
+tr.sel td{background:#fff0d6;color:#5e4019}td:first-child{font-family:Consolas,monospace;font-size:12.5px;font-weight:700;width:22%}
+table tr .mark{font-weight:700;font-size:12px}.g{color:#206343}.y{color:#896223}.b{color:#994040}
+.foot{display:flex;gap:8px;flex-wrap:wrap;margin-top:11px}.foot button{font:12px "Microsoft YaHei",sans-serif;padding:5px 12px;border:1px solid #9badbc;border-radius:6px;background:#fff;cursor:pointer}.foot button[aria-pressed=true]{background:#244e64;color:white;border-color:#244e64}
+.detail{margin-top:10px;border:1px solid #b7c9d2;background:#e8f0f4;border-left:5px solid #315e76;border-radius:5px;padding:10px 12px;min-height:88px}.detail strong{color:#194964}
+small{display:block;color:#5d6e7b;font-size:11px;margin-top:8px}
+</style></head><body>
+<h1>输入种类与是否需要显式 schema 的对应矩阵</h1>
+<div class="sub">列的定义来自输入本身、既有表，还是会因某个分支而必须由调用方给出？选了输入后点下方各情景。</div>
+<table><thead><tr><th>输入对象</th><th>现有表追加的目标</th><th>读法或额外要求</th><th>容易误判的分支</th></tr></thead><tbody>
+<tr id="r0"><td>list[dict]</td><td><i>既有表或显式目标</i></td><td>普通列表先识别首项；空列表建表必须有 schema</td><td>字典不是按行输入，也不会自动多出目标列</td></tr>
+<tr id="r1"><td>pandas.DataFrame</td><td><i>目标、表或显式目标</i></td><td>保留列型，不保留 pandas 索引，可指定目标</td><td>覆盖等分支会推理新输出形状</td></tr>
+<tr id="r2"><td>pa.Table / RecordBatch</td><td><i>对象自有 schema</i></td><td>从现有形状进入读器，已有目标则可投影</td><td>列表宽度与名字能影响向量推断</td></tr>
+<tr id="r3"><td>RecordBatchReader /<br>Dataset.Scanner</td><td><i>读器已有，也可指定</i></td><td>一次性消费；Dataset 则可建扫描读器</td><td>很多列信息不要求你重新声明</td></tr>
+<tr id="r4"><td>Iterator[批次]</td><td><i>首项在取到时定型</i></td><td>先窥看首项；空迭代器需 schema</td><td>后续宽度或子 schema 不一致会失败</td></tr>
+<tr id="r5"><td>Polars / Lance数据集</td><td><i>与 Arrow 路径对齐</i></td><td>LazyFrame 先 collect；Lance 走 scanner</td><td>不保证所有迭代器都会缓冲完整数据</td></tr>
+</tbody></table>
+<div class="foot" id="scen"><button data-i="0">建普通表，正常非空输入</button><button data-i="1">建表，空输入</button><button data-i="2">追加，输入只有部分字段</button><button data-i="3">覆盖，重算向量形状</button><button data-i="4">合并插入，允许源缺列</button></div>
+<div class="detail" id="detail"></div>
+<small>约束强弱随情景变化，不适用于所有后端；点击表格中的类型行可查看适配方式。</small>
+<script>
+var rows=document.querySelectorAll("tbody tr");
+var info=[
+ "普通建表无需显式 schema 才能推常见列，但有空批次、名称推断或 embedding 等情况需按验证后 schema 处理；已有目标时再对齐。",
+ "空列表/空迭代器只在建表时缺 schema 会报错。空 Arrow Reader 已经有 schema，是另一种对象。",
+ "普通追加可省略目标可空列，约束由目标与存储负责；多出未声明列会失败。allow_subschema 不等于无限增加新列。",
+ "覆盖分支可走 sanitize_create_table 重新推理，不强制复用旧全部列型；已有 blob v2 字段可能被有选择地保留。",
+ "merge_insert 路径向清洗传 allow_subschema=True；它仍检查未知输入列与嵌套形状，不能当成放任任意类型。"
+];
+var cells=[
+ "首项为模型可带模型 schema；混入不兼容的下一批会尝试按第一次 schema cast 后拒绝。逐个对象转为 Arrow，不等于全部先装进内存。",
+ "普通 DataFrame 可从列型转换；清 pandas 自身元数据。值不等同空值标注：目标非空列有真实空值仍可能拒绝。",
+ "Arrow schema 是读器的起点；读取目标可对齐，嵌入式向量还经 _handle_bad_vectors 等清洗；并非有 schema 就不需校验。",
+ "Reader / Scanner 适配标记一次性；Arrow Dataset 可重扫，但要用已知 schema 和按大小受约束的扫描配置。不要将不同种类合并保护。",
+ "迭代器在首项之后才建立 schema；后续只接受能 cast 到统一形状的项。新的固定宽度列不能悄悄成为另一种宽度。",
+ "Polars LazyFrame 会先收集再转 Arrow；Lance 数据集走 scanner。列信息可获取，并不等于整个任务没有读取代价。"
+];
+function mark(i){rows.forEach(function(r,j){if(j===i)r.classList.add("sel");else r.classList.remove("sel")});}
+function detail(i){document.getElementById("detail").innerHTML="<strong>场景 "+(i+1)+"</strong>　"+info[i];}
+function pick(i){mark(i);detail(i)}
+rows.forEach(function(r,j){r.style.cursor="pointer";r.onclick=function(){mark(j);document.getElementById("detail").innerHTML="<strong>适配提示</strong>　"+cells[j];}});
+document.querySelectorAll("#scen button").forEach(function(b){b.onclick=function(){document.querySelectorAll("#scen button").forEach(function(x){x.setAttribute("aria-pressed","false")});b.setAttribute("aria-pressed","true");pick(+b.dataset.i)}});
+detail(0);
+</script></body></html>
