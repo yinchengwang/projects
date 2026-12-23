@@ -174,3 +174,4 @@ USearch 与主核（多模态数据库内核）在五个核心问题上给出同
 - **v2 新增**：[`f53-clear-retired-shards.md`](f53-clear-retired-shards.md) —— 删除与清空：分片退休而非原地释放
 - **v2 新增**：[`f54-fold-interface.md`](f54-fold-interface.md) —— 过滤与多向量共用的折叠接口：a_fold 消费、重评分侧与归约路径
 - **v2 新增**：[`f55-safegraphs-file-layout.md`](f55-safegraphs-file-layout.md) —— SafeGraphs 文件：前缀、JSON 列与段内对齐，三层读前校验
+- **v2 新增**：[`f56-shard-layouts.md`](f56-shard-layouts.md) —— 保存布局：按活跃分片数写 monolith 或 parts 加清单，盘面尾置与缓冲前缀
