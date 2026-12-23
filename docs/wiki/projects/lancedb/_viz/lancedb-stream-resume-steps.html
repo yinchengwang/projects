@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>从检查点恢复时按切分消费量推进</title>
+<!-- viz: project=lancedb feature=streaming-elastic-dataset
+     source: python/python/lancedb/streaming.py#merge_state_dicts
+     kind: step-machine
+     steps: 5 -->
+<style>
+*{box-sizing:border-box}body{margin:0;padding:15px 20px;background:#f7f5f0;color:#253646;font:14px/1.62 "Microsoft YaHei","Segoe UI",sans-serif}h1{font-size:19px;margin:0 0 3px}.sub{font-size:12px;color:#61727b;margin-bottom:10px}
+table{width:100%;border-collapse:collapse;font-size:12px;background:#fff}td,th{border:1px solid #d1d9df;padding:6px 9px;text-align:left}th{background:#e5eef3;color:#21495e}td.num{font:700 13px Consolas,monospace;color:#155d57;background:#e4f1eb}.dim{opacity:.29}.sel td{background:#fff0d2!important;color:#593b10}.arrow{font:18px sans-serif;color:#3e6f89}
+.controls{display:flex;align-items:center;gap:7px;flex-wrap:wrap;margin-top:9px}.controls button{font:12px "Microsoft YaHei",sans-serif;border:1px solid #94aeba;border-radius:6px;padding:4px 11px;background:white;cursor:pointer}.controls button:disabled{opacity:.4}.controls .pos{margin-left:auto;color:#576c7a;font-size:12px}
+.explain{margin-top:9px;background:#eaf2f4;border-left:4px solid #477c91;padding:9px 13px;border-radius:4px;min-height:84px}.explain b{color:#1c546b}small{display:block;color:#6b7982;font-size:11px;margin-top:7px}
+</style></head><body>
+<h1>从检查点恢复时按切分消费量推进</h1><div class="sub">例：旧版有两个进程，分别记录消费与跳过后的位置。新进程只读合并结果，它不知道也不行权决定自己的新切分数。</div>
+<table><thead><tr><th>进度来源</th><th>split 0 样本数</th><th>split 0 位置</th><th>split 1 样本数</th><th>split 1 位置</th><th>状态</th></tr></thead><tbody id="tab"></tbody></table>
+<div class="controls"><button id="prev">上一步</button><button id="next">下一步</button><button id="reset">重来</button><span class="pos">第 <b id="cur">1</b> / <span id="tot">5</span> 步</span></div><div class="explain" id="exp"></div>
+<small>消费位置示例中 split 0 跳了两条、split 1 跳了一条；这些数字来自 merge_state_dicts 文档的示例。展示行合并的是各 rank 同一步的保存结果，而非把生产者的预取计数都当成样本消费量。</small>
+<script>
+var T=[["旧 run · rank 0",3,5,3,3,"split 0 已交出 3，位置跃到 5"],["旧 run · rank 1",3,3,3,4,"split 1 已交出 3，位置跃到 4"],["合并前",null,null,null,null,"同一全局步；每个轮次在单一切分内一致"],["合并后",3,5,3,4,"各列取最大，不能简单对样本数求和"],["新拓扑",null,null,null,null,"新所有 rank 加载同一份 merged"]];
+var STEPS=[
+ {i:[0],fields:[1,2],t:"<b>先分别保存。</b> 旧运行 rank 0 对自有 split 0 记录精确消费与跳过后位置；对未见过的 split 1 保留较低进度。rank 1 对 split 1 有精确进度。位置通常比已交出样本数大，因为被跳过的行也占原置换位置。"},
+ {i:[1],fields:[3,4],t:"<b>rank 1 的另一半记录。</b> rank 1 记录 split 1 交出 3、位置 4；split 0 仍是较低界 3。两参与状态都对应训练的同一步，合并必须覆盖全部旧 rank，不应只取本地所存状态。"},
+ {i:[0,1],fields:[],t:"<b>先确认解释参数一致。</b> merge_state_dicts 检查 shuffle_seed、num_splits、epoch 等配置；自定义策略的 perm_fingerprint 或两阶段配置不匹配会拒绝。它不接受未产出同一步状态的随意拼盘。"},
+ {i:[3],fields:[1,2,3,4],t:"<b>所有旧 rank 合成为一张表。</b> 行模式用各列的最大值恢复精确位置，因为 owned 的分片有真正进度，其他分片只是低界。这里样本数整列是 [3,3]；位置是 [5,4]，不是 [3,3]。新分片数与旧不同不会改变旧的状态真值。"},
+ {i:[4],fields:[],t:"<b>新运行拿到同值并切整。</b> 若新拓扑分 1、2 或 4 个进程，所有进程加载同样合并状态。新的 owner 从对应 split 保存位置继续；落后的切分先补齐到轮次边界，随后恢复固定顺序。只有样本数不相等时这只用于边界上的恢复；跳过行、打包缓冲和并发预取还有额外限制。"}
+];
+var c=0;function show(){var t=STEPS[c];var html="";T.forEach(function(r,i){var dim=(i<2||i===3)&&t.i.indexOf(i)<0;var cells=r.slice(1,5).map(function(v,j){var val=v===null?"—":String(v);return '<td class="num '+(t.fields.indexOf(j)>=0&&v!==null?"sel":"")+'">'+val+'</td>'}).join('');html+='<tr class="'+(dim?'dim':'')+'"><td>'+r[0]+'</td>'+cells+'<td>'+r[5]+'</td></tr>'});document.getElementById('tab').innerHTML=html;document.getElementById("exp").innerHTML=t.t;document.getElementById("cur").textContent=c+1;document.getElementById("prev").disabled=c===0;document.getElementById("next").disabled=c===STEPS.length-1}
+document.getElementById("prev").onclick=function(){if(c>0){c--;show()}};document.getElementById("next").onclick=function(){if(c<STEPS.length-1){c++;show()}};document.getElementById("reset").onclick=function(){c=0;show()};show();
+</script></body></html>
