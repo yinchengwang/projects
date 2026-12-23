@@ -204,3 +204,5 @@ LanceDB 与主核（多模态数据库内核 `engine/db/`）在五个核心问�
 - **v2 新增**：[`f76-sql-query-arrow-flight.md`](f76-sql-query-arrow-flight.md) —— SQL 查询与 Arrow Flight 通道
 - **v2 新增**：[`f77-job-handle-terminal-polling.md`](f77-job-handle-terminal-polling.md) —— 作业句柄与终态轮询
 - **v2 新增**：[`f78-remote-error-mapping-diagnostics.md`](f78-remote-error-mapping-diagnostics.md) —— 远端错误映射与诊断信息
+- **v2 新增**：[`f79-remote-flight-write-and-object-store-direct.md`](f79-remote-flight-write-and-object-store-direct.md) —— 远端数据通道：上传预算、http 交接与对象存储直读
+- **v2 新增**：[`f80-mirrored-object-store-write-mirror.md`](f80-mirrored-object-store-write-mirror.md) —— 镜像对象存储与写镜像
