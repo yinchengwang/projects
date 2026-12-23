@@ -151,6 +151,9 @@ refs:
 - **v2 新增**：[`f56-faiss-search-k-bounds.md`](f56-faiss-search-k-bounds.md) —— searchK 上界钳制：min(k, max(n,1), MaxInt32)，空库按 1 算，nprobe 零值补一
 - **v2 新增**：[`f57-faiss-save-persist.md`](f57-faiss-save-persist.md) —— SaveIndex 落盘：索引与双 KVS 并发写出、metadata 后写、COW 下切目录才提交
 - **v2 新增**：[`f58-faiss-create-index-gate.md`](f58-faiss-create-index-gate.md) —— CreateIndex 四段推进：删除、缓冲、训练门槛 max(nlist,2^m)×39、Add 清空；小批量只暂存
+- **v2 新增**：[`f59-faiss-ngt-interface.md`](f59-faiss-ngt-interface.md) —— Faiss 与 NGT 接口对照：同一组 RPC 名下 handler 能力、入参翻译、错误映射与落盘布局的差异
+- **v2 新增**：[`f60-sidecar-observer.md`](f60-sidecar-observer.md) —— sidecar observer：按 metadata.json 事件与定时检查触发备份，通道容量 1，关闭前另有兜底
+- **v2 新增**：[`f61-backup-tar-pipeline.md`](f61-backup-tar-pipeline.md) —— backup 的 tar 管道：遍历前记元数据 stat，打包后比对；失败先取消写入器上下文，成功才 Close 提交
 
 ## 源码落点
 
