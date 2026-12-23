@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>行数据穿过三层时发生了什么</title>
+<!-- viz:
+  project: usearch
+  source: javascript/dense_index.c#usearch_js_index_search
+  kind: sequence-diagram
+  steps: 4
+-->
+<style>
+*{box-sizing:border-box}body{margin:0;background:#edf2f8;color:#182e45;font:15px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+main{max-width:1120px;margin:auto;padding:24px 26px}.eyebrow{color:#3e5c8e;font-size:12px;letter-spacing:1.4px;font-weight:700}h1{font-size:26px;margin:5px 0}.sub{margin:0 0 14px;color:#51657d}
+.view{background:#fff;border:1px solid #bdcbdc;border-radius:12px;min-height:390px;padding:20px;display:flex;flex-direction:column;justify-content:center}
+nav{display:flex;gap:7px;flex-wrap:wrap;margin:12px 0}button{font:inherit;font-size:13px;border:1px solid #9bb4d8;border-radius:7px;background:#fff;color:#294a80;padding:5px 12px;cursor:pointer}button[aria-pressed="true"]{background:#30568e;color:#fff;border-color:#30568e}
+.panel{border:1px solid #b7cce0;border-radius:8px;padding:13px;background:#f2f6fb;margin:9px 0;font-size:14px}.panel h3{margin:0 0 8px;font-size:17px;color:#294a75}.panel.green{background:#e7f4ed;border-color:#93baa6}.panel.warm{background:#fff3da;border-color:#cdb074}.panel.purple{background:#f0ebfa;border-color:#b7a6d5}.panel b{color:#29466d}
+.stages{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:11px 0}.stage{border:1px solid #b2c7dd;border-radius:8px;padding:12px;background:#f0f5fb}.stage h4{margin:0 0 7px;color:#264873;font-size:15px}.stage p{margin:5px 0}.stage.alt{background:#e8f4ef;border-color:#9ac0ab}.stage.orange{background:#fff2d8;border-color:#c6a55f}.mono{font:12px Consolas,monospace}
+.packet{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.packet span{padding:5px 9px;border-radius:6px;background:#dce9f7;color:#305373;border:1px solid #adc8df;font:12px Consolas,monospace}
+.note{padding:10px 14px;background:#e7eef8;border-left:5px solid #426ca8;border-radius:5px;min-height:46px}.legend{margin:10px 0 0;font-size:12px;color:#567187}
+@media(max-width:740px){main{padding:12px}.stages{grid-template-columns:1fr}}
+@media print{nav{display:none}}
+</style></head><body><main>
+<div class="eyebrow">USEARCH · f72 · 同一行，多个边界</div>
+<h1>行数据穿过三层时发生了什么</h1>
+<p class="sub">示例为一次密集查询。参数用箭头标方向，数据图块只是查看形状，不表示行在调用过程中被重新计算三次。</p>
+<div class="view" id="view" aria-live="polite"></div>
+<nav id="nav" aria-label="步骤"></nav>
+<aside class="note" id="note" aria-live="polite"></aside>
+<p class="legend">蓝是 JavaScript 与 N-API，橙是原生请求，绿是返回与读取。全离线，← / → 切换。</p>
+</main><script>
+const STEPS=[
+["输入形状",`<h3>JavaScript 先决定矩阵怎样描述</h3><div class="stages"><div class="stage"><h4>公开调用</h4><p><span class="mono">denseSearch(index, executor, queries, wanted, arena, config)</span></p><p>查询是裸数组时，作为一行；<span class="mono">RowsView</span> 可描述多行、显式标量、字节行距。</p></div><div class="stage alt"><h4>crossing → 五个位置</h4><div class="packet"><span>data</span><span>rows</span><span>columns</span><span>stride</span><span>scalar code</span></div><p>包装层改变的是方式，不是给引擎另造一个副本矩阵。对键可以归一化另分配，对行勿一概推零拷贝。</p></div></div>`,"公开方法先理解 JS 参数。裸类型化数组生成单行形状；RowsView 保留已经给定的数据、列数和字节跨度；标量被解析成原生数值码。"],
+["原生转换",`<h3>进入 N-API：只读实际地址、形状与跨度</h3><div class="stages"><div class="stage"><h4>usearch_js_index_search</h4><p>读取位置参数，从数值类型化数组取得数据与总字节。<br><span class="mono">usearch_js_rows_from_value</span> 解析尺寸，并验证最后一行没有越过缓冲。</p></div><div class="stage orange"><h4>usearch_dense_search_t</h4><p>将 <span class="mono">count</span>、<span class="mono">queries</span> 写入原生结构；Arena、executor、completion 与输出位置各取其槽。</p><p>五元组是类型数据的表达，不是 C 的内存归属凭据。</p></div></div><div class="stage"><b>引擎看见的查询</b><p>按 <span class="mono">stride</span> 定位下一行，按标量解释列；此时是原生计算前的具体描述，查询行的输入所有者仍存在。</p></div>`,"原生模块从位置值读明文尺寸、检查范围，再填写共享 C 结构。跨 NAPI 的是读取它已经拥有的地址，并不说引擎必须先复制输入才能看见它。"],
+["原生结果",`<h3>C 动词完成，输出以视图穿过边界回来</h3><div class="stages"><div class="stage orange"><h4>Arena 中的输出</h4><p>本次完成后的键、分数和计数在搜索写入的 arena；原生结果描述连带列数、各列长度与报告计数。</p></div><div class="stage green"><h4>usearch_js_arena_view</h4><p>确认主机可读，建立外部 ArrayBuffer、关联 arena、生成指定类型的数组视图；记录视图缓冲以便随后回收或 detach。</p></div></div><div class="stage alt"><b>返回 CompiledMatches</b><p>列是 <span class="mono">Uint8Array / Float64Array / BigUint64Array</span> 等底层读取对象。真实命中数必须看本轮计数，不只依靠 wanted。</p></div>`,"usearch_js_arena_view 返回的是查看 Arena 内数据的类型化数组。视图在 JS 有对象身份，但底层数据与退役时机关联到输出源，不因为过了一层就成为孤立副本。"],
+["包装与读取",`<h3>上层拿到 Matches，读取仍受行号和 Arena 寿命限制</h3><div class="stages"><div class="stage"><h4>答案转换函数</h4><p><span class="mono">new Matches(outputs, rows[1])</span>：保存本轮查询数量与输出列，计算每行命中的有效区间。</p></div><div class="stage green"><h4>Matches.get(q)</h4><p>按 <span class="mono">columns</span> 和 <span class="mono">counts[q]</span> 定位；键用字节跨度 view，分数用数值偏移 view，二者都是不拷贝的 <span class="mono">subarray</span>。</p></div></div><div class="stage"><b>下一次 arena 输出</b><p>如果同一 Arena 被重用，旧视图可能被 detach。需要超越这次读取周期保存结果时，应复制到自己拥有的数组。</p></div>`,"包装层让结果更容易使用，get 取子视图没有复制底层列。视图借用 Arena 的顺序有边界，哪怕 JS 对象看起来一直存在，也不允许越过它的读取周期。"]];
+let i=0;
+function paint(){view.innerHTML=STEPS[i][1];note.textContent=STEPS[i][2];document.querySelectorAll('button[data-k]').forEach((b,k)=>b.setAttribute('aria-pressed',String(k===i)));}
+function go(k){i=(k+STEPS.length)%STEPS.length;paint();}
+nav.innerHTML='<button type="button" onclick="go(i-1)">上一步</button>'+STEPS.map((s,k)=>'<button type="button" data-k onclick="go('+k+')">'+(k+1)+' '+s[0]+'</button>').join('')+'<button type="button" onclick="go(i+1)">下一步</button>';
+document.addEventListener('keydown',e=>{if(e.key==='ArrowRight')go(i+1);if(e.key==='ArrowLeft')go(i-1);});
+paint();
+</script></body></html>
