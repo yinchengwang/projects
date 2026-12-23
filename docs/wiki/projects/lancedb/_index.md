@@ -198,3 +198,4 @@ LanceDB 与主核（多模态数据库内核 `engine/db/`）在五个核心问�
 - **v2 新增**：[`f70-python-index-config-types.md`](f70-python-index-config-types.md) —— Python 索引配置类型与原生校验
 - **v2 新增**：[`f71-rest-client-retry-budget.md`](f71-rest-client-retry-budget.md) —— REST 客户端与重试预算
 - **v2 新增**：[`f72-remote-write-arrow-upload.md`](f72-remote-write-arrow-upload.md) —— 远端写入执行计划与 Arrow IPC 上传
+- **v2 新增**：[`f73-ipc-stream-incremental-decode.md`](f73-ipc-stream-incremental-decode.md) —— IPC 流增量解码与帧切分
