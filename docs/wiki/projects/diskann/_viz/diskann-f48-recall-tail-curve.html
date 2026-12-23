@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>上限提高时召回渐近饱和、尾延迟上涨——上限是 SLO 旋钮（示意）</title>
+<!-- viz: project=diskann feature=search-io-limit-expand-budget
+     source: diskann-disk/src/search/provider/disk_provider.rs#terminate_early
+     kind: curve-plot
+     steps: 4 -->
+<style>
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:#e9f1ee;color:#1b2f31;font:14px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:16px;margin:0 0 4px}
+.sub{color:#4e6660;font-size:12.5px;margin-bottom:10px}
+svg{display:block;width:100%;height:auto;background:#e2ede8;border:1px solid #c9dcd6;border-radius:10px}
+.grid{stroke:#c6dad4;stroke-width:1}
+.axis{stroke:#6f9388;stroke-width:1.4}
+.tick{font:10.5px Consolas,monospace;fill:#415f58}
+.lab{font-size:13px;font-weight:700}
+.series{fill:none;stroke-width:3.4;stroke-linecap:round}
+.dot{stroke:#f7faf9;stroke-width:2}
+.band{fill:rgba(23,107,85,.12)}
+.explain{margin-top:11px;border:1px solid #c9dcd6;border-radius:9px;background:#f7faf9;padding:10px 13px;min-height:88px}
+.explain .title{font-weight:700;color:#123f39;font-size:13.5px;margin-bottom:4px}
+.explain .body{font-size:13px;line-height:1.72}
+.explain .sym{margin-top:6px;font:12px Consolas,monospace;color:#3f6259;background:#fff;border:1px solid #c9dcd6;border-radius:5px;padding:3px 8px;display:inline-block}
+.controls{display:flex;align-items:center;gap:9px;margin-top:10px}
+.controls button{font:inherit;font-size:12.5px;border:1px solid #c9dcd6;border-radius:7px;padding:6px 12px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+.stepno{margin-left:auto;font-size:12px;color:#4e6660}
+.note{margin-top:9px;font-size:12px;color:#4e6660;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>上限提高时召回渐近饱和、尾延迟上涨——上限是 SLO 旋钮（示意）</h2>
+<div class="sub">定性示意，不是基准数据：横轴 <code>search_io_limit</code>；召回随上限上升而趋于平台，尾延迟随读盘量上升。</div>
+<svg id="plot" viewBox="0 0 860 330"></svg>
+<div class="controls"><button id="prev">上一步</button><button id="next" class="primary">下一步</button><span class="stepno">第 <b id="current">1</b> / 4 步</span></div>
+<div class="explain"><div class="title" id="et"></div><div class="body" id="eb"></div><div class="sym" id="es"></div></div>
+<div class="note">源码没有这条曲线；走势依据：<code>expand_beam</code> 用 <code>take(search_io_limit − io_count)</code> 截断，读入顶点数与距离计算随上限增大而增多。</div>
+<script>
+var STEPS = [
+  { t: "上限很小：召回低、延迟低", b: "只扩展很少的候选，许多近邻路径没走到，召回明显低于无上限；但读盘次数少，尾延迟短。", u: .06, s: "io_limit = search_io_limit - io_count()" },
+  { t: "提升上限：召回先涨得快", b: "多出的额度让搜索走得更深，开始覆盖更多正确近邻；延迟随之线性增加。", u: .3, s: "let load_ids = ids.take(io_limit).collect();" },
+  { t: "继续提升：召回收益递减", b: "新增读入的多是离查询较远的点，对召回贡献变小；延迟仍随读盘数与距离计算增长。", u: .62, s: "while scratch.best.has_notvisited_node() && !accessor.terminate_early()" },
+  { t: "很大：接近收敛，延迟最高", b: "额度大到不再截断时，搜索受 L 与 beam_width 约束自然收敛；召回接近平台，尾延迟最高。", u: .95, s: "self.io_tracker.io_count() > self.provider.search_io_limit" }
+];
+function L(tag, a, txt) { var e = document.createElementNS("http://www.w3.org/2000/svg", tag); for (var k in a) e.setAttribute(k, a[k]); if (txt != null) e.textContent = txt; return e; }
+var cur = 0;
+function render() {
+  var svg = document.getElementById("plot"); while (svg.firstChild) svg.removeChild(svg.firstChild);
+  var s = STEPS[cur], X0 = 64, Y0 = 268, W = 740, H = 216;
+  for (var i = 0; i <= 4; i++) svg.appendChild(L("line", { x1: X0, y1: Y0 - i * H / 4, x2: X0 + W, y2: Y0 - i * H / 4, "class": "grid" }));
+  svg.appendChild(L("line", { x1: X0, y1: Y0, x2: X0 + W, y2: Y0, "class": "axis" }));
+  svg.appendChild(L("line", { x1: X0, y1: Y0, x2: X0, y2: Y0 - H, "class": "axis" }));
+  for (var k = 0; k <= 4; k++) svg.appendChild(L("text", { x: X0 + k * W / 4, y: Y0 + 18, "class": "tick", "text-anchor": "middle" }, k === 0 ? "0" : k === 4 ? "max" : String(k)));
+  svg.appendChild(L("text", { x: X0 + W / 2, y: 312, "class": "tick", "text-anchor": "middle" }, "search_io_limit（示意刻度，越往右额度越大）"));
+  svg.appendChild(L("text", { x: 16, y: Y0 - H / 2, "class": "tick", "transform": "rotate(-90 16 " + (Y0 - H / 2) + ")", "text-anchor": "middle" }, "相对水平（定性）"));
+  svg.appendChild(L("text", { x: X0 + 8, y: 22, "class": "lab", fill: "#176b55" }, "召回率（渐近饱和）"));
+  svg.appendChild(L("text", { x: X0 + W - 210, y: 22, "class": "lab", fill: "#c05a48" }, "尾延迟（随上限上涨）"));
+  var d1 = "", d2 = "";
+  for (var t = 0; t <= 60; t++) {
+    var u = t / 60, x = X0 + u * W;
+    var recallY = Y0 - 0.80 * H + (1 - Math.exp(-3.5 * u)) * 0.78 * H;
+    var tailY = Y0 - 0.05 * H - u * 0.92 * H;
+    d1 += (t === 0 ? "M" : "L") + x.toFixed(1) + "," + recallY.toFixed(1) + " ";
+    d2 += (t === 0 ? "M" : "L") + x.toFixed(1) + "," + tailY.toFixed(1) + " ";
+  }
+  svg.appendChild(L("rect", { x: X0 + s.u * W - 3, y: Y0 - H, width: 6, height: H, "class": "band" }));
+  svg.appendChild(L("path", { d: d1, "class": "series", stroke: "#176b55" }));
+  svg.appendChild(L("path", { d: d2, "class": "series", stroke: "#c05a48" }));
+  var rr = Y0 - 0.80 * H + (1 - Math.exp(-3.5 * s.u)) * 0.78 * H;
+  var ty = Y0 - 0.05 * H - s.u * 0.92 * H;
+  var xx = X0 + s.u * W;
+  svg.appendChild(L("line", { x1: xx, y1: Y0, x2: xx, y2: Y0 - H, stroke: "#739c90", "stroke-dasharray": "4 3" }));
+  svg.appendChild(L("circle", { cx: xx, cy: rr, r: 7, fill: "#176b55", "class": "dot" }));
+  svg.appendChild(L("circle", { cx: xx, cy: ty, r: 7, fill: "#c05a48", "class": "dot" }));
+  document.getElementById("et").textContent = s.t;
+  document.getElementById("eb").textContent = s.b;
+  document.getElementById("es").textContent = s.s;
+  document.getElementById("current").textContent = cur + 1;
+}
+document.getElementById("prev").onclick = function () { if (cur > 0) { cur--; render(); } };
+document.getElementById("next").onclick = function () { if (cur < STEPS.length - 1) { cur++; render(); } };
+render();
+window.__viz = { set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); }, get: function () { return cur; }, steps: STEPS };
+</script>
+</body>
+</html>

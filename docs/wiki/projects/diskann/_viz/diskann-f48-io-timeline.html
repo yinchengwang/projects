@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>一次搜索里读盘、计算与 PQ 评估在时间轴上的交替</title>
+<!-- viz: project=diskann feature=search-io-limit-expand-budget
+     source: diskann-disk/src/search/provider/disk_provider.rs#ensure_loaded
+     kind: timeline-gantt
+     steps: 4 -->
+<style>
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:#e9f1ee;color:#1b2f31;font:14px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:16px;margin:0 0 4px}
+.sub{color:#4e6660;font-size:12.5px;margin-bottom:10px}
+svg{display:block;width:100%;height:auto;background:#e2ede8;border:1px solid #c9dcd6;border-radius:10px}
+.grid{stroke:#c6dad4;stroke-width:1}
+.lane-lab{font:12px Consolas,monospace;fill:#2f4a44}
+.task{stroke:#6f9489;stroke-width:1}
+.t1{fill:#a9d3c3}.t2{fill:#e9b9a7}.t3{fill:#f3dc9f}.t4{fill:#c3b6d8}.t5{fill:#f7f7f2}
+.hot{stroke:#c05a48;stroke-width:2.4}
+.task-lab{font:10.5px Consolas,monospace;fill:#173d37}
+.axis-lab{font:10.5px Consolas,monospace;fill:#4e6660}
+.mark{stroke:#c05a48;stroke-width:1.8;stroke-dasharray:6 4}
+.mark-lab{font:11px Consolas,monospace;fill:#a4402c;font-weight:700}
+.explain{margin-top:11px;border:1px solid #c9dcd6;border-radius:9px;background:#f7faf9;padding:10px 13px;min-height:88px}
+.explain .title{font-weight:700;color:#123f39;font-size:13.5px;margin-bottom:4px}
+.explain .body{font-size:13px;line-height:1.72}
+.explain .sym{margin-top:6px;font:12px Consolas,monospace;color:#3f6259;background:#fff;border:1px solid #c9dcd6;border-radius:5px;padding:3px 8px;display:inline-block}
+.controls{display:flex;align-items:center;gap:9px;margin-top:10px}
+.controls button{font:inherit;font-size:12.5px;border:1px solid #c9dcd6;border-radius:7px;padding:6px 12px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+.stepno{margin-left:auto;font-size:12px;color:#4e6660}
+.note{margin-top:9px;font-size:12px;color:#4e6660;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>一次搜索里读盘、计算与 PQ 评估在时间轴上的交替</h2>
+<div class="sub">示意排布，非实测。三轮 <code>expand_beam</code> 依次：读盘 → 精确距离 → 取邻 → PQ 距离，循环往复直到额度耗尽。</div>
+<svg id="plot" viewBox="0 0 860 330"></svg>
+<div class="controls"><button id="prev">上一步</button><button id="next" class="primary">下一步</button><span class="stepno">第 <b id="current">1</b> / 4 步</span></div>
+<div class="explain"><div class="title" id="et"></div><div class="body" id="eb"></div><div class="sym" id="es"></div></div>
+<div class="note">时间是逻辑顺序示意：每轮内 <code>ensure_loaded</code> 一次性读完 <code>load_ids</code>，随后逐个节点取邻做 <code>pq_distances</code>；<code>io_count</code> 只加在读完并记时的那一刻。</div>
+<script>
+var LANES = [
+  { n: "io_tracker", tasks: [{ s: 0, e: 20, l: "0", c: "t5" }, { s: 26, e: 44, l: "+, p1", c: "t5" }, { s: 56, e: 74, l: "+, p1", c: "t5" }, { s: 86, e: 104, l: "+, p1", c: "t5" }, { s: 110, e: 132, l: "==limit", c: "t5" }] },
+  { n: "expand_beam", tasks: [{ s: 0, e: 20, l: "r1 take", c: "t1" }, { s: 26, e: 44, l: "r1 load", c: "t1" }, { s: 46, e: 54, l: "邻+PQ", c: "t3" }, { s: 56, e: 74, l: "r2 load", c: "t1" }, { s: 76, e: 84, l: "邻+PQ", c: "t3" }, { s: 86, e: 104, l: "r3 load", c: "t1" }, { s: 106, e: 114, l: "邻+PQ", c: "t3" }, { s: 116, e: 132, l: "空取", c: "t5" }] },
+  { n: "ensure_loaded", tasks: [{ s: 26, e: 44, l: "读盘+精确距离", c: "t2" }, { s: 56, e: 74, l: "读盘+精确距离", c: "t2" }, { s: 86, e: 104, l: "读盘+精确距离", c: "t2" }] },
+  { n: "post_process", tasks: [{ s: 136, e: 186, l: "全精度重排 / 输出", c: "t4" }] }
+];
+var STEPS = [
+  { t: "第一轮：额度充足读满 beam", b: "io_limit = limit − 0。beam_width 个候选全部进入 load_ids，一次 ensure_loaded 读完并计 io_time_us，io_count 跳到 beam_width。", hi: [[1, 1], [2, 1]], s: "io_limit = search_io_limit - io_count()" },
+  { t: "轮间：取邻与 PQ 距离不计数", b: "读完一个 load_ids 节点后取邻接表、过滤已访问，做 PQ 距离并插回优先队列。这些是计算，不是盘读，不增加 io_count。", hi: [[1, 3], [1, 7]], s: "self.pq_distances(&ids, &mut |dist, id| f(id, dist))" },
+  { t: "后段轮次：额度变小", b: "计数接近上限时，take 截掉一部分 beam，读盘批次变短，io_count 停在限额附近；这段读盘与计算仍然按轮交替。", hi: [[1, 5], [2, 5]], s: "let limit = search_io_limit - io_count(); ids.take(limit)" },
+  { t: "额度为零：只有空轮", b: "剩余为零时 load_ids 为空，ensure_loaded 直接返回，不增加 io_count；循环可能空转到 has_notvisited_node 为假。", hi: [[1, 8], [0, 4]], s: "if ids.is_empty() { return Ok(()); }" }
+];
+function L(tag, a, txt) { var e = document.createElementNS("http://www.w3.org/2000/svg", tag); for (var k in a) e.setAttribute(k, a[k]); if (txt != null) e.textContent = txt; return e; }
+var cur = 0;
+function render() {
+  var svg = document.getElementById("plot"); while (svg.firstChild) svg.removeChild(svg.firstChild);
+  var s = STEPS[cur], PAD = { l: 132, r: 22, t: 26, b: 38 }, W = 860, laneH = 56, H = PAD.t + LANES.length * laneH + PAD.b;
+  svg.setAttribute("viewBox", "0 0 " + W + " " + H);
+  function tx(t) { return PAD.l + t * (W - PAD.l - PAD.r) / 190; }
+  for (var t = 0; t <= 180; t += 30) {
+    svg.appendChild(L("line", { x1: tx(t), y1: PAD.t, x2: tx(t), y2: H - PAD.b, "class": "grid" }));
+    svg.appendChild(L("text", { x: tx(t), y: H - PAD.b + 16, "class": "axis-lab", "text-anchor": "middle" }, "t" + t));
+  }
+  LANES.forEach(function (lane, li) {
+    var y = PAD.t + li * laneH;
+    svg.appendChild(L("text", { x: 8, y: y + laneH / 2 + 4, "class": "lane-lab" }, lane.n));
+    svg.appendChild(L("line", { x1: PAD.l, y1: y + laneH - 3, x2: W - PAD.r, y2: y + laneH - 3, "class": "grid" }));
+    lane.tasks.forEach(function (task, ti) {
+      var hot = s.hi.some(function (h) { return h[0] === li && h[1] === ti; });
+      var x = tx(task.s), w = Math.max(4, tx(task.e) - tx(task.s));
+      svg.appendChild(L("rect", { x: x, y: y + 6, width: w, height: laneH - 14, rx: 5, "class": "task " + task.c + (hot ? " hot" : "") }));
+      if (w > 38) svg.appendChild(L("text", { x: x + 5, y: y + laneH / 2 + 2, "class": "task-lab" }, task.l));
+    });
+  });
+  var curT = [20, 46, 86, 116][cur];
+  svg.appendChild(L("line", { x1: tx(curT), y1: PAD.t - 6, x2: tx(curT), y2: H - PAD.b, "class": "mark" }));
+  document.getElementById("et").textContent = s.t;
+  document.getElementById("eb").textContent = s.b;
+  document.getElementById("es").textContent = s.s;
+  document.getElementById("current").textContent = cur + 1;
+}
+document.getElementById("prev").onclick = function () { if (cur > 0) { cur--; render(); } };
+document.getElementById("next").onclick = function () { if (cur < STEPS.length - 1) { cur++; render(); } };
+render();
+window.__viz = { set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); }, get: function () { return cur; }, steps: STEPS };
+</script>
+</body>
+</html>

@@ -139,6 +139,7 @@ refs:
 - **v2 新增**：[`f45-disk-pq-rerank.md`](f45-disk-pq-rerank.md) —— 磁盘 PQ 压缩与重排：导航用小编码，高点按需读
 - **v2 新增**：[`f46-disk-memory-to-disk-layout.md`](f46-disk-memory-to-disk-layout.md) —— 磁盘索引写出：内存图转磁盘布局
 - **v2 新增**：[`f47-disk-index-load-context-prefetch.md`](f47-disk-index-load-context-prefetch.md) —— 磁盘索引加载上下文：加载期预取与搜索期 IO 上限分属两个阶段
+- **v2 新增**：[`f48-search-io-limit-expand-budget.md`](f48-search-io-limit-expand-budget.md) —— 搜索 IO 上限：每次扩展按剩余额度取节点，超限在下一轮前停
 
 ## 关键取舍
 
