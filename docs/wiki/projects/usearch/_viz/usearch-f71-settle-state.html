@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>wait 与 await：同一个 Deferred，两种等待</title>
+<!-- viz:
+  project: usearch
+  source: python/types.c#deferred_answer
+  kind: state-diff
+  steps: 4
+-->
+<style>
+*{box-sizing:border-box}body{margin:0;background:#edf2f8;color:#182e45;font:15px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+main{max-width:1120px;margin:auto;padding:24px 26px}.eyebrow{color:#3e5c8e;font-size:12px;letter-spacing:1.4px;font-weight:700}h1{font-size:26px;margin:5px 0}.sub{margin:0 0 14px;color:#51657d}
+.view{background:#fff;border:1px solid #bdcbdc;border-radius:12px;min-height:390px;padding:20px;display:flex;flex-direction:column;justify-content:center}
+nav{display:flex;gap:7px;flex-wrap:wrap;margin:12px 0}button{font:inherit;font-size:13px;border:1px solid #9bb4d8;border-radius:7px;background:#fff;color:#294a80;padding:5px 12px;cursor:pointer}button[aria-pressed="true"]{background:#30568e;color:#fff;border-color:#30568e}
+.note{padding:10px 14px;background:#e7eef8;border-left:5px solid #426ca8;border-radius:5px;min-height:46px}.legend{margin:10px 0 0;font-size:12px;color:#567187}
+h3{font-size:17px;margin:0 0 10px}.cols{display:grid;grid-template-columns:1fr 1fr;gap:15px}.panel{border:1px solid #adc6de;border-radius:8px;padding:14px;background:#eff5fc}.panel h4{margin:0 0 9px;font-size:15px;color:#294c76}.panel.other{border-color:#a7c8b6;background:#edf7f1}.panel.other h4{color:#245e45}.panel p{margin:6px 0;font-size:14px}.state{display:inline-block;background:#d7e6f6;border-radius:5px;padding:2px 7px;font-size:12px;color:#284e77}.panel.other .state{background:#d2ebdd;color:#225840}.change{border:1px solid #bdd0df;border-radius:7px;margin:9px 0;background:#f9fbff;padding:10px 13px}.change b{color:#2a4c73}.mono{font:12px Consolas,monospace}.strip{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:11px 0}.chip{flex:1;min-width:156px;border:1px solid #b9cbdb;border-radius:7px;padding:8px 11px;background:#e5eef9;color:#2f4d73}.chip.ok{background:#ddf1e5;border-color:#8bb9a0;color:#1e5a40}.chip.warm{background:#fff0d1;border-color:#c5a25a;color:#704e10}.arrow{color:#8252a3;font-size:20px}.callout{margin:11px 0;padding:11px 13px;border:1px solid #c4b4df;border-radius:7px;background:#f3eefb}
+@media(max-width:740px){main{padding:12px}.cols{grid-template-columns:1fr}}
+@media print{nav{display:none}}
+</style></head><body><main>
+<div class="eyebrow">USEARCH · f71 · 原生终态与语言层缓存</div>
+<h1>wait 与 await：同一个 Deferred，两种等待</h1>
+<p class="sub">同一个已由 deferred 接收器提交的对象，比较两种读取方式。对象可以保持不变；不同之处是线程在哪里等待、谁把答案缓存，以及多次读取是否再次提交。</p>
+<div class="view" id="view" aria-live="polite"></div>
+<nav id="nav" aria-label="步骤"></nav>
+<aside class="note" id="note" aria-live="polite"></aside>
+<p class="legend">蓝是线程阻塞取回，绿是协程让出取回，橙是转换进行中；没有时间刻度。全离线，← / → 切换。</p>
+</main><script>
+const STEPS=[
+["两种等待入口",`<h3>入口名字不同，最终消费同一份记录</h3><div class="cols"><div class="panel"><h4>calling_thread → wait()</h4><div class="strip"><span class="chip">Deferred</span><span class="arrow">→</span><span class="chip warm">阻塞线程 → 已终态</span></div><p>若原工作尚未完成，挂起调用线程；完成不是靠 wait 自己再搜索一次。</p></div><div class="panel other"><h4>task → await deferred</h4><div class="strip"><span class="chip">Deferred</span><span class="arrow">→</span><span class="chip ok">循环下一轮</span></div><p>状态待决时，任务挂起，事件循环可安排其他任务；恢复后再查。</p></div></div><div class="callout">两种方式都必须经过 <span class="mono">deferred_answer</span>，它不重新提交原生调用。await 所在循环是当前 running loop，而不是 Deferred 自带一个线程。</div>`,"两种入口都通过 deferred_answer；后者不重新提交原生调用。await 使用当前正在运行的循环，Deferred 自身不创建线程。"],
+["缓存领取",`<h3>第一次进入的人转换，后来的人拿同一结果</h3><div class="strip"><span class="chip">answering：0</span><span class="arrow">交换</span><span class="chip warm">本线程拥有转换</span><span class="arrow">→</span><span class="chip ok">answer／raised 已发布</span></div><div class="cols"><div class="panel"><h4>持有者</h4><p>调用 <span class="mono">call_answer</span> 读状态、构造返回对象或保存错误，再释放该调用持有的引用。</p></div><div class="panel other"><h4>再次读取</h4><p>读缓存回答或再抛保存的异常。是同一结果的引用，不是把原生输入再次送进图里重算。</p></div></div><div class="callout">成功和失败都会缓存。调用记录中的“已完成”不会因为后续 answer 转为异常而被翻回 Deferred。</div>`,"两个入口都不重新执行操作。一旦第一个线程完成转换，重复读取能复用答案；共享缓存不会改变原生状态或输出。"],
+["转换中的空窗",`<h3>“已终态”不等于“答案已经摆上桌面”</h3><div class="strip"><span class="chip ok">原生 final</span><span class="arrow">→</span><span class="chip warm">answering=1，尚未缓存</span><span class="arrow">→</span><span class="chip ok">缓存可读</span></div><div class="panel"><h4>同对象、另一线程</h4><p>此时还没有可返还的缓存；代码报告 <span class="mono">ContendedError</span>，对应 contended 状态，而不是把读者阻塞排队。</p></div><div class="callout">原生完成由工作线程发布；Python 包装可能紧随其后还需要一段工作。await 在事件循环上的读取与该竞态是两层，不能从“已经离开轮询循环”推出任意线程都能无阻塞取得转换权。</div>`,"框架的答案是：原生完成、Python 转换、缓存可读有三个时点。重复 async 调用本身不创建多个原生任务，但显式多个读取器仍可能碰到 contended。"],
+["丢掉最后一次引用",`<h3>等待不只是取出命中</h3><div class="cols"><div class="panel"><h4>未决且尚未应答：释放可能等</h4><p><span class="mono">Deferred_dealloc</span> 若发现还没有人为它转换，就先阻塞到 final，再释放调用保留。</p></div><div class="panel other"><h4>已发行缓存：可以取回来</h4><p>调用输入已不再被原生读取，用户持有的结果自有其寿命。保留 arena 的规则不因等待结束就全部消失。</p></div></div><div class="callout">GC 的 <span class="mono">Deferred_clear</span> 不会终止在途调用；未终态时不清理记录。不要用 evicted 对象、被回收的 arena 或已重用的缓冲区证明后台不需要等。</div>`,"Deferred 的生命周期跨 await 但不会成为后台取消器。甚至放弃等待，也有依据状态安排的安全收尾；用户希望提前停止时应看原生取消路径。"]];
+let i=0;
+function paint(){view.innerHTML=STEPS[i][1];note.textContent=STEPS[i][2];document.querySelectorAll('button[data-k]').forEach((b,k)=>b.setAttribute('aria-pressed',String(k===i)));}
+function go(k){i=(k+STEPS.length)%STEPS.length;paint();}
+nav.innerHTML='<button type="button" onclick="go(i-1)">上一步</button>'+STEPS.map((s,k)=>'<button type="button" data-k onclick="go('+k+')">'+(k+1)+' '+s[0]+'</button>').join('')+'<button type="button" onclick="go(i+1)">下一步</button>';
+document.addEventListener('keydown',e=>{if(e.key==='ArrowRight')go(i+1);if(e.key==='ArrowLeft')go(i-1);});
+paint();
+</script></body></html>

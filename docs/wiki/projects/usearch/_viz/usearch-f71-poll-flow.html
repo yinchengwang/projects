@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>待决与终态：一次轮询的分叉</title>
+<!-- viz:
+  project: usearch
+  source: python/usearch/__init__.py#_settled
+  kind: flow-chart
+  steps: 4
+-->
+<style>
+*{box-sizing:border-box}body{margin:0;background:#edf2f8;color:#182e45;font:15px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+main{max-width:1120px;margin:auto;padding:24px 26px}.eyebrow{color:#3e5c8e;font-size:12px;letter-spacing:1.4px;font-weight:700}h1{font-size:26px;margin:5px 0}.sub{margin:0 0 14px;color:#51657d}
+.view{background:#fff;border:1px solid #bdcbdc;border-radius:12px;min-height:390px;padding:20px;display:flex;flex-direction:column;justify-content:center}
+nav{display:flex;gap:7px;flex-wrap:wrap;margin:12px 0}button{font:inherit;font-size:13px;border:1px solid #9bb4d8;border-radius:7px;background:#fff;color:#294a80;padding:5px 12px;cursor:pointer}button[aria-pressed="true"]{background:#30568e;color:#fff;border-color:#30568e}
+.note{padding:10px 14px;background:#e7eef8;border-left:5px solid #426ca8;border-radius:5px;min-height:46px}.legend{margin:10px 0 0;font-size:12px;color:#567187}
+h3{font-size:17px;margin:0 0 11px}.flow{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:11px 0}.box{flex:1;min-width:170px;border:1px solid #abc7de;border-radius:9px;background:#e8f1fa;padding:12px}.box b{display:block;color:#274c74;margin-bottom:4px}.box small{color:#4e6882}.box.warm{background:#fff1d5;border-color:#c4a05a}.box.ok{background:#ddf2e5;border-color:#8ab89f}.box.fail{background:#f8e4e3;border-color:#cc9b96}.arrow{color:#7953a1;font-size:23px;font-weight:700}.branch{display:grid;grid-template-columns:1fr 1fr;gap:15px;margin:13px 0}.panel{border:1px solid #bad0e1;border-radius:8px;background:#f4f8fd;padding:13px;font-size:13px}.panel h4{margin:0 0 6px;color:#2c5078}.panel p{margin:5px 0}.panel.warm{background:#fff8e8;border-color:#d6ba81}.mono{font:12px Consolas,monospace}.callout{background:#f2eef9;border-left:4px solid #866bad;padding:11px 13px;font-size:13px;margin:10px 0}
+@media(max-width:740px){main{padding:12px}.branch{grid-template-columns:1fr}.box{min-width:125px;padding:9px}.flow{gap:6px}}
+@media print{nav{display:none}}
+</style></head><body><main>
+<div class="eyebrow">USEARCH · f71 · 逐次状态的判断</div>
+<h1>待决与终态：一次轮询的分叉</h1>
+<p class="sub">下面只画 _settled 的状态判断与 wait 移交。终态可能是成功，也可能是错误或取消；错误在统一的答案入口中展开。</p>
+<div class="view" id="view" aria-live="polite"></div>
+<nav id="nav" aria-label="步骤"></nav>
+<aside class="note" id="note" aria-live="polite"></aside>
+<p class="legend">橙是待决，绿是 final，红表示答案转换为异常；不断返回的待决分支不是失败。全离线，← / → 切换。</p>
+</main><script>
+const STEPS=[
+["起点",`<h3>调用者先 await，再做第一判断</h3><div class="flow"><div class="box"><b>取得当前循环</b><small><code>asyncio.get_running_loop()</code></small></div><span class="arrow">→</span><div class="box warm"><b>读 call.status</b><small>是否仍等于 <code>Status.DEFERRED</code>？</small></div><span class="arrow">→</span><div class="box"><b>进入分支</b><small>仅唯一待决分支再安排下一轮</small></div></div><div class="callout" style="background:#edf4fb;border-left:4px solid #6689ae"><b>先观察，后让出。</b>已经完成的调用不走 future 轮询；之前多次 await 得到缓存答案也不重进原生工作。</div>`,"判断的起初就是一次状态读。取得循环只是发起本次异步等待时的环境要求，它没有取得 executor 所有权，也没有推进下次搜索。"],
+["仍是待决",`<h3>不是结果，所以安排一个“下一次恢复”</h3><div class="flow"><div class="box warm"><b>读为 DEFERRED</b><small>原生状态还未 final</small></div><span class="arrow">→</span><div class="box"><b>新建未完成的 future</b><small><code>turn = loop.create_future()</code></small></div><span class="arrow">→</span><div class="box ok"><b>就绪后填 None</b><small><code>loop.call_soon(turn.set_result, None)</code></small></div><span class="arrow">→</span><div class="box"><b>await 自己的 turn</b><small>让循环安排其他任务</small></div></div><div class="branch"><div class="panel warm"><h4>恢复后回到判断</h4><p>同一 call 被重新读状态。若还未变，再建下一轮 future。</p></div><div class="panel"><h4>future 的值不含结果</h4><p>终态读出来后才知道有无答案。不能在 turn 上读取命中。</p></div></div>`,"状态是待决就挂起当前任务一次；等循环叫醒，再读原调用状态是否已经被工作线程改成终态。call_soon 不固定毫秒数，也不是给引擎的推进命令。"],
+["已是终态",`<h3>循环不再安排下一拍，直接进入 wait()</h3><div class="flow"><div class="box ok"><b>读到非 DEFERRED</b><small>可能是 SUCCESS、取消或其他终态</small></div><span class="arrow">→</span><div class="box"><b>返回 call.wait()</b><small>从最终状态进入统一答复路径</small></div><span class="arrow">→</span><div class="box ok"><b>成功</b><small>构造并缓存 Matches 等对象</small></div></div><div class="callout"><b>终态也可能有待转成 Python 异常的失败：</b>并非只能成功结束；loop 结束只表示不再靠轮询等状态，异常尚需由 wait 里的 Native 状态检查与包装决定。</div>`,"离开轮询不代表忽略了原生错误声明。答案路径会检查最终状态，并决定是返还已构造的对象还是抛出对应 Python 异常。"],
+["错误与竞争",`<h3>取回同一次回答，还是要区分失败类型</h3><div class="branch"><div class="panel fail" style="background:#faeae7;border-color:#d1a29c"><h4>call_answer 转为失败</h4><p>对象保存失败异常；后续 await 和 wait 重抛，不把索引状态假设为可回滚。</p></div><div class="panel warm"><h4>另一个线程正在转换</h4><p><code>answering</code> 已为 1 且缓存为空时，此次答案读取报竞争；并非再次进入待决轮询。</p></div></div><div class="branch"><div class="panel"><h4>把等待任务取消</h4><p>这是 Python 调度的取消，不替原生动词声明撤销成功；可稍后从状态与最终答复另看本次调用。</p></div><div class="panel"><h4>改用原生取消</h4><p>看具体动词是否提供进度控制及中止保证。两者不要靠名称混为一个承诺。</p></div></div>`,"系统里不止一条失败路径。轮询只问是否终态；原生终态、Python 答案出错与 call 读取竞争是不同阶段，不应把每个异常当成无限重试理由。"]];
+let i=0;
+function paint(){view.innerHTML=STEPS[i][1];note.textContent=STEPS[i][2];document.querySelectorAll('button[data-k]').forEach((b,k)=>b.setAttribute('aria-pressed',String(k===i)));}
+function go(k){i=(k+STEPS.length)%STEPS.length;paint();}
+nav.innerHTML='<button type="button" onclick="go(i-1)">上一步</button>'+STEPS.map((s,k)=>'<button type="button" data-k onclick="go('+k+')">'+(k+1)+' '+s[0]+'</button>').join('')+'<button type="button" onclick="go(i+1)">下一步</button>';
+document.addEventListener('keydown',e=>{if(e.key==='ArrowRight')go(i+1);if(e.key==='ArrowLeft')go(i-1);});
+paint();
+</script></body></html>

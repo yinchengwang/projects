@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>一次 await：每拍之间把控制权交回去</title>
+<!-- viz:
+  project: usearch
+  source: python/usearch/__init__.py#_settled
+  kind: sequence-diagram
+  steps: 4
+-->
+<style>
+*{box-sizing:border-box}body{margin:0;background:#edf2f8;color:#182e45;font:15px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+main{max-width:1120px;margin:auto;padding:24px 26px}.eyebrow{color:#3e5c8e;font-size:12px;letter-spacing:1.4px;font-weight:700}h1{font-size:26px;margin:5px 0}.sub{margin:0 0 14px;color:#51657d}
+.view{background:#fff;border:1px solid #bdcbdc;border-radius:12px;min-height:390px;padding:20px;display:flex;flex-direction:column;justify-content:center}
+nav{display:flex;gap:7px;flex-wrap:wrap;margin:12px 0}button{font:inherit;font-size:13px;border:1px solid #9bb4d8;border-radius:7px;background:#fff;color:#294a80;padding:5px 12px;cursor:pointer}button[aria-pressed="true"]{background:#30568e;color:#fff;border-color:#30568e}
+.note{padding:10px 14px;background:#e7eef8;border-left:5px solid #426ca8;border-radius:5px;min-height:46px}.legend{margin:10px 0 0;font-size:12px;color:#567187}
+h3{font-size:17px;margin:0 0 10px}.timeline{border:1px solid #bdd0e2;border-radius:9px;background:#f5f9fd;padding:12px;margin:10px 0}.stage{display:grid;grid-template-columns:32px 140px 1fr;gap:10px;align-items:center;margin:9px 0}.stage .n{width:25px;height:25px;display:flex;align-items:center;justify-content:center;background:#4d77b1;color:#fff;border-radius:50%;font-size:12px}.stage .who{font:12px Consolas,monospace;color:#2d4b70}.stage .what{border:1px solid #aac4dc;border-radius:6px;background:#e5effa;padding:7px 11px;font-size:13px}.stage.alt .what{background:#e7f5ee;border-color:#91bca5}.stage.warm .what{background:#fff1d8;border-color:#c7a356}.timeline small{font:12px Consolas,monospace;color:#426300}.lanes{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin:13px 0}.lane{border:1px solid #b6cae0;border-radius:8px;padding:12px;background:#f1f6fc}.lane h4{margin:0 0 7px;font-size:14px}.lane p{margin:4px 0;font-size:13px}.lane.cool{background:#eaf5ef;border-color:#9bc6ac}.callout{background:#f3effa;border-left:4px solid #8a71b5;padding:10px 13px;font-size:13px;margin-top:9px}.mono{font:12px Consolas,monospace}
+@media(max-width:740px){main{padding:12px}.lanes{grid-template-columns:1fr}.stage{grid-template-columns:28px 92px 1fr;gap:6px}.stage .who{font-size:10px}}
+@media print{nav{display:none}}
+</style></head><body><main>
+<div class="eyebrow">USEARCH · f71 · PYTHON 与 ASYNCIO</div>
+<h1>一次 await：每拍之间把控制权交回去</h1>
+<p class="sub">这里的“下一拍”指循环下一次就绪，不表示固定耗时。多次让出后才终态的原生任务，与已经完成或就地完成的提交按同一接口收尾。</p>
+<div class="view" id="view" aria-live="polite"></div>
+<nav id="nav" aria-label="步骤"></nav>
+<aside class="note" id="note" aria-live="polite"></aside>
+<p class="legend">蓝是 Python 与循环，橙是利用让出间隔推进的事件，绿是状态已终。全离线，← / → 切换。</p>
+</main><script>
+const STEPS=[
+["提交",`<h3>提交返回对象，但还没承诺现在就有答案</h3><div class="timeline"><div class="stage"><span class="n">1</span><strong class="who">调用者</strong><div class="what"><span class="mono">index.deferred(pool).search(...)</span> → 一个 <span class="mono">Deferred</span></div></div><div class="stage alt"><span class="n">2</span><strong class="who">原生绑定</strong><div class="what">对象内放调用记录，保留输入与原对象；按 completion 交给执行器。</div></div><div class="stage"><span class="n">3</span><strong class="who">asyncio</strong><div class="what">尚未进入 await；当前协程和事件循环继续自己的事。</div></div></div><div class="callout">刚返回时可能是 <span class="mono">Status.DEFERRED</span>，也可能已有终态。这里不把“选 deferred”画成保证线程数或保证执行必须耗时。</div>`,"原生工作由执行器承担。提交返回的是等待本次调用用的 Deferred，调用者不需要用另一个循环来承担图遍历。"],
+["一拍",`<h3>检查到待决，就安排下一轮而非睡着</h3><div class="timeline"><div class="stage"><span class="n">1</span><strong class="who">_settled</strong><div class="what">读取 <span class="mono">call.status</span>，结果为 <span class="mono">DEFERRED</span>。</div></div><div class="stage"><span class="n">2</span><strong class="who">_settled</strong><div class="what"><span class="mono">turn = loop.create_future()</span><br><span class="mono">loop.call_soon(turn.set_result, None)</span></div></div><div class="stage alt"><span class="n">3</span><strong class="who">事件循环</strong><div class="what">当前任务 await 这个未处处可用的 future，于是挂起。其他协程有机会继续运行。</div></div></div><div class="callout">没有固定毫秒等待。future 中的值仅是 None，不是检索命中；它只是安排在下一轮叫醒等待者。</div>`,"_settled 在当前 asyncio 循环安排就绪回调。等待任务一次一次被恢复以便复读，期间不占住一个轮询线程。"],
+["再查",`<h3>恢复以后，只看状态是否已经变了</h3><div class="timeline"><div class="stage warm"><span class="n">1</span><strong class="who">其他任务</strong><div class="what">趁着当前查询挂起，安排自己的 I/O、编码或其他工作。</div></div><div class="stage"><span class="n">2</span><strong class="who">原生执行器</strong><div class="what">工作体继续推进；原生状态仅在结束路径发布最终状态。</div></div><div class="stage"><span class="n">3</span><strong class="who">_settled</strong><div class="what">下一轮恢复，再读 status；仍是 <span class="mono">DEFERRED</span> 就重复下一拍。</div></div></div><div class="callout">尚未完成是正常分支，不是异常。让出与 query 本身的遍历步数不是一一对应；若干周期内也可能仅完成同一段计算。</div>`,"循环里推进的是语言调度，不是强制原生搜索跨线程运行。原生状态一旦发布终态，下一次检查就会离开循环。"],
+["取回",`<h3>终态以后，调用同一个 wait 入口取回答案</h3><div class="timeline"><div class="stage alt"><span class="n">1</span><strong class="who">原生读者</strong><div class="what"><span class="mono">call.wait()</span>：不再待决，因此不进入线程阻塞等待。</div></div><div class="stage alt"><span class="n">2</span><strong class="who">答案转换</strong><div class="what">读取结果、包装 <span class="mono">Matches</span> 等对象，或者转为对应 Python 异常。</div></div><div class="stage alt"><span class="n">3</span><strong class="who">Deferred</strong><div class="what">缓存答案或异常，之后重复 await／wait 读取同一份缓存。</div></div></div><div class="callout">若另一线程已经在转换这个对象，读者可能得到 contended，而非自动排队。等待终态和取得 Python 答案并不完全是同一个瞬间。</div>`,"最终都经 deferred_answer。答案转换后会释放本次调用的保留；用户先前取得的 Matches 仍要服从数据和 arena 的寿命。"]];
+let i=0;
+function paint(){view.innerHTML=STEPS[i][1];note.textContent=STEPS[i][2];document.querySelectorAll('button[data-k]').forEach((b,k)=>b.setAttribute('aria-pressed',String(k===i)));}
+function go(k){i=(k+STEPS.length)%STEPS.length;paint();}
+nav.innerHTML='<button type="button" onclick="go(i-1)">上一步</button>'+STEPS.map((s,k)=>'<button type="button" data-k onclick="go('+k+')">'+(k+1)+' '+s[0]+'</button>').join('')+'<button type="button" onclick="go(i+1)">下一步</button>';
+document.addEventListener('keydown',e=>{if(e.key==='ArrowRight')go(i+1);if(e.key==='ArrowLeft')go(i-1);});
+paint();
+</script></body></html>
