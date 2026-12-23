@@ -155,6 +155,7 @@ refs:
 - **v2 新增**：[`f60-sidecar-observer.md`](f60-sidecar-observer.md) —— sidecar observer：按 metadata.json 事件与定时检查触发备份，通道容量 1，关闭前另有兜底
 - **v2 新增**：[`f61-backup-tar-pipeline.md`](f61-backup-tar-pipeline.md) —— backup 的 tar 管道：遍历前记元数据 stat，打包后比对；失败先取消写入器上下文，成功才 Close 提交
 - **v2 新增**：[`f62-storage-abstraction-compression.md`](f62-storage-abstraction-compression.md) —— storage 抽象与压缩编码链：Reader/Writer 只谈流，默认 gzip，gob/gzip/lz4/zstd 四选一，读写两侧同配
+- **v2 新增**：[`f63-initcontainer-restorer-restore.md`](f63-initcontainer-restorer-restore.md) —— initcontainer 的 restorer 恢复流程：先拉流解包到 watch_dir，失败清理本次写入并按退避重试，结束后自 SIGTERM 放行主容器
 
 ## 源码落点
 

@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>一次 restore 尝试的状态机：失败只回滚本次新建的文件，重试由外层 backoff 决定</title>
+<!--
+  viz: project=vald feature=f63-initcontainer-restorer-restore
+  source: pkg/agent/sidecar/service/restorer/restorer.go#restore
+  kind: step-machine
+  steps: 9
+  title: 一次 restore 尝试的状态机：失败只回滚本次新建的文件，重试由外层 backoff 决定
+-->
+<style>
+*{box-sizing:border-box}body{margin:0;background:#edf2f5;color:#17313d;font:14px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+main{max-width:1140px;margin:0 auto;padding:16px 22px 18px}
+.eye{font:700 11px Consolas,monospace;letter-spacing:1.5px;color:#1d6870}
+h1{font-size:21px;line-height:1.35;margin:3px 0 4px;color:#102b36}.sub{margin:0 0 10px;color:#46616e;font-size:13px}
+.view{background:#fff;border:1px solid #b7cad3;border-radius:10px;padding:13px 16px;min-height:270px}
+nav{display:flex;flex-wrap:wrap;gap:6px;margin:9px 0 0}
+button{font:inherit;font-size:13px;border:1px solid #a8c2cd;border-radius:7px;background:#fff;padding:4px 10px;cursor:pointer;color:#154555}
+button[aria-pressed="true"]{background:#1b6670;color:#fff;border-color:#1b6670}
+button:focus-visible{outline:3px solid #e0a423;outline-offset:1px}
+.note{margin-top:9px;padding:8px 12px;background:#e6f2f3;border-left:4px solid #2b8582;border-radius:4px;min-height:44px;font-size:13px;color:#163a44}
+.foot{margin:6px 0 0;font-size:11.5px;color:#5c7480}
+h3{font-size:15px;margin:0 0 6px;color:#13424f}.lead{margin:0 0 8px;color:#3d5966;font-size:13px}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:stretch;margin:7px 0}
+.arrow{align-self:center;color:#577d89;font-size:18px;font-weight:700}
+.card{flex:1;min-width:128px;border:1px solid #a8c4cf;border-radius:8px;padding:7px 10px;background:#eff6f9}
+.card b{display:block;font-size:13.5px;color:#124556}.card small{display:block;font:12px/1.55 Consolas,"Microsoft YaHei",monospace;color:#3f5d6b;white-space:pre-line}
+.card small.br{white-space:normal}
+.card.hot{background:#fff0d6;border-color:#d9a555}.card.warn{background:#fde7e1;border-color:#d99580}
+.card.ok{background:#dff2e6;border-color:#7fbb9c}.card.cool{background:#e3edfa;border-color:#90b0d2}.card.ghost{background:#eef1f3;border:1px dashed #9fb0ba;color:#566d77}
+.layer{border:1px solid #a4c2cd;border-radius:8px;padding:8px 12px;background:#f2f8fa;margin:7px 0}
+.layer h4{margin:0 0 2px;font-size:14px;color:#12424f}.layer p{margin:0;font-size:12.5px;color:#375461;font-family:Consolas,"Microsoft YaHei",monospace}
+.layer.hot{background:#fff1da;border-color:#d7a55b}.layer.cool{background:#e7f0fb;border-color:#90afd1}.layer.ok{background:#e2f3e8;border-color:#84bba0}
+table{border-collapse:collapse;width:100%;font-size:12.5px;margin:4px 0}
+th,td{border:1px solid #c3d5dd;padding:5px 8px;text-align:center;vertical-align:top}th{background:#e4eff4;color:#123d4b}
+td.l{text-align:left}td.f{font-family:Consolas,monospace;font-size:12px}td.hl{background:#fff0d6;font-weight:600}td.ok{background:#dff2e6;color:#14593a}td.no{background:#fbe4dc;color:#8c2f1f;font-weight:600}td.part{background:#fff3d6;color:#77530f}
+.chain{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+.node{border:1px solid #a7c6d0;border-radius:18px;padding:4px 11px;font-size:12.5px;background:#eff7f9}
+.node.hot{background:#ffe6c4;border-color:#cc8c4c;font-weight:700}.node.no{background:#f7e4df;border-color:#c98c7b;color:#8c2f1f}.node.ok{background:#dcf1e3;border-color:#78b592}.node.cool{background:#e0ecfa;border-color:#8eacd0}.node.ghost{background:#eef1f3;border:1px dashed #9fb0ba;color:#6b7f88}
+.cols2{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.panel{border:1px solid #bbd0d8;border-radius:8px;padding:9px 11px;background:#f7fafb}.panel h4{margin:0 0 4px;font-size:13.5px;color:#12424f}.panel p{margin:0 0 3px;font-size:12.5px;color:#375461}
+.lanes{width:100%;border-collapse:collapse;margin:4px 0} .lanes th,.lanes td{font-size:12px;padding:4px 6px}
+.bar{height:22px;border-radius:4px;background:#a9d6d0;padding:1px 6px;font:11.5px Consolas,"Microsoft YaHei",monospace;color:#123d4b;text-align:left}
+.bar.hot{background:#f3b983}.bar.cool{background:#b6cdf0}.bar.ok{background:#9fd4b5}.bar.warn{background:#f1b3a2}.bar.ghost{background:#e3e8eb;border:1px dashed #a4b3bb;color:#5f747e}
+.tree{font:12.5px/1.75 Consolas,"Microsoft YaHei",monospace;color:#1c3b47}.tree .d{color:#176b74;font-weight:700}.tree .n{color:#7a4a0e}.tree .x{color:#a33a24}
+code{font-family:Consolas,"Microsoft YaHei",monospace;font-size:12.5px;background:#eef4f7;padding:0 3px;border-radius:3px}
+.stamp{display:inline-block;font:700 11px Consolas,monospace;letter-spacing:.6px;padding:1px 8px;border-radius:10px;background:#dcebf1;color:#1b5866;margin-right:5px}
+.stamp.hot{background:#ffe3bf;color:#7a4a0e}.stamp.warn{background:#fad9cf;color:#8c2f1f}.stamp.ok{background:#d6eedd;color:#14593a}
+.diagram{display:grid;gap:6px}.seqrow{display:grid;gap:8px;align-items:center}
+.msg{border:1px solid #acc6d2;border-radius:6px;background:#f3f8fa;padding:3px 8px;font:12px/1.55 Consolas,"Microsoft YaHei",monospace;color:#163846}
+.msg.hot{background:#fff0d6;border-color:#d9a555}.msg.warn{background:#fde7e1;border-color:#d99580}.msg.ok{background:#dff2e6;border-color:#7fbb9c}.msg.cool{background:#e3edfa;border-color:#90b0d2}.msg.ghost{background:#eef1f3;border:1px dashed #9fb0ba}
+.st{display:grid;grid-template-columns:30px 1fr;gap:6px;margin:6px 0}.st b{font:700 12px Consolas,monospace;color:#17616b;padding-top:2px}
+.legendrow{display:flex;flex-wrap:wrap;gap:4px 14px;margin:8px 0 0;font-size:11.5px;color:#516b77}
+.sw{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:4px;vertical-align:-1px;border:1px solid #95acb8}
+@media(max-width:760px){.cols2{grid-template-columns:1fr}}
+</style></head><body><main>
+<div class="eye">VALD · f63 · step-machine</div>
+<h1>一次 restore 尝试的状态机：失败只回滚本次新建的文件，重试由外层 backoff 决定</h1>
+<p class="sub">restore 函数没有内部重试循环：每轮尝试是“建管道 → 逐条解 tar → 成功 EOF / 失败回滚返回 / 已存在当作成功”，重试由外层 backoff 驱动。</p>
+<div class="view" id="view" role="region" aria-live="polite"></div>
+<nav id="nav" aria-label="步骤"></nav>
+<div class="note" id="note" aria-live="polite"></div>
+<div class="legendrow"><span><i class="sw" style="background:#dff2e6"></i>成功出口</span><span><i class="sw" style="background:#fff0d6"></i>关键动作</span><span><i class="sw" style="background:#fde7e1"></i>失败与重试</span><span><i class="sw" style="background:#eef1f3"></i>不处理</span></div>
+<p class="foot">数据来源：<code>pkg/agent/sidecar/service/restorer/restorer.go#restore</code>；自包含单文件，无外部依赖。</p>
+</main><script>
+const STEPS=["<div class=\"st\"><b>S0</b><div><div class=\"chain\"><span class=\"node hot\">restore 调用</span><span class=\"arrow\" style=\"color:#577d89\">→</span><span class=\"node cool\">挂 written defer</span><span class=\"arrow\" style=\"color:#577d89\">→</span><span class=\"node cool\">io.Pipe</span><span class=\"arrow\" style=\"color:#577d89\">→</span><span class=\"node cool\">tar.NewReader(pr)</span></div><p class=\"lead\">每次尝试都新建 <code>rvsp</code>、管道与 tar 读取器；<code>backoffEnabled</code> 时由 <code>bo.Do</code> 驱动这个函数多次；<code>New(restorer)</code> 已按 <code>WithBackoffOpts</code> 建好 backoff 对象。</p></div></div>", "<div class=\"st\"><b>S1</b><div><div class=\"chain\"><span class=\"node hot\">Next() 取头</span><span class=\"arrow\" style=\"color:#577d89\">→</span><span class=\"node cool\">file.Join 规范化</span><span class=\"arrow\" style=\"color:#577d89\">→</span><span class=\"node ok\">前缀校验在 cleanDir 内</span><span class=\"arrow\" style=\"color:#577d89\">→</span><span class=\"node \">TypeDir?</span></div><p class=\"lead\">取头失败直接离开循环：EOF 是成功终点，其它错误是失败终点的入口。前缀校验对 <code>..</code> 滑出目标目录的条目只跳过、不失败，并记 <code>possible tar-slip</code> 的警告。</p></div></div>", "<div class=\"st\"><b>S2</b><div><div class=\"chain\"><span class=\"node ok\">TypeDir → MkdirAll</span><span class=\"arrow\" style=\"color:#577d89\">→</span><span class=\"node warn\">失败 → 错误出口</span></div><p class=\"lead\">目录条目单独分支：<code>file.MkdirAll(target, fs.ModePerm)</code>；出错直接返回该错误，不记进 <code>written</code>（回滚清单只跟踪普通文件）。</p></div></div>", "<div class=\"st\"><b>S3</b><div><div class=\"chain\"><span class=\"node hot\">TypeReg → file.WriteFile</span><span class=\"arrow\" style=\"color:#577d89\">→</span><span class=\"node cool\">内部先判 Exists</span><span class=\"arrow\" style=\"color:#577d89\">→</span><span class=\"node ok\">已有 → ErrFileAlreadyExists</span><span class=\"arrow\" style=\"color:#577d89\">→</span><span class=\"node warm\">否则复制内容</span></div></div></div><p class=\"lead\">普通文件用 <code>file.WriteFile(ctx, target, tr, fs.FileMode(header.Mode))</code>；内部 <code>writeFileWithContext</code> 以 <code>O_CREATE|O_WRONLY</code> 打开，走 <code>io.Copy</code> 并 <code>defer f.Close()</code>。</p>", "<div class=\"st\"><b>S4</b><div><div class=\"chain\"><span class=\"node ghost\">其他 Typeflag</span><span class=\"arrow\" style=\"color:#577d89\">→</span><span class=\"node cool\">忽略、继续 Next</span></div><p class=\"lead\">switch 只有 <code>TypeDir</code> 与 <code>TypeReg</code> 两个分支：符号链接、硬链接、FIFO 等条目在恢复循环里没有 case，被直接跳过；备份侧也用 <code>tar.FileInfoHeader</code> 对普通文件与目录生成头。</p></div></div>", "<div class=\"st\"><b>S5</b><div><div class=\"chain\"><span class=\"node ok\">写文件成功</span><span class=\"arrow\" style=\"color:#577d89\">→</span><span class=\"node hot\">written = append(written, target)</span></div><p class=\"lead\">每个成功写完的普通文件都加入 <code>written</code>；若写到一半出错，<code>WriteFile</code> 已返回错误，恢复循环照样把 <code>target</code> 记进 <code>written</code>（源码注释 \"possibly partial\"），回滚时 <code>os.Remove</code> 一并删掉。</p></div></div>", "<div class=\"st\"><b>S6</b><div><div class=\"chain\"><span class=\"node ok\">Next() → io.EOF</span><span class=\"arrow\" style=\"color:#577d89\">→</span><span class=\"node ok\">return nil</span><span class=\"arrow\" style=\"color:#577d89\">→</span><span class=\"node ok\">Backoff.Do 结束</span></div><p class=\"lead\">EOF 是成功出口：<code>restore</code> 返回 nil，<code>written</code> 的 defer 因 <code>err == nil</code> 直接 return，不删除任何文件；<code>Do</code> 的 <code>f</code> 返回 <code>false, nil</code>，循环终止。</p></div></div>", "<div class=\"st\"><b>S7</b><div><div class=\"chain\"><span class=\"node warn\">回滚 written（逐个 os.Remove）</span><span class=\"arrow\" style=\"color:#577d89\">→</span><span class=\"node warn\">restore 返回 err</span><span class=\"arrow\" style=\"color:#577d89\">→</span><span class=\"node hot\">retryable=true</span><span class=\"arrow\" style=\"color:#577d89\">→</span><span class=\"node cool\">bo.Do：等 jdur 再调用 restore</span></div></div></div><p class=\"lead\">回滚在 <code>restore</code> 自己的 defer 里，发生在返回之前；<code>retryable=true</code> 让 <code>backoff.retry</code> 走“记录失败 → 等 <code>jdur</code> → <code>nextDuration</code>（乘 <code>backoffFactor</code> 并加抖动）→ 再次调用”。</p>", "<div class=\"st\"><b>S8</b><div><div class=\"chain\"><span class=\"node warn\">带退避耗尽 / 到 <code>backoff_time_limit</code></span><span class=\"arrow\" style=\"color:#577d89\">→</span><span class=\"node warn\">返回错误</span><span class=\"arrow\" style=\"color:#577d89\">→</span><span class=\"node warn\">log couldn't restore</span><span class=\"arrow\" style=\"color:#577d89\">→</span><span class=\"node warn\">ech ← err</span><span class=\"arrow\" style=\"color:#577d89\">→</span><span class=\"node hot\">p.Signal(SIGTERM)</span></div><p class=\"lead\"><code>backoff.Do</code> 的次数上限是 <code>maxRetryCount</code> 次重试；若 <code>backoffEnabled=false</code>，第一次就传 <code>err</code> 给 <code>ech</code>。无论哪条路，<code>startRestore</code> 的 goroutine 最后都发 SIGTERM。</p></div></div>"];
+const NOTES=["每轮尝试新建管道与 tar 读取器；重试由外层 bo.Do 多次调用 restore 实现。", "取头失败就离开循环；越界条目只跳过不失败。", "目录条目只走 MkdirAll；失败直接返回，不进 written。", "普通文件用 file.WriteFile 写入，内部先判已存在。", "只有 TypeDir 与 TypeReg 两个 case，其余类型忽略。", "写成功的普通文件逐一记入 written；写一半出错的也记入，恢复时一起删。", "EOF 是成功出口，不执行删除。", "失败先回滚本次写入的文件，再以错误返回；闭包返回 retryable=true 交给 backoff。", "重试耗尽或未启用退避时，错误经 ech 上报，随后仍发 SIGTERM。"];
+const LABELS=["1", "2", "3", "4", "5", "6", "7", "8", "9"];
+let i=0;
+function paint(){var v=document.getElementById("view");v.innerHTML=STEPS[i];document.getElementById("note").textContent=NOTES[i];document.querySelectorAll("#nav button").forEach(function(b,k){if(k>=1&&k<=STEPS.length){b.setAttribute("aria-pressed",String(k-1===i));}});}
+function go(k){i=(k+STEPS.length)%STEPS.length;paint();}
+document.getElementById("nav").innerHTML='<button type="button" id="prev">上一步</button>'+LABELS.map(function(l,k){return '<button type="button" data-k="'+k+'">'+(k+1)+' '+l+'</button>';}).join("")+'<button type="button" id="next">下一步</button>';
+document.getElementById("nav").addEventListener("click",function(e){var b=e.target.closest("button");if(!b)return;if(b.id==="prev")go(i-1);else if(b.id==="next")go(i+1);else go(parseInt(b.getAttribute("data-k"),10));});
+paint();
+</script></body></html>
