@@ -135,6 +135,7 @@ refs:
 - **v2 新增**：[`f41-sector-read-node-offset.md`](f41-sector-read-node-offset.md) —— 扇区图读取：一批请求搬运对齐字节，按本地位置切回顶点
 - **v2 新增**：[`f42-aligned-reader-platform-io.md`](f42-aligned-reader-platform-io.md) —— 对齐文件读取器：平台在批次里完成 IO，调用方只认读窗口
 - **v2 新增**：[`f43-bfs-prefetch-cache-factory.md`](f43-bfs-prefetch-cache-factory.md) —— 缓存工厂按广度优先选盘：固定批次取盘，再切出共享缓存
+- **v2 新增**：[`f44-disk-search-mode-dispatch.md`](f44-disk-search-mode-dispatch.md) —— 磁盘搜索模式：扁平扫描与图搜索四态
 
 ## 关键取舍
 
