@@ -177,3 +177,4 @@ USearch 与主核（多模态数据库内核）在五个核心问题上给出同
 - **v2 新增**：[`f56-shard-layouts.md`](f56-shard-layouts.md) —— 保存布局：按活跃分片数写 monolith 或 parts 加清单，盘面尾置与缓冲前缀
 - **v2 新增**：[`f57-save-commit-point.md`](f57-save-commit-point.md) —— 保存计划：先写列数据，最后用头与清单提交
 - **v2 新增**：[`f58-load-plan.md`](f58-load-plan.md) —— 加载计划：按 part 开分片与水印发布
+- **v2 新增**：[`f59-checkpoint-interop.md`](f59-checkpoint-interop.md) —— 检查点跨驻留互通：一份文件三种开法
