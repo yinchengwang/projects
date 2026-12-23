@@ -110,11 +110,11 @@ refs:
 
 ### 输出与统计的对齐
 
-`search` 包装器预分配 `return_list_size` 个条目，返回的向量保留完整长度，各槽依据 `result_count` 有效与否分别理解。`search_with_indexed_vectors` 同样预分配，最后 `.take(stats.result_count as usize)` 缩短结果；如果某有效项缺少它要求的原始向量，会报带顶点号的 `IndexError`。顶层统计涵盖距离比较和跳数，另有 IO 操作、装载数与查询时间；`DiversGraph` 的候选选择方式没有改变这些计数需要重新解释这一要求，不能以输出长度推测比较次数。
+`search` 包装器预分配 `return_list_size` 个条目，返回的向量保留完整长度，各槽依据 `result_count` 有效与否分别理解。`search_with_indexed_vectors` 同样预分配，最后 `.take(stats.result_count as usize)` 缩短结果；如果某有效项缺少它要求的原始向量，会报带顶点号的 `IndexError`。顶层统计涵盖距离比较和跳数，另有 IO 操作、装载数与查询时间；`DiverseGraph` 的候选选择方式没有改变这些计数需要重新解释这一要求，不能以输出长度推测比较次数。
 
 ## 一次操作里数据怎么变
 
-假设开放集合只有六个，扫描到编号 4、5 时发现数值不合适，只保留前四个；用图找到的六个值即使都拿来比较，也要看哪些会进入最终 k。把它们按由近到远放置、并假设先压力扫描低估、再用高点重排修正排序，可演示两种资源路径。图中只是假设数据，不是内置图表或召回测试。
+假设开放集合只有六个，扫描到编号 4、5 时发现数值不合适，只保留前四个；用图找到的六个值即使都拿来比较，也要看哪些会进入最终 k。把它们按由远到近的压力扫描压低估计值，再用高点重排修正排序，可演示两种资源路径。图中只是假设数据，不是内置图表或召回测试。
 
 <figure class="wiki-viz" data-viz="diskann-f44-trace" data-kind="state-diff" data-title="同一玩具查询的两种读路径：全量估计后重排，与沿邻边取高点"></figure>
 
@@ -134,7 +134,7 @@ refs:
 
 - **不是无过滤和三种过滤。** `Graph { filter: None, .. }`、`Graph { filter: Some, .. }` 都走普通 `Knn`，后处理策略不同；另两个引擎也有无过滤情形。修正清单按执行器枚举分区而不是把具体配置硬填成 `None`。
 - **不是图任意出图点都能返回。** 后处理只能决定已经交给它的候选；磁盘预算、扫描预算过滤及邻居的可达性都会影响到的候选集，不能称无过滤器图搜索保证全局精确最近邻。扁平扫描也只对进入高点重排的压缩候选做排序，未先读压缩码评分的高点不会为它补漏。
-- **扫描完成不是读完整份磁盘向量文件。** 当前扫描分支的候选来源是分批 `pq_distances`；只有重排无需的额外高点才另读。图模式也可能在读邻接表时已取到高点，避免重复评分不等于全量文件已驻留内存。
+- **扫描完成不是读完整份磁盘向量文件。** 当前扫描分支的候选来源是分批 `pq_distances`；只有未命中当前访问器的 `distance_cache` 的重排高点才另读。图模式也可能在读邻接表时已取到高点，避免重复评分不等于全量文件已驻留内存。
 - **过滤时的访问与导航不是同一件事。** `Decision::Accept` 将编号记入匹配结果，`scratch.best` 仍插入导航候选；普通图的 `pred.eval_mut` 与 `RerankAndFilter::Apply` 是不同阶段的两项检查，不能混写为“两者都只做后过滤”。
 - **返回值类型、输出长度与计数各有所指。** `search` 不定长截断，带向量结果截到有效个数；扫描的顶层 `hops: 0` 只表示未统计图跳数，比较数也不是全局点数或高点 IO 数。浮点累计是观测，不能从签名推断恒定的加速比。
 
@@ -142,7 +142,7 @@ refs:
 
 - [模式枚举与闭包适配](<D:/opensource-repos/vector/diskann/diskann-disk/src/search/search_mode.rs>)：`SearchMode`、`SearchPredicate`、各构造器、`FnLabelProvider`。
 - [磁盘搜索入口和输出](<D:/opensource-repos/vector/diskann/diskann-disk/src/search/provider/disk_provider.rs>)：`DiskIndexSearcher::new`、`search`、`search_internal`、`flat_search`、`RerankAndFilter`、`DeterminantDiversityAndFilter`。
-- [访问器与 PQ 距离](<D:/opensource-repos/vector/diskann/diskann-disk/src/search/provider/disk_vertex_provider.rs>)：`distances_unordered`、`pq_distances`、`start_point_distances`、`expand_beam`、`ensure_loaded`。
+- [访问器与 PQ 距离](<D:/opensource-repos/vector/diskann/diskann-disk/src/search/provider/disk_provider.rs>)：`distances_unordered`、`pq_distances`、`start_point_distances`、`expand_beam`、`ensure_loaded`。
 - [遍历执行器：扫描](<D:/opensource-repos/vector/diskann/diskann/src/flat/index.rs>) 与 [普通图](<D:/opensource-repos/vector/diskann/diskann/src/graph/search/knn_search.rs>)：前者 `knn_search`；后者 `Knn::new`、`Knn::search`。
 - [遍历执行器：内联过滤](<D:/opensource-repos/vector/diskann/diskann/src/graph/search/inline_filter_search.rs>)：`InlineFilterSearch`、`inline_filter_search_internal`、`compute_adaptive_l`、`next_adaptive_l_sample_threshold`。
 
