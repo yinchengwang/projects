@@ -151,6 +151,7 @@ refs:
 - **v2 新增**：[`f57-vertex-consolidate-deleted-marker-reclaim.md`](f57-vertex-consolidate-deleted-marker-reclaim.md) —— 顶点 consolidate 与删除标记回收：只对一个点重组邻接表，借来两跳候选再剪枝
 - **v2 新增**：[`f58-epoch-retire-reclaim-separation.md`](f58-epoch-retire-reclaim-separation.md) —— epoch 回收：retire 让新读者停步，reclaim 等最慢的 guard 离场
 - **v2 新增**：[`f59-slot-state-machine-publish-order.md`](f59-slot-state-machine-publish-order.md) —— 槽位状态机与发布顺序：Tag 的五种取值决定谁能读，Release 与 Acquire 决定何时能读
+- **v2 新增**：[`f60-free-id-allocation-reuse.md`](f60-free-id-allocation-reuse.md) —— 自由 ID 分配与复用：Freelist 先取回收队列，空了才铸新号，再不够就合作扫描与推进纪元
 
 ## 关键取舍
 

@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>取一个空闲槽位编号时的三条分叉</title>
+<!-- viz:
+project: diskann
+source: diskann-inmem/src/store/mod.rs#Store::acquire
+kind: flow-chart
+steps: 5
+-->
+<style>
+body{font-family:"Segoe UI","Microsoft YaHei",sans-serif;margin:0;padding:18px;background:#f4f7fb;color:#1c2733}
+h1{font-size:18px;margin:0 0 4px}
+p.sub{margin:0 0 14px;font-size:13px;color:#4c5d70}
+.chain{display:flex;flex-direction:column;gap:8px}
+.node{border:1.5px solid #c7d3e0;border-radius:8px;padding:9px 12px;background:#fff;font-size:12.5px;transition:all .2s;cursor:pointer}
+.node b{font-size:13px}
+.node.hit{border-color:#2e8b57;background:#e8f6ee}
+.node.miss{border-color:#b34747;background:#fbeaea}
+.node.pend{border-color:#c28a1a;background:#fff6e2}
+.node.on{box-shadow:0 0 0 2px #1f5f99}
+.arrow{font-size:11.5px;color:#5d716e;padding-left:18px}
+.row{display:flex;gap:8px}
+.row .node{flex:1}
+.detail{margin-top:12px;border:1px solid #d5e3e7;border-radius:8px;background:#eef3f9;padding:10px 12px;font-size:12.5px;line-height:1.7;min-height:64px}
+.ctl{margin-top:10px;display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+button{font:inherit;font-size:12px;padding:5px 10px;border-radius:6px;border:1px solid #9fb3c8;background:#fff;cursor:pointer}
+button.on{background:#1f5f99;color:#fff;border-color:#1f5f99}
+</style></head>
+<body>
+<h1>Freelist::pop 的三条分叉：回收队列 → 铸新号 → 请求扫描</h1>
+<p class="sub">Store::acquire 每轮调一次 freelist.pop()：Found(id) 仍要过 Store::slot(id) 的标签 CAS；Scan 则交给 Store::scan_acquire，扫失败才 try_drain 推进纪元。最多 SCAN_ADVANCE_RETRY_LIMIT = 20 轮。点步骤或节点看取舍。</p>
+<div class="chain" id="chain"></div>
+<div class="detail" id="detail"></div>
+<div class="ctl" id="ctl"></div>
+<script>
+const N=[
+ {id:"q",t:"① 回收队列 recycled.pop()",cls:"hit",d:"ArrayQueue<u32> 的 pop：容量 freelist_recycle_capacity（Store::Config 默认 1024），弃旧/拒新由 push 的 is_ok 决定。优先复用，命中直接返回 Id::Found(id)。"},
+ {id:"m",t:"② 铸号 next CAS +1（next < id_limit）",cls:"hit",d:"next 是 AtomicU32，从 0 起；compare_exchange(next, next+1, Relaxed, Relaxed) 成功返回 Found(next)。只在 [0, id_limit) 内适用，初装期常态；失败重读到实际值重试。"},
+ {id:"s",t:"③ Id::Scan → Store::scan_acquire()",cls:"pend",d:"当前范围：id_limit.div_ceil(20)。Freelist::scan 取 scan_bucket.fetch_add(1) % num_buckets 给出 256 个一组的不相交区间；可见 Tag::AVAILABLE 的标签用 CAS 认领，多出来的 push 回队列。"},
+ {id:"r",t:"④ 扫描未见空闲 → try_drain() → 回到 ①",cls:"miss",d:"一轮 scan_acquire 空手，Store::acquire 调 try_drain 推进纪元并回收旧号入队（push 成功与否另说），然后进入下一轮 ①。20 轮都不成返回 None。"},
+ {id:"f",t:"⑤ Found(id) → Store::slot(id) 的标签 CAS",cls:"hit",d:"Freelist 不是权威：Found(id) 只是候选，try_acquire 对 tags[id] CAS(AVAILABLE→OWNED, Acquire) 成功才交付 Exclusive；失败继续下一轮 pop。同一 id 可能被别人抢走或仍在 RETIRING。"}
+];
+const STEPS=[
+ {on:["q"],t:"回收队列命中",d:"回收队列里已经有过去归还的编号：直接 pop 得 Found(id)，不走铸号计数器，也不碰扫描桶。长跑场景里这是最常见的一步。"},
+ {on:["m"],t:"队列空，铸号",d:"队列为空且 next < id_limit：CAS 把 next 加一得到新号。铸号只做一次，next 单调不减；id 到顶后这条分叉永久关闭。"},
+ {on:["s"],t:"铸号耗尽，扫描",d:"回收队列空且 next >= id_limit：返回 Id::Scan。Store::acquire 调用 scan_acquire，按 1/20 的范围轮扫；即使没找到，途中 push 也会让别的线程立刻复用这些号。"},
+ {on:["r"],t:"扫描无果，推进纪元",d:"scan_acquire 返回 None 后 try_drain 尝试推进纪元，回收已过保护期的编号；若还能推进则 push 入队供下一轮 pop。"},
+ {on:["f"],t:"候选还要过 CAS",d:"任何 Found(id) 都要 Store::slot(id) 的标签 CAS 通过才能交付。Freelist 非权威，它的每个结果都可能过期。"}
+];
+let cur=0;
+function draw(){
+ const s=STEPS[cur];
+ document.getElementById("chain").innerHTML=N.map(n=>'<div class="node '+n.cls+(s.on.includes(n.id)?' on':'')+'" onclick="show(\''+n.id+'\')"><b>'+n.t+'</b></div>').join('');
+ document.getElementById("detail").innerHTML='<b>当前分叉：'+s.t+'</b><br>'+s.d;
+ const c=document.getElementById("ctl");c.innerHTML='<span style="font-size:12px;color:#5d716e">走一遍：</span>';
+ STEPS.forEach((x,i)=>{const b=document.createElement("button");b.textContent=(i+1)+" "+x.t;b.className=(i===cur?'on':'');b.onclick=()=>{cur=i;draw()};c.appendChild(b)});
+}
+function show(id){const n=N.find(x=>x.id===id);document.getElementById("detail").innerHTML='<b>'+n.t+'</b><br>'+n.d}
+draw();
+</script>
+</body></html>
