@@ -212,3 +212,7 @@ DiskANN 与主核（多模态数据库内核 `engine/db/`）在五个核心问�
 **而有一处主核明显更强：**「生命周期、配置来源、执行路径、锁等待要能查询」。PG 用 `pg_index.indisvalid`、`pg_settings.source`、`EXPLAIN ANALYZE`、`pg_locks` 四张视图回答「系统处于什么状态、为什么、跑了什么、谁在等」；DiskANN 全靠进程内计数器与调用方日志——**这是主核必须守住的观察面优势**。
 
 对 AI 工程，DiskANN 的五个机制直接可用。其一，**「存储抽象单一契约」**：agent 的记忆后端可换而不改检索算法。其二，**「搜索参数双轴」**：召回与并行度分别按预算调，不混成一个旋钮。其三，**「更新不合并」**：长期运行的 agent 知识库需要在线局部修补。其四，**「读无锁 + epoch 回收」**：读密集的检索服务要避免锁成为瓶颈。其五，**「可观测性要有系统视图」**：agent 的索引状态、配置来源、执行路径必须可查询——这是把 DiskANN 的教训反向用到主核与 agent 平台的关键。
+- **v2 新增**：[`f66-garnet-kv-provider.md`](f66-garnet-kv-provider.md) —— Garnet KV 上的 provider：图在 Rust 里走，数据按词条交给宿主的回调
+- **v2 新增**：[`f67-garnet-free-space-id-reuse.md`](f67-garnet-free-space-id-reuse.md) —— Garnet 的空闲空间图：一位记录可用状态，复用队列与量化切换决定何时取号
+- **v2 新增**：[`f68-garnet-ffi-callback-bridge.md`](f68-garnet-ffi-callback-bridge.md) —— Garnet 的 FFI 桥：函数指针接回宿主，标签判断无权决定几何接纳
+- **v2 新增**：[`f69-versioned-save-load-records.md`](f69-versioned-save-load-records.md) —— 版本化保存与加载：带版本号的记录树，兼容由类型自己的旧版分支决定
