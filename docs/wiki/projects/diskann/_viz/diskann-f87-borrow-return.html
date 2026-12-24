@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>借出与归还的时序：先pop后modify；持队列锁只在短暂操作内</title>
+<!-- viz:
+project: diskann
+source: diskann-utils/src/object_pool.rs#get_or_create
+kind: sequence-diagram
+steps: 3
+-->
+<style>*{box-sizing:border-box}body{margin:0;background:#e9f1f7;color:#162b41;font:15px/1.65 "Segoe UI","Microsoft YaHei",sans-serif}main{max-width:1100px;min-height:600px;margin:auto;padding:20px}h1{font-size:23px;line-height:1.35;margin:4px 0}.eyebrow{color:#156b87;font-weight:700;font-size:12px;letter-spacing:1px}.sub{color:#506780;margin:0 0 12px}.view{border:1px solid #afc7da;padding:16px;border-radius:10px;background:#fafdff;min-height:340px}nav{display:flex;gap:7px;flex-wrap:wrap;margin:11px 0 0}button{border:1px solid #73a9c7;background:#f1f7fb;border-radius:6px;padding:4px 10px;color:#154263}button[aria-pressed=true]{background:#125c80;color:white}.note{margin-top:10px;padding:9px 12px;border-left:4px solid #57b6af;background:#e4f2f2;font-size:13px;min-height:44px}.grid{display:grid;gap:10px;grid-template-columns:repeat(auto-fit,minmax(150px,1fr))}.box,td,th{border:1px solid #acc5dc;padding:8px 10px;border-radius:7px;background:#eaf3fb}.box b{display:block;color:#173d62}.box small{display:block;font-size:12px;color:#415a72}.box.amber,td.amber{background:#fff1cf;border-color:#d9a752}.box.teal,td.teal{background:#ddf4e9;border-color:#71b59b}.box.rose,td.rose{background:#fae0df;border-color:#d59ca2}.down{text-align:center;color:#316888;font-size:23px;line-height:1.3;padding:3px}.row{border:1px solid #a8c9da;background:#e8f0f8;border-radius:9px;padding:11px;margin-bottom:10px;display:grid;grid-template-columns:180px 1fr;gap:12px}.row b{font-size:14px}.row small{font-family:Consolas,monospace;font-size:12px;display:block}.row .item,td,th{background:#fff}.grid table{border-collapse:separate;border-spacing:5px}.big{font-family:Consolas,monospace;color:#174f74;font-size:16px}.tag{display:inline-block;border-radius:4px;background:#d6e9fb;padding:1px 6px;margin:2px;font-size:12px}</style></head><body><main>
+<div class="eyebrow">DISKANN · GARNET PROVIDER</div>
+<h1>借出与归还的时序：先pop后modify；持队列锁只在短暂操作内</h1>
+<p class="sub">依据 ObjectPool::{get_or_create,try_get_or_create,get_or_create} 与 PooledRef::drop。</p>
+<div class="view" id="view"></div>
+<nav id="nav" aria-label="步骤"></nav>
+<aside class="note" id="note" aria-live="polite"></aside>
+<p class="sub">蓝条是调用/释放顺序；绿是对象的工作。回收段与non-pooling经全局分配的存在性分开。</p>
+</main><script>
+const STEPS=["<div class=\"box\"><b>1. get_ref / try_get_ref(args)</b><small>短锁检查queue.front。未空则由pop_front把item移出；锁随短作用域释放。若空则不会继续握锁来创建。</small></div><div class=\"down\">↓ 返回候选T 或 创建结果</div><div class=\"box teal\"><b>2. 锁外modify(args)</b><small>AsPooled负责恢复新对象语义；失败或panic不被藏成成功状态。成功后返回PooledRef，对象交由任务使用。</small></div>", "<div class=\"box\"><b>3. 借约中查图：加访问ID、写候选、改计数</b><small>租约DerefMut独占该对象；其他同池搜索者只借别的项。没有刷新池或把中间结果交回。</small></div><div class=\"down\">↓ PooledRef离开作用域</div><div class=\"box\"><b>4. Drop：短锁查看queue.len与cap</b><small>未满：push_back并take归还T，不触发该值的旧析构。已满：退出锁区再析构T。另一些Arc拥有者仍需承担释放池整体。</small></div>", "<div class=\"box rose\"><b>try_modify返回Err：不建立正常租约</b><small>此对象不会重新push_back；该路径对象的Drop仍发生。不要拿失败后还留在当地变量的副本继续claimer。</small></div><div class=\"box\"><b>异步调用另持池Arc</b><small>PooledArc保留父Arc，继续活动并不依赖原借用调用栈。可延后归还，不意味着该T无需线程条件就可跨线程共享。</small></div>"];
+const LABELS=["借出：调用方→队列", "搜索工作与归还", "同样顺序用来区分失败"];
+const NOTES=["图以单个成功借约展开，错是另一出口，并非在任何改动后都重新建一个新对象。", "队列容量用于决定最终是否可重用；它不自动使等待中的请求获得一个对象。", "池中单次借还可能有锁同步，但这不等同于每个节点搜索都锁住全池。"];
+let i=0;function paint(){document.getElementById("view").innerHTML=STEPS[i];document.getElementById("note").textContent=NOTES[i];document.querySelectorAll("#nav button").forEach((b,k)=>b.setAttribute("aria-pressed",String(k===i)));}function go(k){i=(k+STEPS.length)%STEPS.length;paint();}
+document.getElementById("nav").innerHTML='<button type="button" onclick="go(i-1)">上一步</button>'+LABELS.map((l,k)=>'<button type="button" onclick="go('+k+')">'+(k+1)+' · '+esc(l)+'</button>').join("")+'<button type="button" onclick="go(i+1)">下一步</button>';paint();
+</script></body></html>

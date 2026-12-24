@@ -233,3 +233,4 @@ DiskANN 与主核（多模态数据库内核 `engine/db/`）在五个核心问�
 - **v2 新增**：[`f84-element-types-vector-repr.md`](f84-element-types-vector-repr.md) —— 元素类型转换与向量表示：VectorRepr 接通距离与还原，f16 和整数并不是同一张图精度选项
 - **v2 新增**：[`f85-aligned-allocation-ownership.md`](f85-aligned-allocation-ownership.md) —— 对齐分配与所有权封装：Poly 使对象和分配器成对，Bump 只整体归还
 - **v2 新增**：[`f86-matrix-kernels-maxsim.md`](f86-matrix-kernels-maxsim.md) —— 矩阵核与 MaxSim 分块：GEMM-lite 只输出每行最大点积，已有核不另存 m×n 中间表
+- **v2 新增**：[`f87-object-pool-scratch-reuse.md`](f87-object-pool-scratch-reuse.md) —— 对象池与搜索暂存复用：池只保存空闲对象，借完可以新建，不能保证每次查询零分配
