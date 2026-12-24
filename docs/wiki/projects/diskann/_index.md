@@ -231,3 +231,4 @@ DiskANN 与主核（多模态数据库内核 `engine/db/`）在五个核心问�
 - **v2 新增**：[`f82-contains-simd-dedup.md`](f82-contains-simd-dedup.md) —— contains 用 SIMD 去重：先找同道邻边是否存在，再决定是否追加；查到第一位不等于要删重复
 - **v2 新增**：[`f83-rowmajor-views-reborrow.md`](f83-rowmajor-views-reborrow.md) —— 行主序矩阵视图与借用转换：按行解释切片，拥有数组、重借视图与可复用容量不是一种所有权
 - **v2 新增**：[`f84-element-types-vector-repr.md`](f84-element-types-vector-repr.md) —— 元素类型转换与向量表示：VectorRepr 接通距离与还原，f16 和整数并不是同一张图精度选项
+- **v2 新增**：[`f85-aligned-allocation-ownership.md`](f85-aligned-allocation-ownership.md) —— 对齐分配与所有权封装：Poly 使对象和分配器成对，Bump 只整体归还
