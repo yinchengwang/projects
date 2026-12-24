@@ -213,3 +213,4 @@ LanceDB 与主核（多模态数据库内核 `engine/db/`）在五个核心问�
 - **v2 新增**：[`f85-materialized-view-definition-refresh.md`](f85-materialized-view-definition-refresh.md) —— 物化视图定义与整表替换式刷新
 - **v2 新增**：[`f86-grouped-materialized-view.md`](f86-grouped-materialized-view.md) —— 带 GROUP BY 的物化视图：全量求值与分区模型绑定
 - **v2 新增**：[`f87-logical-view-definition-only.md`](f87-logical-view-definition-only.md) —— 只保存定义的视图：读时规划、默认路径与目录维护
+- **v2 新增**：[`f88-property-graph-definition-query.md`](f88-property-graph-definition-query.md) —— 属性图定义、节点边端点与 SQL 图查询
