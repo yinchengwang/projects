@@ -141,6 +141,7 @@ Typesense 的自我定位写在仓根的 `DESIGN.md` 里，七条动机几乎每
 
 - **v2 新增**：[`f21-highlight-and-pinned-drop.md`](f21-highlight-and-pinned-drop.md) —— 高亮与 pinned/drop：置顶集按位置交错占槽、hidden/drop 排除优先、高亮按 infix 与普通分支分叉
 - **v2 新增**：[`f22-batch-write-queue-indexer.md`](f22-batch-write-queue-indexer.md) —— 批写排队与持久化：Raft 应用日志、按集合散列、分片读回、跳过标记、部分索引失败
+- **v2 新增**：[`f23-rest-routes-dispatch.md`](f23-rest-routes-dispatch.md) —— REST 路由与分发：方法/路径匹配、读写准入、正文依赖的鉴权、输入/输出分段
 
 ## 源码落点
 
