@@ -218,3 +218,4 @@ DiskANN 与主核（多模态数据库内核 `engine/db/`）在五个核心问�
 - **v2 新增**：[`f69-versioned-save-load-records.md`](f69-versioned-save-load-records.md) —— 版本化保存与加载：带版本号的记录树，兼容由类型自己的旧版分支决定
 - **v2 新增**：[`f70-record-manifest-sidecar-binaries.md`](f70-record-manifest-sidecar-binaries.md) —— 记录清单与侧车二进制：句柄指向内容，文件登记和最终清单才构成一次成功保存
 - **v2 新增**：[`f71-benchmark-job-json-output.md`](f71-benchmark-job-json-output.md) —— 基准作业与 JSON 结果：先匹配注册表，再建库或加载，逐项保存结果而不是整轮重跑
+- **v2 新增**：[`f72-recall-and-exact-groundtruth.md`](f72-recall-and-exact-groundtruth.md) —— 召回率与真实近邻：完整的暴力打分为何还要核对并列距离
