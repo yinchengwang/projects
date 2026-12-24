@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>余弦的局部累计以三个数为底：两个平方和、一个交叉点积；最终才归约和比值</title>
+<!-- viz:
+project: diskann
+source: diskann-vector/src/distance/simd.rs#FullCosineAccumulator
+kind: struct-layout
+steps: 3
+-->
+<style>*{box-sizing:border-box}body{margin:0;background:#e9f1f7;color:#162b41;font:15px/1.65 "Segoe UI","Microsoft YaHei",sans-serif}main{max-width:1100px;min-height:600px;margin:auto;padding:20px}h1{font-size:23px;line-height:1.35;margin:4px 0}.eyebrow{color:#156b87;font-weight:700;font-size:12px;letter-spacing:1px}.sub{color:#506780;margin:0 0 12px}.view{border:1px solid #afc7da;padding:16px;border-radius:10px;background:#fafdff;min-height:340px}nav{display:flex;gap:7px;flex-wrap:wrap;margin:11px 0 0}button{border:1px solid #73a9c7;background:#f1f7fb;border-radius:6px;padding:4px 10px;color:#154263}button[aria-pressed=true]{background:#125c80;color:white}.note{margin-top:10px;padding:9px 12px;border-left:4px solid #57b6af;background:#e4f2f2;font-size:13px;min-height:44px}.grid{display:grid;gap:10px;grid-template-columns:repeat(auto-fit,minmax(150px,1fr))}.box,td,th{border:1px solid #acc5dc;padding:8px 10px;border-radius:7px;background:#eaf3fb}.box b{display:block;color:#173d62}.box small{display:block;font-size:12px;color:#415a72}.box.amber,td.amber{background:#fff1cf;border-color:#d9a752}.box.teal,td.teal{background:#ddf4e9;border-color:#71b59b}.box.rose,td.rose{background:#fae0df;border-color:#d59ca2}.down{text-align:center;color:#316888;font-size:23px;line-height:1.3;padding:3px}.row{border:1px solid #a8c9da;background:#e8f0f8;border-radius:9px;padding:11px;margin-bottom:10px;display:grid;grid-template-columns:180px 1fr;gap:12px}.row b{font-size:14px}.row small{font-family:Consolas,monospace;font-size:12px;display:block}.row .item,td,th{background:#fff}.grid table{border-collapse:separate;border-spacing:5px}.big{font-family:Consolas,monospace;color:#174f74;font-size:16px}.tag{display:inline-block;border-radius:4px;background:#d6e9fb;padding:1px 6px;margin:2px;font-size:12px}</style></head><body><main>
+<div class="eyebrow">DISKANN · GARNET PROVIDER</div>
+<h1>余弦的局部累计以三个数为底：两个平方和、一个交叉点积；最终才归约和比值</h1>
+<p class="sub">full-cos accumulator 示意，读结构不代表所有宽度/整数都用同一种内部数组或指令。</p>
+<div class="view" id="view"></div>
+<nav id="nav" aria-label="步骤"></nav>
+<aside class="note" id="note" aria-live="polite"></aside>
+<p class="sub">这三块是局部算子累计对象；不可当作图分区、缓存大小或耗时。</p>
+</main><script>
+const STEPS=["<div class=\"row\"><b>normx / normy</b><div><div class=\"box\"><b>∑ xᵢ²，∑ yᵢ²</b><small>分别来自两输入自身。数学上取平方根当两长度，但不能直接把两条点积互乘。</small></div></div></div><div class=\"row\"><b>xy</b><div><div class=\"box\"><b>∑ xᵢ·yᵢ</b><small>同一块里的内积；整数用例可能先扩展到i16，较宽的向量槽承载需看具体实现。</small></div></div></div><div class=\"box\">cos＝xy／sqrt(normx*·normy*)（常规且有效的前提）。</div>", "<div class=\"box\"><b>整数 i8x32 / V4 例</b><small>Schema展示先转 i16x32，然后 dot_simd(x,x)、dot_simd(y,y)、dot_simd(x,y) 更新。不是从 i8 直接以 u8 混淆平方。</small></div><div class=\"box amber\"><b>normx 或 normy 小于 f32::MIN_POSITIVE</b><small>相关 cosine 实现直接返回 0.0，且在判断前求中间值；不能仅凭总余弦偏差推断其是否走了此路。</small></div><div class=\"box\"><b>常规有余量 → prod/denom</b><small>分母是两个范数平方之积的开根，然后按该实现把比值夹住；不要把原始累加值直接当余弦。</small></div>", "<div class=\"box\"><b>数学值</b><small>保留本义的余弦值；搜索SimilarityScore再取1−x，余弦的高相似不直接与最小化距离排序。</small></div><div class=\"box\"><b>单次 FullCosineAccumulator 是内部累计</b><small>最后要归约/除法，它与已经得到的 f32 返回值不是同一个对象。</small></div><div class=\"box\"><b>协作者须核对输入类型和架构</b><small>能否使用某种宽向量由 impl 表决定，非浮点验证一次就覆盖全部硬件。</small></div>"];
+const LABELS=["三路累加器", "真实实现中的几道分叉", "后处理会改变颜色之外的东西"];
+const NOTES=["acc.sum 归约结果与再除以范数分母是不同步骤；图编号只对应此例。", "极小值/零值的数学极限与实现阈值不是一回事，应区分手算约定与实际分支。", "结果是分段读取源数据的近似余弦；测试按误差范围核对，不将数值符号等同生产过程。"];
+let i=0;function paint(){document.getElementById("view").innerHTML=STEPS[i];document.getElementById("note").textContent=NOTES[i];document.querySelectorAll("#nav button").forEach((b,k)=>b.setAttribute("aria-pressed",String(k===i)));}function go(k){i=(k+STEPS.length)%STEPS.length;paint();}
+document.getElementById("nav").innerHTML='<button type="button" onclick="go(i-1)">上一步</button>'+LABELS.map((l,k)=>'<button type="button" onclick="go('+k+')">'+(k+1)+' · '+esc(l)+'</button>').join("")+'<button type="button" onclick="go(i+1)">下一步</button>';paint();
+</script></body></html>
