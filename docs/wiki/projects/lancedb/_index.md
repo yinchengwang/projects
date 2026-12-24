@@ -209,3 +209,5 @@ LanceDB 与主核（多模态数据库内核 `engine/db/`）在五个核心问�
 - **v2 新增**：[`f81-blob-column-descriptors.md`](f81-blob-column-descriptors.md) —— Blob 列与描述符：大对象按描述符返回
 - **v2 新增**：[`f82-blob-fetch-ranges-and-files.md`](f82-blob-fetch-ranges-and-files.md) —— Blob 取数：整列、区间与文件句柄
 - **v2 新增**：[`f83-compact-small-files.md`](f83-compact-small-files.md) —— compact 合并小文件
+- **v2 新增**：[`f84-prune-old-versions.md`](f84-prune-old-versions.md) —— prune 旧版本清理：版本引用、标签与伴随文件保护
+- **v2 新增**：[`f85-materialized-view-definition-refresh.md`](f85-materialized-view-definition-refresh.md) —— 物化视图定义与整表替换式刷新
