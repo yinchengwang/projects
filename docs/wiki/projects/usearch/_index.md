@@ -193,3 +193,8 @@ USearch 与主核（多模态数据库内核）在五个核心问题上给出同
 - **v2 新增**：[`f72-javascript-native-addon.md`](f72-javascript-native-addon.md) —— JavaScript 原生附加模块与包装层
 - **v2 新增**：[`f73-rust-cmake-binding.md`](f73-rust-cmake-binding.md) —— Rust crate：构建脚本驱动 CMake，接收器与竞技场约束输出所有权
 - **v2 新增**：[`f74-shared-binding-contract.md`](f74-shared-binding-contract.md) —— 多语言绑定共享同一 C 契约，覆盖范围与错误出口各自核对
+- **v2 新增**：[`f75-cpp-sdk-receivers.md`](f75-cpp-sdk-receivers.md) —— C++ SDK：接收器决定返回类型，输出窗口与竞技场的寿命分开
+- **v2 新增**：[`f76-cmake-build-targets.md`](f76-cmake-build-targets.md) —— 构建目标：引擎头文件、C 接口与连接到预编译归档的 C++ 包装
+- **v2 新增**：[`f77-protocol-model-checking.md`](f77-protocol-model-checking.md) —— 协议验证模型：Promela 与 GenMC 的参数化场景、断言与覆盖边界
+- **v2 新增**：[`f78-layered-test-suite.md`](f78-layered-test-suite.md) —— 测试分层：依赖边界、见证、设备产物和语言绑定的行为检查
+- **v2 新增**：[`f79-primitive-benchmarks.md`](f79-primitive-benchmarks.md) —— 基准套件：检索、图代数、内核与存储队列的各自口径
