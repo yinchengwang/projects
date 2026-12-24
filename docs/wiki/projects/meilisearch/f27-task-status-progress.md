@@ -6,7 +6,7 @@ page_type: feature
 schema_version: 2
 refs:
   - path: crates/meilisearch-types/src/task_view.rs
-    symbols: [TaskView, DetailsView, TaskView, from_task]
+    symbols: [TaskView, DetailsView, from_task]
   - path: crates/meilisearch-types/src/tasks/mod.rs
     symbols: [Status, Kind, ParseTaskStatusError]
   - path: crates/meilisearch-types/src/batch_view.rs
