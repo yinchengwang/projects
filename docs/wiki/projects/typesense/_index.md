@@ -144,6 +144,8 @@ Typesense 的自我定位写在仓根的 `DESIGN.md` 里，七条动机几乎每
 - **v2 新增**：[`f23-rest-routes-dispatch.md`](f23-rest-routes-dispatch.md) —— REST 路由与分发：方法/路径匹配、读写准入、正文依赖的鉴权、输入/输出分段
 - **v2 新增**：[`f24-api-key-collection-auth.md`](f24-api-key-collection-auth.md) —— API Key 与集合级鉴权：固定键匹配、搜索 HMAC 作用域、参数组合与撤销
 
+- **v2 新增**：[`f25-raft-state-machine-snapshot.md`](f25-raft-state-machine-snapshot.md) —— Raft 状态机与快照恢复：捕集器游标、Checkpoint 重载、追赶上界与安全边界
+
 ## 源码落点
 
 | 路径 | 符号 | 作用 |
