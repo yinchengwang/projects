@@ -150,6 +150,10 @@ Typesense 的自我定位写在仓根的 `DESIGN.md` 里，七条动机几乎每
 
 - **v2 新增**：[`f27-schema-constrained-ingestion.md`](f27-schema-constrained-ingestion.md) —— Schema 约束的文档写入：类型转换与可选空值、动态字段和查询边界
 
+- **v2 新增**：[`f28-document-deletion-lifecycle.md`](f28-document-deletion-lifecycle.md) —— 文档删除、字段清理与更新补偿：索引贡献、正文键和全量 ID 集
+
+- **v2 新增**：[`f29-collection-drop-aliases-locks.md`](f29-collection-drop-aliases-locks.md) —— 集合删除、别名解析与过滤批量删除：对象出借锁、持久键范围和候选游标
+
 ## 源码落点
 
 | 路径 | 符号 | 作用 |
