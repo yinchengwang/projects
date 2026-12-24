@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>做数值转换还是一只看同样的比特：f16/f32 路径与整型重解释分开</title>
+<!-- viz:
+project: diskann
+source: diskann-vector/src/conversion.rs#SliceCast
+kind: flow-chart
+steps: 3
+-->
+<style>*{box-sizing:border-box}body{margin:0;background:#e9f1f7;color:#162b41;font:15px/1.65 "Segoe UI","Microsoft YaHei",sans-serif}main{max-width:1100px;min-height:600px;margin:auto;padding:20px}h1{font-size:23px;line-height:1.35;margin:4px 0}.eyebrow{color:#156b87;font-weight:700;font-size:12px;letter-spacing:1px}.sub{color:#506780;margin:0 0 12px}.view{border:1px solid #afc7da;padding:16px;border-radius:10px;background:#fafdff;min-height:340px}nav{display:flex;gap:7px;flex-wrap:wrap;margin:11px 0 0}button{border:1px solid #73a9c7;background:#f1f7fb;border-radius:6px;padding:4px 10px;color:#154263}button[aria-pressed=true]{background:#125c80;color:white}.note{margin-top:10px;padding:9px 12px;border-left:4px solid #57b6af;background:#e4f2f2;font-size:13px;min-height:44px}.grid{display:grid;gap:10px;grid-template-columns:repeat(auto-fit,minmax(150px,1fr))}.box,td,th{border:1px solid #acc5dc;padding:8px 10px;border-radius:7px;background:#eaf3fb}.box b{display:block;color:#173d62}.box small{display:block;font-size:12px;color:#415a72}.box.amber,td.amber{background:#fff1cf;border-color:#d9a752}.box.teal,td.teal{background:#ddf4e9;border-color:#71b59b}.box.rose,td.rose{background:#fae0df;border-color:#d59ca2}.down{text-align:center;color:#316888;font-size:23px;line-height:1.3;padding:3px}.row{border:1px solid #a8c9da;background:#e8f0f8;border-radius:9px;padding:11px;margin-bottom:10px;display:grid;grid-template-columns:180px 1fr;gap:12px}.row b{font-size:14px}.row small{font-family:Consolas,monospace;font-size:12px;display:block}.row .item,td,th{background:#fff}.grid table{border-collapse:separate;border-spacing:5px}.big{font-family:Consolas,monospace;color:#174f74;font-size:16px}.tag{display:inline-block;border-radius:4px;background:#d6e9fb;padding:1px 6px;margin:2px;font-size:12px}</style></head><body><main>
+<div class="eyebrow">DISKANN · GARNET PROVIDER</div>
+<h1>做数值转换还是一只看同样的比特：f16/f32 路径与整型重解释分开</h1>
+<p class="sub">依据 conversion.rs、diskann-wide/traits.rs 和 x86_64/v3/conversion.rs。转换每个元素的数值与 SIMD 寄存器槽宽不是一回事。</p>
+<div class="view" id="view"></div>
+<nav id="nav" aria-label="步骤"></nav>
+<aside class="note" id="note" aria-live="polite"></aside>
+<p class="sub">蓝：数值规则。绿：可编译的不同向量实现。框里 8/4 是向量槽，不是测试运行次数。</p>
+</main><script>
+const STEPS=["<div class=\"box\"><b>CastFromSlice&lt;From&gt; for 可写目标</b><small>f32→f16 或 f16→f32；动态切片和已知长度数组均注册，先比较len。旧目标元素不当作参与数学运算。</small></div><div class=\"down\">↓ 运行时 ARCH 选低层</div><div class=\"box\"><b>x86 V3 / V4的 f16 每8槽一组</b><small>f16→f32 _mm256_cvtph_ps 展开；f32→f16 _mm256_cvtps_ph选最近舍入。支持条件不同，标量经 cast_f32_to_f16 / cast_f16_to_f32 参考语义。</small></div>", "<div class=\"box\"><b>长度&lt;宽：handle_small</b><small>此处x86实现map过小部分转标量，安全前提是范围内；不能以此当作单lane对全部合适。</small></div><div class=\"box\"><b>长段：整向量处理，尾部可前后重叠</b><small>纯尾紧接主段时取最后完整块，开始位置根据尾部重算，后写覆盖先写。读取始终在<mark>同一有效区间，不把未归属的槽当成额外输入。</small></div><div class=\"box\"><b>长度不等直接错误 → panic</b><small>通过emit_length_error输出边界信息；不自动截短并当成功。这个f16 CAST接口此路径无可恢复mismatch Err。</small></div>", "<div class=\"grid\"><div class=\"box teal\"><b>SIMDCast：改数值</b><small>_cvt 或有损floor/nearest按规范；同一ConstLanes的目标标量不同。f16中多个f32可能映射同一值或特殊范围。</small></div><div class=\"box\"><b>SIMDReinterpret：改位解释</b><small>_cast或同寄存器包装，如u32x8→i8x32只按8位槽看不可当同等量级数字转换。</small></div></div><div class=\"box\"><b>cast_from_slice性质和转换器实现分开</b><small>SIMDCast说明是数值类型能力；SIMDReinterpret不用于f16/f32数值转换。有同字节span并不意味着数值也相同。图为源码规则，非实际芯片吞吐量。</small></div>"];
+const LABELS=["输入对象带目标类型", "如何消费切片", "数值转换与位视图两张牌"];
+const NOTES=["f16向 f32 转换：若操作源只有一半宽而输出更长，二进制地址存储不可原地按同槽长假定。", "目标切片是本次调用的输出；不能把不属于切片的槽当输出。", "转换在实现中参数所有权和借用需满足入口；变宽结果和临时容器提前销毁无效。"];
+let i=0;function paint(){document.getElementById("view").innerHTML=STEPS[i];document.getElementById("note").textContent=NOTES[i];document.querySelectorAll("#nav button").forEach((b,k)=>b.setAttribute("aria-pressed",String(k===i)));}function go(k){i=(k+STEPS.length)%STEPS.length;paint();}
+document.getElementById("nav").innerHTML='<button type="button" onclick="go(i-1)">上一步</button>'+LABELS.map((l,k)=>'<button type="button" onclick="go('+k+')">'+(k+1)+' · '+esc(l)+'</button>').join("")+'<button type="button" onclick="go(i+1)">下一步</button>';paint();
+</script></body></html>
