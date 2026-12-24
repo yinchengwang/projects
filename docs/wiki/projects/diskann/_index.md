@@ -221,3 +221,4 @@ DiskANN 与主核（多模态数据库内核 `engine/db/`）在五个核心问�
 - **v2 新增**：[`f72-recall-and-exact-groundtruth.md`](f72-recall-and-exact-groundtruth.md) —— 召回率与真实近邻：完整的暴力打分为何还要核对并列距离
 - **v2 新增**：[`f73-synthetic-data-label-generators.md`](f73-synthetic-data-label-generators.md) —— 合成数据与标签工具：球面样本只是分布之一，固定种子标签也不等于均匀抽样
 - **v2 新增**：[`f74-vector-data-iterator-batches.md`](f74-vector-data-iterator-batches.md) —— 向量数据迭代器：按块读定长记录，用 seek 控制随位置，不用整库读进内存
+- **v2 新增**：[`f75-tokio-rayon-parallel-build.md`](f75-tokio-rayon-parallel-build.md) —— 构建的并行调度：Tokio 派任务、内部算法可再并行，两级工作并非总是越多越好
