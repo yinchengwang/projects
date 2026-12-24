@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>以非线性算术读分块尺寸：A组、B列组、一份A面板和微核，各层消耗预算而不直接等同缓存大小</title>
+<!-- viz:
+project: diskann
+source: diskann-quantization/src/matrix_kernels/maxsim/packed_f32_x_unpacked_f32.rs#Params
+kind: struct-layout
+steps: 3
+-->
+<style>*{box-sizing:border-box}body{margin:0;background:#e9f1f7;color:#162b41;font:15px/1.65 "Segoe UI","Microsoft YaHei",sans-serif}main{max-width:1100px;min-height:600px;margin:auto;padding:20px}h1{font-size:23px;line-height:1.35;margin:4px 0}.eyebrow{color:#156b87;font-weight:700;font-size:12px;letter-spacing:1px}.sub{color:#506780;margin:0 0 12px}.view{border:1px solid #afc7da;padding:16px;border-radius:10px;background:#fafdff;min-height:340px}nav{display:flex;gap:7px;flex-wrap:wrap;margin:11px 0 0}button{border:1px solid #73a9c7;background:#f1f7fb;border-radius:6px;padding:4px 10px;color:#154263}button[aria-pressed=true]{background:#125c80;color:white}.note{margin-top:10px;padding:9px 12px;border-left:4px solid #57b6af;background:#e4f2f2;font-size:13px;min-height:44px}.grid{display:grid;gap:10px;grid-template-columns:repeat(auto-fit,minmax(150px,1fr))}.box,td,th{border:1px solid #acc5dc;padding:8px 10px;border-radius:7px;background:#eaf3fb}.box b{display:block;color:#173d62}.box small{display:block;font-size:12px;color:#415a72}.box.amber,td.amber{background:#fff1cf;border-color:#d9a752}.box.teal,td.teal{background:#ddf4e9;border-color:#71b59b}.box.rose,td.rose{background:#fae0df;border-color:#d59ca2}.down{text-align:center;color:#316888;font-size:23px;line-height:1.3;padding:3px}.row{border:1px solid #a8c9da;background:#e8f0f8;border-radius:9px;padding:11px;margin-bottom:10px;display:grid;grid-template-columns:180px 1fr;gap:12px}.row b{font-size:14px}.row small{font-family:Consolas,monospace;font-size:12px;display:block}.row .item,td,th{background:#fff}.grid table{border-collapse:separate;border-spacing:5px}.big{font-family:Consolas,monospace;color:#174f74;font-size:16px}.tag{display:inline-block;border-radius:4px;background:#d6e9fb;padding:1px 6px;margin:2px;font-size:12px}</style></head><body><main>
+<div class="eyebrow">DISKANN · GARNET PROVIDER</div>
+<h1>以非线性算术读分块尺寸：A组、B列组、一份A面板和微核，各层消耗预算而不直接等同缓存大小</h1>
+<p class="sub">示意 P=NR、一个A块的字节预算及B列预算；非某处理器实测容量。按 Params::new 及 Driver::drive 当前实现。</p>
+<div class="view" id="view"></div>
+<nav id="nav" aria-label="步骤"></nav>
+<aside class="note" id="note" aria-live="polite"></aside>
+<p class="sub">顶层按参数数与循环关系作图，不表示数组的实际地址或连续字节数值。</p>
+</main><script>
+const STEPS=["<div class=\"box\"><b>检测L1d/L2容量 → L1为75%，L2为50%</b><small>从OS识别两级缓存；不能获得均则CPU标识或其他来源，失败回退常量。选择最小容量、相同容量优先更大已知共享者数。</small></div><div class=\"box teal\"><b>a_panels_in_l2 ≥ 1</b><small>非零L2预算除以一个打包A面板的字节数，向下取整；有一次剩余不足一个便只保留一个，不代表实际体积穿过内存限制。</small></div><div class=\"box\"><b>b_cols_in_l1 ≥ NR</b><small>先预留单个A面板的字节，再由剩下的L1量计算B可纳的列组，按NR向上预算组数并写成可容纳的列数。不足时仍给至少一个B面板。</small></div>", "<div class=\"box\"><b>Drive：各A组和B组</b><small>Drive::drive先置C负无穷；选B组后逐A面板调用。若更多B组进入，原来的C结果还要保留。</small></div><div class=\"down\">↓ PanelKernel</div><div class=\"box\"><b>Panel按NR依次推进 B列</b><small>B余尾用更小的MicroKernel容量，不能补零当另一候选。每个微核维护该MR行段累积分数。</small></div><div class=\"down\">↓ MicroKernel</div><div class=\"box\"><b>MicroKernel：一层遍历K、一层遍历NR</b><small>加载MR份A的一列，广播B一列标量给这些并行的查询分量，乘加到NR份累加器；K走完再与C的旧最高分比。</small></div>", "<div class=\"box amber\"><b>没有K轴分块</b><small>只切出M、N工作块；K维度增长意味着更长的累加循环。若需要切K，不能把每段各自的最大直接组合成整体最大。</small></div><div class=\"box\"><b>实际性能还要观察缓存争用、带宽、数值与尾项</b><small>这里仅画预算层级，不主张某个块大小在所有CPU上最优，也不把预算计算当实机效率数字。</small></div>"];
+const LABELS=["缓存预算的数值选择", "逐层进入代码", "实现条件，不等于任意曲线"];
+const NOTES=["微核的“一个B列广播”是乘加中可读同一标量，并非B只有一列。", "MR和NR是物理特化与尾块处理参数，并不要求M和N完全被它们整除。", "尽量放在缓存是设计目标；从容量算出的预算不等实测命中率，也未包含全部访问。"];
+let i=0;function paint(){document.getElementById("view").innerHTML=STEPS[i];document.getElementById("note").textContent=NOTES[i];document.querySelectorAll("#nav button").forEach((b,k)=>b.setAttribute("aria-pressed",String(k===i)));}function go(k){i=(k+STEPS.length)%STEPS.length;paint();}
+document.getElementById("nav").innerHTML='<button type="button" onclick="go(i-1)">上一步</button>'+LABELS.map((l,k)=>'<button type="button" onclick="go('+k+')">'+(k+1)+' · '+esc(l)+'</button>').join("")+'<button type="button" onclick="go(i+1)">下一步</button>';paint();
+</script></body></html>
