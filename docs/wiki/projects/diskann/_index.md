@@ -226,3 +226,4 @@ DiskANN 与主核（多模态数据库内核 `engine/db/`）在五个核心问�
 - **v2 新增**：[`f77-error-layers-recoverability.md`](f77-error-layers-recoverability.md) —— 错误分层与可重试分类：读旧版失败与内部结构失效不是同一种失败，重试不等于改换格式
 - **v2 新增**：[`f78-graph-test-synthetic-provider.md`](f78-graph-test-synthetic-provider.md) —— 测试用合成图提供者：小格子几何可枚举，内存提供者用来守住图算法的调用契约
 - **v2 新增**：[`f79-input-validation-nonzero.md`](f79-input-validation-nonzero.md) —— 参数校验与非零类型防线：能解析的 JSON 不一定能执行，半合法数组也不自动满足每项约束
+- **v2 新增**：[`f80-cross-arch-simd-dispatch.md`](f80-cross-arch-simd-dispatch.md) —— 跨架构 SIMD 抽象与运行时分派：一个后端证书决定能发什么指令，按编译目标选当前型
