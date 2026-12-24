@@ -216,3 +216,5 @@ DiskANN 与主核（多模态数据库内核 `engine/db/`）在五个核心问�
 - **v2 新增**：[`f67-garnet-free-space-id-reuse.md`](f67-garnet-free-space-id-reuse.md) —— Garnet 的空闲空间图：一位记录可用状态，复用队列与量化切换决定何时取号
 - **v2 新增**：[`f68-garnet-ffi-callback-bridge.md`](f68-garnet-ffi-callback-bridge.md) —— Garnet 的 FFI 桥：函数指针接回宿主，标签判断无权决定几何接纳
 - **v2 新增**：[`f69-versioned-save-load-records.md`](f69-versioned-save-load-records.md) —— 版本化保存与加载：带版本号的记录树，兼容由类型自己的旧版分支决定
+- **v2 新增**：[`f70-record-manifest-sidecar-binaries.md`](f70-record-manifest-sidecar-binaries.md) —— 记录清单与侧车二进制：句柄指向内容，文件登记和最终清单才构成一次成功保存
+- **v2 新增**：[`f71-benchmark-job-json-output.md`](f71-benchmark-job-json-output.md) —— 基准作业与 JSON 结果：先匹配注册表，再建库或加载，逐项保存结果而不是整轮重跑

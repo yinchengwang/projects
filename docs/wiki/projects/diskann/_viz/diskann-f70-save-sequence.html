@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>保存的顺序：分配并写侧车，writer 完成后句柄纳入记录，最后才提交清单</title>
+<!-- viz:
+project: diskann
+source: diskann-record/src/backend/disk.rs#DiskSaveContext
+kind: sequence-diagram
+steps: 4
+-->
+<style>*{box-sizing:border-box}body{margin:0;background:#e9f1f7;color:#162b41;font:15px/1.65 "Segoe UI","Microsoft YaHei",sans-serif}main{max-width:1100px;min-height:600px;margin:auto;padding:20px}h1{font-size:23px;line-height:1.35;margin:4px 0}.eyebrow{color:#156b87;font-weight:700;font-size:12px;letter-spacing:1px}.sub{color:#506780;margin:0 0 12px}.view{border:1px solid #afc7da;padding:16px;border-radius:10px;background:#fafdff;min-height:340px}nav{display:flex;gap:7px;flex-wrap:wrap;margin:11px 0 0}button{border:1px solid #73a9c7;background:#f1f7fb;border-radius:6px;padding:4px 10px;color:#154263}button[aria-pressed=true]{background:#125c80;color:white}.note{margin-top:10px;padding:9px 12px;border-left:4px solid #57b6af;background:#e4f2f2;font-size:13px;min-height:44px}.grid{display:grid;gap:10px;grid-template-columns:repeat(auto-fit,minmax(150px,1fr))}.box,td,th{border:1px solid #acc5dc;padding:8px 10px;border-radius:7px;background:#eaf3fb}.box b{display:block;color:#173d62}.box small{display:block;font-size:12px;color:#415a72}.box.amber,td.amber{background:#fff1cf;border-color:#d9a752}.box.teal,td.teal{background:#ddf4e9;border-color:#71b59b}.box.rose,td.rose{background:#fae0df;border-color:#d59ca2}.down{text-align:center;color:#316888;font-size:23px;line-height:1.3;padding:3px}.row{border:1px solid #a8c9da;background:#e8f0f8;border-radius:9px;padding:11px;margin-bottom:10px;display:grid;grid-template-columns:180px 1fr;gap:12px}.row b{font-size:14px}.row small{font-family:Consolas,monospace;font-size:12px;display:block}.row .item,td,th{background:#fff}.grid table{border-collapse:separate;border-spacing:5px}.big{font-family:Consolas,monospace;color:#174f74;font-size:16px}.tag{display:inline-block;border-radius:4px;background:#d6e9fb;padding:1px 6px;margin:2px;font-size:12px}</style></head><body><main>
+<div class="eyebrow">DISKANN · GARNET PROVIDER</div>
+<h1>保存的顺序：分配并写侧车，writer 完成后句柄纳入记录，最后才提交清单</h1>
+<p class="sub">图中角色是本页代码的分工，步骤号指先后，不表示跨线程墙钟延迟。不是每个存盘操作只经历一个 OS 调用。</p>
+<div class="view" id="view"></div>
+<nav id="nav" aria-label="步骤"></nav>
+<aside class="note" id="note" aria-live="polite"></aside>
+<p class="sub">金：清单与命名门；绿：完成路径；红仅失败条件不算状态。示意不含耗时。</p>
+</main><script>
+const STEPS=["<div class=\"box\"><b>Save::save → Context::write(Some(\"vec.bin\"))</b></div><div class=\"down\">↓</div><div class=\"box amber\"><b>DiskSaveContext 登记与创建</b><small>保留提示词并加 {count:03} 前缀；同名已注册/磁盘已存在则拒绝；File::create_new 成功后才插入 files[name]=false。</small></div>", "<div class=\"box\"><b>写入器写字节</b><small>用户代码接收 writer；Value/Save 过程不是直接接触磁盘，只返回向内存构建的 Record。</small></div><div class=\"down\">↓</div><div class=\"box teal\"><b>Writer::finish</b><small>BufWriter::into_inner 刷新；FileWriter 将 files[name] 设为真；用户拿到 Handle 并可插入 Record。</small></div>", "<div class=\"box\"><b>save → SaveContext::finish</b><small>确认所有已登记文件完成；打包 Final { files, value }。</small></div><div class=\"down\">↓</div><div class=\"box amber\"><b>写 &lt;metadata&gt;.temp 的 JSON</b><small>文件用 create_new 创建；重复临时文件挡回并报错。</small></div>", "<div class=\"down\">↓</div><div class=\"box teal\"><b>std::fs::rename 到 metadata</b><small>成功后才 committed=true；此前 Drop 对拥有过的 files 和 temp 尽力清理。</small></div><div class=\"box\"><b>快照结果</b><small>正式清单可被另一个磁盘上下文解析，按需打开其中登记的侧车。</small></div>"];
+const LABELS=["分配侧车", "填字节、完成 writer", "提交根记录", "改名后发布"];
+const NOTES=["文件名不是直接由提示串构成。前缀确保同一保存上下文允许重复后缀，预先存在的同一真实路径仍会被拒绝。", "完成侧车写与完成整体记录是两个不同时刻：这期间文件可能在目录里，但这个记录还没有发布。", "写入器未完成、写入过程中出错或最终提交失败会终止流程；提交改名失败也会返回错误，而非把它改写为成功清单。", "成功清单记录已写入磁盘；源码没有承诺同步 fsync 每个负载，也不对并发访问者作全目录原子替换承诺。"];
+let i=0;function paint(){document.getElementById("view").innerHTML=STEPS[i];document.getElementById("note").textContent=NOTES[i];document.querySelectorAll("#nav button").forEach((b,k)=>b.setAttribute("aria-pressed",String(k===i)));}function go(k){i=(k+STEPS.length)%STEPS.length;paint();}
+document.getElementById("nav").innerHTML='<button type="button" onclick="go(i-1)">上一步</button>'+LABELS.map((l,k)=>'<button type="button" onclick="go('+k+')">'+(k+1)+' · '+esc(l)+'</button>').join("")+'<button type="button" onclick="go(i+1)">下一步</button>';paint();
+</script></body></html>
