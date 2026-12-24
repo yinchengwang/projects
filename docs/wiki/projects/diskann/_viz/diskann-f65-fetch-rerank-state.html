@@ -1,0 +1,107 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>从取码到重排：每一步取的东西不同，重排是单独的一次读</title>
+<!-- viz:
+project: diskann
+source: diskann-bftree/src/provider.rs#Rerank
+kind: step-machine
+steps: 7
+-->
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#eef3f8;color:#15263a;font:14px/1.62 "Segoe UI","Microsoft YaHei",sans-serif}
+main{max-width:1120px;margin:0 auto;padding:18px 22px 16px;min-height:600px}
+.eyebrow{color:#0f6b73;font-weight:700;font-size:11px;letter-spacing:2px}
+h1{font-size:21px;line-height:1.35;margin:3px 0 6px}
+.sub{margin:0 0 12px;color:#47607a;font-size:13px}
+.view{background:#fff;border:1px solid #b9cbd9;border-radius:12px;padding:16px;min-height:340px}
+nav{display:flex;gap:6px;flex-wrap:wrap;margin:11px 0 0}
+button{font:inherit;font-size:12.5px;border:1px solid #a7bfd1;border-radius:7px;background:#fff;padding:4px 10px;cursor:pointer;color:#1d3a55}
+button[aria-pressed="true"]{background:#155e75;color:#fff;border-color:#155e75}
+.note{margin-top:10px;padding:9px 13px;background:#e9f5f6;border-left:4px solid #16808c;border-radius:4px;min-height:42px;font-size:13px}
+.legend{margin:9px 0 0;font-size:11.5px;color:#567085}
+.grid{display:grid;gap:12px}
+.g2{grid-template-columns:1fr 1fr}.g3{grid-template-columns:repeat(3,1fr)}
+.box{border:1px solid #b6c8d8;border-radius:9px;padding:10px 12px;background:#f4f8fb}
+.box b{display:block;font-size:13.5px;margin-bottom:3px}
+.box small,.mono{font-family:Consolas,"Cascadia Mono",monospace;font-size:12px;color:#2f4b63;display:block;word-break:break-word}
+.box.hot{background:#fff1e3;border-color:#d99a62}.box.cool{background:#e8f1fc;border-color:#8faad0}
+.box.good{background:#e6f4ea;border-color:#7db58d}.box.bad{background:#fde8e4;border-color:#d4897c}
+.box.ghost{border-style:dashed;background:#f3f4f6;color:#64748b}
+.pill{display:inline-block;padding:2px 9px;border-radius:99px;font-size:12px;font-weight:700;background:#dbeafe;color:#1e40af;margin:0 3px 3px 0}
+.pill.w{background:#ffe4c4;color:#7c3a00}.pill.o{background:#dcfce7;color:#14532d}.pill.r{background:#fee2e2;color:#991b1b}.pill.v{background:#ede9fe;color:#5b21b6}
+table{border-collapse:collapse;width:100%;font-size:12.5px}
+th,td{border:1px solid #c8d6e2;padding:6px 8px;text-align:left;vertical-align:top}
+th{background:#e8f0f7;font-weight:700}
+td.c{text-align:center;font-family:Consolas,monospace}
+tr.on td{background:#e9f7ee}
+.layer{display:grid;grid-template-columns:190px 1fr;gap:10px;margin-bottom:9px;align-items:stretch}
+.layer .tag{border-radius:9px;padding:10px;color:#fff;font-weight:700;display:flex;flex-direction:column;justify-content:center}
+.layer .tag small{display:block;font-weight:400;opacity:.86;font-family:Consolas,monospace;font-size:11px}
+.layer .body{border:1px dashed #b8c9d8;border-radius:9px;padding:9px;display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px;background:#f8fafc}
+.cell{border:1px solid #b9cde0;border-radius:7px;padding:7px 8px;background:#fff;font-size:12.5px}
+.cell b{display:block;font-size:12.5px}.cell small{display:block;font-family:Consolas,monospace;font-size:11px;color:#3e5c77}
+.cell.hit{background:#fff0dd;border-color:#d79254}
+.arrow{color:#5f7d96;font-weight:700;padding:0 6px}
+.segrow{display:flex;border:1px solid #8ea6bb;border-radius:7px;overflow:hidden;margin:6px 0}
+.seg{flex:1;padding:6px 4px;text-align:center;font-family:Consolas,monospace;font-size:12px;background:#e8f1fc;border-right:1px dashed #9fb5c9}
+.seg:last-child{border-right:none}
+.seg.k{background:#dbeafe;font-weight:700}.seg.z{background:#f1f5f9;color:#8496a8}.seg.c{background:#fff1e3;font-weight:700;color:#9a4a05}
+.seg.g{background:#dcfce7;color:#14532d;font-weight:700}
+.lane{display:grid;grid-template-columns:118px 1fr;gap:8px;align-items:center;margin:5px 0;font-size:12.5px}
+.track{position:relative;height:26px;background:#f1f5f9;border-radius:5px;overflow:hidden}
+.bar{position:absolute;top:4px;height:18px;border-radius:4px;background:#3b82b8;color:#fff;font-size:11px;line-height:18px;text-align:center;white-space:nowrap;overflow:hidden;padding:0 2px}
+.bar.w{background:#d97706}.bar.g{background:#16a34a}.bar.i{background:#94a3b8;font-size:9px;color:#fff}
+.small{font-size:12px;color:#4d657c}
+.flowbox{border:1.5px solid #9fb8cc;border-radius:9px;padding:9px 12px;background:#f6f9fc;font-size:13px}
+.flowbox .mono{margin-top:2px}
+.flowbox.dec{border-radius:30px;background:#fff7e6;border-color:#d9a441;text-align:center;font-weight:700}
+.flowbox.ok{background:#e6f4ea;border-color:#7db58d}
+.flowbox.err{background:#fde8e4;border-color:#d4897c}
+.vsep{text-align:center;color:#6d869c;font-size:16px;line-height:1.1;margin:2px 0}
+.chips{display:flex;flex-wrap:wrap;gap:5px;margin:4px 0}
+.chip{border:1px solid #9db8cf;border-radius:6px;padding:2px 7px;font-family:Consolas,monospace;font-size:12px;background:#fff}
+.chip.a{background:#dbeafe}.chip.b{background:#ffe4c4}.chip.c{background:#dcfce7}.chip.d{background:#ede9fe}.chip.x{background:#f1f5f9;color:#64748b}
+.flow{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.state{font-family:Consolas,monospace;font-size:12px;background:#0f2238;color:#d7e6f5;border-radius:8px;padding:9px 11px;white-space:pre-wrap}
+.chain{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:6px 0}
+.node{border:1px solid #9db8cf;border-radius:7px;padding:4px 9px;font-size:12px;background:#fff;font-family:Consolas,monospace}
+.node.g{background:#e6f4ea;border-color:#7db58d}.node.h{background:#fff1e3;border-color:#d99a62}.node.r{background:#fde8e4;border-color:#d4897c}.node.k{background:#e8f1fc}
+.card{border:1px solid #b6c8d8;border-radius:9px;padding:8px 11px;background:#f4f8fb;flex:1;min-width:120px}
+.card b{display:block;font-size:13px}
+.card small{font-family:Consolas,monospace;font-size:11.5px;color:#35516b;display:block;word-break:break-word}
+.card.hot{background:#fff1e3;border-color:#d99a62}.card.ok{background:#e6f4ea;border-color:#7db58d}.card.warn{background:#fde8e4;border-color:#d4897c}
+.card.ghost{border-style:dashed;background:#f3f4f6;color:#64748b}
+.row{display:flex;gap:8px;align-items:center;margin:6px 0;flex-wrap:wrap}
+.msg{border:1px solid #c2d3e3;border-radius:8px;padding:7px 10px;background:#f7fafc;font-size:12.5px}
+.msg.cool{background:#e8f1fc;border-color:#8faad0}.msg.hot{background:#fff6ea;border-color:#ddb07a}.msg.ok{background:#e6f4ea;border-color:#7db58d}.msg.warn{background:#fde8e4;border-color:#d4897c}.msg.ghost{border-style:dashed;background:#f3f4f6;color:#64748b}
+.lead{font-size:12.5px;color:#3f5a72;margin:6px 0}
+.stamp{border-radius:5px;padding:1px 6px;font-size:11px;font-weight:700;background:#dbeafe;color:#1e40af}
+.stamp.hot{background:#ffe4c4;color:#7c3a00}.stamp.warn{background:#fee2e2;color:#991b1b}.stamp.ok{background:#dcfce7;color:#14532d}
+code{font-family:Consolas,monospace;font-size:12px;background:#eef3f8;border-radius:4px;padding:0 4px}
+</style>
+</head>
+<body><main>
+<div class="eyebrow">DISKANN · BFTREE / GARNET</div>
+<h1>从取码到重排：每一步取的东西不同，重排是单独的一次读</h1>
+<p class="sub">注意每一步「读的是什么」：邻接表、码、全精度向量是三种不同的记录，分属三棵 BfTree。</p>
+<div class="view" id="view"></div>
+<nav id="nav" aria-label="步骤"></nav>
+<aside class="note" id="note" aria-live="polite"></aside>
+<p class="legend">每步展示该阶段持有的状态；红色表示会触发 Transient 跳过分支的读取结果。</p>
+</main>
+<script>
+const S=["<div class=\"box cool\"><b>QuantAccessor::new<\/b><span class=\"mono\">computer = quant_vectors.query_computer(query)?（QueryLayout::FullPrecision，查询侧全精度）<br>element = Box&lt;[u8]&gt; 长度 quantizer.bytes()<\/span><\/div><p class=\"lead\">此刻还没读任何一棵树。<\/p>", "<div class=\"chain\"><span class=\"node k\">n<\/span><span class=\"arrow\">→<\/span><span class=\"node h\">get_neighbors(n, &amp;mut neighbors)<\/span><span class=\"arrow\">→<\/span><span class=\"node\">neighbors = [id …]<\/span><\/div><p class=\"lead\">邻接表是 NeighborProvider 里的 value：前 max_degree 个是 ID，最后一个计数；get_neighbors 按计数截断。<\/p>", "<div class=\"chain\"><span class=\"node h\">get_vector_into(id, &amp;mut element)<\/span><span class=\"arrow\">→<\/span><span class=\"node k\">LeafReadResult::Found<\/span><span class=\"arrow\">→<\/span><span class=\"node g\">evaluate(&amp;element)<\/span><\/div><p class=\"lead\">Found 需 read_size == quantizer.bytes()；Deleted / NotFound → AccessError::Transient(VectorUnavailable)。<\/p>", "<div class=\"box\"><b>候选 Neighbor&lt;I&gt;<\/b><span class=\"mono\">搜索（search/range）产出 top-k 或阈值内的候选；DefaultPostProcessor for Quantized = Pipeline&lt;FilterStartPoints, Rerank&gt;。<\/span><\/div>", "<div class=\"chain\"><span class=\"node k\">for n in candidates<\/span><span class=\"arrow\">→<\/span><span class=\"node h\">full_vectors.get_vector_sync(n.id())<\/span><span class=\"arrow\">→<\/span><span class=\"node g\">Vec&lt;T&gt;（dim 个元素）<\/span><\/div>", "<div class=\"box hot\"><b>全精度距离<\/b><span class=\"mono\">let f = T::distance(provider.metric, Some(dim)); f.evaluate_similarity(query, &amp;vec)<\/span><\/div><p class=\"lead\">与码阶段不同：query 是原始向量，候选是全精度向量，距离在 T 的度量上算。<\/p>", "<div class=\"box good\"><b>reranked.sort_unstable_by(neighbor::ord::fast_distance)<\/b><span class=\"mono\">output.extend(reranked)<\/span><\/div><p class=\"lead\">重排不截断；SearchOutputBuffer 决定保留多少。被删候选在 Ok(None) 分支被跳过。<\/p>"];
+const L=["进入搜索", "读邻接表", "读码并算距", "搜索给出候选", "取全精度", "全精度算距", "排序输出"];
+const N=["QuantAccessor::new：quant_vectors.query_computer(query) 建 QuantQueryComputer；分配 Box<[u8]> 长度 quantizer.bytes()。", "expand_beam 里 neighbor_provider.get_neighbors(n, &mut neighbors) 读的是邻接表树，候选 ID 过 pred 过滤。", "get_distance(id)：quant_vectors.get_vector_into(id, &mut element) 读码；Ok 则 computer.evaluate(&element)。Deleted/NotFound 是 Transient，allow_transient 跳过。", "搜索结束，候选交给 DefaultPostProcessor：Pipeline<FilterStartPoints, Rerank>。先去掉起点。", "Rerank::post_process 对每个候选 full_vectors.get_vector_sync(id)——一次读一条原向量，返回 Vec<T>。", "f = T::distance(metric, Some(dim))；evaluate_similarity(query, &vec) 得到全精度距离。", "reranked.sort_unstable_by(fast_distance)；output.extend(reranked)。最终数量由输出缓冲决定。"];
+
+let __i = 0;
+function __paint(){var v=document.getElementById("view");v.innerHTML=S[__i];document.getElementById("note").innerHTML=N[__i];document.querySelectorAll("#nav button").forEach(function(b,k){b.setAttribute("aria-pressed",String(k===__i))});}
+function go(k){__i=(k+S.length)%S.length;__paint();}
+document.getElementById("nav").innerHTML='<button type="button" onclick="go(-1)">上一步</button>'+L.map(function(l,k){return '<button type="button" onclick="go('+k+')">'+(k+1)+' · '+l+'</button>'}).join("")+'<button type="button" onclick="go(1)">下一步</button>';
+__paint();
+
+</script></body></html>

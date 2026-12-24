@@ -156,6 +156,7 @@ refs:
 - **v2 新增**：[`f62-bftree-provider-assembly.md`](f62-bftree-provider-assembly.md) —— Bf-Tree Provider 装配：一套算法、三种存储、各自的键空间
 - **v2 新增**：[`f63-bftree-provider-id-mapping.md`](f63-bftree-provider-id-mapping.md) —— 外部 ID 与内部 ID：BfTreeProvider 选的是身份映射，不建映射表
 - **v2 新增**：[`f64-bftree-adjacency-striped-locks.md`](f64-bftree-adjacency-striped-locks.md) —— Bf-Tree 邻接表与条带锁：n+1 个单元的条目、一把乘法哈希、读无锁写加锁
+- **v2 新增**：[`f65-bftree-quantized-vector-store.md`](f65-bftree-quantized-vector-store.md) —— Bf-Tree 量化向量存储：量化码一棵树、全精度一棵树，重排只是可选后处理
 
 ## 关键取舍
 
