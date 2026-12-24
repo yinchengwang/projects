@@ -223,3 +223,5 @@ DiskANN 与主核（多模态数据库内核 `engine/db/`）在五个核心问�
 - **v2 新增**：[`f74-vector-data-iterator-batches.md`](f74-vector-data-iterator-batches.md) —— 向量数据迭代器：按块读定长记录，用 seek 控制随位置，不用整库读进内存
 - **v2 新增**：[`f75-tokio-rayon-parallel-build.md`](f75-tokio-rayon-parallel-build.md) —— 构建的并行调度：Tokio 派任务、内部算法可再并行，两级工作并非总是越多越好
 - **v2 新增**：[`f76-tracing-instrumentation.md`](f76-tracing-instrumentation.md) —— 追踪、计数器与计时：用现成的穷举证据和库内返回统计，而不是假想一个统一埋点层
+- **v2 新增**：[`f77-error-layers-recoverability.md`](f77-error-layers-recoverability.md) —— 错误分层与可重试分类：读旧版失败与内部结构失效不是同一种失败，重试不等于改换格式
+- **v2 新增**：[`f78-graph-test-synthetic-provider.md`](f78-graph-test-synthetic-provider.md) —— 测试用合成图提供者：小格子几何可枚举，内存提供者用来守住图算法的调用契约
