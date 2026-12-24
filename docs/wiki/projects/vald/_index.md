@@ -75,6 +75,7 @@ refs:
 
 - **v2 新增**：[`f18-discoverer-singleflight.md`](f18-discoverer-singleflight.md) —— discoverer gRPC singleflight：按请求键合并同键并发、shared 才 CloneVT、错误分三类返回
 
+- **v2 新增**：[`f90-grpc-range-concurrent-scope.md`](f90-grpc-range-concurrent-scope.md) —— RangeConcurrent 与 RangeSliceConcurrent：快照或地址环窗、单并发与中间限额分支，等待和取消不被当作远端提交回执
 - **v2 新增**：[`f19-client-address-pool-dns.md`](f19-client-address-pool-dns.md) —— 客户端地址池：discoverer 主路径 + DNS 回退，atomic 池整体发布，disconnectOldAddrs 差量增删连接
 
 - **v2 新增**：[`f20-indexer-tickers.md`](f20-indexer-tickers.md) —— Indexer 四 ticker 节奏：普通/强制建索引与存索引双档错峰，TryLock 失败短重试
