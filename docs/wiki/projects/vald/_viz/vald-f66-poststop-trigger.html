@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PostStop 的两条触发路径：metadata 事件写 ch 立即备份；无事件时 ticker 等写入静默超过 PostStopTimeout 才备份</title>
+<!--
+  viz: project=vald feature=f66-sidecar-final-backup-on-shutdown
+  source: pkg/agent/sidecar/service/observer/observer.go#PostStop
+  kind: flow-chart
+  steps: 8
+  title: PostStop 的两条触发路径：metadata 事件写 ch 立即备份；无事件时 ticker 等写入静默超过 PostStopTimeout 才备份
+-->
+<style>
+*{box-sizing:border-box}body{margin:0;background:#edf2f5;color:#17313d;font:14px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+main{max-width:1140px;margin:0 auto;padding:16px 22px 18px}
+.eye{font:700 11px Consolas,monospace;letter-spacing:1.5px;color:#1d6870}
+h1{font-size:21px;line-height:1.35;margin:3px 0 4px;color:#102b36}.sub{margin:0 0 10px;color:#46616e;font-size:13px}
+.view{background:#fff;border:1px solid #b7cad3;border-radius:10px;padding:14px 16px;min-height:280px;overflow:auto}
+nav{display:flex;flex-wrap:wrap;gap:6px;margin:9px 0 0}
+button{font:inherit;font-size:13px;border:1px solid #a8c2cd;border-radius:7px;background:#fff;padding:4px 10px;cursor:pointer;color:#154555}
+button[aria-pressed="true"]{background:#1b6670;color:#fff;border-color:#1b6670}
+.note{margin-top:9px;padding:8px 12px;background:#e6f2f3;border-left:4px solid #2b8582;border-radius:4px;min-height:40px;font-size:13px;color:#163a44}
+.foot{margin:6px 0 0;font-size:11.5px;color:#5c7480}
+.big{font-size:44px;font-weight:800;color:#13424f;margin:6px 22px 8px 0}
+code{font-family:Consolas,"Microsoft YaHei",monospace;font-size:12.5px;background:#eef4f7;padding:0 3px;border-radius:3px}
+.flow{display:flex;flex-direction:column;gap:8px}
+.node{border:1.5px solid #9dc0cc;border-radius:9px;padding:8px 12px;background:#f2f8fa}
+.node b{display:block;font-size:14px;color:#113d4a}.node small{display:block;font:12px Consolas,"Microsoft YaHei",monospace;color:#3c5c69;white-space:pre-line}
+.node.hot{background:#fff1d9;border-color:#d4a04c;box-shadow:0 0 0 2px #e8b96b} .node.warn{background:#fce5dd;border-color:#d39179}.node.ok{background:#def2e5;border-color:#7db896}.node.cool{background:#e2edfb;border-color:#8cadd2}.node.dim{opacity:.55}
+.arrow{text-align:center;color:#5b8491;font-weight:700;font-size:12.5px}
+.row{display:flex;gap:8px;flex-wrap:wrap}.row>.node{flex:1;min-width:150px}
+table{border-collapse:collapse;width:100%;font-size:12.5px;margin:4px 0}
+th,td{border:1px solid #c3d5dd;padding:6px 8px;vertical-align:top;text-align:left}th{background:#e4eff4;color:#123d4b}
+td.f{font-family:Consolas,monospace;font-size:12px}td.y{background:#dff2e6;color:#14593a}td.n{background:#fbe4dc;color:#8c2f1f}td.p{background:#fff3d6;color:#77530f}
+.layers{display:flex;flex-direction:column;gap:6px}.layer{border:1px solid #a7c4d0;border-left-width:6px;border-radius:7px;padding:8px 12px;background:#f2f8fa;cursor:pointer}
+.layer.sel{background:#fff1d9;border-color:#cf9848;border-left-width:8px}.layer b{font-size:14px;color:#12404d}.layer span{display:block;font:12px Consolas,"Microsoft YaHei",monospace;color:#3f5e6c}
+.stepbar{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 10px}
+.stepbar span{padding:3px 10px;border-radius:14px;border:1px solid #a7c5cf;background:#f1f7f9;font-size:12.5px}
+.stepbar span.on{background:#1b6670;color:#fff;border-color:#1b6670}
+.tl{display:grid;grid-template-columns:170px 1fr;gap:6px 10px;align-items:center;font-size:12.5px}
+.tl .lab{font:700 12px Consolas,"Microsoft YaHei",monospace;color:#1c4b59}
+.tl .track{position:relative;height:30px;background:#f0f5f7;border:1px solid #ccdae1;border-radius:6px;overflow:hidden}
+.tl .bar{position:absolute;top:4px;bottom:4px;border-radius:5px;background:#a9d6d0;padding:2px 7px;font:11.5px Consolas,"Microsoft YaHei",monospace;white-space:nowrap;color:#123d4b}
+.tl .bar.hot{background:#f3b983}.tl .bar.cool{background:#b6cdf0}.tl .bar.ok{background:#9fd4b5}.tl .bar.warn{background:#f1b3a2}
+.tl .mark{position:absolute;top:0;bottom:0;width:2px;background:#b03a2e}
+.tl .tick{position:absolute;top:0;bottom:0;width:1px;background:#cfdde4}
+.axis{display:grid;grid-template-columns:170px 1fr;gap:10px;font:11px Consolas,monospace;color:#5c7480}.axis .sp{display:flex;justify-content:space-between}
+</style></head><body><main>
+<div class="eye">VALD · vald-f66-poststop-trigger · flow-chart</div>
+<h1>PostStop 的两条触发路径：metadata 事件写 ch 立即备份；无事件时 ticker 等写入静默超过 PostStopTimeout 才备份</h1>
+<p class="sub">主循环三个 select 分支；两个触发都直接 return backup()，defer 里 storage.Stop(ctx)。</p>
+<div class="view" id="view" role="region" aria-live="polite"></div>
+<nav id="nav" aria-label="步骤"></nav>
+<div class="note" id="note" aria-live="polite"></div>
+<p class="foot">数据来源：<code>pkg/agent/sidecar/service/observer/observer.go#PostStop</code>；自包含单文件，无外部依赖。</p>
+</main>
+<script>
+var LABELS=["defer 与 finalize", "backup 闭包", "last 与 ch", "回调 f", "watch.New", "ticker 间隔", "select 三分支", "return 与 Stop"];
+var NOTES=["进入 PostStop(ctx) 先挂 defer：无论怎么返回，都调用 o.storage.Stop(ctx)，错误与原 err 用 errors.Join 合并。finalize 把 ctx.Err() 中的 context.Canceled 归一为 nil。", "backup 闭包：取 indexDir() 的 metadata 路径 → metadata.Load；读失败记 warn 并返回错误；IsInvalid 为真记 warn 返回 nil；否则 o.backup(ctx)，errSaveInProgress 记 info 返回 nil。", "局部 last atomic.Int64 初始为 time.Now().UnixNano()；局部 ch 容量为 1 且从不 close，保证 watcher goroutine 发送时既不阻塞也不 panic。", "回调 f 只做两件事：isMetadataPath(name) 为真 → 非阻塞 ch <- struct{}{}；否则 last.Store(now) 并 watchOrigin(w, name) 尝试把新出现的 origin 目录加入监视。", "watch.New(WithDirs(o.watchDirs()...), WithErrGroup, WithOnWrite(f), WithOnCreate(f))；用 wctx 启动，退场 defer 里 o.w.Stop(wctx)。", "ticker := time.NewTicker(postStopCheckInterval(o.postStopTimeout))，间隔 = max(min(timeout/5, 2s), 1ns)：默认 2m 时为 2s；同样 defer Stop。", "select：ch 分支 → return backup()（不等静默）；ticker.C 分支 → 仅当 time.Since(last) > o.postStopTimeout 才 return backup()；ctx.Done() → return finalize()。", "返回路径上 defer 依次停 watcher、cancel wctx、停 ticker、o.storage.Stop(ctx)；备份成功、跳过或失败都只触发一次，没有重试循环。"];
+var i=0;
+function paint(){
+var st=[
+ ["defer storage.Stop(ctx)","无论返回什么错误都先关存储；errors.Join 合并关闭错误"],
+ ["backup 闭包","metadata.Load(mpath) → 错误返回 / IsInvalid 跳过 / o.backup(ctx)"],
+ ["last · ch","last atomic.Int64 初值=now；ch=make(chan struct{},1) 永不 close"],
+ ["回调 f(ctx,name)","metadata 路径: 非阻塞投 ch；其他: last.Store(now)，watchOrigin"],
+ ["watch.New","WithDirs(watchDirs()) + WithOnWrite(f) + WithOnCreate(f) + WithErrGroup(o.eg)"],
+ ["ticker","NewTicker(postStopCheckInterval(postStopTimeout))：min(÷5, 2s) 下限 1ns"],
+ ["select","<-ch → return backup()   ← 立即\n<-ticker.C → time.Since(last) > timeout 才 backup\n<-ctx.Done() → return finalize()"],
+ ["return","defer: Stop watcher → cancel wctx → ticker.Stop → storage.Stop(ctx)"]
+];
+var out='<div class="flow">';
+for(var k=0;k<st.length;k++){
+ var on=(k===i);
+ var cls=on?' hot':(k===2?' cool':(k===6?' ok':''));
+ out+='<div class="node'+cls+'"><b>'+(k+1)+' · '+st[k][0]+'</b><small>'+st[k][1]+'</small></div>';
+}
+out+='</div>';
+document.getElementById("view").innerHTML=out;
+document.getElementById("note").textContent=NOTES[i];
+var bs=document.querySelectorAll("#nav button");
+for(var q=0;q<bs.length;q++){if(q>=2&&q-2<LABELS.length){bs[q].setAttribute("aria-pressed",String(q-2===i));}}
+}
+
+var nav=document.getElementById("nav");
+LABELS.forEach(function(l,k){var b=document.createElement("button");b.type="button";b.textContent=(k+1)+" "+l;b.addEventListener("click",function(){go(k);});nav.appendChild(b);});
+var pb=document.createElement("button");pb.type="button";pb.textContent="上一步";pb.addEventListener("click",function(){go(i-1);});nav.insertBefore(pb,nav.firstChild);
+var nx=document.createElement("button");nx.type="button";nx.textContent="下一步";nx.addEventListener("click",function(){go(i+1);});nav.appendChild(nx);
+function go(k){i=(k+LABELS.length)%LABELS.length;paint();}
+paint();
+</script></body></html>

@@ -156,6 +156,7 @@ refs:
 - **v2 新增**：[`f61-backup-tar-pipeline.md`](f61-backup-tar-pipeline.md) —— backup 的 tar 管道：遍历前记元数据 stat，打包后比对；失败先取消写入器上下文，成功才 Close 提交
 - **v2 新增**：[`f62-storage-abstraction-compression.md`](f62-storage-abstraction-compression.md) —— storage 抽象与压缩编码链：Reader/Writer 只谈流，默认 gzip，gob/gzip/lz4/zstd 四选一，读写两侧同配
 - **v2 新增**：[`f63-initcontainer-restorer-restore.md`](f63-initcontainer-restorer-restore.md) —— initcontainer 的 restorer 恢复流程：先拉流解包到 watch_dir，失败清理本次写入并按退避重试，结束后自 SIGTERM 放行主容器
+- **v2 新增**：[`f64-backup-hook-lifecycle.md`](f64-backup-hook-lifecycle.md) —— backup hook 生命周期：BeforeProcess 可替换上下文并中止备份主体，AfterProcess 只在 Close 成功后读结果，失败不撤销已提交对象
 - **v2 新增**：[`f64-backup-hook-lifecycle.md`](f64-backup-hook-lifecycle.md) —— backup 钩子生命周期：BeforeProcess 可替换上下文并短路整次备份，AfterProcess 只在写入器 Close 成功后运行、拿完整 Bytes 与时间，失败无法回滚已提交对象
 
 ## 源码落点

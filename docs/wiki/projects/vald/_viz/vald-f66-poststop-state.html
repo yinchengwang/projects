@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PostStop 的状态推进：等信号或静默 → 读 metadata → 备份一次 → defer 关存储；任一出口都汇到关闭</title>
+<!--
+  viz: project=vald feature=f66-sidecar-final-backup-on-shutdown
+  source: pkg/agent/sidecar/service/observer/observer.go#PostStop
+  kind: step-machine
+  steps: 7
+  title: PostStop 的状态推进：等信号或静默 → 读 metadata → 备份一次 → defer 关存储；任一出口都汇到关闭
+-->
+<style>
+*{box-sizing:border-box}body{margin:0;background:#edf2f5;color:#17313d;font:14px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+main{max-width:1140px;margin:0 auto;padding:16px 22px 18px}
+.eye{font:700 11px Consolas,monospace;letter-spacing:1.5px;color:#1d6870}
+h1{font-size:21px;line-height:1.35;margin:3px 0 4px;color:#102b36}.sub{margin:0 0 10px;color:#46616e;font-size:13px}
+.view{background:#fff;border:1px solid #b7cad3;border-radius:10px;padding:14px 16px;min-height:280px;overflow:auto}
+nav{display:flex;flex-wrap:wrap;gap:6px;margin:9px 0 0}
+button{font:inherit;font-size:13px;border:1px solid #a8c2cd;border-radius:7px;background:#fff;padding:4px 10px;cursor:pointer;color:#154555}
+button[aria-pressed="true"]{background:#1b6670;color:#fff;border-color:#1b6670}
+.note{margin-top:9px;padding:8px 12px;background:#e6f2f3;border-left:4px solid #2b8582;border-radius:4px;min-height:40px;font-size:13px;color:#163a44}
+.foot{margin:6px 0 0;font-size:11.5px;color:#5c7480}
+.big{font-size:44px;font-weight:800;color:#13424f;margin:6px 22px 8px 0}
+code{font-family:Consolas,"Microsoft YaHei",monospace;font-size:12.5px;background:#eef4f7;padding:0 3px;border-radius:3px}
+.flow{display:flex;flex-direction:column;gap:8px}
+.node{border:1.5px solid #9dc0cc;border-radius:9px;padding:8px 12px;background:#f2f8fa}
+.node b{display:block;font-size:14px;color:#113d4a}.node small{display:block;font:12px Consolas,"Microsoft YaHei",monospace;color:#3c5c69;white-space:pre-line}
+.node.hot{background:#fff1d9;border-color:#d4a04c;box-shadow:0 0 0 2px #e8b96b} .node.warn{background:#fce5dd;border-color:#d39179}.node.ok{background:#def2e5;border-color:#7db896}.node.cool{background:#e2edfb;border-color:#8cadd2}.node.dim{opacity:.55}
+.arrow{text-align:center;color:#5b8491;font-weight:700;font-size:12.5px}
+.row{display:flex;gap:8px;flex-wrap:wrap}.row>.node{flex:1;min-width:150px}
+table{border-collapse:collapse;width:100%;font-size:12.5px;margin:4px 0}
+th,td{border:1px solid #c3d5dd;padding:6px 8px;vertical-align:top;text-align:left}th{background:#e4eff4;color:#123d4b}
+td.f{font-family:Consolas,monospace;font-size:12px}td.y{background:#dff2e6;color:#14593a}td.n{background:#fbe4dc;color:#8c2f1f}td.p{background:#fff3d6;color:#77530f}
+.layers{display:flex;flex-direction:column;gap:6px}.layer{border:1px solid #a7c4d0;border-left-width:6px;border-radius:7px;padding:8px 12px;background:#f2f8fa;cursor:pointer}
+.layer.sel{background:#fff1d9;border-color:#cf9848;border-left-width:8px}.layer b{font-size:14px;color:#12404d}.layer span{display:block;font:12px Consolas,"Microsoft YaHei",monospace;color:#3f5e6c}
+.stepbar{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 10px}
+.stepbar span{padding:3px 10px;border-radius:14px;border:1px solid #a7c5cf;background:#f1f7f9;font-size:12.5px}
+.stepbar span.on{background:#1b6670;color:#fff;border-color:#1b6670}
+.tl{display:grid;grid-template-columns:170px 1fr;gap:6px 10px;align-items:center;font-size:12.5px}
+.tl .lab{font:700 12px Consolas,"Microsoft YaHei",monospace;color:#1c4b59}
+.tl .track{position:relative;height:30px;background:#f0f5f7;border:1px solid #ccdae1;border-radius:6px;overflow:hidden}
+.tl .bar{position:absolute;top:4px;bottom:4px;border-radius:5px;background:#a9d6d0;padding:2px 7px;font:11.5px Consolas,"Microsoft YaHei",monospace;white-space:nowrap;color:#123d4b}
+.tl .bar.hot{background:#f3b983}.tl .bar.cool{background:#b6cdf0}.tl .bar.ok{background:#9fd4b5}.tl .bar.warn{background:#f1b3a2}
+.tl .mark{position:absolute;top:0;bottom:0;width:2px;background:#b03a2e}
+.tl .tick{position:absolute;top:0;bottom:0;width:1px;background:#cfdde4}
+.axis{display:grid;grid-template-columns:170px 1fr;gap:10px;font:11px Consolas,monospace;color:#5c7480}.axis .sp{display:flex;justify-content:space-between}
+</style></head><body><main>
+<div class="eye">VALD · vald-f66-poststop-state · step-machine</div>
+<h1>PostStop 的状态推进：等信号或静默 → 读 metadata → 备份一次 → defer 关存储；任一出口都汇到关闭</h1>
+<p class="sub">没有循环重试：两个触发分支都是 return backup()。</p>
+<div class="view" id="view" role="region" aria-live="polite"></div>
+<nav id="nav" aria-label="步骤"></nav>
+<div class="note" id="note" aria-live="polite"></div>
+<p class="foot">数据来源：<code>pkg/agent/sidecar/service/observer/observer.go#PostStop</code>；自包含单文件，无外部依赖。</p>
+</main>
+<script>
+var LABELS=["入口", "等待", "触发", "预检", "备份", "收尾", "终态"];
+var NOTES=["S0 入口：PostStop(ctx) 注册 defer storage.Stop，构造 finalize、backup 闭包，初始化 last = now 与容量 1 的 ch。", "S1 等待：watcher 已用 wctx 启动、ticker 已新建；select 在 ch、ticker.C、ctx.Done 三点间等待。", "S2 触发：收到 ch 立即进入 backup；或 ticker 到期且 time.Since(last) > postStopTimeout 才进入 backup；ctx.Done 直接 goto 退出。", "S3 预检：backup 闭包取 indexDir 的 metadata 路径并 metadata.Load；读失败返回 error → 退出；IsInvalid 返回 nil → 退出。", "S4 备份：o.backup(ctx) 走 tar 管道与存储 Writer，成功后 EndTime 填入；返回 errSaveInProgress → 记 info 返回 nil → 退出；其他错误 → 返回 error → 退出。", "S5 收尾：defer 逆序执行 ticker.Stop、cancel(wctx)、o.w.Stop(wctx)、o.storage.Stop(ctx)（失败与主错误 Join）；finalize 把 context.Canceled 归一为 nil。", "S6 终态：函数返回 nil 或错误，存储已关闭；不存在返回 S1 的边 —— 成功、跳过、失败都只尝试一次。"];
+var i=0;
+function paint(){
+var S=["入口 · PostStop(ctx)","等待 · select","触发 · ch 或 ticker 或 ctx.Done","预检 · metadata.Load","备份 · o.backup(ctx)","收尾 · defer 链","终态 · return"],
+ T=[
+  "defer storage.Stop(ctx)；finalize；backup 闭包；last=now；ch cap 1",
+  "watcher(WithOnWrite/WithOnCreate=f) + NewTicker 已就绪",
+  "ch → backup()；ticker.C 且 now-last > postStopTimeout → backup()；ctx.Done → 退出",
+  "metadata.Load(indexDir().mpath)：错误 → 返回 err；IsInvalid → 返回 nil",
+  "o.backup(ctx)；errSaveInProgress → 记 info 返回 nil；其他错误原样返回",
+  "ticker.Stop → cancel(wctx) → w.Stop(wctx) → storage.Stop(ctx)（Join）",
+  "nil 或 error；context.Canceled 归一为 nil；不会回到等待态重试"
+];
+var out='<div class="stepbar">';
+for(var k=0;k<S.length;k++){out+='<span'+(k===i?' class="on"':'')+'>'+S[k]+'</span>';}
+if(i>0)out+='<span style="border-style:dashed">';out+='</div>';
+out+='<div class="flow">';
+var edges=[[0,1,"初始化完成"],[1,2,"ch / ticker 条件成立 / ctx.Done"],[2,3,"触发 backup（ctx.Done 不经此）"],[3,4,"metadata 有效"],[4,5,"备份返回（成功或错误）"],[5,6,"defer 执行完"]];
+var from=Math.max(0,i-1), to=i;
+for(var k=from;k<=to;k++){
+ var cls=(k===i)?' hot':(k===i-1?' cool':'');
+ out+='<div class="node'+cls+'"><b>S'+k+' · '+S[k]+'</b><small>'+T[k]+'</small></div>';
+ if(k<to)out+='<div class="arrow">↓ '+edges[k][2]+'</div>';
+}
+if(i===2){
+ out+='<div class="row"><div class="node warn"><b>旁路 · ctx.Done</b><small>直接 finalize → defer 关存储，不备份</small></div><div class="node warn"><b>两个触发相等</b><small>ch 不等静默；ticker 等严格大于 timeout</small></div></div>';
+}
+if(i===3){out+='<div class="row"><div class="node warn"><b>Load 出错</b><small>返回错误 → 收尾</small></div><div class="node warn"><b>IsInvalid</b><small>返回 nil → 收尾</small></div></div>';}
+if(i===4){out+='<div class="row"><div class="node ok"><b>成功</b><small>对象已提交</small></div><div class="node warn"><b>errSaveInProgress</b><small>压平为 nil，已跳过</small></div><div class="node warn"><b>其他错误</b><small>原样返回，不重试</small></div></div>';}
+if(i===6){out+='<div class="arrow">↺ 无回边：一次 PostStop 只备份一次</div>';}
+out+='</div>';
+document.getElementById("view").innerHTML=out;
+document.getElementById("note").textContent=NOTES[i];
+var bs=document.querySelectorAll("#nav button");
+for(var q=0;q<bs.length;q++){if(q>=2&&q-2<LABELS.length){bs[q].setAttribute("aria-pressed",String(q-2===i));}}
+}
+
+var nav=document.getElementById("nav");
+LABELS.forEach(function(l,k){var b=document.createElement("button");b.type="button";b.textContent=(k+1)+" "+l;b.addEventListener("click",function(){go(k);});nav.appendChild(b);});
+var pb=document.createElement("button");pb.type="button";pb.textContent="上一步";pb.addEventListener("click",function(){go(i-1);});nav.insertBefore(pb,nav.firstChild);
+var nx=document.createElement("button");nx.type="button";nx.textContent="下一步";nx.addEventListener("click",function(){go(i+1);});nav.appendChild(nx);
+function go(k){i=(k+LABELS.length)%LABELS.length;paint();}
+paint();
+</script></body></html>
