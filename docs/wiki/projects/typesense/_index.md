@@ -146,6 +146,8 @@ Typesense 的自我定位写在仓根的 `DESIGN.md` 里，七条动机几乎每
 
 - **v2 新增**：[`f25-raft-state-machine-snapshot.md`](f25-raft-state-machine-snapshot.md) —— Raft 状态机与快照恢复：捕集器游标、Checkpoint 重载、追赶上界与安全边界
 
+- **v2 新增**：[`f26-document-memory-index-lifetime.md`](f26-document-memory-index-lifetime.md) —— 多路字段索引、写盘补偿与重启重建：文档投影何时存活，何时重新建立
+
 ## 源码落点
 
 | 路径 | 符号 | 作用 |
