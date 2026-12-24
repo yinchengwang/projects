@@ -228,3 +228,4 @@ DiskANN 与主核（多模态数据库内核 `engine/db/`）在五个核心问�
 - **v2 新增**：[`f79-input-validation-nonzero.md`](f79-input-validation-nonzero.md) —— 参数校验与非零类型防线：能解析的 JSON 不一定能执行，半合法数组也不自动满足每项约束
 - **v2 新增**：[`f80-cross-arch-simd-dispatch.md`](f80-cross-arch-simd-dispatch.md) —— 跨架构 SIMD 抽象与运行时分派：一个后端证书决定能发什么指令，按编译目标选当前型
 - **v2 新增**：[`f81-distance-families-similarity-semantics.md`](f81-distance-families-similarity-semantics.md) —— 距离函数族与相似度语义：相同两向量可给出不同值，数学值不等于图搜索的排序分值
+- **v2 新增**：[`f82-contains-simd-dedup.md`](f82-contains-simd-dedup.md) —— contains 用 SIMD 去重：先找同道邻边是否存在，再决定是否追加；查到第一位不等于要删重复
