@@ -112,6 +112,8 @@ Manticore Search 是 Sphinx 搜索库的现代分支：一个把「倒排索引 
 
 ## 源码落点
 
+- **v2 新增**：[`f20-precalc-aggregate-sorters.md`](f20-precalc-aggregate-sorters.md) —— 预计算计数排序器：取索引统计建立一条组摘要，与普通扫描聚合分开
+
 | 路径 | 符号 | 作用 |
 |---|---|---|
 | `src/indexfiles.cpp` | `g_dIndexFilesExts` | 19 项扩展名与各自最低版本 |
