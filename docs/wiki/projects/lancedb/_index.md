@@ -216,3 +216,5 @@ LanceDB 与主核（多模态数据库内核 `engine/db/`）在五个核心问�
 - **v2 新增**：[`f88-property-graph-definition-query.md`](f88-property-graph-definition-query.md) —— 属性图定义、节点边端点与 SQL 图查询
 - **v2 新增**：[`f89-function-catalog-and-gpu-classes.md`](f89-function-catalog-and-gpu-classes.md) —— Function 目录：不可变版本、绑定与 GPU 类别
 - **v2 新增**：[`f90-data-prewarm-and-preview.md`](f90-data-prewarm-and-preview.md) —— 数据预热与预览：保守剪枝、作业和报告口径
+- **v2 新增**：[`f91-optimize-maintenance-entry.md`](f91-optimize-maintenance-entry.md) —— optimize 统一维护：本地组合、远端压缩与结果口径
+- **v2 新增**：[`f92-refresh-fill-and-freshness-signatures.md`](f92-refresh-fill-and-freshness-signatures.md) —— 计算列刷新：输入签名、行级例外与终态证据
