@@ -237,3 +237,4 @@ DiskANN 与主核（多模态数据库内核 `engine/db/`）在五个核心问�
 - **v2 新增**：[`f88-flat-scan-recall-baseline.md`](f88-flat-scan-recall-baseline.md) —— 平坦索引作为召回基线：按行扫描完整候选，再利用后处理输出前 K
 - **v2 新增**：[`f89-binary-row-discriminated-records.md`](f89-binary-row-discriminated-records.md) —— 两种 DiskANN 二进制记录：定宽矩阵先核对字节预算，错列文件先核对各行长度
 - **v2 新增**：[`f90-projected-eigen-all-pairs.md`](f90-projected-eigen-all-pairs.md) —— ProjectedEigen：每个子向量配对都贡献一项负平方内积
+- **v2 新增**：[`f91-multi-vector-repr-allocation.md`](f91-multi-vector-repr-allocation.md) —— 同一多向量矩阵的三种句柄：形状、原始行存储与谁负责释放
