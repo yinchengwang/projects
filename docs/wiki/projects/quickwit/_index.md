@@ -121,6 +121,7 @@ Quickwit 的定位是一句话能说清的：它不做倒排索引，它把 tant
 - **v2 新增**：[`f23-postgres-publish-splits-atomic-guards.md`](f23-postgres-publish-splits-atomic-guards.md) —— Postgres 发布事务：共享 NOT EXISTS 守卫让 checkpoint、staged 转发布与 replaced 标删同进同退
 - **v2 新增**：[`f24-alloc-tracker-callsite-threshold.md`](f24-alloc-tracker-callsite-threshold.md) —— 分配跟踪器：地址表反查调用点、两张表满则停、上报由累计与已报告值的间隔触发
 - **v2 新增**：[`f25-scroll-context-paging-cache.md`](f25-scroll-context-paging-cache.md) —— 滚动分页：缓存三道早退、超批长即清、游标 28 字节前缀加 JSON 自包含
+- **v2 新增**：[`f26-union-directory-shadow-and-delete.md`](f26-union-directory-shadow-and-delete.md) —— 叠加目录：读穿透取首个命中、写只落首目录、删除扫遍全部且遇错即返
 
 ## 源码落点
 
