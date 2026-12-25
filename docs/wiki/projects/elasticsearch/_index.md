@@ -203,3 +203,4 @@ Elasticsearch 把 Lucene 的段式倒排索引包装成一个可水平扩展的�
 - **v2 新增**：[`f41-mapping-json-to-field-tree.md`](f41-mapping-json-to-field-tree.md) —— Mapping 解析：配置定义树、查找表与文档值处理
 - **v2 新增**：[`f42-shard-operation-permits-blocking.md`](f42-shard-operation-permits-blocking.md) —— 分片操作许可：延迟开关先开、收满全部票、释放时还票与放行延迟队列
 - **v2 新增**：[`f43-local-checkpoint-bitset-blocks.md`](f43-local-checkpoint-bitset-blocks.md) —— 本地检查点：1024 号一块的位图、整块填满即释放内部位图、两条记账路径各推各的检查点
+- **v2 新增**：[`f44-translog-checkpoint-eight-fields-trim.md`](f44-translog-checkpoint-eight-fields-trim.md) —— 检查点八字段：三条方向不等式、裁剪上界与可见上界分离、先校验后解析的读路径
