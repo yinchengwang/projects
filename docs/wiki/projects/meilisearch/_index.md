@@ -103,6 +103,7 @@ refs:
 - **v2 新增**：[`f31-prometheus-metrics.md`](f31-prometheus-metrics.md) —— Prometheus 指标与监控：HTTP 直方图、取样 gauge、批次窗口与搜索许可
 
 - **v2 新增**：[`f32-swap-indexes.md`](f32-swap-indexes.md) —— 索引交换与改名：名称到 UUID 的映射、历史任务替换、统一提交与 rename 分支
+- **v2 新增**：[`f42-autobatch-primary-key-guard.md`](f42-autobatch-primary-key-guard.md) —— 自动批的主键守卫：未指定、待定与明确名称的三层约束，以及冲突时为何断开批次
 
 ## 关键取舍
 
