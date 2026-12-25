@@ -118,6 +118,7 @@ Quickwit 的定位是一句话能说清的：它不做倒排索引，它把 tant
 - **v2 新增**：[`f21-fieldmappingtype-recursive-expand.md`](f21-fieldmappingtype-recursive-expand.md) —— FieldMappingType 递归展开：嵌套对象与数组拍平成点号路径叶子字段
 
 - **v2 新增**：[`f22-root-leaf-search-partial-hits.md`](f22-root-leaf-search-partial-hits.md) —— 根搜索与叶搜索：先归并候选和计数，再按位置取回文档
+- **v2 新增**：[`f23-postgres-publish-splits-atomic-guards.md`](f23-postgres-publish-splits-atomic-guards.md) —— Postgres 发布事务：共享 NOT EXISTS 守卫让 checkpoint、staged 转发布与 replaced 标删同进同退
 
 ## 源码落点
 
