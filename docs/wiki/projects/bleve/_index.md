@@ -113,6 +113,7 @@ Bleve 不是服务，是库——没有进程、没有网络协议、没有集�
 - **v2 新增**：[`f14-mergeplan-tiered-selection.md`](f14-mergeplan-tiered-selection.md) —— 合并计划的分层挑选：按对数预算与打分函数挑出该合并的段批次
 
 - **v2 新增**：[`f15-segment-merge-doc-renumber.md`](f15-segment-merge-doc-renumber.md) —— 段合并与文档重编号：重写存活段、回传 DocId 映射、一次性换根
+- **v2 新增**：[`f16-facet-builder-total-missing-other.md`](f16-facet-builder-total-missing-other.md) —— 分面三本账：Total 是访问数、Missing 是没通过值、Other 由截断与未入桶的差值给出
 
 ## 关键取舍
 
