@@ -103,6 +103,7 @@ Solr 把 Lucene 的段式倒排索引包装成一台可配置、可分布、可�
 
 - **v2 新增**：[`f25-token-payload.md`](f25-token-payload.md) —— 词元载荷 payload：索引侧编码写入、评分阶段解码聚合，只改变分数不改变命中集合
 - **v2 新增**：[`f26-stats-component-two-phase-aggregation.md`](f26-stats-component-two-phase-aggregation.md) —— 统计的两次累加：分片局部值、协调节点同构再累加，文档集可因 ex 排除而不同
+- **v2 新增**：[`f27-block-cache-bank-empties.md`](f27-block-cache-bank-empties.md) —— 块缓存：银行位图原子占位、maxEntries 少一留空块、已有块拒写、fetch 读后判移除
 
 ## 关键取舍
 
