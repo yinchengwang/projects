@@ -146,7 +146,7 @@ for suggested_iid in suggested_iids.into_iter().take(*alternates_try) {
 
 ### 第一步：clap 只解析一个参数
 
-`make_app_args` 构造 `Command::new(clap::crate_name!())`，挂一个 `Arg::new("config").short('c').long("config")`，然后 `matches.get_one::<String>("config").cloned()` 填进 `AppArgs`。没有别的命令行开关——所有行为调参都走配置或环境变量。这也解释了为什么「运行时参数」在这个项目里其实是「启动时参数 + 查询期预算」两类，没有 `SET` 命令（`CONFIG` 命令只在 `experimental-api` feature 下存在于 control 模式，且只提供读取）。
+`make_app_args` 构造 `Command::new(clap::crate_name!())`，挂一个 `Arg::new("config").short('c').long("config")`，然后 `matches.get_one::<String>("config").cloned()` 填进 `AppArgs`。没有别的命令行开关——所有行为调参都走配置或环境变量。这也解释了为什么「运行时参数」在这个项目里其实是「启动时参数 + 查询期预算」两类，没有 `global SET` 命令；`CONFIG` 仅在 `experimental-api` feature 下作为 control 模式命令，按 collection 接收 `SET`/`RESET` 少量实验键并会关闭重开该 collection 的 KV 库（见 [`f16-runtime-config-reopen-per-collection.md`](f16-runtime-config-reopen-per-collection.md)），其余参数改动仍要重启。
 
 ### 第二步：文件来源两条路
 
@@ -244,7 +244,7 @@ for suggested_iid in suggested_iids.into_iter().take(*alternates_try) {
 
 **误解五：以为 `stemming_enabled` 总是可配。** 字段带 `#[cfg(feature = "stemming")]`，feature 没编进来时配置里写它会因 `deny_unknown_fields` 或 deserialize 失败而报错。
 
-**误解六：以为 `CONFIG` 命令能运行时改参数。** 它只在 `experimental-api` feature 下存在，且是 control 模式的读取接口，没有写回配置的路径；所有参数改动都要重启。
+**误解六：以为 `CONFIG` 命令只能读取参数。** 它挂在 `experimental-api` feature 下，是 control 模式命令；`CONFIG <collection> SET …` 与 `RESET …` 是写路径，只覆盖六个实验键（三个 `sonic.disable_*` 与三个 `rocksdb.*`），并会关闭重开该集合的 KV 库；启动期的其余配置仍要重启才生效。
 
 **误解七：以为停词配置只影响查询。** `StopwordsConfig` 被 `Preprocessor` 同时用于入库与查询；改 `allow`/`deny` 后旧索引里的词条不会自动重算。
 
