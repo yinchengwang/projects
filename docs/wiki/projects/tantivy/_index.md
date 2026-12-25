@@ -111,6 +111,7 @@ Rust 全文检索库：把文档集建成「一组不可变段 + FST 词典 + �
 - **v2 新增**：[`f22-facet-fastfield-encoding.md`](f22-facet-fastfield-encoding.md) —— facet 作为特殊 fast field：0 字节层级编码、祖先链倒排词项与前缀范围扫描
 - **v2 新增**：[`f23-segment-manager-two-registers.md`](f23-segment-manager-two-registers.md) —— 段管理器两张登记表：写入只进未提交表、提交整表重建、合并按原表回填
 - **v2 新增**：[`f24-snippet-fragments-highlight-ranges.md`](f24-snippet-fragments-highlight-ranges.md) —— 摘要生成：字节先筛字符后数、同分取靠后更短、相邻区间不合并
+- **v2 新增**：[`f25-exp-unrolled-list-arena-doubling.md`](f25-exp-unrolled-list-arena-doubling.md) —— 倒排写入的链表与 arena：块大小指数增长到 32KB 封顶、块尾存链节、32 位地址的 12/20 位段划分
 
 ## 源码落点
 
