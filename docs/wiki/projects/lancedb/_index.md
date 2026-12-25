@@ -220,3 +220,4 @@ LanceDB 与主核（多模态数据库内核 `engine/db/`）在五个核心问�
 - **v2 新增**：[`f92-refresh-fill-and-freshness-signatures.md`](f92-refresh-fill-and-freshness-signatures.md) —— 计算列刷新：输入签名、行级例外与终态证据
 - **v2 新增**：[`f93-property-graph-definition-and-query.md`](f93-property-graph-definition-and-query.md) —— 属性图目录与 SQL 边界：节点、边与源表引用
 - **v2 新增**：[`f94-data-prewarm-conservative-range.md`](f94-data-prewarm-conservative-range.md) —— 数据预热：源快照预览、提交回执与作业终态
+- **v2 新增**：[`f95-remote-version-history-pages.md`](f95-remote-version-history-pages.md) —— 远端版本历史：目录分页、时间选择和具体版本签出
