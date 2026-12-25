@@ -86,6 +86,8 @@ Sonic 是「只存 id 的轻量搜索索引」——用一条自定义 TCP 文�
 
 - **v2 新增**：[`f15-fst-prefix-regex-lookup.md`](f15-fst-prefix-regex-lookup.md) —— 前缀查询用按语种收窄的字符类正则（非 .*）在 FST 上做自动机剪枝，prefix 开关控制整条路径
 
+- **v2 新增**：[`f17-graceful-shutdown-flush-ordering.md`](f17-graceful-shutdown-flush-ordering.md) —— 优雅停机：先经全局闸门拒绝新命令，再对仍打开的 KV 强制刷写、对登记桶强制整图重建，失败不被进程退出抹去
+
 ## 源码落点
 
 | 路径 | 符号 | 作用 |
