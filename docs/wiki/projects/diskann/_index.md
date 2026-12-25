@@ -241,3 +241,4 @@ DiskANN 与主核（多模态数据库内核 `engine/db/`）在五个核心问�
 - **v2 新增**：[`f92-sharded-adjacency-buffer.md`](f92-sharded-adjacency-buffer.md) —— 内存邻接缓冲：一块定宽记录、片锁与可变快照
 - **v2 新增**：[`f93-fixed-slice-max-heap.md`](f93-fixed-slice-max-heap.md) —— 固定切片上的最大堆：回调改根、沿孩子下坠与堆序而非排序
 - **v2 新增**：[`f94-linalg-sgemm-shape-checks.md`](f94-linalg-sgemm-shape-checks.md) —— 线性代数外壳：三张矩阵先查溢出再比长度，beta 有无翻译成覆盖或累加，下三角只写一半
+- **v2 新增**：[`f95-chunk-offsets-pq-partition.md`](f95-chunk-offsets-pq-partition.md) —— PQ 分块偏移表：三道构造校验、缓存维度、余数前置均分与分块视图长度绑定
