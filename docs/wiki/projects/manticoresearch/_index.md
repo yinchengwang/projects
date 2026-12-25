@@ -116,6 +116,7 @@ Manticore Search 是 Sphinx 搜索库的现代分支：一个把「倒排索引 
 - **v2 新增**：[`f22-filter-tree-hashed-leaves.md`](f22-filter-tree-hashed-leaves.md) —— 过滤树：布尔节点递归创建，叶节点按属性和表达式类别选筛选器
 - **v2 新增**：[`f23-shared-bulk-pool-publishing.md`](f23-shared-bulk-pool-publishing.md) —— 共享批量导入：按请求加入、槽位逐批写，提交方等待并附加不同块
 - **v2 新增**：[`f24-aot-lemma-dictionary-boundary.md`](f24-aot-lemma-dictionary-boundary.md) —— AOT 词形库：资源加载、规则候选与索引包装器的多形式输出
+- **v2 新增**：[`f25-knn-prefilter-iterator-choice.md`](f25-knn-prefilter-iterator-choice.md) —— 向量预过滤：逐行条件、图选择与后续距离窗口
 
 | 路径 | 符号 | 作用 |
 |---|---|---|
