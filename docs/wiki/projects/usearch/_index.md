@@ -198,3 +198,5 @@ USearch 与主核（多模态数据库内核）在五个核心问题上给出同
 - **v2 新增**：[`f77-protocol-model-checking.md`](f77-protocol-model-checking.md) —— 协议验证模型：Promela 与 GenMC 的参数化场景、断言与覆盖边界
 - **v2 新增**：[`f78-layered-test-suite.md`](f78-layered-test-suite.md) —— 测试分层：依赖边界、见证、设备产物和语言绑定的行为检查
 - **v2 新增**：[`f79-primitive-benchmarks.md`](f79-primitive-benchmarks.md) —— 基准套件：检索、图代数、内核与存储队列的各自口径
+- **v2 新增**：[`f81-arrow-column-interchange.md`](f81-arrow-column-interchange.md) —— Arrow 列桥：输入借用、设备输出与关闭释放的生命周期
+- **v2 新增**：[`f82-class-placement-ceilings.md`](f82-class-placement-ceilings.md) —— 硬件类放置：公共就绪类、上限与不能成立的布置分支
