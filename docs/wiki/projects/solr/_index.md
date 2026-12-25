@@ -102,6 +102,7 @@ Solr 把 Lucene 的段式倒排索引包装成一台可配置、可分布、可�
 - **v2 新增**：[`f24-position-increment-phrase-match.md`](f24-position-increment-phrase-match.md) —— 位置增量与短语匹配：倒排位置如何验证词序，解释停用词留洞、同义词分叉与短语失配
 
 - **v2 新增**：[`f25-token-payload.md`](f25-token-payload.md) —— 词元载荷 payload：索引侧编码写入、评分阶段解码聚合，只改变分数不改变命中集合
+- **v2 新增**：[`f26-stats-component-two-phase-aggregation.md`](f26-stats-component-two-phase-aggregation.md) —— 统计的两次累加：分片局部值、协调节点同构再累加，文档集可因 ex 排除而不同
 
 ## 关键取舍
 
