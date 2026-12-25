@@ -113,6 +113,7 @@ Manticore Search 是 Sphinx 搜索库的现代分支：一个把「倒排索引 
 ## 源码落点
 
 - **v2 新增**：[`f21-scroll-sorter-key-boundary.md`](f21-scroll-sorter-key-boundary.md) —— 滚动位置：从结果切片保存排序键，下一轮范围过滤与排序器复核
+- **v2 新增**：[`f22-filter-tree-hashed-leaves.md`](f22-filter-tree-hashed-leaves.md) —— 过滤树：布尔节点递归创建，叶节点按属性和表达式类别选筛选器
 
 | 路径 | 符号 | 作用 |
 |---|---|---|
