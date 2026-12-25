@@ -203,3 +203,4 @@ USearch 与主核（多模态数据库内核）在五个核心问题上给出同
 - **v2 新增**：[`f83-nvme-blocking-read-round.md`](f83-nvme-blocking-read-round.md) —— 阻塞读一轮：每个段的块覆盖、指针定位与回执收尾
 - **v2 新增**：[`f85-uring-submit-abandon-policy.md`](f85-uring-submit-abandon-policy.md) —— 提交失败后的收尾：撤回未消费提交、清走已见完成与保留原错误
 - **v2 新增**：[`f86-amd-submit-search-staging.md`](f86-amd-submit-search-staging.md) —— AMD 分片检索提交：校验形状与行距、贴暂存、启动游走、按行距二维写回，`attend` 只返回设备指针
+- **v2 新增**：[`f87-ram-reshard-pack-and-split.md`](f87-ram-reshard-pack-and-split.md) —— RAM 重分片：目标数决定打包或拆分、关索引保证行数、拆分窗口与提交括号
