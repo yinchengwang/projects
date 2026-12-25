@@ -222,3 +222,4 @@ LanceDB 与主核（多模态数据库内核 `engine/db/`）在五个核心问�
 - **v2 新增**：[`f94-data-prewarm-conservative-range.md`](f94-data-prewarm-conservative-range.md) —— 数据预热：源快照预览、提交回执与作业终态
 - **v2 新增**：[`f95-remote-version-history-pages.md`](f95-remote-version-history-pages.md) —— 远端版本历史：目录分页、时间选择和具体版本签出
 - **v2 新增**：[`f96-rte-spec-retirement-check.md`](f96-rte-spec-retirement-check.md) —— 退出实时写层：规格读取、关闭写入器与未收敛数据守卫
+- **v2 新增**：[`f97-rte-open-writer-index-handoff.md`](f97-rte-open-writer-index-handoff.md) —— 已打开写入器的索引换岗：局部刷新、失败可见性与冻结内存表
