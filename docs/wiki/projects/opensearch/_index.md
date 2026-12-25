@@ -63,6 +63,7 @@ Java 写的分布式搜索与分析引擎：以 Lucene 段为存储单位，靠�
 - **v2 新增**：[`f33-merge-scheduler-concurrency.md`](f33-merge-scheduler-concurrency.md) —— MergeScheduler 并发：线程槽、在途合并与自适应减速
 
 - **v2 新增**：[`f34-merge-execution-lifecycle.md`](f34-merge-execution-lifecycle.md) —— Merge 的执行过程：从旧段读出、文件集合到原子换段与延迟删除
+- **v2 新增**：[`f35-stats-flags-bitset-aggregation.md`](f35-stats-flags-bitset-aggregation.md) —— 索引统计的位图开关：分组位打包进 long，附加选项按版本裁剪，聚合逐分片相加
 
 - **v2 新增**：[`f02-immutable-segment.md`](f02-immutable-segment.md) —— 段不可变：写入追加、refresh 换可见、合并重写与提交点回收
 - **v2 新增**：[`f03-segment-infos-commit-point.md`](f03-segment-infos-commit-point.md) —— segments_N 提交点、safe/last 提交与重启恢复基座
