@@ -112,7 +112,7 @@ Manticore Search 是 Sphinx 搜索库的现代分支：一个把「倒排索引 
 
 ## 源码落点
 
-- **v2 新增**：[`f20-precalc-aggregate-sorters.md`](f20-precalc-aggregate-sorters.md) —— 预计算计数排序器：取索引统计建立一条组摘要，与普通扫描聚合分开
+- **v2 新增**：[`f21-scroll-sorter-key-boundary.md`](f21-scroll-sorter-key-boundary.md) —— 滚动位置：从结果切片保存排序键，下一轮范围过滤与排序器复核
 
 | 路径 | 符号 | 作用 |
 |---|---|---|
