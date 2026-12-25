@@ -225,3 +225,4 @@ LanceDB 与主核（多模态数据库内核 `engine/db/`）在五个核心问�
 - **v2 新增**：[`f97-rte-open-writer-index-handoff.md`](f97-rte-open-writer-index-handoff.md) —— 已打开写入器的索引换岗：局部刷新、失败可见性与冻结内存表
 - **v2 新增**：[`f98-function-column-status-shape-checks.md`](f98-function-column-status-shape-checks.md) —— 列状态先验形状：四类行计数、调度原因和同版快照
 - **v2 新增**：[`f99-view-refresh-atomic-replace.md`](f99-view-refresh-atomic-replace.md) —— 物化视图全量刷新：URI 锁、可选钉版本、未提交新片段与 Update 事务，提交后靠版本 +1 认并发
+- **v2 新增**：[`f100-name-validation-single-pass.md`](f100-name-validation-single-pass.md) —— 名字校验：七类共用字符白名单、表名独立错误类型、命名空间两条结构规则、报错前净化
