@@ -156,6 +156,7 @@ Typesense 的自我定位写在仓根的 `DESIGN.md` 里，七条动机几乎每
 - **v2 新增**：[`f30-importer-disk-write-compensation.md`](f30-importer-disk-write-compensation.md) —— 导入失败时移除内存写入并尝试恢复旧文档，区分新文档写批与导入汇总
 - **v2 新增**：[`f31-compact-posting-full-representation-switch.md`](f31-compact-posting-full-representation-switch.md) —— 词项倒排的紧凑与分块两态：按字槽余量重试、满块分裂和偏移基准的搬移
 - **v2 新增**：[`f32-system-metrics-proc-rounds.md`](f32-system-metrics-proc-rounds.md) —— 系统指标来源：磁盘 statvfs、jemalloc 六项计数器、CPU 两次采样相减、网络只认两个网卡名
+- **v2 新增**：[`f33-sorted-array-bounds-search-bits.md`](f33-sorted-array-bounds-search-bits.md) —— 有序压缩数组：两次下界定界、界内递归共用分界点、五字节头与 1.3 倍增长
 
 ## 源码落点
 
