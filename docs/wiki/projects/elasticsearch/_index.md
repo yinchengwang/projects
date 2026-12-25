@@ -201,3 +201,4 @@ Elasticsearch 把 Lucene 的段式倒排索引包装成一个可水平扩展的�
 - **v2 新增**：[`f40-merge-metrics-accounting.md`](f40-merge-metrics-accounting.md) —— Merge 统计指标：任务账本、遥测计数与统计快照
 
 - **v2 新增**：[`f41-mapping-json-to-field-tree.md`](f41-mapping-json-to-field-tree.md) —— Mapping 解析：配置定义树、查找表与文档值处理
+- **v2 新增**：[`f42-shard-operation-permits-blocking.md`](f42-shard-operation-permits-blocking.md) —— 分片操作许可：延迟开关先开、收满全部票、释放时还票与放行延迟队列
