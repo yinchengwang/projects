@@ -160,6 +160,7 @@ refs:
 - **v2 新增**：[`f64-backup-hook-lifecycle.md`](f64-backup-hook-lifecycle.md) —— backup hook 生命周期：BeforeProcess 可替换上下文并中止备份主体，AfterProcess 只在 Close 成功后读结果，失败不撤销已提交对象
 - **v2 新增**：[`f92-benchmark-recall-ledger-independent.md`](f92-benchmark-recall-ledger-independent.md) —— Benchmark Job 召回率：可选线性对照、双侧响应槽、有效前缀与去重命中
 - **v2 新增**：[`f93-faiss-negative-label-prefix-result.md`](f93-faiss-negative-label-prefix-result.md) —— Faiss 搜索结果转换：在首个负标签处截取 Go 输出前缀，区分空结果与调用失败
+- **v2 新增**：[`f94-recall-calc-prefix-membership.md`](f94-recall-calc-prefix-membership.md) —— 共享集合召回：有限前缀、参照 ID 映射、命中删除与条目分母
 - **v2 新增**：[`f64-backup-hook-lifecycle.md`](f64-backup-hook-lifecycle.md) —— backup 钩子生命周期：BeforeProcess 可替换上下文并短路整次备份，AfterProcess 只在写入器 Close 成功后运行、拿完整 Bytes 与时间，失败无法回滚已提交对象
 
 ## 源码落点
