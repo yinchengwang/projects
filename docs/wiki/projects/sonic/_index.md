@@ -89,6 +89,7 @@ Sonic 是「只存 id 的轻量搜索索引」——用一条自定义 TCP 文�
 - **v2 新增**：[`f16-runtime-config-reopen-per-collection.md`](f16-runtime-config-reopen-per-collection.md) —— 运行时 CONFIG 按集合登记六个实验键，SET/RESET 会关闭并重开该集合的 KV 库，任务轮询只跳过被显式抑制的动作
 
 - **v2 新增**：[`f17-graceful-shutdown-flush-ordering.md`](f17-graceful-shutdown-flush-ordering.md) —— 优雅停机：先经全局闸门拒绝新命令，再对仍打开的 KV 强制刷写、对登记桶强制整图重建，失败不被进程退出抹去
+- **v2 新增**：[`f18-channel-statistics-snapshot.md`](f18-channel-statistics-snapshot.md) —— 通道统计：四个全局计数、best 跳过零毫秒、RAII 守卫递减连接数、采集时再问池
 
 ## 源码落点
 
