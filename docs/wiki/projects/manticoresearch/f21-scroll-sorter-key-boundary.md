@@ -79,7 +79,7 @@ Manticore 用 `ScrollAttr_t` 保存有序位置的信息，以活动排序的首
 
 ### 内层收集器先收到查询本身可接受的候选
 
-`CreateSorter` 将实际配置和候选结果传给组排序器构造，包装是在 `QueueCreator::SpawnQueue` 的普通队列线路中再加一层。`CreateScrollSorter` 先问 `CanCreateScrollSorter`：位置表为空、只包含单独的 id、多查询、缺属性或含有未支持的类别时，保留正常排序器；比较函数不受支持也同样不包装。支持表包含数值、时间戳和浮点数等逻辑类别，字符串指针类型也能通过部分资格。`FormatScrollSettings` 却只给通用多键排序取值，且有字符串变量、方向与输出 id 的额外条件。两种考虑的范围不同，不能以能包装字符串就说 SQL 格式结果也必然能用字符串范围滚动。
+`CreateSorter` 将实际配置和候选结果传给组排序器构造，包装是在 `QueueCreator::SpawnQueue` 的普通队列线路中再加一层。`CreateScrollSorter` 先问 `CanCreateScrollSorter`：位置表为空、只有一项、多查询、缺属性或含有未支持的类别时，保留正常排序器；比较函数不受支持也同样不包装。支持表包含数值、时间戳和浮点数等逻辑类别，字符串指针类型也能通过部分资格。`FormatScrollSettings` 却只给通用多键排序取值，且有字符串变量、方向与输出 id 的额外条件。两种考虑的范围不同，不能以能包装字符串就说 SQL 格式结果也必然能用字符串范围滚动。
 
 通过后，工厂按实际排序函数选择 `ScrollSorter_T<MatchRelevanceLt_fn>`、通用键比较或表达式比较。包装的 `Push` 或批量版本先比较新匹配与参考匹配。`MatchRelevanceLt_fn` 按权重排列后以 rowid 区分相同权重；通用排序按方向与各个键比较。第一项若判断不满足这个对比关系，`PushMatch` 就返回未被接纳，普通范围也不必定是所有复合排序等价实现的唯一条件。通过时再交内层。`PushGrouped` 在当前源码直接委托给内层，不能把普通 Push 的检查推广到所有要求 groupby 的入口。
 
