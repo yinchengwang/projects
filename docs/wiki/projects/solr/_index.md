@@ -111,6 +111,7 @@ Solr 把 Lucene 的段式倒排索引包装成一台可配置、可分布、可�
 - **v2 新增**：[`f32-shard-request-response-doc-merge-strategy.md`](f32-shard-request-response-doc-merge-strategy.md) —— 分片请求的十六位用途掩码、响应不能实现 equals 的理由、ShardDoc 按 id 判等、MergeStrategy 的代价排序
 - **v2 新增**：[`f33-shard-handler-abstract-and-replica-source.md`](f33-shard-handler-abstract-and-replica-source.md) —— 分片处理器六个抽象方法、setShardAttributesToParams 的七行改写、ReplicaSource 的三方法与两套坐标、源码里那条自问名不副实的 TODO
 - **v2 新增**：[`f34-snapshot-cli-option-mixins.md`](f34-snapshot-cli-option-mixins.md) —— 两个 picocli mixin：SnapshotNameOptions（--snapshot-name，三快照命令共用）与 RecursiveOption（-r/--recursive，ZK cp/ls/rm 用）；对照 @ArgGroup 互斥组与独立 record 参数
+- **v2 新增**：[`f35-cluster-node-lock-and-blockcache-store-interfaces.md`](f35-cluster-node-lock-and-blockcache-store-interfaces.md) —— Solr 三个小接口：Node（一个 getName）、DistributedLock（五个方法）、blockcache.Store（借还缓冲两法）
 
 ## 关键取舍
 
