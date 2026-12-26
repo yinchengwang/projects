@@ -125,6 +125,7 @@ Bleve 不是服务，是库——没有进程、没有网络协议、没有集�
 - **v2 新增**：[`f25-datetime-optional-and-flexible.md`](f25-datetime-optional-and-flexible.md) —— dateTimeOptional 把六个格式交给 flexible；ParseDateTime 逐条 time.Parse、成功返回命中格式、都失败给 ErrInvalidDateTime；flexible 构造校验 layouts
 - **v2 新增**：[`f26-character-tokenizers-letter-whitespace-web.md`](f26-character-tokenizers-letter-whitespace-web.md) —— 三个分词器构造器（letter/whitespace 给 CharacterTokenizer 换判定函数、web 拼四条正则+unicode 兜底）与 Tokenize 的逐 rune 循环
 - **v2 新增**：[`f38-regexp-char-filter.md`](f38-regexp-char-filter.md) —— regexp 字符过滤器：两字段（编译好的正则 + 替换字节）、Filter 一句 ReplaceAll、构造器读 regexp/replace、init 注册
+- **v2 新增**：[`f39-unique-term-filter.md`](f39-unique-term-filter.md) —— UniqueTermFilter 去重：一遍扫描、map 记见过、只留首次出现、就地压紧返回 input[:j]
 
 ## 关键取舍
 
