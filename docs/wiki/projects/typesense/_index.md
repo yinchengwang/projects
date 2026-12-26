@@ -163,6 +163,7 @@ Typesense 的自我定位写在仓根的 `DESIGN.md` 里，七条动机几乎每
 - **v2 新增**：[`f37-option-result-and-stackprinter.md`](f37-option-result-and-stackprinter.md) —— Option 的两条成功路径与删掉的默认构造、StackPrinter 的两段式符号化与 popen 读输出
 - **v2 新增**：[`f38-option-result-wrapper.md`](f38-option-result-wrapper.md) —— Option 模板的四字段、两构造、四读法与「读错那边静默给默认值」，默认构造被删
 - **v2 新增**：[`f50-option-and-exectime-utility.md`](f50-option-and-exectime-utility.md) —— Option<T> 两态结果类（is_ok / get 不检查状态 / 错误码 uint32_t）与 ExecTime 静态起点 + log 微秒
+- **v2 新增**：[`f51-http-client-header-blocking.md`](f51-http-client-header-blocking.md) —— HttpClient 头：私有构造单例、静态 api_key/ca_cert_path、curl 回调、五个同步动作（delete 默认超时 120000）与 post_response_async
 
 ## 源码落点
 
