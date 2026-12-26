@@ -121,6 +121,7 @@ Rust 全文检索库：把文档集建成「一组不可变段 + FST 词典 + �
 - **v2 新增**：[`f32-aggregation-error-and-date-format.md`](f32-aggregation-error-and-date-format.md) —— AggregationError 五个变体与消息格式（两种超限字段类型不同）、format_date 把纳秒转成 RFC 3339 的两步与两种错
 - **v2 新增**：[`f33-scorer-trait-and-downcast.md`](f33-scorer-trait-and-downcast.md) —— Scorer trait（Downcast+DocSet+static、score 不缓存）、impl_downcast 宏、Box 转发；附 FastFieldNotAvailableError 与 NamedFieldDocument
 - **v2 新增**：[`f35-indexing-context-arenas.md`](f35-indexing-context-arenas.md) —— IndexingContext 三个暂存字段（term_index / arena / path_to_unordered_id）、new 只给 table_size、mem_usage 只加两项
+- **v2 新增**：[`f49-sum-none-if-no-match.md`](f49-sum-none-if-no-match.md) —— sum 聚合的 none_if_no_match 开关：空组默认给 0、Some(true) 给 null，判断在 into_final_metric_result
 
 ## 源码落点
 
