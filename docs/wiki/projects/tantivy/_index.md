@@ -117,6 +117,7 @@ Rust 全文检索库：把文档集建成「一组不可变段 + FST 词典 + �
 - **v2 新增**：[`f28-custom-options-and-empty-tokenizer.md`](f28-custom-options-and-empty-tokenizer.md) —— 空分词器与它的占位词元、自定义字段选项的两条 serde 注解让 null 与缺省等价
 - **v2 新增**：[`f29-segment-component-and-managed-file-paths.md`](f29-segment-component-and-managed-file-paths.md) —— 九个组件与扩展名、两个方向转换永不失败、Delete 的语义翻转、两个索引级静态路径
 - **v2 新增**：[`f30-metric-aggregations-share-one-stats.md`](f30-metric-aggregations-share-one-stats.md) —— 计数与最小两条聚合的同形入参、只包一层的中间结果、最终化各取一项、missing 的宽容解析与 GC 失败列表
+- **v2 新增**：[`f31-flat-map-with-buffer-and-doc-opstamp.md`](f31-flat-map-with-buffer-and-doc-opstamp.md) —— 复用缓冲区的 flat_map 的四步与反向、推零个不终止；文档到 opstamp 的两变体（None 一律判已删）
 
 ## 源码落点
 
