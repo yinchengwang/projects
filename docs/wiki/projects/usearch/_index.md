@@ -207,3 +207,4 @@ USearch 与主核（多模态数据库内核）在五个核心问题上给出同
 - **v2 新增**：[`f88-sequence-alphabet-byte-similarity-tables.md`](f88-sequence-alphabet-byte-similarity-tables.md) —— 字节字母表：24×24 摊成 256×256、大小写折叠与归一、DNA 用最低位区分转换与颠换
 - **v2 新增**：[`f89-sanitizer-abi-four-branches.md`](f89-sanitizer-abi-four-branches.md) —— 消毒器 ABI 垫片：三套实现同签名、只注解不创建、acquire/release 补回被遮挡的边、容器投毒窗口
 - **v2 新增**：[`f90-shapes-codec-pose-pack-roundtrip.md`](f90-shapes-codec-pose-pack-roundtrip.md) —— 点云姿态与打包的往返、两个宽度一个形状、对齐断言、视图的静默截断
+- **v2 新增**：[`f91-metal-walk-extents-and-counter-words.md`](f91-metal-walk-extents-and-counter-words.md) —— Metal 侧三个步幅、按并发路数均分的 walk_width、成对计数与补到偶数的对齐
