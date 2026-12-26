@@ -209,4 +209,5 @@ Elasticsearch 把 Lucene 的段式倒排索引包装成一个可水平扩展的�
 - **v2 新增**：[`f47-probes-load-reflect-and-readiness-empty-request.md`](f47-probes-load-reflect-and-readiness-empty-request.md) —— 反射探测负载与负一哨兵、缩放保持负值、空请求的四个委托方法、ImpactArea 展示值
 - **v2 新增**：[`f48-node-features-consolidation-and-ratchet.md`](f48-node-features-consolidation-and-ratchet.md) —— 节点特性合并与判重、Map.copyOf 不可变、棘轮与兼容边界标志、ShardLock 的幂等 close
 - **v2 新增**：[`f49-feature-service-and-version-features.md`](f49-feature-service-and-version-features.md) —— 版本特性从版本号拼名、上一个版本那条为何必须私有、三个特性查询的转调与测试开关
+- **v2 新增**：[`f62-small-resource-exceptions-and-status-codes.md`](f62-small-resource-exceptions-and-status-codes.md) —— 四个小异常类：NotFound（final 的 404）、AlreadyExists（400 + Index 构造器）、ParseException（400）、AlreadyUploaded（继承 404）
 - **v2 新增**：[`f50-bootstrap-check-result-and-uncaught-handler.md`](f50-bootstrap-check-result-and-uncaught-handler.md) —— 启动检查结果（成功唯一实例、读消息前断言失败）；未捕获异常处理器（Error 才致命、五个退出码加兜底、halt 绕过关闭钩子）
