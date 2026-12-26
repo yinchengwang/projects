@@ -123,6 +123,7 @@ Quickwit 的定位是一句话能说清的：它不做倒排索引，它把 tant
 - **v2 新增**：[`f25-scroll-context-paging-cache.md`](f25-scroll-context-paging-cache.md) —— 滚动分页：缓存三道早退、超批长即清、游标 28 字节前缀加 JSON 自包含
 - **v2 新增**：[`f26-union-directory-shadow-and-delete.md`](f26-union-directory-shadow-and-delete.md) —— 叠加目录：读穿透取首个命中、写只落首目录、删除扫遍全部且遇错即返
 - **v2 新增**：[`f27-top-k-bounded-heap-tie-unspecified.md`](f27-top-k-bounded-heap-tie-unspecified.md) —— 容量 k 的反向堆：堆顶是最差项、`peek_mut` 就地替换、并列时先到者胜但源码明说不保证
+- **v2 新增**：[`f28-rendezvous-affinity-hash-order.md`](f28-rendezvous-affinity-hash-order.md) —— 亲和性哈希：一个状态喂两次、反向包装降序、增删节点只影响局部；附 TypeMap 与随机后缀
 
 ## 源码落点
 
