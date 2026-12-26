@@ -162,6 +162,7 @@ Typesense 的自我定位写在仓根的 `DESIGN.md` 里，七条动机几乎每
 - **v2 新增**：[`f36-app-metrics-double-buffer-rps-latency.md`](f36-app-metrics-double-buffer-rps-latency.md) —— 四张稀疏哈希表的双缓冲与读写锁、计数除窗口得速率、均值与防除零、输出补零
 - **v2 新增**：[`f37-option-result-and-stackprinter.md`](f37-option-result-and-stackprinter.md) —— Option 的两条成功路径与删掉的默认构造、StackPrinter 的两段式符号化与 popen 读输出
 - **v2 新增**：[`f38-option-result-wrapper.md`](f38-option-result-wrapper.md) —— Option 模板的四字段、两构造、四读法与「读错那边静默给默认值」，默认构造被删
+- **v2 新增**：[`f50-option-and-exectime-utility.md`](f50-option-and-exectime-utility.md) —— Option<T> 两态结果类（is_ok / get 不检查状态 / 错误码 uint32_t）与 ExecTime 静态起点 + log 微秒
 
 ## 源码落点
 
