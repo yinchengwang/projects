@@ -100,6 +100,7 @@ Sonic 是「只存 id 的轻量搜索索引」——用一条自定义 TCP 文�
 - **v2 新增**：[`f26-pretty-rwlock-and-query-types.md`](f26-pretty-rwlock-and-query-types.md) —— AsPrettyRwLock 的三种试读结果与按大小分的内联打印；查询侧的五个别名、两个元组与 QueryGenericLang 的两变体
 - **v2 新增**：[`f27-executor-suggest-word.md`](f27-executor-suggest-word.md) —— Executor::suggest：只认恰好一个词、原始长度定容错/归一化前缀、结果只吐键；拿不到图或词数不对给 Err(())
 - **v2 新增**：[`f28-transparent-wrapper-utils-macro.md`](f28-transparent-wrapper-utils-macro.md) —— 透明包装宏 impl_transparent_wrapper_utils!（base→Deref+FromStr、Debug、Display，匹配可带引用与生命周期）与 NoopU32Hasher 直通哈希器
+- **v2 新增**：[`f29-flusho-object-erase.md`](f29-flusho-object-erase.md) —— flusho 对象级删除：OID→IID→取词→批删；不存在与写失败都返回 Ok(0)
 
 ## 源码落点
 
