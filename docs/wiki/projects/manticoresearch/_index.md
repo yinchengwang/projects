@@ -128,6 +128,7 @@ Manticore Search 是 Sphinx 搜索库的现代分支：一个把「倒排索引 
 - **v2 新增**：[`f34-pseudo-sharding-threads-and-chunk-ctx.md`](f34-pseudo-sharding-threads-and-chunk-ctx.md) —— 线程按权重比例分配（封顶为一的跳过、封顶为负的另算一轮）；上下文合并：搬排序器、四种语义并元数据、借用与拥有两套
 - **v2 新增**：[`f35-task-flush-binlog-and-malloc-trim.md`](f35-task-flush-binlog-and-malloc-trim.md) —— 两个自我重排的周期任务：StartRtBinlogFlushing/ScheduleFlushBinlogNext（NextFlushTimestamp、sphInterrupted）、ScheduleMallocTrim（固定周期常量、上次时间戳、无 malloc_trim 时空实现）
 - **v2 新增**：[`f36-soundex-stem-in-place.md`](f36-soundex-stem-in-place.md) —— Soundex 词干 stem_soundex：只认纯小写、一表 26 项、码 0 与重复码跳过、补零到 4 位、原地改写
+- **v2 新增**：[`f37-hyperloglog-dense-registers.md`](f37-hyperloglog-dense-registers.md) —— HyperLogLogDense_T：精度 14..18、桶数 1<<p、每桶 6 位；Add 取高位当桶、数前导零；Estimate 先线性计数再 HLL 修正
 
 | 路径 | 符号 | 作用 |
 |---|---|---|
