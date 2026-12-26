@@ -225,5 +225,6 @@ LanceDB 与主核（多模态数据库内核 `engine/db/`）在五个核心问�
 - **v2 新增**：[`f97-rte-open-writer-index-handoff.md`](f97-rte-open-writer-index-handoff.md) —— 已打开写入器的索引换岗：局部刷新、失败可见性与冻结内存表
 - **v2 新增**：[`f98-function-column-status-shape-checks.md`](f98-function-column-status-shape-checks.md) —— 列状态先验形状：四类行计数、调度原因和同版快照
 - **v2 新增**：[`f99-view-refresh-atomic-replace.md`](f99-view-refresh-atomic-replace.md) —— 物化视图全量刷新：URI 锁、可选钉版本、未提交新片段与 Update 事务，提交后靠版本 +1 认并发
+- **v2 新增**：[`f100-ipc-dictionary-compaction-cut-rules.md`](f100-ipc-dictionary-compaction-cut-rules.md) —— IPC 上传前的字典压实与三步切分顺序：代理数组选子行、ListView 区间合并、单行不切、先落盘再发的原子性
 - **v2 新增**：[`f100-job-profile-capture-validation-retention.md`](f100-job-profile-capture-validation-retention.md) —— 诊断采集快照：七个字段的同一性、两套时长数的上限、完成态强制带产物标号
 - **v2 新增**：[`f100-name-validation-single-pass.md`](f100-name-validation-single-pass.md) —— 名字校验：七类共用字符白名单、表名独立错误类型、命名空间两条结构规则、报错前净化
