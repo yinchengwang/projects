@@ -120,6 +120,7 @@ Rust 全文检索库：把文档集建成「一组不可变段 + FST 词典 + �
 - **v2 新增**：[`f31-flat-map-with-buffer-and-doc-opstamp.md`](f31-flat-map-with-buffer-and-doc-opstamp.md) —— 复用缓冲区的 flat_map 的四步与反向、推零个不终止；文档到 opstamp 的两变体（None 一律判已删）
 - **v2 新增**：[`f32-aggregation-error-and-date-format.md`](f32-aggregation-error-and-date-format.md) —— AggregationError 五个变体与消息格式（两种超限字段类型不同）、format_date 把纳秒转成 RFC 3339 的两步与两种错
 - **v2 新增**：[`f33-scorer-trait-and-downcast.md`](f33-scorer-trait-and-downcast.md) —— Scorer trait（Downcast+DocSet+static、score 不缓存）、impl_downcast 宏、Box 转发；附 FastFieldNotAvailableError 与 NamedFieldDocument
+- **v2 新增**：[`f35-indexing-context-arenas.md`](f35-indexing-context-arenas.md) —— IndexingContext 三个暂存字段（term_index / arena / path_to_unordered_id）、new 只给 table_size、mem_usage 只加两项
 
 ## 源码落点
 
