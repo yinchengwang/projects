@@ -128,6 +128,7 @@ Java 写的分布式搜索与分析引擎：以 Lucene 段为存储单位，靠�
 
 - **v2 新增**：[`f31-merge-policy-role.md`](f31-merge-policy-role.md) —— MergePolicy 挑合并伙伴控制段数与写放大：tiered 默认策略、包装链、forced 与 regular 的分叉
 - **v2 新增**：[`f55-weighted-routing-request-builders.md`](f55-weighted-routing-request-builders.md) —— 加权路由的 ClusterDeleteWeightedRoutingRequestBuilder 与 ClusterGetWeightedRoutingRequestBuilder：setVersion / setRequestLocal / setAwarenessAttribute；两个 Action 类的 NAME 与 INSTANCE
+- **v2 新增**：[`f56-weighted-routing-responses.md`](f56-weighted-routing-responses.md) —— 加权路由三个响应：put/delete 继承 AcknowledgedResponse（只 acknowledged），get 继承 ActionResponse + ToXContentObject 带权重与版本
 
 ## 关键取舍
 
