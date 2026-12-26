@@ -244,3 +244,4 @@ DiskANN 与主核（多模态数据库内核 `engine/db/`）在五个核心问�
 - **v2 新增**：[`f95-chunk-offsets-pq-partition.md`](f95-chunk-offsets-pq-partition.md) —— PQ 分块偏移表：三道构造校验、缓存维度、余数前置均分与分块视图长度绑定
 - **v2 新增**：[`f96-vertex-id-dense-index-compile-time-width-guard.md`](f96-vertex-id-dense-index-compile-time-width-guard.md) —— 稠密顶点号两道闸：关联常量的编译期宽度断言、运行期最大可达号校验、IdRange 的委托式迭代器
 - **v2 新增**：[`f97-async-bound-bundles-empty-traits.md`](f97-async-bound-bundles-empty-traits.md) —— 约束打包的四个名字：AsyncFriendly / SendFuture / AssertSend / Const 与 SupportedLaneCount
+- **v2 新增**：[`f98-allocator-forwarding-alignment.md`](f98-allocator-forwarding-alignment.md) —— 分配器两方法契约、零字段错误、转发时布局改回去、对齐指数化
