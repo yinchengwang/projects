@@ -158,6 +158,7 @@ Typesense 的自我定位写在仓根的 `DESIGN.md` 里，七条动机几乎每
 - **v2 新增**：[`f32-system-metrics-proc-rounds.md`](f32-system-metrics-proc-rounds.md) —— 系统指标来源：磁盘 statvfs、jemalloc 六项计数器、CPU 两次采样相减、网络只认两个网卡名
 - **v2 新增**：[`f33-sorted-array-bounds-search-bits.md`](f33-sorted-array-bounds-search-bits.md) —— 有序压缩数组：两次下界定界、界内递归共用分界点、五字节头与 1.3 倍增长
 - **v2 新增**：[`f34-cvt-trie-leaf-partial-prefix.md`](f34-cvt-trie-leaf-partial-prefix.md) —— 只实现叶子分支的前缀树：指针低位存标签、叶子块三段布局、写与读完成度不一致
+- **v2 新增**：[`f35-file-utils-hardlink-copy-move.md`](f35-file-utils-hardlink-copy-move.md) —— 目录复制先硬链接再复制、不递归枚举、移动的自引用守卫、双缓冲指针交换
 
 ## 源码落点
 
