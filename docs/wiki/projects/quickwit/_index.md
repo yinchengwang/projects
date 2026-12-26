@@ -128,6 +128,7 @@ Quickwit 的定位是一句话能说清的：它不做倒排索引，它把 tant
 - **v2 新增**：[`f30-put-payload-range-stream-and-stable-deref.md`](f30-put-payload-range-stream-and-stable-deref.md) —— 上传负载的两个必须方法与两条默认实现、给 trait 对象加克隆、StableDeref 包装与孤儿规则
 - **v2 新增**：[`f31-tower-box-service-clone-and-box-layer.md`](f31-tower-box-service-clone-and-box-layer.md) —— BoxService/BoxLayer 的类型擦除与可克隆、BoxFuture 与 BoxError 别名、Change 替代品
 - **v2 新增**：[`f32-query-dsl-string-or-struct-and-not-nan-boost.md`](f32-query-dsl-string-or-struct-and-not-nan-boost.md) —— 手写访问者接两种写法、deserialize_any 与 MapAccessDeserializer、NotNaNf32 挡 NaN 与手写 Eq
+- **v2 新增**：[`f33-split-stream-and-postgres-metrics.md`](f33-split-stream-and-postgres-metrics.md) —— 自引用 SplitStream 的三个字段与 Pin 的两处、四个连接标尺的口径（活跃含空闲）、四个解析器错误变体与延迟指标
 
 ## 源码落点
 
