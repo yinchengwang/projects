@@ -170,6 +170,7 @@ refs:
 - **v2 新增**：[`f101-vald-client-conn-cache-and-options.md`](f101-vald-client-conn-cache-and-options.md) —— ConnCache 的三支（空连接给哑客户端、命中不建、LoadOrCompute）与插入时的清理；WithAddrs 是追加、WithClient 非空才覆盖
 - **v2 新增**：[`f103-circuitbreaker-tripper-rate.md`](f103-circuitbreaker-tripper-rate.md) —— 熔断跳闸条件：Tripper 接口、TripperFunc 适配器、NewRateTripper 按失败比例（fails+successes <= min 先不跳，否则 float32 比例 >= rate）；附 State 枚举与 String 的 default
 - **v2 新增**：[`f64-backup-hook-lifecycle.md`](f64-backup-hook-lifecycle.md) —— backup 钩子生命周期：BeforeProcess 可替换上下文并短路整次备份，AfterProcess 只在写入器 Close 成功后运行、拿完整 Bytes 与时间，失败无法回滚已提交对象
+- **v2 新增**：[`f113-sidecar-usecase-dispatch-and-backup-hook.md`](f113-sidecar-usecase-dispatch-and-backup-hook.md) —— sidecar 顶层 New 按 Mode 分派（INITCONTAINER / 兜底）与 BackupInfo、Hook 两钩子
 
 ## 源码落点
 
