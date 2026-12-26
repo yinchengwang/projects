@@ -93,6 +93,7 @@ Sonic 是「只存 id 的轻量搜索索引」——用一条自定义 TCP 文�
 - **v2 新增**：[`f19-lexer-script-stopword-language-guess.md`](f19-lexer-script-stopword-language-guess.md) —— 语种判定：文系到区间、停用词命中数猜语言、四层瀑布与三处「失败即退」
 - **v2 新增**：[`f20-lexer-script-range-regex-class.md`](f20-lexer-script-range-regex-class.md) —— 文字判定的码位区间表：26 分支、多段区间、写正则字符类，以及同目录两个执行器的锁纪律
 - **v2 新增**：[`f21-fst-backup-text-roundtrip-lock.md`](f21-fst-backup-text-roundtrip-lock.md) —— 词表备份的文本往返：遍历导出一行一词、恢复整图重建、单图写锁范围与完整性缺口
+- **v2 新增**：[`f22-as-pretty-lock-and-zero-sized-inline.md`](f22-as-pretty-lock-and-zero-sized-inline.md) —— 调试打印用试锁拿三态、按数据大小分流输出、repr(transparent) 的引用包装
 
 ## 源码落点
 
