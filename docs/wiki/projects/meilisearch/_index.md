@@ -112,6 +112,7 @@ refs:
 - **v2 新增**：[`f48-build-info-describe-tag-classification.md`](f48-build-info-describe-tag-classification.md) —— 四种标签归类与三条解析规则、option_env 九个缺值路、build.rs 的 vergen 与 MEILI_NO_VERGEN
 - **v2 新增**：[`f49-setting-maps-defaults-and-enabled-flags.md`](f49-setting-maps-defaults-and-enabled-flags.md) —— 排序表的星号兜底与两条补键路径、两张布尔开关的默认值差异、外键整组替换与权重映射的 None 与零
 - **v2 新增**：[`f50-uuid-codec-and-ureq-config-wrapper.md`](f50-uuid-codec-and-ureq-config-wrapper.md) —— 16 字节键的 heed 编解码器（借出去不复制）、ureq 配置的新类型包装（Deref + 按策略建 Agent + prepare）
+- **v2 新增**：[`f51-facet-values-sort-and-ips-policy.md`](f51-facet-values-sort-and-ips-policy.md) —— FacetValuesSort 三变体与 OrderBy 双向 From；ExternalRequestResolver 先内层解析再逐个 check_socket_addr，一个不行就 BadUri
 - **v2 新增**：[`f33-flatten-json-path-collision.md`](f33-flatten-json-path-collision.md) —— 嵌套 JSON 扁平化：两遍收集再补位、路径碰撞并成数组、数组层级压平面对象层级保留
 
 ## 关键取舍
