@@ -127,6 +127,7 @@ Quickwit 的定位是一句话能说清的：它不做倒排索引，它把 tant
 - **v2 新增**：[`f29-path-hasher-separator-and-cpu-floor.md`](f29-path-hasher-separator-and-cpu-floor.md) —— 路径哈希的分隔字节与叶子/中间之分、可克隆哈希器、CPU 数四层回退与毫核解析
 - **v2 新增**：[`f30-put-payload-range-stream-and-stable-deref.md`](f30-put-payload-range-stream-and-stable-deref.md) —— 上传负载的两个必须方法与两条默认实现、给 trait 对象加克隆、StableDeref 包装与孤儿规则
 - **v2 新增**：[`f31-tower-box-service-clone-and-box-layer.md`](f31-tower-box-service-clone-and-box-layer.md) —— BoxService/BoxLayer 的类型擦除与可克隆、BoxFuture 与 BoxError 别名、Change 替代品
+- **v2 新增**：[`f32-query-dsl-string-or-struct-and-not-nan-boost.md`](f32-query-dsl-string-or-struct-and-not-nan-boost.md) —— 手写访问者接两种写法、deserialize_any 与 MapAccessDeserializer、NotNaNf32 挡 NaN 与手写 Eq
 
 ## 源码落点
 
