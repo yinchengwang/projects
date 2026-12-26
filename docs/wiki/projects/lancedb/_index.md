@@ -230,3 +230,4 @@ LanceDB 与主核（多模态数据库内核 `engine/db/`）在五个核心问�
 - **v2 新增**：[`f100-job-profile-capture-validation-retention.md`](f100-job-profile-capture-validation-retention.md) —— 诊断采集快照：七个字段的同一性、两套时长数的上限、完成态强制带产物标号
 - **v2 新增**：[`f100-name-validation-single-pass.md`](f100-name-validation-single-pass.md) —— 名字校验：七类共用字符白名单、表名独立错误类型、命名空间两条结构规则、报错前净化
 - **v2 新增**：[`f115-server-info-provenance-structs.md`](f115-server-info-provenance-structs.md) —— 服务端构建身份三件套与 Display 兜底、ServerInfo 的八字段（三段版本 + 节点身份 + 四个配置镜像）、配置不等于实情
+- **v2 新增**：[`f116-sql-job-receipt-row.md`](f116-sql-job-receipt-row.md) —— ReceiptRow 的「恰好一行」读法（saturating_add、候选、filter）；job_id 的缺列/空串/空值/空白/类型五种情形
