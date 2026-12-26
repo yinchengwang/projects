@@ -128,6 +128,7 @@ Bleve 不是服务，是库——没有进程、没有网络协议、没有集�
 - **v2 新增**：[`f39-unique-term-filter.md`](f39-unique-term-filter.md) —— UniqueTermFilter 去重：一遍扫描、map 记见过、只留首次出现、就地压紧返回 input[:j]
 - **v2 新增**：[`f40-reverse-filter-rune-order.md`](f40-reverse-filter-rune-order.md) —— reverse token filter：按字素（rune + Mn/Me/Mc 组合记号）整块倒序，不按字节倒
 - **v2 新增**：[`f41-token-filters-length-truncate-keyword-apostrophe.md`](f41-token-filters-length-truncate-keyword-apostrophe.md) —— 四个小 token 过滤器：length 按 rune 数筛、truncate_token 删尾留头、keyword_marker 打标、apostrophe 截撇号
+- **v2 新增**：[`f42-hierarchy-prefix-filter.md`](f42-hierarchy-prefix-filter.md) —— hierarchy token filter：按分隔符逐级拼出前缀词，soFar 跨 token 累积、到 maxLevels 提前 return
 
 ## 关键取舍
 
