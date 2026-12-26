@@ -127,6 +127,7 @@ Java 写的分布式搜索与分析引擎：以 Lucene 段为存储单位，靠�
 - **v2 新增**：[`f30-recovery-post-flush.md`](f30-recovery-post-flush.md) —— 恢复末段 translog 重放后由 onAfterTranslogRecovery 回调触发 flush，固化提交点并回收旧日志
 
 - **v2 新增**：[`f31-merge-policy-role.md`](f31-merge-policy-role.md) —— MergePolicy 挑合并伙伴控制段数与写放大：tiered 默认策略、包装链、forced 与 regular 的分叉
+- **v2 新增**：[`f55-weighted-routing-request-builders.md`](f55-weighted-routing-request-builders.md) —— 加权路由的 ClusterDeleteWeightedRoutingRequestBuilder 与 ClusterGetWeightedRoutingRequestBuilder：setVersion / setRequestLocal / setAwarenessAttribute；两个 Action 类的 NAME 与 INSTANCE
 
 ## 关键取舍
 
