@@ -207,3 +207,4 @@ Elasticsearch 把 Lucene 的段式倒排索引包装成一个可水平扩展的�
 - **v2 新增**：[`f45-computed-key-sort-field-segment-roundtrip.md`](f45-computed-key-sort-field-segment-roundtrip.md) —— 计算键排序壳：两处拒绝算键、一处恒报有序、三字段读写往返与哨兵取值
 - **v2 新增**：[`f46-injection-spec-parameter-record.md`](f46-injection-spec-parameter-record.md) —— 注入三阶段的规格 record：紧凑构造器断言、两份参数类型、避开 toString 的既有实例
 - **v2 新增**：[`f47-probes-load-reflect-and-readiness-empty-request.md`](f47-probes-load-reflect-and-readiness-empty-request.md) —— 反射探测负载与负一哨兵、缩放保持负值、空请求的四个委托方法、ImpactArea 展示值
+- **v2 新增**：[`f48-node-features-consolidation-and-ratchet.md`](f48-node-features-consolidation-and-ratchet.md) —— 节点特性合并与判重、Map.copyOf 不可变、棘轮与兼容边界标志、ShardLock 的幂等 close
