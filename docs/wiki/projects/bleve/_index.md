@@ -121,6 +121,7 @@ Bleve 不是服务，是库——没有进程、没有网络协议、没有集�
 - **v2 新增**：[`f21-bitset-bucket-and-invert-tail.md`](f21-bitset-bucket-and-invert-tail.md) —— 移位定位、取反后的尾巴清理、排除名单只挡写入、init 里量类型大小
 - **v2 新增**：[`f22-interleave-morton-bits-and-float-transposition.md`](f22-interleave-morton-bits-and-float-transposition.md) —— 五步散位与交错、Deinterleave 的反序、Float64ToInt64 保序变换、可替换 JSON 函数
 - **v2 新增**：[`f23-index-alias-modes-and-error-enum.md`](f23-index-alias-modes-and-error-enum.md) —— 别名的两种形态与三个原子方法、Error 整数枚举与缺一条目的消息表、IndexStats 登记表与 vectors 构建标签
+- **v2 新增**：[`f24-token-frequency-and-index-stats.md`](f24-token-frequency-and-index-stats.md) —— 词频表的两把开关（词向量与频次规范）、跳过频次不等于不建条目；IndexStats 的读写锁、两个原子计数与整表 JSON 输出
 
 ## 关键取舍
 
