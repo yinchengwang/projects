@@ -205,3 +205,4 @@ Elasticsearch 把 Lucene 的段式倒排索引包装成一个可水平扩展的�
 - **v2 新增**：[`f43-local-checkpoint-bitset-blocks.md`](f43-local-checkpoint-bitset-blocks.md) —— 本地检查点：1024 号一块的位图、整块填满即释放内部位图、两条记账路径各推各的检查点
 - **v2 新增**：[`f44-translog-checkpoint-eight-fields-trim.md`](f44-translog-checkpoint-eight-fields-trim.md) —— 检查点八字段：三条方向不等式、裁剪上界与可见上界分离、先校验后解析的读路径
 - **v2 新增**：[`f45-computed-key-sort-field-segment-roundtrip.md`](f45-computed-key-sort-field-segment-roundtrip.md) —— 计算键排序壳：两处拒绝算键、一处恒报有序、三字段读写往返与哨兵取值
+- **v2 新增**：[`f46-injection-spec-parameter-record.md`](f46-injection-spec-parameter-record.md) —— 注入三阶段的规格 record：紧凑构造器断言、两份参数类型、避开 toString 的既有实例
