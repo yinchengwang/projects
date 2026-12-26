@@ -133,6 +133,7 @@ Quickwit 的定位是一句话能说清的：它不做倒排索引，它把 tant
 - **v2 新增**：[`f35-wait-drop-guard-oneshot.md`](f35-wait-drop-guard-oneshot.md) —— WaitHandle 与 WaitDropGuard：一条 oneshot 通道、守卫丢弃即关闭、wait 吞掉结果；用来「等一个 ingest 完成」
 - **v2 新增**：[`f47-merge-scratch-handoff.md`](f47-merge-scratch-handoff.md) —— MergeScratch 四字段合并现场：下载方构造发送、执行方解构（忽略下载目录）并 as_operation
 - **v2 新增**：[`f48-merge-statistics-snapshot.md`](f48-merge-statistics-snapshot.md) —— MergeStatistics：五个公开字段，add_actor_counters 累加两个计数器（上传数原子读），三个 set_* 覆盖
+- **v2 新增**：[`f49-janitor-error-service-error.md`](f49-janitor-error-service-error.md) —— quickwit-janitor 的 JanitorError：三个变体与 error_code 的映射（Internal / BadRequest / 底层转调）
 
 ## 源码落点
 
