@@ -71,6 +71,7 @@ Java 写的分布式搜索与分析引擎：以 Lucene 段为存储单位，靠�
 - **v2 新增**：[`f40-tracer-factory-optional-chain-and-noop.md`](f40-tracer-factory-optional-chain-and-noop.md) —— Optional 映射链与单例空实现、关闭只关一次的原子闸门、三行转发与包级类
 - **v2 新增**：[`f41-stream-limiter-pause-and-priority-levels.md`](f41-stream-limiter-pause-and-priority-levels.md) —— 流限速的攒数–门槛–清零–通知、六级优先级枚举的声明次序与字节值、分包取流的位置与大小
 - **v2 新增**：[`f42-blobstore-small-types-and-delete-result.md`](f42-blobstore-small-types-and-delete-result.md) —— 删除结果的不可变累加、内容加版本令牌、两方法元数据口子、两个父类不同的失败类型
+- **v2 新增**：[`f43-input-stream-with-metadata-closeable.md`](f43-input-stream-with-metadata-closeable.md) —— InputStreamWithMetadata：两个 final 字段、两个读法、close 只关流且判空；流可为空与元数据不判空的不对称
 
 - **v2 新增**：[`f02-immutable-segment.md`](f02-immutable-segment.md) —— 段不可变：写入追加、refresh 换可见、合并重写与提交点回收
 - **v2 新增**：[`f03-segment-infos-commit-point.md`](f03-segment-infos-commit-point.md) —— segments_N 提交点、safe/last 提交与重启恢复基座
