@@ -160,6 +160,7 @@ Typesense 的自我定位写在仓根的 `DESIGN.md` 里，七条动机几乎每
 - **v2 新增**：[`f34-cvt-trie-leaf-partial-prefix.md`](f34-cvt-trie-leaf-partial-prefix.md) —— 只实现叶子分支的前缀树：指针低位存标签、叶子块三段布局、写与读完成度不一致
 - **v2 新增**：[`f35-file-utils-hardlink-copy-move.md`](f35-file-utils-hardlink-copy-move.md) —— 目录复制先硬链接再复制、不递归枚举、移动的自引用守卫、双缓冲指针交换
 - **v2 新增**：[`f36-app-metrics-double-buffer-rps-latency.md`](f36-app-metrics-double-buffer-rps-latency.md) —— 四张稀疏哈希表的双缓冲与读写锁、计数除窗口得速率、均值与防除零、输出补零
+- **v2 新增**：[`f37-option-result-and-stackprinter.md`](f37-option-result-and-stackprinter.md) —— Option 的两条成功路径与删掉的默认构造、StackPrinter 的两段式符号化与 popen 读输出
 
 ## 源码落点
 
