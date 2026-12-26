@@ -98,6 +98,7 @@ Sonic 是「只存 id 的轻量搜索索引」——用一条自定义 TCP 文�
 - **v2 新增**：[`f24-flusho-object-batch-erase.md`](f24-flusho-object-batch-erase.md) —— flusho 的三跳解析与单次写批、池读守卫与存储写锁、元数据元组与类型别名
 - **v2 新增**：[`f25-executor-macros-lock-guard-expansion.md`](f25-executor-macros-lock-guard-expansion.md) —— 三个宏的展开（克隆 + 守卫 + 下划线绑定）、为何先克隆、`_` 与 `_name` 的差别、记录型与返回型两种失败
 - **v2 新增**：[`f26-pretty-rwlock-and-query-types.md`](f26-pretty-rwlock-and-query-types.md) —— AsPrettyRwLock 的三种试读结果与按大小分的内联打印；查询侧的五个别名、两个元组与 QueryGenericLang 的两变体
+- **v2 新增**：[`f27-executor-suggest-word.md`](f27-executor-suggest-word.md) —— Executor::suggest：只认恰好一个词、原始长度定容错/归一化前缀、结果只吐键；拿不到图或词数不对给 Err(())
 
 ## 源码落点
 
