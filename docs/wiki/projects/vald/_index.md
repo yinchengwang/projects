@@ -167,6 +167,7 @@ refs:
 - **v2 新增**：[`f98-thin-wrapper-packages-parse-semantics.md`](f98-thin-wrapper-packages-parse-semantics.md) —— 极薄收拢包：空串零值语义、errors.Join 两层错误、ParseWithDefault 的空串修正、类型别名与构造函数转发
 - **v2 新增**：[`f99-compress-four-methods-two-uses.md`](f99-compress-four-methods-two-uses.md) —— 压缩接口四个方法的两类用法、默认选项在前、lz4 的 -1 映射、零拷贝向量判等
 - **v2 新增**：[`f100-cache-duration-options-and-gache-factory.md`](f100-cache-duration-options-and-gache-factory.md) —— 函数式选项的三条静默退回规则、检查周期多一道非正校验、只认 gache 的类型枚举与唯一会报错的构造分支
+- **v2 新增**：[`f101-vald-client-conn-cache-and-options.md`](f101-vald-client-conn-cache-and-options.md) —— ConnCache 的三支（空连接给哑客户端、命中不建、LoadOrCompute）与插入时的清理；WithAddrs 是追加、WithClient 非空才覆盖
 - **v2 新增**：[`f64-backup-hook-lifecycle.md`](f64-backup-hook-lifecycle.md) —— backup 钩子生命周期：BeforeProcess 可替换上下文并短路整次备份，AfterProcess 只在写入器 Close 成功后运行、拿完整 Bytes 与时间，失败无法回滚已提交对象
 
 ## 源码落点
