@@ -206,3 +206,4 @@ USearch 与主核（多模态数据库内核）在五个核心问题上给出同
 - **v2 新增**：[`f87-ram-reshard-pack-and-split.md`](f87-ram-reshard-pack-and-split.md) —— RAM 重分片：目标数决定打包或拆分、关索引保证行数、拆分窗口与提交括号
 - **v2 新增**：[`f88-sequence-alphabet-byte-similarity-tables.md`](f88-sequence-alphabet-byte-similarity-tables.md) —— 字节字母表：24×24 摊成 256×256、大小写折叠与归一、DNA 用最低位区分转换与颠换
 - **v2 新增**：[`f89-sanitizer-abi-four-branches.md`](f89-sanitizer-abi-four-branches.md) —— 消毒器 ABI 垫片：三套实现同签名、只注解不创建、acquire/release 补回被遮挡的边、容器投毒窗口
+- **v2 新增**：[`f90-shapes-codec-pose-pack-roundtrip.md`](f90-shapes-codec-pose-pack-roundtrip.md) —— 点云姿态与打包的往返、两个宽度一个形状、对齐断言、视图的静默截断
