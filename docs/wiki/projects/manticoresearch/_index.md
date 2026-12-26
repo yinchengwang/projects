@@ -121,6 +121,7 @@ Manticore Search 是 Sphinx 搜索库的现代分支：一个把「倒排索引 
 - **v2 新增**：[`f27-gcm-nonce-replay-window.md`](f27-gcm-nonce-replay-window.md) —— 集群加密 nonce：方向位与编号共用一个字、启动号时间加随机、256 位滑动窗口防重放
 - **v2 新增**：[`f28-grant-wildcard-perm-resolution.md`](f28-grant-wildcard-perm-resolution.md) —— 授权判定：精确/通配命中即返回、空目标 deny 只在无 allow 时生效、备份兜底与无限制档的 deny 优先
 - **v2 新增**：[`f29-skiplist-cache-keyed-by-index-and-word.md`](f29-skiplist-cache-keyed-by-index-and-word.md) —— 跳表缓存：两段键的 CRC32 续算、按载荷字节计费、未启用用空指针表达、按索引谓词清除
+- **v2 新增**：[`f30-bitmap-backend-dispatch-table.md`](f30-bitmap-backend-dispatch-table.md) —— 位图后端函数表：进程级选序、七个契约条款、模板只认八个原语、匿名命名空间防跨单元合并
 
 | 路径 | 符号 | 作用 |
 |---|---|---|
