@@ -106,6 +106,7 @@ refs:
 - **v2 新增**：[`f42-autobatch-primary-key-guard.md`](f42-autobatch-primary-key-guard.md) —— 自动批的主键守卫：未指定、待定与明确名称的三层约束，以及冲突时为何断开批次
 - **v2 新增**：[`f43-file-store-temp-then-persist.md`](f43-file-store-temp-then-persist.md) —— 更新文件的两段生命：临时名写入、改名落位、点开头即未完成的目录约定
 - **v2 新增**：[`f44-roaring-bitmap-length-codecs.md`](f44-roaring-bitmap-length-codecs.md) —— 位图长度三解码器：平铺除法、容器逐个累加、按字节长度反推编码方式
+- **v2 新增**：[`f45-refcell-yield-and-rayon-init.md`](f45-refcell-yield-and-rayon-init.md) —— 借用失败的礼让循环与三个出口、并行初始化的一次错误收敛、两种错误的两种寿命
 - **v2 新增**：[`f33-flatten-json-path-collision.md`](f33-flatten-json-path-collision.md) —— 嵌套 JSON 扁平化：两遍收集再补位、路径碰撞并成数组、数组层级压平面对象层级保留
 
 ## 关键取舍
