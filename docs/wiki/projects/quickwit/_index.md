@@ -130,6 +130,7 @@ Quickwit 的定位是一句话能说清的：它不做倒排索引，它把 tant
 - **v2 新增**：[`f32-query-dsl-string-or-struct-and-not-nan-boost.md`](f32-query-dsl-string-or-struct-and-not-nan-boost.md) —— 手写访问者接两种写法、deserialize_any 与 MapAccessDeserializer、NotNaNf32 挡 NaN 与手写 Eq
 - **v2 新增**：[`f33-split-stream-and-postgres-metrics.md`](f33-split-stream-and-postgres-metrics.md) —— 自引用 SplitStream 的三个字段与 Pin 的两处、四个连接标尺的口径（活跃含空闲）、四个解析器错误变体与延迟指标
 - **v2 新增**：[`f34-tower-rate-change-and-mod-reexports.md`](f34-tower-rate-change-and-mod-reexports.md) —— 率的两数定义与两条 panic、rescale 的 u128 乘除、可克隆的 Change 与 tower 模块的 re-export 面
+- **v2 新增**：[`f35-wait-drop-guard-oneshot.md`](f35-wait-drop-guard-oneshot.md) —— WaitHandle 与 WaitDropGuard：一条 oneshot 通道、守卫丢弃即关闭、wait 吞掉结果；用来「等一个 ingest 完成」
 
 ## 源码落点
 
