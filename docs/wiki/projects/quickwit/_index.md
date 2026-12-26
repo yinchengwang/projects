@@ -126,6 +126,7 @@ Quickwit 的定位是一句话能说清的：它不做倒排索引，它把 tant
 - **v2 新增**：[`f28-rendezvous-affinity-hash-order.md`](f28-rendezvous-affinity-hash-order.md) —— 亲和性哈希：一个状态喂两次、反向包装降序、增删节点只影响局部；附 TypeMap 与随机后缀
 - **v2 新增**：[`f29-path-hasher-separator-and-cpu-floor.md`](f29-path-hasher-separator-and-cpu-floor.md) —— 路径哈希的分隔字节与叶子/中间之分、可克隆哈希器、CPU 数四层回退与毫核解析
 - **v2 新增**：[`f30-put-payload-range-stream-and-stable-deref.md`](f30-put-payload-range-stream-and-stable-deref.md) —— 上传负载的两个必须方法与两条默认实现、给 trait 对象加克隆、StableDeref 包装与孤儿规则
+- **v2 新增**：[`f31-tower-box-service-clone-and-box-layer.md`](f31-tower-box-service-clone-and-box-layer.md) —— BoxService/BoxLayer 的类型擦除与可克隆、BoxFuture 与 BoxError 别名、Change 替代品
 
 ## 源码落点
 
