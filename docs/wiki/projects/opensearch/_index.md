@@ -68,6 +68,7 @@ Java 写的分布式搜索与分析引擎：以 Lucene 段为存储单位，靠�
 - **v2 新增**：[`f37-seqno-sentinels-min-max.md`](f37-seqno-sentinels-min-max.md) —— 序号哨兵：-1 无操作 / -2 未分配、min/max 的先认哨兵、三个 checkpoint 只有一条必然不等式
 - **v2 新增**：[`f38-segment-replication-stats-lag-ledger-version-guard.md`](f38-segment-replication-stats-lag-ledger-version-guard.md) —— 段复制滞后账本：只统计主分片、两层并发累加、输出可读串、版本号决定字段写不写
 - **v2 新增**：[`f39-bucketed-directory-child-prefix-filter.md`](f39-bucketed-directory-child-prefix-filter.md) —— 目录包装只过滤列全部：前缀约定剔子层条目、其余透传；附两个纯接口契约
+- **v2 新增**：[`f40-tracer-factory-optional-chain-and-noop.md`](f40-tracer-factory-optional-chain-and-noop.md) —— Optional 映射链与单例空实现、关闭只关一次的原子闸门、三行转发与包级类
 
 - **v2 新增**：[`f02-immutable-segment.md`](f02-immutable-segment.md) —— 段不可变：写入追加、refresh 换可见、合并重写与提交点回收
 - **v2 新增**：[`f03-segment-infos-commit-point.md`](f03-segment-infos-commit-point.md) —— segments_N 提交点、safe/last 提交与重启恢复基座
