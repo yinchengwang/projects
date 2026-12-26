@@ -232,3 +232,4 @@ LanceDB 与主核（多模态数据库内核 `engine/db/`）在五个核心问�
 - **v2 新增**：[`f115-server-info-provenance-structs.md`](f115-server-info-provenance-structs.md) —— 服务端构建身份三件套与 Display 兜底、ServerInfo 的八字段（三段版本 + 节点身份 + 四个配置镜像）、配置不等于实情
 - **v2 新增**：[`f116-sql-job-receipt-row.md`](f116-sql-job-receipt-row.md) —— ReceiptRow 的「恰好一行」读法（saturating_add、候选、filter）；job_id 的缺列/空串/空值/空白/类型五种情形
 - **v2 新增**：[`f117-remote-module-surface-and-job-id.md`](f117-remote-module-surface-and-job-id.md) —— remote 模块门面（十二个子模块、pub use 重导出、三个内容类型常量）与 extract_job_id（解析 JSON、取非空 job_id，四种失败都 None）
+- **v2 新增**：[`f118-polars-arrow-c-ffi-convertors.md`](f118-polars-arrow-c-ffi-convertors.md) —— Polars↔Arrow 的 C FFI 零拷贝转换：schema 往返 + RecordBatch→DataFrame + 数组单向
