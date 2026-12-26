@@ -114,6 +114,7 @@ Rust 全文检索库：把文档集建成「一组不可变段 + FST 词典 + �
 - **v2 新增**：[`f25-exp-unrolled-list-arena-doubling.md`](f25-exp-unrolled-list-arena-doubling.md) —— 倒排写入的链表与 arena：块大小指数增长到 32KB 封顶、块尾存链节、32 位地址的 12/20 位段划分
 - **v2 新增**：[`f26-footer-magic-length-guards.md`](f26-footer-magic-length-guards.md) —— 文件页脚：先计数再写长度、四步校验从便宜到昂贵、两把锁的等待策略差异
 - **v2 新增**：[`f27-ram-directory-memory-accounting.md`](f27-ram-directory-memory-accounting.md) —— 内存目录的写者记账：按容量、一万字节阈值上报、释放只减已上报、两张表的可见性
+- **v2 新增**：[`f28-custom-options-and-empty-tokenizer.md`](f28-custom-options-and-empty-tokenizer.md) —— 空分词器与它的占位词元、自定义字段选项的两条 serde 注解让 null 与缺省等价
 
 ## 源码落点
 
