@@ -117,6 +117,7 @@ Bleve 不是服务，是库——没有进程、没有网络协议、没有集�
 - **v2 新增**：[`f17-geo-haversine-sloppy-tables.md`](f17-geo-haversine-sloppy-tables.md) —— 地理距离近似：补角余弦版半正矢、按平均纬度查地球直径、非法纬度静默降级为零
 - **v2 新增**：[`f18-fusion-rrf-rsf-window.md`](f18-fusion-rrf-rsf-window.md) —— 分数融合：RRF 名次倒数、RSF 窗口内归一与分母为零兜底、两个比较器的决胜层次
 - **v2 新增**：[`f19-nil-receiver-boost-default-and-bits-sort-key.md`](f19-nil-receiver-boost-default-and-bits-sort-key.md) —— 空接收者上的 boost 默认值、JSON 省略与 GoString，以及浮点位模式翻低 63 位成可排序整数
+- **v2 新增**：[`f20-build-tag-hooks-and-json-seam.md`](f20-build-tag-hooks-and-json-seam.md) —— 构建标签的两份同名实现（含空函数）与可替换的 JSON 编解码接缝
 
 ## 关键取舍
 
