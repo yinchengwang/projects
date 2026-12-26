@@ -123,6 +123,7 @@ Manticore Search 是 Sphinx 搜索库的现代分支：一个把「倒排索引 
 - **v2 新增**：[`f29-skiplist-cache-keyed-by-index-and-word.md`](f29-skiplist-cache-keyed-by-index-and-word.md) —— 跳表缓存：两段键的 CRC32 续算、按载荷字节计费、未启用用空指针表达、按索引谓词清除
 - **v2 新增**：[`f30-bitmap-backend-dispatch-table.md`](f30-bitmap-backend-dispatch-table.md) —— 位图后端函数表：进程级选序、七个契约条款、模板只认八个原语、匿名命名空间防跨单元合并
 - **v2 新增**：[`f31-fnv64-three-variants-and-base64-padding.md`](f31-fnv64-three-variants-and-base64-padding.md) —— FNV 的三种写法（基准对照、带长度、读到零）、uPrev 可接续、Base64 补位公式 (3 - n % 3) % 3
+- **v2 新增**：[`f32-fastlog-destructor-emits-log.md`](f32-fastlog-destructor-emits-log.md) —— 两个靠析构输出日志的缓冲、头插法链表与 Print 的 Debug 级别、Swap 的 noexcept
 
 | 路径 | 符号 | 作用 |
 |---|---|---|
