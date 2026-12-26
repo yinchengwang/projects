@@ -109,6 +109,7 @@ refs:
 - **v2 新增**：[`f45-refcell-yield-and-rayon-init.md`](f45-refcell-yield-and-rayon-init.md) —— 借用失败的礼让循环与三个出口、并行初始化的一次错误收敛、两种错误的两种寿命
 - **v2 新增**：[`f46-permissive-json-pointer-contained-in-and-array-descend.md`](f46-permissive-json-pointer-contained-in-and-array-descend.md) —— 宽松路径的整查与按点拆后缀、两头都算包含的剪枝、数组透明与下标栈、更新文件的临时落盘约定
 - **v2 新增**：[`f47-routes-macro-path-attribute-proxy.md`](f47-routes-macro-path-attribute-proxy.md) —— 属性宏的三条拒绝与原样代理、按函数名生成结构体、请求体三分支
+- **v2 新增**：[`f48-build-info-describe-tag-classification.md`](f48-build-info-describe-tag-classification.md) —— 四种标签归类与三条解析规则、option_env 九个缺值路、build.rs 的 vergen 与 MEILI_NO_VERGEN
 - **v2 新增**：[`f33-flatten-json-path-collision.md`](f33-flatten-json-path-collision.md) —— 嵌套 JSON 扁平化：两遍收集再补位、路径碰撞并成数组、数组层级压平面对象层级保留
 
 ## 关键取舍
