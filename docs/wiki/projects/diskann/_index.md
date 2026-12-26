@@ -247,3 +247,4 @@ DiskANN 与主核（多模态数据库内核 `engine/db/`）在五个核心问�
 - **v2 新增**：[`f98-allocator-forwarding-alignment.md`](f98-allocator-forwarding-alignment.md) —— 分配器两方法契约、零字段错误、转发时布局改回去、对齐指数化
 - **v2 新增**：[`f99-tracked-logging-macros.md`](f99-tracked-logging-macros.md) —— 四个带调用方位置的日志宏、file!/line! 不认 track_caller、两个自定义字段与读日志的优先次序、不开功能时的「只校验格式」替身
 - **v2 新增**：[`f100-vector-id-trait-and-local-counter.md`](f100-vector-id-trait-and-local-counter.md) —— VectorId 特质的十四个约束与 blanket 实现（文档建议优先 u32）；Counter 的 Relaxed 加减与 LocalCounter 的「本地攒、析构写回」
+- **v2 新增**：[`f101-async-tools-around-iter.md`](f101-async-tools-around-iter.md) —— 环形窗口迭代器 Around：skip 中心、长度上限 n-1、越界静默夹取、ExactSizeIterator、get_unchecked（附 DynamicBalancer 原子计数器）
