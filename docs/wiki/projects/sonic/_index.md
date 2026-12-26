@@ -96,6 +96,7 @@ Sonic 是「只存 id 的轻量搜索索引」——用一条自定义 TCP 文�
 - **v2 新增**：[`f22-as-pretty-lock-and-zero-sized-inline.md`](f22-as-pretty-lock-and-zero-sized-inline.md) —— 调试打印用试锁拿三态、按数据大小分流输出、repr(transparent) 的引用包装
 - **v2 新增**：[`f23-serde-env-var-indirection-and-none-string.md`](f23-serde-env-var-indirection-and-none-string.md) —— env 写法的整串正则、描名取值与缺变量 panic、none 字符串当空值、untagged 枚举技巧
 - **v2 新增**：[`f24-flusho-object-batch-erase.md`](f24-flusho-object-batch-erase.md) —— flusho 的三跳解析与单次写批、池读守卫与存储写锁、元数据元组与类型别名
+- **v2 新增**：[`f25-executor-macros-lock-guard-expansion.md`](f25-executor-macros-lock-guard-expansion.md) —— 三个宏的展开（克隆 + 守卫 + 下划线绑定）、为何先克隆、`_` 与 `_name` 的差别、记录型与返回型两种失败
 
 ## 源码落点
 
