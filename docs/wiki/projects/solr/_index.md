@@ -106,6 +106,7 @@ Solr 把 Lucene 的段式倒排索引包装成一台可配置、可分布、可�
 - **v2 新增**：[`f27-block-cache-bank-empties.md`](f27-block-cache-bank-empties.md) —— 块缓存：银行位图原子占位、maxEntries 少一留空块、已有块拒写、fetch 读后判移除
 - **v2 新增**：[`f28-hash-range-query-two-phase-cache.md`](f28-hash-range-query-two-phase-cache.md) —— 哈希区间过滤：两阶段迭代器、按 leaf 的整段哈希缓存、缓存缺失只降速不改结果
 - **v2 新增**：[`f29-query-limit-timeout-cancellation-interface.md`](f29-query-limit-timeout-cancellation-interface.md) —— 查询限额三件套：继承超时接口的限额契约、逐文档检查的取消开关、可退出异常的子类
+- **v2 新增**：[`f30-marker-interfaces-and-metric-tiers.md`](f30-marker-interfaces-and-metric-tiers.md) —— 标记接口承载语义：字段类型两层标记、指标三层泛型、请求族与提案式工厂
 
 ## 关键取舍
 
