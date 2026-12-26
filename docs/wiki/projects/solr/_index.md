@@ -108,6 +108,7 @@ Solr 把 Lucene 的段式倒排索引包装成一台可配置、可分布、可�
 - **v2 新增**：[`f29-query-limit-timeout-cancellation-interface.md`](f29-query-limit-timeout-cancellation-interface.md) —— 查询限额三件套：继承超时接口的限额契约、逐文档检查的取消开关、可退出异常的子类
 - **v2 新增**：[`f30-marker-interfaces-and-metric-tiers.md`](f30-marker-interfaces-and-metric-tiers.md) —— 标记接口承载语义：字段类型两层标记、指标三层泛型、请求族与提案式工厂
 - **v2 新增**：[`f31-block-cache-key-and-unit-enum.md`](f31-block-cache-key-and-unit-enum.md) —— 可变键的克隆约定、手写散列三处要点、访问计数从负一开始、计量单位的符号串
+- **v2 新增**：[`f32-shard-request-response-doc-merge-strategy.md`](f32-shard-request-response-doc-merge-strategy.md) —— 分片请求的十六位用途掩码、响应不能实现 equals 的理由、ShardDoc 按 id 判等、MergeStrategy 的代价排序
 
 ## 关键取舍
 
