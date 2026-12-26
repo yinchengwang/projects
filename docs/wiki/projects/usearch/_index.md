@@ -209,3 +209,4 @@ USearch 与主核（多模态数据库内核）在五个核心问题上给出同
 - **v2 新增**：[`f90-shapes-codec-pose-pack-roundtrip.md`](f90-shapes-codec-pose-pack-roundtrip.md) —— 点云姿态与打包的往返、两个宽度一个形状、对齐断言、视图的静默截断
 - **v2 新增**：[`f91-metal-walk-extents-and-counter-words.md`](f91-metal-walk-extents-and-counter-words.md) —— Metal 侧三个步幅、按并发路数均分的 walk_width、成对计数与补到偶数的对齐
 - **v2 新增**：[`f92-world-private-and-world-mpi.md`](f92-world-private-and-world-mpi.md) —— world 接口的两种实现：单进程 barrier 直接返回、gather 是 memcpy；MPI 构造里 MPI_Init 与共享内存拆节点小组、barrier 是逻辑或全归约
+- **v2 新增**：[`f93-yyjson-pin-and-mingw-toolchain.md`](f93-yyjson-pin-and-mingw-toolchain.md) —— yyjson 的 CMake 针脚（0.13.0 提交、EXCLUDE_FROM_ALL/SYSTEM、关安装、PIC、补别名）与 Windows x64 MinGW 交叉工具链（主机 clang、mingw-ar/ranlib、lld -static、FIND_ROOT_PATH）
