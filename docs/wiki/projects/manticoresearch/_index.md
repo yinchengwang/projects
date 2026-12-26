@@ -126,6 +126,7 @@ Manticore Search 是 Sphinx 搜索库的现代分支：一个把「倒排索引 
 - **v2 新增**：[`f32-fastlog-destructor-emits-log.md`](f32-fastlog-destructor-emits-log.md) —— 两个靠析构输出日志的缓冲、头插法链表与 Print 的 Debug 级别、Swap 的 noexcept
 - **v2 新增**：[`f33-string-set-and-warn-varargs.md`](f33-string-set-and-warn-varargs.md) —— StringSet 的私有继承与选择性 using、operator[] 被改成「查」、空串哈希硬编码；sphWarn 的 format 注解与三句输出、sphAssert 的平台条件
 - **v2 新增**：[`f34-pseudo-sharding-threads-and-chunk-ctx.md`](f34-pseudo-sharding-threads-and-chunk-ctx.md) —— 线程按权重比例分配（封顶为一的跳过、封顶为负的另算一轮）；上下文合并：搬排序器、四种语义并元数据、借用与拥有两套
+- **v2 新增**：[`f35-task-flush-binlog-and-malloc-trim.md`](f35-task-flush-binlog-and-malloc-trim.md) —— 两个自我重排的周期任务：StartRtBinlogFlushing/ScheduleFlushBinlogNext（NextFlushTimestamp、sphInterrupted）、ScheduleMallocTrim（固定周期常量、上次时间戳、无 malloc_trim 时空实现）
 
 | 路径 | 符号 | 作用 |
 |---|---|---|
