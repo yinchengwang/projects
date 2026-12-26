@@ -163,6 +163,7 @@ refs:
 - **v2 新增**：[`f94-recall-calc-prefix-membership.md`](f94-recall-calc-prefix-membership.md) —— 共享集合召回：有限前缀、参照 ID 映射、命中删除与条目分母
 - **v2 新增**：[`f95-compress-vector-stream-two-interfaces.md`](f95-compress-vector-stream-two-interfaces.md) —— 向量压缩的四条实现：gob 在前压缩在后，字节接口必须显式收尾，流接口在关闭时合并两段责任
 - **v2 新增**：[`f96-io-copier-ctx-wrappers.md`](f96-io-copier-ctx-wrappers.md) —— io 包装：拷贝先问整体转移能力、缓冲池化与容量门槛、上下文只查取消且在关闭时强制释放底层
+- **v2 新增**：[`f97-generic-pool-victim-two-ring-chain.md`](f97-generic-pool-victim-two-ring-chain.md) —— 泛型对象池：private 槽、无锁环形队列的两端所有权、GC 两轮 victim 老化与清理链串联
 - **v2 新增**：[`f64-backup-hook-lifecycle.md`](f64-backup-hook-lifecycle.md) —— backup 钩子生命周期：BeforeProcess 可替换上下文并短路整次备份，AfterProcess 只在写入器 Close 成功后运行、拿完整 Bytes 与时间，失败无法回滚已提交对象
 
 ## 源码落点
