@@ -245,3 +245,4 @@ Elasticsearch 把 Lucene 的段式倒排索引包装成一个可水平扩展的�
 - **v2 新增**：[`f93-transport-cluster-stats-action.md`](f93-transport-cluster-stats-action.md) —— Elasticsearch 的 TransportClusterStatsAction（节点扇出、MetadataStatsCache 缓存与远端扇出）
 - **v2 新增**：[`f94-remote-cluster-stats.md`](f94-remote-cluster-stats.md) —— Elasticsearch 远端 stats 三件套（请求、瘦身响应与处理器）
 - **v2 新增**：[`f95-search-usage-stats.md`](f95-search-usage-stats.md) —— Elasticsearch 的 SearchUsageStats 与 ExtendedSearchUsageStats（查询用量与扩展指标）
+- **v2 新增**：[`f96-nodes-stats-request.md`](f96-nodes-stats-request.md) —— Elasticsearch 的 NodesStatsRequest 与 NodesStatsRequestParameters（节点统计请求的指标范围）
