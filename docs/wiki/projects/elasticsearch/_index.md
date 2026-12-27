@@ -226,3 +226,4 @@ Elasticsearch 把 Lucene 的段式倒排索引包装成一个可水平扩展的�
 - **v2 新增**：[`f74-split-aware-requests.md`](f74-split-aware-requests.md) —— Elasticsearch 的 SplitAwareRequest 与 RetryableSplitAwareRequest（可重试的分片拆分请求）
 - **v2 新增**：[`f75-cluster-stats-features.md`](f75-cluster-stats-features.md) —— Elasticsearch 的 ClusterStatsFeatures（一个正式能力、一个测试能力）
 - **v2 新增**：[`f76-cluster-stats-request.md`](f76-cluster-stats-request.md) —— Elasticsearch 的 ClusterStatsRequest（三个 boolean 字段、构造器链、两个工厂）
+- **v2 新增**：[`f77-limiting-reader.md`](f77-limiting-reader.md) —— Elasticsearch 的 LimitingReader（读到超过上限抛 400）
