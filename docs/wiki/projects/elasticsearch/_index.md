@@ -223,3 +223,4 @@ Elasticsearch 把 Lucene 的段式倒排索引包装成一个可水平扩展的�
 - **v2 新增**：[`f71-validate-actions-add-error.md`](f71-validate-actions-add-error.md) —— Elasticsearch 的 ValidateActions.addValidationError（空则新建、加上错误、返回累加器）
 - **v2 新增**：[`f72-analyze-capabilities-set.md`](f72-analyze-capabilities-set.md) —— Elasticsearch 的 AnalyzeCapabilities：两个能力名的不可变集合
 - **v2 新增**：[`f73-request-builder-interface.md`](f73-request-builder-interface.md) —— Elasticsearch 的 RequestBuilder：请求、未来、get 与监听器
+- **v2 新增**：[`f74-split-aware-requests.md`](f74-split-aware-requests.md) —— Elasticsearch 的 SplitAwareRequest 与 RetryableSplitAwareRequest（可重试的分片拆分请求）
