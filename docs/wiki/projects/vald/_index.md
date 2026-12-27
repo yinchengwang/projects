@@ -172,6 +172,7 @@ refs:
 - **v2 新增**：[`f64-backup-hook-lifecycle.md`](f64-backup-hook-lifecycle.md) —— backup 钩子生命周期：BeforeProcess 可替换上下文并短路整次备份，AfterProcess 只在写入器 Close 成功后运行、拿完整 Bytes 与时间，失败无法回滚已提交对象
 - **v2 新增**：[`f113-sidecar-usecase-dispatch-and-backup-hook.md`](f113-sidecar-usecase-dispatch-and-backup-hook.md) —— sidecar 顶层 New 按 Mode 分派（INITCONTAINER / 兜底）与 BackupInfo、Hook 两钩子
 - **v2 新增**：[`f114-config-client-meta-bind.md`](f114-config-client-meta-bind.md) —— config 的 Client 与 Meta 两段：Bind 里 nil 就 new、字符串走 GetActualValue、Host 非空就 JoinHostPort 进 Addrs
+- **v2 新增**：[`f100-zstd-encoder-level-option.md`](f100-zstd-encoder-level-option.md) —— Vald 的 zstd.WithEncoderLevel：把 int 级别转成 zstd 选项
 
 ## 源码落点
 
