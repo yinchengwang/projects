@@ -141,9 +141,9 @@ refs:
 
 **看「第三行 `process`」**：`ProcessStats`。
 
-**看「于是表里前几行都是统计块」**。
+**表里前几行都是统计块。**
 
-**看「本节到此为止」**。
+**到此为止。**
 
 
 **看「第二张表第一行 `timestamp`」**：`out.writeVLong(timestamp)` / `timestamp = in.readVLong()`。
@@ -152,14 +152,14 @@ refs:
 
 **看「于是前两行都不走 `writeOptionalWriteable`」**。
 
-**看「本节到此为止」**。
+**到此为止。**
 
 
 **看「第二张表第三行起」**：`out.writeOptionalWriteable(os)` 等。
 
 **看「于是这些块在流里都带一个「在不在」的标记」**。
 
-**看「本节到此为止」**。
+**到此为止。**
 
 
 **看「第三张表第一行 `name`」**：`getNode().getName()`。
@@ -168,7 +168,7 @@ refs:
 
 **看「于是前两行都从 `getNode()` 取」**。
 
-**看「本节到此为止」**。
+**到此为止。**
 
 
 **看「第三张表第三行 `host`」**：`getNode().getHostName()`。
@@ -177,16 +177,16 @@ refs:
 
 **看「于是第三行是字符串、第四行是地址对象」**。
 
-**看「本节到此为止」**。
+**到此为止。**
 
 
 **看「第三张表第五行 `roles`」**：数组、`role.roleName()` 逐个。
 
 **看「第六行 `attributes`」**：仅 `isEmpty() == false` 时。
 
-**看「于是五行与六行一个总是、一个可选」**。
+**五行总是写、六行是可选的。**
 
-**看「本节到此为止」**。
+**到此为止。**
 
 
 **看「第一张表第六行 `fs`」**：`FsInfo`。
@@ -195,7 +195,7 @@ refs:
 
 **看「于是第六行在 `withNodeAllocationStats` 里被替换」**。
 
-**看「本节到此为止」**。
+**到此为止。**
 
 
 **看「第一张表第八行 `http`」**：`HttpStats`。
@@ -204,7 +204,7 @@ refs:
 
 **看「于是第九行对应的 getter 是 `getBreaker()`」**。
 
-**看「本节到此为止」**。
+**到此为止。**
 
 
 **看「第一张表第十行 `scriptStats`」**：`ScriptStats`。
@@ -213,7 +213,7 @@ refs:
 
 **看「于是第十行是源、第十一行是它派生的」**。
 
-**看「本节到此为止」**。
+**到此为止。**
 
 
 **看「第一张表第十二行 `discoveryStats`」**：`DiscoveryStats`。
@@ -222,7 +222,7 @@ refs:
 
 **看「于是这两行在 `toXContentChunked` 里一个走 `singleChunkIfPresent`、一个走 `ifPresent(...).toXContentChunked`」**。
 
-**看「本节到此为止」**。
+**到此为止。**
 
 
 **看「第一张表第十四行 `adaptiveSelectionStats`」**：`AdaptiveSelectionStats`。
@@ -231,7 +231,7 @@ refs:
 
 **看「于是第十四行走 `singleChunkIfPresent`、第十五行进最后一个 `chunk`」**。
 
-**看「本节到此为止」**。
+**到此为止。**
 
 
 **看「第一张表第十六行 `repositoriesStats`」**：`RepositoriesStats`。
@@ -240,28 +240,31 @@ refs:
 
 **看「于是最后两行都进最后一个 `chunk`」**。
 
-**看「本节到此为止」**。
+**到此为止。**
 
 
 **看「第二张表第三行「3–10」」**：`writeOptionalWriteable` 与 `readOptionalWriteable`。
 
 **看「于是表里只写了 `os` 到 `breaker` 这一段作示例」**。
 
-**看「本节到此为止」**。
+**到此为止。**
 
 
 **看「第三张表最后一行 `attributes`」**：可选对象。
 
 **看「于是它在 `isEmpty() == false` 时才出现」**。
 
-**看「本节到此为止」**。
+**到此为止。**
 
 
 **看「第三张表第五行 `roles`」**：每一项是 `role.roleName()`。
 
-**看「于是数组里是字符串、不是对象」**。
+**数组里是字符串、不是对象。**
 
-**看「本节到此为止」**
+**到此为止。**
+
+
+**第三张表第一行到第四行都由 `getNode()` 取值，第五行遍历角色、第六行遍历属性，所以首块只依赖节点对象本身。**
 
 ## 怎么实现的
 
@@ -337,14 +340,14 @@ refs:
 
 **看「于是 `indices == null` 就走 `false` 那条」**。
 
-**看「本节到此为止」**。
+**到此为止。**
 
 
 **看「`NodeStats` 的 `getTimestamp()` 写成 `return this.timestamp;`」**：带 `this.`。
 
 **看「于是 `getHostname()` 是 `return getNode().getHostName();`」**。
 
-**看「本节到此为止」**。
+**到此为止。**
 
 
 **看「`NodeStats` 的 `toXContentChunked` 里 `singleChunkIfPresent` 出现六次」**：`fs`、`breaker`、`discoveryStats`、`adaptiveSelectionStats`、`scriptCacheStats` 五处调用，加上它自己的声明共六处。
@@ -379,112 +382,117 @@ refs:
 
 **看「于是 `timestamp = in.readVLong()` 紧跟其后」**。
 
-**看「本节到此为止」**。
+**到此为止。**
 
 
 **看「`new NodeStats(in)` 里 `if (in.readBoolean()) indices = new NodeIndicesStats(in)`」**：分支。
 
 **看「于是 `indices` 读不读看那一位布尔」**。
 
-**看「本节到此为止」**。
+**到此为止。**
 
 
 **看「`scriptCacheStats = scriptStats != null ? scriptStats.toScriptCacheStats() : null`」**：派生。
 
 **看「于是它不来自流、来自 `scriptStats`」**。
 
-**看「本节到此为止」**。
+**到此为止。**
 
 
 **看「`withNodeAllocationStats` 第一个实参 `getNode()`」**：从父类取。
 
 **看「于是新对象与原对象共享同一个节点」**。
 
-**看「本节到此为止」**。
+**到此为止。**
 
 
 **看「`withNodeAllocationStats` 第二个实参 `timestamp`」**：原值。
 
 **看「于是新对象保留原时间戳」**。
 
-**看「本节到此为止」**。
+**到此为止。**
 
 
 **看「`withNodeAllocationStats` 的 `fs` 实参 `FsInfo.setEffectiveWatermarks(fs, masterThresholdSettings, getNode().isDedicatedFrozenNode())`」**：三参。
 
 **看「于是它顺带改了 `fs`」**。
 
-**看「本节到此为止」**。
+**到此为止。**
 
 
 **看「`withNodeAllocationStats` 的返回是个 `new NodeStats(...)`」**：新对象。
 
 **看「于是它只读原对象的字段、不修改」**。
 
-**看「本节到此为止」**。
+**到此为止。**
 
 
 **看「`withNodeAllocationStats` 第一个实参 `nodeAllocationStats`」**：原样传给新对象。
 
 **看「于是它不需要改变别的块」**。
 
-**看「本节到此为止」**
+**到此为止。**
 
 
 **看「`withNodeAllocationStats` 的第三个实参起一路照抄」**：`transport`、`http`、`breaker` 等。
 
 **看「于是只有 `fs` 与 `nodeAllocationStats` 两个实参不是原值」**。
 
-**看「本节到此为止」**。
+**到此为止。**
 
 
 **看「`toXContentChunked` 里 `getIndices()` 那一段走 `ifPresent(getIndices()).toXContentChunked(outerParams)`」**：一段。
 
 **看「于是 `indices` 为 `null` 时给的是 `EMPTY` 的 `toXContentChunked`」**。
 
-**看「本节到此为止」**。
+**到此为止。**
 
 
 **看「`ifPresent(getTransport()).toXContentChunked(outerParams)`」**：一段。
 
 **看「于是 `transport` 的块交给它自己去分块」**。
 
-**看「本节到此为止」**。
+**到此为止。**
 
 
 **看「`withNodeAllocationStats` 里 `FsInfo.setEffectiveWatermarks(fs, masterThresholdSettings, getNode().isDedicatedFrozenNode())` 用的 `fs` 是原字段值」**：原值。
 
 **看「于是它不先改原对象的 `fs`」**。
 
-**看「本节到此为止」**。
+**到此为止。**
 
 
 **看「`withNodeAllocationStats` 传进 `new NodeStats(...)` 的第一个实参是 `getNode()`」**：父类。
 
 **看「于是节点对象由 `getNode()` 给出」**。
 
-**看「本节到此为止」**。
+**到此为止。**
 
 
 **看「`withNodeAllocationStats` 用的是原 `timestamp` 而非 `System.currentTimeMillis()`」**：原值。
 
 **看「于是新对象与原对象的时间戳相同」**。
 
-**看「本节到此为止」**。
+**到此为止。**
 
 
 **看「`new NodeStats(in)` 里 `os = in.readOptionalWriteable(OsStats::new)` 这类调用一共十四处」**：十四。
 
 **看「于是 `scriptCacheStats` 不在其中」**。
 
-**看「本节到此为止」**。
+**到此为止。**
 
 
 **看「`readOptionalWriteable` 传的构造器引用有两类：`OsStats::new` 这类与 `ScriptStats::read` 这类」**：副产品。
 
 **看「于是读侧对每个块都用同一把钥匙」**。
 
-**看「本节到此为止」**
+**到此为止。**
+
+
+**`nodeOperation` 那边用十六个布尔拼出这些块，所以同一个请求里有的块是 `null`、有的不是，`toXContentChunked` 对 `null` 块一律用 `EMPTY` 顶替。**
+
+**`merge` 那边只补 `nodeAllocationStats` 并把 `fs` 的生效水位移正，其余的块照抄原对象。**
 
 ## 关键取舍
 
@@ -532,7 +540,7 @@ refs:
 **`singleChunkIfPresent` 五处调用（另加一处声明），`ifPresent(...).toXContentChunked(outerParams)` 六处**。
 
 
-**`toXContentChunked` 的每个实参都是一个 `Iterator` 或一个 `chunk`**。
+**`toXContentChunked` 里每个实参都是一个 `Iterator` 或一个 `chunk`**。
 
 ## 边界与常见误解
 
@@ -579,13 +587,16 @@ refs:
 - **本页没有编译或运行 Java。** 门禁只是静态检查。
 - **本页只读了 `NodeStats` 这一个类。**
 
-- **`toXContentChunked` 的返回值直接就是 `Iterators.concat(...)` 的结果。**
-- **`attributes` 是对象、`roles` 是字符串数组。**
+- **`toXContentChunked` 的返回值直接就是那个 `Iterators.concat(...)` 的结果。**
+- **`attributes` 是一个对象、`roles` 是字符串数组。**
 - **本页也不去说 `ToXContent.EMPTY` 究竟是什么东西。**
 
 - **`toXContentChunked` 里 `indices` 为 `null` 时 `ifPresent` 给的是 `ChunkedToXContent.EMPTY`、再调 `toXContentChunked(outerParams)` 拿到的就是空迭代器。**
 - **`readOptionalWriteable` 的十五处全在 `StreamInput` 构造器里。**
 - **本页只读了 `NodeStats` 这一个类、并没有去读 `BaseNodeResponse`。**
+
+- **`merge` 只补 `nodeAllocationStats` 与 `fs` 的生效水位，别的块原样保留。**
+- **`nodeOperation` 的十六个布尔里 `ALLOCATIONS` 不进 `nodeService.stats`，那个块要靠 `createActionContext` 先问 master。**
 
 ## 源码落点
 
