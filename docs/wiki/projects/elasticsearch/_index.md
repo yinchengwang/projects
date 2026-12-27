@@ -234,3 +234,4 @@ Elasticsearch 把 Lucene 的段式倒排索引包装成一个可水平扩展的�
 - **v2 新增**：[`f82-search-tier-stats.md`](f82-search-tier-stats.md) —— Elasticsearch 的 SearchTierStats（一个 int 的快照、写出 min_search_vcu）
 - **v2 新增**：[`f83-project-routing-usage-snapshot.md`](f83-project-routing-usage-snapshot.md) —— Elasticsearch 的 ProjectRoutingUsageSnapshot（十五个 long 计数、两个 add、两个子对象）
 - **v2 新增**：[`f84-remote-cluster-stats-response.md`](f84-remote-cluster-stats-response.md) —— Elasticsearch 的 RemoteClusterStatsResponse（裁剪后的集群统计、九个字段）
+- **v2 新增**：[`f85-cluster-stats-indices.md`](f85-cluster-stats-indices.md) —— Elasticsearch 的 ClusterStatsIndices（按索引归并分片、ShardStats 的最值平均）
