@@ -230,3 +230,4 @@ Elasticsearch 把 Lucene 的段式倒排索引包装成一个可水平扩展的�
 - **v2 新增**：[`f78-reload-analyzers-request.md`](f78-reload-analyzers-request.md) —— Elasticsearch 的 ReloadAnalyzersRequest（resource、preview 与流式构造）
 - **v2 新增**：[`f79-reload-analyzers-response.md`](f79-reload-analyzers-response.md) —— Elasticsearch 的 ReloadAnalyzersResponse（外层 Map、内层 ReloadDetails）
 - **v2 新增**：[`f80-cluster-stats-response.md`](f80-cluster-stats-response.md) —— Elasticsearch 的 ClusterStatsResponse（聚合节点响应、写出 JSON）
+- **v2 新增**：[`f81-tags-config-snapshot.md`](f81-tags-config-snapshot.md) —— Elasticsearch 的 TagsConfigSnapshot（一个 record 写 tags 配置片段）
