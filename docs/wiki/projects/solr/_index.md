@@ -115,6 +115,7 @@ Solr 把 Lucene 的段式倒排索引包装成一台可配置、可分布、可�
 - **v2 新增**：[`f36-v2-api-endpoint-interfaces.md`](f36-v2-api-endpoint-interfaces.md) —— V2 API 端点接口：@Path + @POST/@GET + @Operation/@RequestBody，返回 Jersey 响应模型
 - **v2 新增**：[`f37-solr-v2-endpoint-annotations.md`](f37-solr-v2-endpoint-annotations.md) —— 四个 V2 端点接口（CreateCollection / GetPublicKey / DeleteAlias / MigrateReplicas）的注解与签名
 - **v2 新增**：[`f38-node-health-endpoint-interface.md`](f38-node-health-endpoint-interface.md) —— Solr 的 NodeHealthApi：GET /node/health 与两个查询参数
+- **v2 新增**：[`f39-backup-deletion-response-body.md`](f39-backup-deletion-response-body.md) —— Solr 的 BackupDeletionResponseBody：collection 与 deleted 两个字段的响应体
 
 ## 关键取舍
 
