@@ -130,6 +130,7 @@ Manticore Search 是 Sphinx 搜索库的现代分支：一个把「倒排索引 
 - **v2 新增**：[`f36-soundex-stem-in-place.md`](f36-soundex-stem-in-place.md) —— Soundex 词干 stem_soundex：只认纯小写、一表 26 项、码 0 与重复码跳过、补零到 4 位、原地改写
 - **v2 新增**：[`f37-hyperloglog-dense-registers.md`](f37-hyperloglog-dense-registers.md) —— HyperLogLogDense_T：精度 14..18、桶数 1<<p、每桶 6 位；Add 取高位当桶、数前导零；Estimate 先线性计数再 HLL 修正
 - **v2 新增**：[`f38-taskping-smart-ping.md`](f38-taskping-smart-ping.md) —— Manticore 的 HA 智能 ping：cookie 是时间戳、超时才发、回调自续
+- **v2 新增**：[`f39-sphinxversion-product-banner.md`](f39-sphinxversion-product-banner.md) —— Manticore 的 sphinxversion：版本串、版权横幅与七个导出
 
 | 路径 | 符号 | 作用 |
 |---|---|---|
