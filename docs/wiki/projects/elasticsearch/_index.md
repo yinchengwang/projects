@@ -240,3 +240,4 @@ Elasticsearch 把 Lucene 的段式倒排索引包装成一个可水平扩展的�
 - **v2 新增**：[`f88-cluster-stats-node-response.md`](f88-cluster-stats-node-response.md) —— Elasticsearch 的 ClusterStatsNodeResponse（单节点统计响应、带版本门控的写出）
 - **v2 新增**：[`f89-cluster-stats-nodes.md`](f89-cluster-stats-nodes.md) —— Elasticsearch 的 ClusterStatsNodes（节点段统计、Counts 与 fs 去重）
 - **v2 新增**：[`f90-mapping-stats.md`](f90-mapping-stats.md) —— Elasticsearch 的 MappingStats（映射用量统计、字段类型与 runtime 字段）
+- **v2 新增**：[`f91-analysis-stats.md`](f91-analysis-stats.md) —— Elasticsearch 的 AnalysisStats（分析分量用量统计、同义词规则）
