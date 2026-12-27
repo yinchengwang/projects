@@ -113,6 +113,7 @@ Solr 把 Lucene 的段式倒排索引包装成一台可配置、可分布、可�
 - **v2 新增**：[`f34-snapshot-cli-option-mixins.md`](f34-snapshot-cli-option-mixins.md) —— 两个 picocli mixin：SnapshotNameOptions（--snapshot-name，三快照命令共用）与 RecursiveOption（-r/--recursive，ZK cp/ls/rm 用）；对照 @ArgGroup 互斥组与独立 record 参数
 - **v2 新增**：[`f35-cluster-node-lock-and-blockcache-store-interfaces.md`](f35-cluster-node-lock-and-blockcache-store-interfaces.md) —— Solr 三个小接口：Node（一个 getName）、DistributedLock（五个方法）、blockcache.Store（借还缓冲两法）
 - **v2 新增**：[`f36-v2-api-endpoint-interfaces.md`](f36-v2-api-endpoint-interfaces.md) —— V2 API 端点接口：@Path + @POST/@GET + @Operation/@RequestBody，返回 Jersey 响应模型
+- **v2 新增**：[`f37-solr-v2-endpoint-annotations.md`](f37-solr-v2-endpoint-annotations.md) —— 四个 V2 端点接口（CreateCollection / GetPublicKey / DeleteAlias / MigrateReplicas）的注解与签名
 
 ## 关键取舍
 
