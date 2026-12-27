@@ -219,3 +219,4 @@ Elasticsearch 把 Lucene 的段式倒排索引包装成一个可水平扩展的�
 - **v2 新增**：[`f67-role-restriction-forbidden.md`](f67-role-restriction-forbidden.md) —— Elasticsearch 的 ElasticsearchRoleRestrictionException：角色限制固定返回 403
 - **v2 新增**：[`f68-coordination-state-rejected.md`](f68-coordination-state-rejected.md) —— Elasticsearch 的 CoordinationStateRejectedException：协调状态拒绝、不总表示故障
 - **v2 新增**：[`f69-no-such-node-message.md`](f69-no-such-node-message.md) —— Elasticsearch 的 NoSuchNodeException：nodeId 拼进消息，交给 FailedNodeException
+- **v2 新增**：[`f70-bootstrap-exception-wrapper.md`](f70-bootstrap-exception-wrapper.md) —— Elasticsearch 的 BootstrapException：引导阶段受检异常的包装
