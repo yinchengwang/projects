@@ -102,6 +102,7 @@ Sonic 是「只存 id 的轻量搜索索引」——用一条自定义 TCP 文�
 - **v2 新增**：[`f28-transparent-wrapper-utils-macro.md`](f28-transparent-wrapper-utils-macro.md) —— 透明包装宏 impl_transparent_wrapper_utils!（base→Deref+FromStr、Debug、Display，匹配可带引用与生命周期）与 NoopU32Hasher 直通哈希器
 - **v2 新增**：[`f29-flusho-object-erase.md`](f29-flusho-object-erase.md) —— flusho 对象级删除：OID→IID→取词→批删；不存在与写失败都返回 Ok(0)
 - **v2 新增**：[`f30-executor-query-types.md`](f30-executor-query-types.md) —— Sonic executor 的 QueryGenericLang 枚举与一组类型别名、两个元组别名
+- **v2 新增**：[`f31-executor-flushc-collection-erase.md`](f31-executor-flushc-collection-erase.md) —— Sonic 的 flushc：集合级擦除、KV 与 FST 两把写锁
 
 ## 源码落点
 
