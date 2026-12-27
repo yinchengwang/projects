@@ -115,6 +115,7 @@ refs:
 - **v2 新增**：[`f51-facet-values-sort-and-ips-policy.md`](f51-facet-values-sort-and-ips-policy.md) —— FacetValuesSort 三变体与 OrderBy 双向 From；ExternalRequestResolver 先内层解析再逐个 check_socket_addr，一个不行就 BadUri
 - **v2 新增**：[`f52-dump-v2-response-error-and-meta-shapes.md`](f52-dump-v2-response-error-and-meta-shapes.md) —— dump reader v2 的两个小文件：ResponseError（驼峰、code 跳过 serde、测试才 Serialize）与 IndexUuid／DumpMeta
 - **v2 新增**：[`f53-dump-error-enum.md`](f53-dump-error-enum.md) —— dump crate 的 Error 枚举：五个变体（三个 transparent+from），错误码只有 Io 转发原码、其余都是 Internal
+- **v2 新增**：[`f54-heed-codecs-fst-set-ref-obkv.md`](f54-heed-codecs-fst-set-ref-obkv.md) —— milli 的四个 heed 编解码器：FstSet / StrRef / BytesRef / Obkv
 - **v2 新增**：[`f33-flatten-json-path-collision.md`](f33-flatten-json-path-collision.md) —— 嵌套 JSON 扁平化：两遍收集再补位、路径碰撞并成数组、数组层级压平面对象层级保留
 
 ## 关键取舍
