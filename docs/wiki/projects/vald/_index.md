@@ -174,6 +174,7 @@ refs:
 - **v2 新增**：[`f114-config-client-meta-bind.md`](f114-config-client-meta-bind.md) —— config 的 Client 与 Meta 两段：Bind 里 nil 就 new、字符串走 GetActualValue、Host 非空就 JoinHostPort 进 Addrs
 - **v2 新增**：[`f100-zstd-encoder-level-option.md`](f100-zstd-encoder-level-option.md) —— Vald 的 zstd.WithEncoderLevel：把 int 级别转成 zstd 选项
 - **v2 新增**：[`f101-zstd-option-defaults.md`](f101-zstd-option-defaults.md) —— Vald 的 zstd_option.go：默认 gob 与级别 3、两个选项工厂
+- **v2 新增**：[`f102-backup-manager-bind.md`](f102-backup-manager-bind.md) —— Vald 的 BackupManager.Bind：Client 有就 Bind、没有就 newGRPCClientConfig
 
 ## 源码落点
 
