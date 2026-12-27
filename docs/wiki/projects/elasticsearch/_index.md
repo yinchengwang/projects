@@ -221,3 +221,4 @@ Elasticsearch 把 Lucene 的段式倒排索引包装成一个可水平扩展的�
 - **v2 新增**：[`f69-no-such-node-message.md`](f69-no-such-node-message.md) —— Elasticsearch 的 NoSuchNodeException：nodeId 拼进消息，交给 FailedNodeException
 - **v2 新增**：[`f70-bootstrap-exception-wrapper.md`](f70-bootstrap-exception-wrapper.md) —— Elasticsearch 的 BootstrapException：引导阶段受检异常的包装
 - **v2 新增**：[`f71-validate-actions-add-error.md`](f71-validate-actions-add-error.md) —— Elasticsearch 的 ValidateActions.addValidationError（空则新建、加上错误、返回累加器）
+- **v2 新增**：[`f72-analyze-capabilities-set.md`](f72-analyze-capabilities-set.md) —— Elasticsearch 的 AnalyzeCapabilities：两个能力名的不可变集合
