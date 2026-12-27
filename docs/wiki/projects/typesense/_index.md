@@ -166,6 +166,7 @@ Typesense 的自我定位写在仓根的 `DESIGN.md` 里，七条动机几乎每
 - **v2 新增**：[`f51-http-client-header-blocking.md`](f51-http-client-header-blocking.md) —— HttpClient 头：私有构造单例、静态 api_key/ca_cert_path、curl 回调、五个同步动作（delete 默认超时 120000）与 post_response_async
 - **v2 新增**：[`f52-thread-local-vars.md`](f52-thread-local-vars.md) —— thread_local_vars：四个线程局部变量（写日志序号 + 三个断路搜索状态），fork 后要手初始
 - **v2 新增**：[`f53-number-t-commented-out.md`](f53-number-t-commented-out.md) —— include/number.h 里被注释掉的 number_t：is_float + intval 位模式
+- **v2 新增**：[`f54-server-utils-launch-declarations.md`](f54-server-utils-launch-declarations.md) —— Typesense 的 typesense_server_utils.h：启动期的五个自由函数与全局 server
 
 ## 源码落点
 
