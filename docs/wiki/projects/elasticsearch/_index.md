@@ -236,3 +236,4 @@ Elasticsearch 把 Lucene 的段式倒排索引包装成一个可水平扩展的�
 - **v2 新增**：[`f84-remote-cluster-stats-response.md`](f84-remote-cluster-stats-response.md) —— Elasticsearch 的 RemoteClusterStatsResponse（裁剪后的集群统计、九个字段）
 - **v2 新增**：[`f85-cluster-stats-indices.md`](f85-cluster-stats-indices.md) —— Elasticsearch 的 ClusterStatsIndices（按索引归并分片、ShardStats 的最值平均）
 - **v2 新增**：[`f86-ccs-telemetry-snapshot.md`](f86-ccs-telemetry-snapshot.md) —— Elasticsearch 的 CCSTelemetrySnapshot（CCS 遥测快照、合并节点统计）
+- **v2 新增**：[`f87-version-stats.md`](f87-version-stats.md) —— Elasticsearch 的 VersionStats（按创建版本汇总索引、分片与字节）
