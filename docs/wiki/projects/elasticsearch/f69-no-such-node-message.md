@@ -144,7 +144,7 @@ public NoSuchNodeException(StreamInput in) throws IOException {
 
 `private final String nodeId`；构造器 `(String nodeId, String msg, Throwable cause)` 里 `super(msg, cause)` 然后 `this.nodeId = nodeId`；`nodeId()` 返回它；流式构造器 `nodeId = in.readOptionalString()`；`writeTo` 写 `out.writeOptionalString(nodeId)`；`metadataToXContent` 写字段 `node_id`。
 
-<figure class="wiki-viz" data-viz="elasticsearch-f65-no-such-node-message" data-kind="flow-chart" data-title="Elasticsearch 的 NoSuchNodeException：nodeId 拼进消息，交给 FailedNodeException"></figure>
+<figure class="wiki-viz" data-viz="elasticsearch-f69-no-such-node-message" data-kind="flow-chart" data-title="Elasticsearch 的 NoSuchNodeException：nodeId 拼进消息，交给 FailedNodeException"></figure>
 
 ## 数据结构长什么样
 
