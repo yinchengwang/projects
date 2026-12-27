@@ -217,3 +217,4 @@ Elasticsearch 把 Lucene 的段式倒排索引包装成一个可水平扩展的�
 - **v2 新增**：[`f65-action-request-validation-exception.md`](f65-action-request-validation-exception.md) —— Elasticsearch 的 ActionRequestValidationException：空体类、继承 ValidationException
 - **v2 新增**：[`f66-generation-exception-three-constructors.md`](f66-generation-exception-three-constructors.md) —— Elasticsearch 的 ElasticsearchGenerationException：三个构造器、无字段无方法
 - **v2 新增**：[`f67-role-restriction-forbidden.md`](f67-role-restriction-forbidden.md) —— Elasticsearch 的 ElasticsearchRoleRestrictionException：角色限制固定返回 403
+- **v2 新增**：[`f68-coordination-state-rejected.md`](f68-coordination-state-rejected.md) —— Elasticsearch 的 CoordinationStateRejectedException：协调状态拒绝、不总表示故障
