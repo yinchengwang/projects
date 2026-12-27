@@ -117,6 +117,7 @@ refs:
 - **v2 新增**：[`f53-dump-error-enum.md`](f53-dump-error-enum.md) —— dump crate 的 Error 枚举：五个变体（三个 transparent+from），错误码只有 Io 转发原码、其余都是 Internal
 - **v2 新增**：[`f54-heed-codecs-fst-set-ref-obkv.md`](f54-heed-codecs-fst-set-ref-obkv.md) —— milli 的四个 heed 编解码器：FstSet / StrRef / BytesRef / Obkv
 - **v2 新增**：[`f33-flatten-json-path-collision.md`](f33-flatten-json-path-collision.md) —— 嵌套 JSON 扁平化：两遍收集再补位、路径碰撞并成数组、数组层级压平面对象层级保留
+- **v2 新增**：[`f55-federated-weighted-scores-compare.md`](f55-federated-weighted-scores-compare.md) —— Meilisearch 的加权分比较：先比迭代器、None 退全局分
 
 ## 关键取舍
 
