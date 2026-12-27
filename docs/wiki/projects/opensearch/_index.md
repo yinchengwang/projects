@@ -131,6 +131,7 @@ Java 写的分布式搜索与分析引擎：以 Lucene 段为存储单位，靠�
 - **v2 新增**：[`f56-weighted-routing-responses.md`](f56-weighted-routing-responses.md) —— 加权路由三个响应：put/delete 继承 AcknowledgedResponse（只 acknowledged），get 继承 ActionResponse + ToXContentObject 带权重与版本
 - **v2 新增**：[`f57-ewma-moving-average.md`](f57-ewma-moving-average.md) —— ExponentiallyWeightedMovingAverage：AtomicLong 存 double 位、addValue 用 compareAndSet 循环更新
 - **v2 新增**：[`f58-rule-routing-service-registry.md`](f58-rule-routing-service-registry.md) —— OpenSearch 的 RuleRoutingService 接口与 RuleRoutingServiceRegistry：重名与未知都抛 IllegalArgumentException
+- **v2 新增**：[`f59-weighted-routing-delete-transport.md`](f59-weighted-routing-delete-transport.md) —— OpenSearch 的 TransportDeleteWeightedRoutingAction：删加权路由权重的传输动作
 
 ## 关键取舍
 
