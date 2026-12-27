@@ -173,6 +173,7 @@ refs:
 - **v2 新增**：[`f113-sidecar-usecase-dispatch-and-backup-hook.md`](f113-sidecar-usecase-dispatch-and-backup-hook.md) —— sidecar 顶层 New 按 Mode 分派（INITCONTAINER / 兜底）与 BackupInfo、Hook 两钩子
 - **v2 新增**：[`f114-config-client-meta-bind.md`](f114-config-client-meta-bind.md) —— config 的 Client 与 Meta 两段：Bind 里 nil 就 new、字符串走 GetActualValue、Host 非空就 JoinHostPort 进 Addrs
 - **v2 新增**：[`f100-zstd-encoder-level-option.md`](f100-zstd-encoder-level-option.md) —— Vald 的 zstd.WithEncoderLevel：把 int 级别转成 zstd 选项
+- **v2 新增**：[`f101-zstd-option-defaults.md`](f101-zstd-option-defaults.md) —— Vald 的 zstd_option.go：默认 gob 与级别 3、两个选项工厂
 
 ## 源码落点
 
