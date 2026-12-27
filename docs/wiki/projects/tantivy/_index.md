@@ -123,6 +123,7 @@ Rust 全文检索库：把文档集建成「一组不可变段 + FST 词典 + �
 - **v2 新增**：[`f35-indexing-context-arenas.md`](f35-indexing-context-arenas.md) —— IndexingContext 三个暂存字段（term_index / arena / path_to_unordered_id）、new 只给 table_size、mem_usage 只加两项
 - **v2 新增**：[`f49-sum-none-if-no-match.md`](f49-sum-none-if-no-match.md) —— sum 聚合的 none_if_no_match 开关：空组默认给 0、Some(true) 给 null，判断在 into_final_metric_result
 - **v2 新增**：[`f50-empty-tokenizer.md`](f50-empty-tokenizer.md) —— Tantivy 的 EmptyTokenizer：空分词器，advance 恒 false
+- **v2 新增**：[`f51-monotonic-mapping-u128.md`](f51-monotonic-mapping-u128.md) —— Tantivy 的 MonotonicallyMappableToU128：u128 与 Ipv6Addr 的单调映射
 
 ## 源码落点
 
