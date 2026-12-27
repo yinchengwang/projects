@@ -250,3 +250,4 @@ DiskANN 与主核（多模态数据库内核 `engine/db/`）在五个核心问�
 - **v2 新增**：[`f115-graph-strategy-markers.md`](f115-graph-strategy-markers.md) —— graph::strategy 的两个零大小标记 FullPrecision 与 Quantized（只派生 Debug/Clone/Copy，无字段）
 - **v2 新增**：[`f100-vector-id-trait-and-local-counter.md`](f100-vector-id-trait-and-local-counter.md) —— VectorId 特质的十四个约束与 blanket 实现（文档建议优先 u32）；Counter 的 Relaxed 加减与 LocalCounter 的「本地攒、析构写回」
 - **v2 新增**：[`f101-async-tools-around-iter.md`](f101-async-tools-around-iter.md) —— 环形窗口迭代器 Around：skip 中心、长度上限 n-1、越界静默夹取、ExactSizeIterator、get_unchecked（附 DynamicBalancer 原子计数器）
+- **v2 新增**：[`f100-error-module-facade.md`](f100-error-module-facade.md) —— DiskANN 的错误模块门面：再导出、StandardError 与 message! 宏
