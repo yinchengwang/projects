@@ -213,3 +213,4 @@ Elasticsearch 把 Lucene 的段式倒排索引包装成一个可水平扩展的�
 - **v2 新增**：[`f50-bootstrap-check-result-and-uncaught-handler.md`](f50-bootstrap-check-result-and-uncaught-handler.md) —— 启动检查结果（成功唯一实例、读消息前断言失败）；未捕获异常处理器（Error 才致命、五个退出码加兜底、halt 绕过关闭钩子）
 - **v2 新增**：[`f51-dot-prefix-validation.md`](f51-dot-prefix-validation.md) —— dot-prefix-validation 模块：点前缀索引名的警告与拒绝
 - **v2 新增**：[`f63-authentication-processing-error.md`](f63-authentication-processing-error.md) —— Elasticsearch 的认证处理错误：认证过程的服务端 5xx、断言只许 500/503
+- **v2 新增**：[`f64-timeout-exception-runtime-and-status.md`](f64-timeout-exception-runtime-and-status.md) —— Elasticsearch 的超时异常：运行时版 TimeoutException、status 返回 429
