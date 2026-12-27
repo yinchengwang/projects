@@ -248,3 +248,4 @@ Elasticsearch 把 Lucene 的段式倒排索引包装成一个可水平扩展的�
 - **v2 新增**：[`f96-nodes-stats-request.md`](f96-nodes-stats-request.md) —— Elasticsearch 的 NodesStatsRequest 与 NodesStatsRequestParameters（节点统计请求的指标范围）
 - **v2 新增**：[`f97-cluster-health-request.md`](f97-cluster-health-request.md) —— Elasticsearch 的 ClusterHealthRequest（集群健康检查请求的九个等待条件）
 - **v2 新增**：[`f98-cluster-health-request-builder.md`](f98-cluster-health-request-builder.md) —— Elasticsearch 的 ClusterHealthRequestBuilder（健康检查请求的 set 转发与 DEFAULT 换成 NONE）
+- **v2 新增**：[`f99-cluster-health-response.md`](f99-cluster-health-response.md) —— Elasticsearch 的 ClusterHealthResponse（健康响应的十九个键与 level 过滤）
