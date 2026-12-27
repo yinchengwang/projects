@@ -254,3 +254,4 @@ Elasticsearch 把 Lucene 的段式倒排索引包装成一个可水平扩展的�
 - **v2 新增**：[`f102-cluster-shard-health.md`](f102-cluster-shard-health.md) —— Elasticsearch 的 ClusterShardHealth（分片级的七个键与不活跃主分片判定）
 - **v2 新增**：[`f103-cluster-index-health.md`](f103-cluster-index-health.md) —— Elasticsearch 的 ClusterIndexHealth（索引级的十个键、状态聚合与 level=shards 的展开）
 - **v2 新增**：[`f104-cluster-state-health.md`](f104-cluster-state-health.md) —— Elasticsearch 的 ClusterStateHealth（集群级健康汇总、GREEN 短路与 global block 置红）
+- **v2 新增**：[`f105-nodes-stats-response.md`](f105-nodes-stats-response.md) —— Elasticsearch 的 NodesStatsResponse（65 行的胶水代码：localOnly 与 nodes 分块输出）
