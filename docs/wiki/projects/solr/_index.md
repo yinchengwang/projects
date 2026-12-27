@@ -117,6 +117,7 @@ Solr 把 Lucene 的段式倒排索引包装成一台可配置、可分布、可�
 - **v2 新增**：[`f38-node-health-endpoint-interface.md`](f38-node-health-endpoint-interface.md) —— Solr 的 NodeHealthApi：GET /node/health 与两个查询参数
 - **v2 新增**：[`f39-backup-deletion-response-body.md`](f39-backup-deletion-response-body.md) —— Solr 的 BackupDeletionResponseBody：collection 与 deleted 两个字段的响应体
 - **v2 新增**：[`f40-config-znode-version-response.md`](f40-config-znode-version-response.md) —— Solr 的 ConfigZnodeVersionResponse：znodeVersion 的 overlay 与 params 两个 int
+- **v2 新增**：[`f41-active-task-details-constructors.md`](f41-active-task-details-constructors.md) —— Solr 的 ActiveTaskDetails：空构造与 id/query 两参构造
 
 ## 关键取舍
 
