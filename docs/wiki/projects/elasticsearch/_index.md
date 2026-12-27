@@ -227,3 +227,4 @@ Elasticsearch 把 Lucene 的段式倒排索引包装成一个可水平扩展的�
 - **v2 新增**：[`f75-cluster-stats-features.md`](f75-cluster-stats-features.md) —— Elasticsearch 的 ClusterStatsFeatures（一个正式能力、一个测试能力）
 - **v2 新增**：[`f76-cluster-stats-request.md`](f76-cluster-stats-request.md) —— Elasticsearch 的 ClusterStatsRequest（三个 boolean 字段、构造器链、两个工厂）
 - **v2 新增**：[`f77-limiting-reader.md`](f77-limiting-reader.md) —— Elasticsearch 的 LimitingReader（读到超过上限抛 400）
+- **v2 新增**：[`f78-reload-analyzers-request.md`](f78-reload-analyzers-request.md) —— Elasticsearch 的 ReloadAnalyzersRequest（resource、preview 与流式构造）
