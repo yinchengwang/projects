@@ -2,7 +2,7 @@
 project: sqlite
 feature: schema-cookie
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/build.c
     symbols: [sqlite3ChangeCookie]
@@ -10,13 +10,83 @@ refs:
 
 # 模式版本与缓存失效
 
+<figure class="wiki-viz" data-viz="sqlite-a04-schema-cookie" data-kind="flow-chart" data-title="SQLite 模式 cookie：写侧递增、读侧比对、失效后重编译"></figure>
+
 ## 一句话职责
 
 模式 cookie 是 SQLite 用来判断「我缓存的模式是不是已经过期」的一个 32 位计数器：模式变更时递增它，其他连接在每次执行语句时比对它，不一致就丢弃自己的模式缓存并重编译语句。
 
+## 先讲个场景
+
+假设两个连接连着同一个库文件。A 先准备了一条 `SELECT * FROM t`，把它编译成一段 VDBE 程序，程序头里记着「基于第 17 版模式」。随后 B 执行 `ALTER TABLE t ADD COLUMN z`，模式变了 —— 文件头偏移 40 的 cookie 变成 18。A 下次 `sqlite3_step()` 时会先发现：我手里的程序是按 17 版编译的，磁盘上已经是 18，得把语句丢了重来。这就是模式 cookie 的全部作用：一个便宜到极点、但足够让每个连接的语句知道「世界变了」的版本号。
+
+如果没有它，A 会拿着一段只为旧表结构生成的列偏移继续执行，读出错误的列、甚至越界。SQLite 有多连接共享一个文件、每连接各自缓存已编译语句这条设计，就必须有一个能被别的连接改动的标记，而且这个标记要放在一个所有连接都会读到的地方 —— 文件头第 40 字节。
+
+这一页讲三件事：cookie 在哪、怎么写、怎么被比对；以及「失效之后」为什么不是直接重载模式、而是要条件性地重置，最后靠 `sqlite3Step` 的循环自动重编译。
+
+## 数据结构长什么样
+
+cookie 有两个副本、三种形态：
+
+- **磁盘副本**：数据库文件头里偏移 36 开始是 meta 数组，共 16 项（`SQLITE_N_BTREE_META`），每项 4 字节大端。下标 1 即 `BTREE_SCHEMA_VERSION`，偏移就是 `36 + 1*4 = 40`。读用 `sqlite3BtreeGetMeta()`，写用 `sqlite3BtreeUpdateMeta()`，两者都是 `get4byte`/`put4byte` 按 `36 + idx*4` 取址。
+- **内存副本**：每个连接每个库一个 `Schema`，里面有 `u32 schema_cookie` 和 `u32 iGeneration`。前者是磁盘上那个数的镜像，在 `sqlite3InitOne()` 读模式时从 `meta[BTREE_SCHEMA_VERSION-1]` 抄过来，在 `OP_SetCookie` 执行时同步更新；后者是进程内「模式被清空重载」的世代计数，由 `sqlite3SchemaClear()` 递增。
+- **程序里的编译期常量**：每条语句编译时，把 `pSchema->schema_cookie` 放进 `OP_Transaction` 的 P3、把 `iGeneration` 放进 P4。运行时这两个值会被拿来和「现在文件头里的」比。
+
+三者的关系是：磁盘 cookie 是跨连接的信号，内存 `iGeneration` 是本连接内部「清过缓存」的补充信号，程序里的常量是「我编译时看到的世界」。写侧在触发 `sqlite3ChangeCookie` 时改的是内存副本并生成指令，落盘发生在执行该指令时，改动还有 p5 这个「人为偏移」用来强制制造不一致（`PRAGMA schema_version` 写入就把 p5 置 1）。
+
+结构一个直观的对应是：`sqlite3CodeVerifySchema()` 把库号记进 `pToplevel->cookieMask`，`sqlite3FinishCoding()` 对掩码里每个库发一条 `OP_Transaction` 带上 cookie 与 generation；所以「哪些库的 cookie 被比对」是编译期就定死的，不是运行期现查。
+
+### 两个副本在什么时候会不一致
+
+正常情况下内存 `schema_cookie` 与磁盘文件头的那个数相等。但在 `PRAGMA schema_version=N` 写入时，语句把 `OP_SetCookie` 的 `p5` 置 1，于是内存副本被写成 `p3 - p5`，特意与磁盘值错开一格 —— 下一次事务开始的比对必然命中，从而强制触发一次模式重置。这是「人为制造不一致」的用法，也是为什么 `OP_SetCookie` 的注释要专门解释 `p5` 的含义。
+
+### meta 数组与版本号下标
+
+文件头偏移 36 之后是 16 个 4 字节 meta 项（`SQLITE_N_BTREE_META`），其中 `BTREE_SCHEMA_VERSION` 是下标 1（偏移 40），其余是文件格式号、最大页数、变更计数、丢失与损坏计数等。它们共用 `sqlite3BtreeGetMeta` / `sqlite3BtreeUpdateMeta` 这两个按 `36 + idx*4` 取址的函数，cookie 只是其中一格，所以读写 API 是通用的、没有为 cookie 单独开接口。
+
+### 一个连接会同时拥有多个 Schema
+
+`db->aDb[]` 里每个数据库（main、temp 以及 ATTACH 进来的库）各有一个 `Schema`，所以 cookie 与 `iGeneration` 都是 per-database 的。`sqlite3CodeVerifySchema(db, iDb)` 登记的是库号而不是指针，校验时也按 `pOp->p1` 这个库号去取 `db->aDb[pOp->p1].pSchema`；把一个库的缓存重置不会波及其他库，`sqlite3ResetOneSchema(db, iDb)` 正是只清一个库的入口，而 `sqlite3ResetAllSchemasOfConnection` 才清全部。
+
+## 一次操作里数据怎么变
+
+以 `ALTER TABLE t ADD COLUMN z` 为例，一次模式变更从触发到别的连接察觉，完整的数据流动是：
+
+① 执行 DDL 的连接在 `src/build.c` 里走到 `sqlite3ChangeCookie(pParse, iDb)`，它生成一条 `OP_SetCookie(iDb, BTREE_SCHEMA_VERSION, old+1)`；② VDBE 执行这条指令，调 `sqlite3BtreeUpdateMeta()` 把新值写进文件头偏移 40，同时把内存 `pSchema->schema_cookie` 更新为 `p3 - p5`，置 `DBFLAG_SchemaChange`，并清外键触发器缓存；③ 若改的是 TEMP 库（`pOp->p1==1`），还会 `sqlite3ExpirePreparedStatements` 把本连接已编译语句作废；④ 另一连接 A 的语句下次执行到 `OP_Transaction` 时，`sqlite3BtreeBeginTrans` 把文件头偏移 40 的 4 字节读进 `iMeta`；⑤ 比对 `iMeta != pOp->p3 || pSchema->iGeneration != pOp->p4.i`，不相等就设 `SQLITE_SCHEMA`，并在 `pSchema->schema_cookie != iMeta` 时调 `sqlite3ResetOneSchema` 清掉这一个库的模式缓存；⑥ `sqlite3_step()` 捕获到 `SQLITE_SCHEMA`，循环调用 `sqlite3Reprepare()` 重编译，`sqlite3VdbeSwap()` 换上新程序，`sqlite3_reset` 后重新 step，直到成功或超过 `SQLITE_MAX_SCHEMA_RETRY`。
+
+这条链里真正改了持久状态的是第②步的一个 4 字节整数；其余全是内存里的标记与重编译。
+
+### 为什么程序里的常量能代表「编译时的世界」
+
+`sqlite3CodeVerifySchema()` 只记库号，真正的校验指令是在 `sqlite3FinishCoding()` 里统一发出的：对 `cookieMask` 中每个置位的库发一条 `OP_Transaction`，把当时 `pSchema` 里的 cookie 与 `iGeneration` 塞进 P3/P4。因此常量取的是「编译这条语句那一刻」的快照；之后若有别的连接改了模式，快照与磁盘就分叉了，分叉在运行时那次比对才被发现，而不是在编译时。
+
+### 失效之后不是立刻重来
+
+发现 `SQLITE_SCHEMA` 后，先走的是 `sqlite3ResetOneSchema()`；但该函数在 `nSchemaLock!=0` 或有别的活跃 VDBE 占用该库时只打 `DB_ResetWanted` 标记。也就是说，模式缓存的清理是被推迟的，真正需要重来的是当前这条语句：`sqlite3_step` 重新编译它、`sqlite3VdbeSwap` 换程序、再 step 一遍。被延迟的重置由后续访问该库的路径补上。
+
+### 从 `sqlite3_step` 返回看这条链的终点
+
+对应用来说，整条链的终点只有两种：语句最终成功，或者重编译耗尽上限后 `sqlite3_step` 返回 `SQLITE_SCHEMA`。`SQLITE_MAX_SCHEMA_RETRY` 默认为 50，循环体里每转一次就 `sqlite3Reprepare` 并 `sqlite3_reset`；如果别的连接不停地改模式，这条语句就可能在重试里来回打转，所以「上限」本身就是这条链的兜底。
+
+## 边界与常见误解
+
+- **以为 cookie 是内容哈希**：它是单值递增，理论上会绕回旧值，源码注释承认这一点并以 2^32 的碰撞概率作为可接受依据。所以不要用它来判断「模式内容是否不同」，它只表达「有变化」。
+- **以为 cookie 变了就会重载模式**：比对失败只报 `SQLITE_SCHEMA`，`sqlite3ResetOneSchema` 也只在内存 cookie 与磁盘不一致时才调。源码注释给的理由是虚表模块把数据放在普通表里、会在 `xNext()` 里查询，模式不能在被虚表方法用到时被作废。
+- **以为写 cookie 会立即落成一次独立提交**：`sqlite3BtreeUpdateMeta` 要求 `inTrans==TRANS_WRITE`，它随所在写事务一起提交或回滚，所以不存在「cookie 加了但模式没改成」的中间态。
+- **以为应用会立刻看到 `SQLITE_SCHEMA`**：`sqlite3_prepare_v2` 系列语句由 `sqlite3_step` 自动重编译重跑，最多 `SQLITE_MAX_SCHEMA_RETRY`（默认 50）次，只有一直失败才把错误抛给应用。
+- **以为 `iGeneration` 多余**：只比 cookie 会漏掉「模式被整体清空重载但 cookie 没变」（如 `PRAGMA schema_version` 的绕过场景），两者是取或关系，互相补偿。
+- **以为重置会立刻发生**：`nSchemaLock!=0` 或有活跃 VDBE 占用该库时，只置 `DB_ResetWanted` 推迟，由后续再触发。
+
+- **以为 `OP_ParseSchema` 是唯一的重载入口**：它确实会先 `sqlite3SchemaClear` 再 `sqlite3InitOne`，但 `sqlite3ResetOneSchema`、`sqlite3ResetAllSchemasOfConnection` 也能清模式；重载走哪条路取决于触发原因，而不是一个统一入口。
+- **以为校验要每次事务都付代价**：只有「编译期登记过需要校验」的库号才在 `cookieMask` 里，`p5` 也只在 `db->init.busy==0` 时置位，初始化读模式阶段不做比对。
+
 ## 机制是什么
 
+### 边界：只管版本号
+
 边界（依据条目 `boundary`）：负责模式变更时递增 cookie 值，并让其他连接据此判定自己缓存的模式是否过期；不负责模式本身的增删（K/N 组），不负责语句的重新编译（E 组）。
+
+### cookie 存在两个地方
 
 cookie 存在两个地方：
 
@@ -24,6 +94,12 @@ cookie 存在两个地方：
 - **内存里**：每个连接每个库各有一份 `Schema.schema_cookie`（`sqliteInt.h` 的 `struct Schema`），以及配套的 `Schema.iGeneration` 世代计数。
 
 `sqlite3ChangeCookie()` 本身只做一件事：把「当前 cookie + 1」编译进 VDBE 指令流，指令是 `OP_SetCookie`，cookie 槽位是 `BTREE_SCHEMA_VERSION`。真正落盘发生在该指令执行时。
+
+### sqlite3ChangeCookie 只编译指令
+
+需要注意的是这个 cookie 的失效语义是「单值递增」：源码注释明确写出，模式可能被反复改动而 cookie 绕回旧值，撞回同一值的概率是 2^32 分之一，SQLite 认为这个概率足够低，可以接受。
+
+### 单值递增的失效语义
 
 需要注意的是这个 cookie 的失效语义是「单值递增」：源码注释明确写出，模式可能被反复改动而 cookie 绕回旧值，撞回同一值的概率是 2^32 分之一，SQLite 认为这个概率足够低，可以接受。
 
