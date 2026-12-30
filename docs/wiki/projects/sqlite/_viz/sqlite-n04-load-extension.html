@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SQLite 可加载扩展：动态库入口、API thunk 与自动注册链</title>
+<!-- viz: project=sqlite feature: load-extension
+ source: src/loadext.c#sqlite3LoadExtension
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">SQLITE / LOADEXT / EXTENSION</div>
+<h1>可加载扩展：一个入口函数签名撑起两种进入方式</h1>
+<p class="sub">动态加载走 sqlite3_load_extension：开库、找 sqlite3_extension_init、把 API 函数表地址递给它；静态链接走 sqlite3_auto_extension：登记入口指针，新连接建立时逐个调用。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {t:'1. 入口签名与 API thunk：扩展怎么能两用',c:['签名：int (*sqlite3_loadext_entry)(sqlite3 *db, char **pzErrMsg, const sqlite3_api_routines *pThunk)','loadext.c 把整个公开 API 打包成 static const sqlite3_api_routines sqlite3Apis','入口函数的 pThunk 就是这份表的地址；扩展的 sqlite3_xxx 宏经它取函数指针'],mid:'两种进入方式（动态加载 / 静态自动注册）共用同一个入口签名',foot:'静态链接的扩展把入口函数登记进全局链表，每个新连接建立时被调一次。',n:'sqlite3_auto_extension 登记、sqlite3_enable_load_extension 按连接开关加载能力。'},
+ {t:'2. 动态加载：sqlite3_load_extension 的流程',c:['sqlite3LoadExtension 开共享库（sqlite3OsDlOpen），符号名缺省是 sqlite3_extension_init','sqlite3OsDlsym 找入口，找不到可试带后缀的名字（.sqlite3 一类）','调入口(db, &zErrmsg, &sqlite3Apis)；返回非零就把错误信息交回调用方'],mid:'sqlite3_enable_load_extension 没开时拒绝：先返回 SQLITE_MISUSE 或 LOCKED',foot:'失败路径要 sqlite3OsDlClose 关掉刚开的库，避免句柄泄漏。',n:'句柄登记进 db->aExtension 数组（db->nExtension），sqlite3CloseExtensions 关闭时逐个 DlClose。'},
+ {t:'3. 自动扩展：全局链表与新连接初始化',c:['sqlite3_auto_extension(xEntry) 把入口指针加进一张全局链表（静态变量）','sqlite3ResetAllExtensions 清空链表，sqlite3_cancel_auto_extension 按指针删一条','连接初始化时遍历链表，逐个调入口(db, 0, 0)，失败就在连接上留下错误'],mid:'自动扩展要求入口函数幂等：同一个连接上每次重新初始化都会被调一次',foot:'列表读时多线程安全靠 SQLITE_MUTEX_STATIC_MASTER 一类全局锁保护。',n:'sqlite3_initialize 里也有入口：首次调用 SQLITE_CONFIG_EXTENSION 时注册。'},
+ {t:'4. 关闭与失败处理',c:['sqlite3CloseExtensions(db)：遍历 db->aExtension 逐个 sqlite3OsDlClose，再释放数组','连接关闭的清理顺序里它在 functionDestroy 之后、之后才是释放 db 本身','加载失败时若 dlopen 成功但 dlsym 失败，仍要 dclose 再返回 SQLITE_ERROR'],mid:'errmsg 用 sqlite3_mprintf 拼错误信息，调用方负责 sqlite3_free',foot:'扩展加载后注册的 FuncDef / CollSeq / 虚表模块都随连接关闭一起释放。',n:'每次加载都要先检查 sqlite3_load_extension 是否在本连接启用（defensive 模式下会禁用）。'}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>

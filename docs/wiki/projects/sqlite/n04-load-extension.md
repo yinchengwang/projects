@@ -2,7 +2,7 @@
 project: sqlite
 feature: load-extension
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/loadext.c
     symbols: [sqlite3LoadExtension, sqlite3_auto_extension, sqlite3_enable_load_extension, sqlite3CloseExtensions]
@@ -10,9 +10,138 @@ refs:
 
 # 可加载扩展
 
+<figure class="wiki-viz" data-viz="sqlite-n04-load-extension" data-kind="flow-chart" data-title="SQLite 可加载扩展：动态库入口、API thunk 与自动注册链"></figure>
+
 ## 一句话职责
 
 把一个动态库（含扩展入口函数）加载进当前连接：负责动态库的打开、入口点符号的查找与调用、扩展句柄在连接生命周期内的登记与释放，以及静态链接扩展的自动注册链；不负责用户自定义函数本身（l02），也不负责 VFS 的注册（j01）。
+
+## 先讲个场景
+
+应用想把 SQLite 的 LIKE、JSON 之外的能力接进来，可以不重编译库：写一个动态库，导出一个入口函数，用 sqlite3_load_extension 打开它，入口函数拿到连接句柄与一份 API 函数表，然后像普通 C 代码一样调 sqlite3_create_function 注册自己的 SQL 函数。
+
+场景一：动态加载。sqlite3_load_extension(db, "myext.dll", 0, &errmsg) 打开库、找 sqlite3_extension_init（默认名）、把它当作入口调起来；扩展里用 pThunk（API 函数表）调用 sqlite3_* 注册函数。
+
+场景二：静态链接。把入口函数用 sqlite3_auto_extension 登记进全局链表，之后每个新建的连接初始化时都会自动调用它 —— 不需要 load_extension，也不需要文件。
+
+场景三：安全。默认情况下 SQLite 不允许加载扩展：sqlite3LoadExtension 第一道判定就是 SQLITE_LoadExtension 位未置位则返回 not authorized。要开就调 sqlite3_enable_load_extension。
+
+这一页讲三件事：两条进入路径共用的入口签名（机制）、动态加载的流程与错误处理（实现）、以及自动注册链与关闭时的清理（细节）。
+
+### 扩展拿到连接之后能做什么
+
+入口函数的第一个参数是 sqlite3 *db —— 它拿到的是普通连接句柄，能调 sqlite3_create_function 系列注册标量/聚合/窗口函数，能注册虚表模块（sqlite3_create_module）、排序规则（sqlite3_create_collation），也能读配置。也就是说扩展的「能力」就是核心公开 API 的全部；两份 API 函数表（sqlite3Apis）只是让扩展在静态链接时也能调用这些接口，方法是让扩展的 SQLite API 宏通过 pThunk 间接调用。
+
+### 为什么 SQL 函数要单独一个开关
+
+PRAGMA load_extension 与 SELECT load_extension('x') 把加载能力交给 SQL 文本。而 SQL 文本在注入攻击里是不可信输入 —— 所以 SQL 函数需要一个独立的开关 SQLITE_LoadExtFunc，与 C API 侧的 SQLITE_LoadExtension 分开：应用可以只开 C API，拒掉来自 SQL 文本的加载请求。
+
+## 数据结构长什么样
+
+相关结构、字段与常量：
+
+- **入口签名 sqlite3_loadext_entry**：(sqlite3 *db, char **pzErrMsg, const sqlite3_api_routines *pThunk) → int。
+- **API 函数表**：static const sqlite3_api_routines sqlite3Apis（只读、进程内唯一），地址作为 pThunk 传给入口。
+- **flags 里的两个位**：SQLITE_LoadExtension=0x00010000（C API 加载）、SQLITE_LoadExtFunc=0x00020000（SQL 函数 load_extension）。
+- **db 上的句柄数组**：db->aExtension（扩展到 sqlite3_file* 的句柄）与 db->nExtension 计数。
+- **限制常量**：SQLITE_MAX_PATHLEN 默认是 FILENAME_MAX（SQLITE_MAX_PATHLEN 留 6 字节给后缀）。
+- **默认入口名**：sqlite3_extension_init，调用方可传 zProc 指定。
+
+### 两个标志位的区别
+
+SQLITE_LoadExtension（0x00010000）控制 C API sqlite3_load_extension 与 sqlite3LoadExtension 函数体里的第一道判定；SQLITE_LoadExtFunc（0x00020000）控制 SQL 函数 load_extension()。sqlite3_enable_load_extension 一次把两个位都置上或都清掉；sqlite3_db_config 的 ENABLE_LOAD_EXTENSION 只置前者，不开后者——这正是「SQL 文本与 C 代码各有各的授权」的落地方式。
+
+### 句柄数组与入口名
+
+db->aExtension 是一个 sqlite3_file* （实际是 dlopen 返回的 void* 句柄）数组，长度由 db->nExtension 计数；每次成功加载就追加一个，关闭时逐个 sqlite3OsDlClose。入口名缺省是字符串 sqlite3_extension_init，也可用 sqlite3_load_extension 的第三参数指定别的名字（扩展的动态库导出了别的函数名时）。
+
+### 路径长度上限
+
+nMsg = strlen(zFile) 与 SQLITE_MAX_PATHLEN 比较：后者默认是 FILENAME_MAX（多数系统 4096 或 260），但源码标签 tag-20210611-1 提到要留 6 字节给文件名后缀（.dll、.so 等）。超长或为空都走 extension_not_found。这个检查不是性能优化而是安全措施：有些 dlopen 对超长文件名会 segfault。
+
+### sqlite3_api_routines 这张表
+
+sqlite3Apis 是一个 static const 结构体，里面按固定顺序放着几百个函数指针（xMalloc、xFree、xCreateFunction 等）。扩展代码里写的 sqlite3_xxx 宏展开成 sqlite3_api->xxx 正是靠它 —— 这就是「扩展不和核心静态链接、也不直接调核心符号」的原因。这张表的布局对扩展是 ABI：位置不能变，只能尾追加。
+
+### 自动扩展链
+
+sqlite3_auto_extension 把入口指针记进一个全局的静态链表：每个新连接初始化时按顺序调用它们。sqlite3_cancel_auto_extension 按指针删除条目，sqlite3_reset_auto_extension 清空整个链表。SQLITE_LoadExtension 位与这条链是两条独立的路径 —— 自动扩展不需要加载开关。
+
+### 错误信息的所有权
+
+传入 pzErrMsg 时，函数先把它置 0；出错时用 sqlite3_mprintf 分配一段新字符串写进去。调用方读完后要 sqlite3_free。这与 sqlite3_open 的 errmsg 同一套约定：字符串的所有权交给调用方。
+
+### 扩展注册的东西归谁管
+
+入口函数在连接上注册的函数（FuncDef）、排序规则（CollSeq）与虚表模块（Module）各自挂在这个连接的哈希表里：db->aFunc、db->aCollSeq、db->aModule。连接关闭时 sqlite3LeaveMutexAndCloseZombie 依次清理它们；扩展自己注册的析构回调也会在那时被调。所以扩展不需要（也不能）在别的连接上撤销注册 —— 每个连接是独立的作用域。
+
+### 自动扩展链
+
+sqlite3_auto_extension 把入口指针记进一个全局的静态链表：每个新连接初始化时按顺序调用它们。sqlite3_cancel_auto_extension 按指针删除条目，sqlite3_reset_auto_extension 清空整个链表。SQLITE_LoadExtension 位与这条链是两条独立的路径 —— 自动扩展不需要加载开关。
+
+### 错误信息的所有权
+
+传入 pzErrMsg 时，函数先把它置 0；出错时用 sqlite3_mprintf 分配一段新字符串写进去。调用方读完后要 sqlite3_free。这与 sqlite3_open 的 errmsg 同一套约定：字符串的所有权交给调用方。
+
+## 一次操作里数据怎么变
+
+**一次动态加载**：① sqlite3_load_extension 进 db->mutex 后调 sqlite3LoadExtension；② 取 nMsg=strlen(zFile)，置 *pzErrMsg=0；③ 若 (db->flags & SQLITE_LoadExtension)==0，填 not authorized 返回错误；④ 路径过长或为空则 extension_not_found；⑤ handle = sqlite3OsDlOpen(pVfs, zFile)，失败按 azEndings[] 加后缀重试；⑥ 入口名缺省 sqlite3_extension_init，sqlite3OsDlsym 查找；⑦ 调入口(db, pzErrMsg, &sqlite3Apis)；⑧ 成功后把 handle 加到 db->aExtension；⑨ 失败则 sqlite3OsDlClose(handle)。
+
+**一次 SQL 层加载**：load_extension() 函数在 func.c 里单独判 SQLITE_LoadExtFunc 位，未置位就 sqlite3_result_error(context, "not authorized")；然后调 sqlite3_load_extension。
+
+**一次关闭**：sqlite3CloseExtensions(db) 遍历 db->aExtension 逐个 sqlite3OsDlClose(db->pVfs, a[i]) 再 sqlite3DbFree 数组。
+
+### 一次 dlopen 失败后的重试
+
+sqlite3OsDlOpen(pVfs, zFile) 失败时，在 SQLITE_OS_UNIX 或 SQLITE_OS_WIN 下按 azEndings[] 数组尝试给文件名补后缀后重开（比如 .so 与 .dll）。这一步是为方便：用户只给库名时不必自己写全。若所有尝试都失败，就跳到 extension_not_found，用 sqlite3_mprintf 拼出错误信息返回给调用方。
+
+### 一次错误的三个出口
+
+真逻辑里的失败出口有三条：开关未开（not authorized，返回 SQLITE_ERROR）、路径问题（extension_not_found）、dlsym/入口调用失败（把入口的错误信息放进 *pzErrMsg）。三者的错误信息都可能是 sqlite3_mprintf 分配的，由调用方负责 sqlite3_free —— 所以调用方传入 errmsg 时应当最后 free 它。
+
+### 一次自动扩展的调用时机
+
+新连接建立后（sqlite3_open 内部完成基本初始化之后），SQLite 会遍历自动扩展链逐个调入口函数；此时 errmsg 传 0，入口失败只让该连接在错误信息里留下记录。这就是为什么自动扩展的入口必须能被多次调用（每个新连接都会触发），也应避免在入口里做依赖全局状态的一次性初始化。
+
+### 一次 sqlite3_auto_extension 的登记
+
+sqlite3_auto_extension(xEntry) 把入口指针加进全局链表（带全局互斥锁）。每个新连接建立时 SQLite 会遍历链表调 sqlite3LoadExtension 类函数：入口(db, 0, 0)（不带 thunk —— 静态扩展直接链接核心）。sqlite3_auto_extension 对重复登记要做去重判断：同一个入口指针不会出现两次。sqlite3_reset_auto_extension 在测试里用来清空链。
+
+### 一次降级到 SQL 层的加载
+
+SQL 函数 load_extension(X, Y) 由 func.c 的 loadExt 实现：先判 SQLITE_LoadExtFunc 位（未置位 result_error not authorized），再调 sqlite3_load_extension(db, X, Y, &zErr)，失败时把 zErr 用 sqlite3_result_error 交回 SQL 层。所以一次 SQL 加载的错误会变成语句的错误码与消息，而不是挂在连接上的 errmsg。
+
+### 一次 sqlite3_auto_extension 的登记
+
+sqlite3_auto_extension(xEntry) 把入口指针加进全局链表（带全局互斥锁）。每个新连接建立时 SQLite 会遍历链表调 sqlite3LoadExtension 类函数：入口(db, 0, 0)（不带 thunk —— 静态扩展直接链接核心）。sqlite3_auto_extension 对重复登记要做去重判断：同一个入口指针不会出现两次。sqlite3_reset_auto_extension 在测试里用来清空链。
+
+### 一次降级到 SQL 层的加载
+
+SQL 函数 load_extension(X, Y) 由 func.c 的 loadExt 实现：先判 SQLITE_LoadExtFunc 位（未置位 result_error not authorized），再调 sqlite3_load_extension(db, X, Y, &zErr)，失败时把 zErr 用 sqlite3_result_error 交回 SQL 层。所以一次 SQL 加载的错误会变成语句的错误码与消息，而不是挂在连接上的 errmsg。
+
+## 边界与常见误解
+
+- **以为 load_extension 默认能用**：两个位默认都不置，C API 与 SQL 函数分别被 SQLITE_LoadExtension 与 SQLITE_LoadExtFunc 挡住。
+- **以为 sqlite3_enable_load_extension 与 sqlite3_db_config 等价**：前者一次置/清两个位，后者（SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION）只动 SQLITE_LoadExtension。
+- **以为入口名必须叫 sqlite3_extension_init**：是缺省名，sqlite3_load_extension 的第三参数可指定别的。
+- **以为扩展是每个连接加载一次就完了**：自动扩展会对每个新连接各调一次入口，入口必须幂等。
+- **以为加载失败会泄漏库句柄**：dlsym 失败也会 DlClose 再返回错误。
+- **以为扩展只能在动态库**：静态链接的扩展经 sqlite3_auto_extension 登记，走同一签名。
+- **以为文件名可以是空串**：nMsg==0 直接拒绝 —— 否则可能 dlopen 到运行中程序的副本。
+- **以为 DlOpen 失败就是错误**：会按 azEndings[]（unix/win 下）尝试添加后缀重试。
+- **以为 aExtension 只有 sqlite3_file 句柄**：是句柄指针加计数；关闭时才逐个 DlClose。
+
+### 扩展被禁用时的防御模式
+
+SQLite_LoadExtension 位被清 0 时，sqlite3LoadExtension 立刻返回 not authorized —— 状态检查在任何文件操作之前，所以被禁用的连接不会去 dlopen 任何路径。SQL 函数 load_extension() 另有自己的检查（SQLITE_LoadExtFunc），所以「禁了 C API」并不等于「禁了 SQL 函数」；两个位要分别控制。
+
+### 关闭时的顺序与错误
+
+sqlite3CloseExtensions(db) 在连接关闭的清理序列里：遍历 db->aExtension 逐个 sqlite3OsDlClose，再 sqlite3DbFree 数组。dlclose 失败不影响流程 —— 它只是把库引用计数减一；进程退出时操作系统一并回收。连接关闭前不需要卸载库，因为扩展注册的函数表、排序规则、虚表模块都随连接对象释放。
+
+### 关闭时的顺序与错误
+
+sqlite3CloseExtensions(db) 在连接关闭的清理序列里：遍历 db->aExtension 逐个 sqlite3OsDlClose，再 sqlite3DbFree 数组。dlclose 失败不影响流程 —— 它只是把库引用计数减一；进程退出时操作系统一并回收。连接关闭前不需要卸载库，因为扩展注册的函数表、排序规则、虚表模块都随连接对象释放。
 
 ## 机制是什么
 
