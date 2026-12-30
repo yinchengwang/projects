@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SQLite 解锁通知：共享缓存下的阻塞链表与回调</title>
+<!-- viz: project=sqlite feature: unlock-notify
+ source: src/notify.c#sqlite3_unlock_notify
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">SQLITE / NOTIFY / UNLOCK</div>
+<h1>解锁通知：被锁住的那一刻，应用决定要不要等</h1>
+<p class="sub">共享缓存里拿不到表锁就给 SQLITE_LOCKED；sqlite3_unlock_notify 让应用登记回调，持锁方事务终结时把所有等它的连接打包唤醒，登记时还会走环检测死锁。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {t:'1. 全局阻塞链表与五个字段',c:['sqlite3BlockedList 串起所有 pBlockingConnection 或 pUnlockConnection 非空的连接','按 xUnlockNotify 函数指针分组插入：addToBlockedList 找到第一个不同的节点插在它前面','字段受 SQLITE_MUTEX_STATIC_MAIN（值为 2）保护，不是 db->mutex'],mid:'五个字段：pBlockingConnection（谁挡了我）、pUnlockConnection（我盯着谁）、xUnlockNotify、pUnlockArg、pNextBlocked',foot:'checkListProperties 只在 NDEBUG 未定义时存在，校验三条链表不变式。',n:'整个 notify.c 被 SQLITE_ENABLE_UNLOCK_NOTIFY 包住；不开时三个内部函数退化为空宏。'},
+ {t:'2. 登记：sqlite3_unlock_notify 与死锁检测',c:['xNotify 为 0：从链表摘掉并清零四个字段，等于取消登记','pBlockingConnection 为 0：立即 xNotify(&pArg, 1) 同步回调（在返回前）','否则 for(p=pBlockingConnection; p && p!=db; p=p->pUnlockConnection) 走环找死锁'],mid:'找到环就 SQLITE_LOCKED 并且不登记；没找到就登记 pUnlockConnection=x 阻塞方，并重新插回链表分组',foot:'返回前 sqlite3ErrorWithMsg(db, rc, rc ? database is deadlocked : 0)。每次登记都覆盖旧回调。',n:'只记录「谁挡了我」由 Btree 层做；「要不要等」由应用登记决定 —— 两件事分开。'},
+ {t:'3. 阻塞记录：Btree 层的三个调用点',c:['sqlite3BtreeLockTable：别的连接独占（BTS_EXCLUSIVE 0x0040）就记下它并返回 SQLITE_LOCKED_SHAREDCACHE','遍历 pLock 链表发现同表不同锁的持有者，同样记录；请求写锁还置 BTS_PENDING(0x0080)','sqlite3BtreeBeginTrans：已有写事务、PENDING、或别的 Btree 持锁时也记阻塞方'],mid:'sqlite3ConnectionBlocked(dp, pBlocker) 只做三件事：进锁、必要时挂链、赋值 pBlocker',foot:'连接此前不在链表上才挂链：条件是两个字段都为 0。',n:'SQLITE_LOCKED_SHAREDCACHE = SQLITE_LOCKED | (1<<8)，用来区分有阻塞方与无阻塞方的 LOCKED。'},
+ {t:'4. 解锁与关闭：批量派发回调',c:['sqlite3ConnectionUnlocked 在 autoCommit 的 VDBE 停机路径被调用，清掉别人记下的「被本连接挡」','等它的项按 xUnlockNotify 分组打包进 aStatic[16]；满了就 malloc 双倍容量，旧内容 memcpy','扩容失败就先发当前一批：应用会收到多次小批次，而不是一次大批量'],mid:'回调是在持有 STATIC_MAIN 互斥锁时发出的 —— 这正是「回调不可重入」的机制级原因',foot:'sqlite3ConnectionClosed：先 Unlocked，再挂锁摘除自己，最后 checkListProperties 校验。',n:'每次登记只能记一个等待目标（单个指针）；被唤醒后锁未必可用，应用要重试。'}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>

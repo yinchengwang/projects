@@ -2,7 +2,7 @@
 project: sqlite
 feature: unlock-notify
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/notify.c
     symbols: [sqlite3_unlock_notify, sqlite3ConnectionBlocked, sqlite3ConnectionUnlocked, sqlite3ConnectionClosed]
@@ -10,9 +10,104 @@ refs:
 
 # 解锁通知
 
+<figure class="wiki-viz" data-viz="sqlite-m04-unlock-notify" data-kind="flow-chart" data-title="SQLite 解锁通知：共享缓存下的阻塞链表与回调"></figure>
+
 ## 一句话职责
 
 在共享缓存（shared-cache）模式下，一个连接因拿不到表锁而收到 `SQLITE_LOCKED` 后，`sqlite3_unlock_notify` 让它登记一个回调；持锁连接结束事务、释放全部表锁时，SQLite 用这个回调把等待方唤醒，并顺带检测并拒绝死锁登记。
+
+## 先讲个场景
+
+共享缓存模式下多个连接共用一份页缓存，锁的粒度落到表级。一个连接要改表、另一个连接正持有写锁，SQLite 不会让它等，而是立刻返回 SQLITE_LOCKED_SHAREDCACHE。应用如果愿意等，就调 sqlite3_unlock_notify 登记一个回调；持锁方结束事务、把锁全放掉时，SQLite 调这个回调通知「可能可以了」。
+
+场景一：两个线程各有一个连接指向同一个 shared-cache 数据库，都在做 UPDATE。线程 A 先拿到写锁，线程 B 的 step 返回 LOCKED；B 调 sqlite3_unlock_notify 登记回调并把自己挂起。A 提交后 VDBE 停机时调 sqlite3ConnectionUnlocked，B 的回调被同步调起；B 醒来重试 step。
+
+场景二：更复杂的等待链。A 等 B、B 等 C、C 又等 A。sqlite3_unlock_notify 在登记时会从自己的阻塞方出发，沿「等待谁」的指针走一圈，找到就返回 SQLITE_LOCKED 并拒绝登记，应用据此回滚事务。
+
+这一页讲三件事：全局阻塞链表的形状（机制）、登记与走环检测（实现）、以及触发时机与回调约束（取舍）。
+
+### 共享缓存是什么
+
+共享缓存（shared cache）让同一个进程里的多个连接共享一份页缓存，好处是省内存、页的修改在连接之间立刻可见；代价是锁的粒度从文件级提到表级，多个连接会在表上争锁。这时 SQLite 不再让一个连接阻塞在另一个上面，而是把 LOCKED 直接交给调用方：要不要等、怎么等，由应用决定。解锁通知就是为「要不要等」准备的 API。
+
+### 为什么不让 SQLite 自己忙等
+
+忙等（busy handler）是文件锁层面的等待，而这两个连接共享同一份页缓存，等待发生在进程内部，用文件锁的轮询等不对地方。更根本的是：两个连接可能在同一线程里，或者调用方希望按优先级决定谁先得到锁 —— 这些只有应用知道。所以 SQLite 把决定权交给应用，只提供「锁可能空了」的通知。
+
+## 数据结构长什么样
+
+相关的结构、字段与常量：
+
+- **sqlite3 里的五个字段**：pBlockingConnection（谁让我拿到 LOCKED）、pUnlockConnection（我在等谁解锁）、pUnlockArg（回调参数）、xUnlockNotify（回调）、pNextBlocked（链表下家）。
+- **全局阻塞链表 sqlite3BlockedList**：静态链表，按 xUnlockNotify 分组排列 —— 同一个回调的连接相邻。
+- **互斥量**：SQLITE_MUTEX_STATIC_MAIN（值为 2），五个字段与链表都由它保护，而不是 db->mutex。
+- **Btree 侧标志**：BTS_EXCLUSIVE(0x0040) 表示别的连接有表独占锁；BTS_PENDING(0x0080) 表示有写锁在等读锁清空。
+- **错误码**：SQLITE_LOCKED=6、SQLITE_LOCKED_SHAREDCACHE = SQLITE_LOCKED | (1<<8)。
+- **参数数组**：栈上 aStatic[16] 固定容量，动态扩容的 aDyn 由 sqlite3Malloc 按当前 nArg 的两倍分配。
+
+### 链表的两条规则
+
+addToBlockedList 把连接插到第一个回调不同的节点之前，于是按 xUnlockNotify 分组；removeFromBlockedList 线性遍历把它摘掉，不在链上就什么都不做。两条规则配合 checkListProperties 的三条不变式（每项至少一个指针非空、同回调相邻、关闭时无残留引用）让这个全局链表保持可预测的形状。
+
+### 只记方向的两个指针
+
+pBlockingConnection（谁挡了我）与 pUnlockConnection（我盯着谁）合起来就是一条边的两个方向。前者由引擎在锁失败时设置，后者只有应用登记才设置。一个连接同时可能既有阻塞方也在被别人等 —— 所以链表项要两个指针都考虑：只有两个都空时才摘链。两个指针都由 STATIC_MAIN 互斥量保护，因为阻塞关系是跨连接的状态。
+
+### 错误码的扩展位
+
+SQLITE_LOCKED 是 6；SQLITE_LOCKED_SHAREDCACHE 是 6|(1<<8) = 262。扩展位用来说明「这次 LOCKED 是有具体阻塞方的」，应用拿它当判断依据：有扩展位就查 sqlite3_unlock_notify，没有就是 DROP TABLE/INDEX 那种结构性冲突。
+
+### 参数数组与互斥锁状态
+
+回调参数用栈上的 void* aStatic[16]，超过 16 个就动态分配 void** 数组（并按两倍扩容）。这段累积发生在 STATIC_MAIN 锁的保护之内 —— 回调调用时也是。源码专门用 sqlite3BeginBenignMalloc 包住累积段：这段分配失败不触发 OOM 处理，而是走降级（先把当前一批发掉）。
+
+### 三个角色的分工
+
+被阻塞连接（blocked）是拿锁失败的那个；阻塞连接（blocking）是此刻持有它想拿的锁的那个；通知回调 xUnlockNotify 是应用提供的函数指针。三者对应引擎里的三个字段：pBlockingConnection 指向前者，pUnlockConnection 指向后者（登记之后才非空），xUnlockNotify 与 pUnlockArg 是回调。链表把这三者的关系串成一张轻量的等待图。
+
+### 回调签名与打包约定
+
+回调的签名是 void (*)(void **ppArg, int nArg)：第二个参数是数组长度，因为 SQLite 会把「等同一个持锁连接、且登记了同一个回调」的多个应用的 pUnlockArg 打成一个数组一次传给它。这个打包约定要求应用自己遍历数组逐个处理 —— 回调一次可能对应多个连接，而不是一个。
+
+## 一次操作里数据怎么变
+
+**一次登记**：sqlite3_unlock_notify(db, xNotify, pArg)：① API_ARMOR 下先 SafetyCheckOk；② 进 db->mutex 与 enterMutex（STATIC_MAIN）；③ 若 xNotify==0 就摘链表、清四个字段；若 pBlockingConnection==0 则立即 xNotify(&pArg, 1) 并返回（回调可能就在登记里发生）；否则从 pBlockingConnection 出发沿 pUnlockConnection 走，若能走回 db 就置 rc=SQLITE_LOCKED；走不回的则记下 pUnlockConnection / xUnlockNotify / pUnlockArg，再 remove+add 到链表里正确的分组位置；④ leaveMutex、sqlite3ErrorWithMsg（rc 非零时带 database is deadlocked）、解锁返回。
+
+**一次解锁通知**：sqlite3ConnectionUnlocked(db) 在 VDBE 停机且 autoCommit 时被调：遍历链表，对每项清掉「被本连接挡」的记录；对 pUnlockConnection==db 的项做分组切换（遇到不同的回调就先把上一批发掉）、把 pUnlockArg 推进参数数组（满了就双倍扩容，扩不动就先把当前一批发掉）；最后把两项都清零，若无残留则把该项摘链。函数永远处在一对 enterMutex/leaveMutex 之间，回调就在这里被调用。
+
+**一次关闭**：sqlite3ConnectionClosed(db) = sqlite3ConnectionUnlocked(db) → enterMutex + removeFromBlockedList(db) → checkListProperties → leaveMutex。
+
+### 一次登记失败的补偿
+
+死锁检测失败时 sqlite3_unlock_notify 返回 SQLITE_LOCKED，并调用 sqlite3ErrorWithMsg 写入 database is deadlocked；不修改 db 上任何字段 —— 因为检测在赋值之前。应用拿到这个返回码就知道「按这个顺序等下去会死锁」，通常回滚自己那半边事务。
+
+### 一次无阻塞方的登记
+
+应用登记时如果 pBlockingConnection 已经是 0（阻塞方此前已经提交并结束了），函数会立刻 xNotify(&pArg, 1)。这个调用发生在 sqlite3_unlock_notify 返回之前 —— 所以回调有可能在调用者的栈帧里执行。应用必须处理这个竞态：官方示例用一个 fired 标志加条件变量。
+
+### 一次自动提交下的停机通知
+
+sqlite3VdbeHalt 在 db->autoCommit 成立时调 sqlite3ConnectionUnlocked(db)。选这个时机是因为只有自动提交意味着事务真正结束、锁全部释放；显式事务里中间状态的释放不通知，否则应用会在锁还热的时候被叫醒。
+
+### 一次分组切换
+
+解除通知遍历链表时，累积的回调指针与当前项不同时，先把已有的一批调出去再清空。这样同一次调用里可能会发多次回调（每个不同的回调函数一次），而每个批次的 aArg 数组都是同一个回调函数的上下文。
+
+## 边界与常见误解
+
+- **以为阻塞方与等待方是同一件事**：引擎只记「谁挡了我」（pBlockingConnection）；「要不要等、等谁」由应用调用 sqlite3_unlock_notify 时才写入（pUnlockConnection）。
+- **以为回调里能调 SQLite API**：回调在持有 STATIC_MAIN 互斥锁时发出，任何 sqlite3_xxx 调用会死锁或崩溃。
+- **以为回调一定在提交之后**：pBlockingConnection 为 0 时 sqlite3_unlock_notify 会同步立刻回调，可能在函数返回前就发生。
+- **以为回调意味着锁已经可用**：它只表示「可能可以」，触发时可能只释放了一部分锁，应用要重试。
+- **以为死锁检测是图搜索**：只沿 pUnlockConnection 一条链走一圈；没登记过的环此刻还不存在。
+- **以为每次回调都是全员一次**：按 xUnlockNotify 函数指针分组，不同回调的等待方拿不到同一次唤醒。
+- **以为扩容失败会丢通知**：不会 —— 源码先发掉已累积的一批再继续，代价是多次小批次。
+- **以为一个连接能等多个阻塞方**：pUnlockConnection 是单个指针，每次登记覆盖旧回调与旧等待。
+- **以为支持解锁通知是默认功能**：整个 notify.c 被 SQLITE_ENABLE_UNLOCK_NOTIFY 包住，不开时三个内部函数是空宏。
+
+### BTS_PENDING 的副作用
+
+写锁请求被读锁挡住时，Btree 会置 BTS_PENDING。之后新的读事务在 sqlite3BtreeBeginTrans 里看到这个标志就直接返回 LOCKED_SHAREDCACHE —— 这是为了让写者能尽快拿到锁，代价是读事务在写者排队期间会被系统性拒绝。
 
 ## 机制是什么
 
