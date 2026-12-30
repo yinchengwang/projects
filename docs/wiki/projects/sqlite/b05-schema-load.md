@@ -2,7 +2,7 @@
 project: sqlite
 feature: schema-load
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/prepare.c
     symbols: [sqlite3InitOne, sqlite3ReadSchema]
@@ -10,9 +10,137 @@ refs:
 
 # 模式表加载
 
+<figure class="wiki-viz" data-viz="sqlite-b05-schema-load" data-kind="flow-chart" data-title="SQLite 模式表加载：把 sqlite_master 当脚本重放"></figure>
+
 ## 一句话职责
 
 把数据库文件里的模式表（`sqlite_master`）读出来，在内存中重建表、索引、触发器、视图对象，让后续语句编译能拿到正确的模式信息。
+
+## 先讲个场景
+
+打开一个数据库文件，SQLite 的第一步不是解析你的 SQL，而是把文件里的 schema 读出来。做法是：把 sqlite_master 表里的每一行 SQL 文本取出来，用解析器重新跑一遍 —— 这次解析在 db->init.busy 标志下进行，只建 Table、Index、Trigger 这些内存对象，不生成也不执行 VDBE 代码。
+
+场景一：连接打开。sqlite3ReadSchema 发现 schema cookie 没读过，调 sqlite3Init 遍历每个库，从该库的 sqlite_master 逐行 read 出 sql 列并重放。
+
+场景二：另一个连接改过表结构。文件头第 40 字节的 schema cookie 变了，本连接下一次读 schema 时发现不匹配，于是丢掉旧的 schema 对象、从文件重读整份。
+
+场景三：warm 链接。已经加载过且 cookie 没变，sqlite3ReadSchema 直接返回 OK —— 没有 I/O，没有解析。
+
+这一页讲三件事：schema 不是单独的表而是 sqlite_master 里的 SQL 文本（机制）、init.busy 下的重放（实现）、以及 cookie 判定何时失效（取舍）。
+
+### schema 加载与 prepare 的关系
+
+SQLite 编译一条语句之前必须先有 schema：表有几列、索引怎么建、触发器是什么，都来自 schema。所以 prepare 的第一步就是 sqlite3ReadSchema —— 它确保 db->schema 与文件一致。schema 只在 cookie 变了时才重读，所以大多数 prepare 不付这个代价。
+
+### 一次 cookie 变化会发生什么
+
+另一个连接 CREATE TABLE 之后，文件头的 schema cookie 加一；本连接下一次 prepare 时 sqlite3ReadSchema 发现 cookie 不匹配，就调 sqlite3Init 重读整个 sqlite_master。重读会把旧 Schema 对象丢掉重建 —— 之前编译的语句随之过期（因为它们的 schema cookie 已经对不上）。
+
+## 数据结构长什么样
+
+相关结构、字段与常量：
+
+- **sqlite_master 五列**：type、name、tbl_name、rootpage、sql。type 是 table/index/view/trigger。
+- **Schema 对象**：tblHash（表与视图）、idxHash（索引）、trigHash（触发器）；另有 schema_cookie、iGeneration、objTab（名字唯一性）等字段。
+- **db->init**：busy（正在重放）、iDb（正在加载哪个库）、newTnum、oldmask、cookie、azArg、rc。
+- **SCHEMA_TABLE(iDb)**：iDb==1 时是 sqlite_temp_master，否则 sqlite_master。
+- **schema cookie**：文件头偏移 40 的 4 字节，与 Schema.schema_cookie 比较；不同就重载；meta 槽里的 schema format 版本也参与。
+- **sqlite3InitCallback**：sqlite3Init 逐行读 sqlite_master 时调用的回调（源码用简单 SQL 取五列然后逐行回调）。
+
+### Schema 对象里有什么
+
+Schema 有 tblHash（表 + 视图）、idxHash、trigHash 三个哈希表；还有 schema_cookie、iGeneration（结构变更代数）、file_format 版本、enc（文本编码）与若干标志。表对象（Table）带 iDb、tbl_name、pIndex（索引链）、aCol（列定义）、nCol 等字段；索引对象（Index）带 pTable、zName、aiColumn、aiRowLogEst 等。它们都在解析 sql 文本时构造出来。
+
+### sqlite_master 各行看什么
+
+txn sqlite_master 行里的 type 决定建什么对象：table 建 Table（有 col、pIndex 等）、index 建 Index（挂到表的 pIndex 链上）、view 也是建 Table 但带 isView 标志、trigger 建 Trigger（带 pTable 指针与分步程序）。rootpage 对视图是 0，对表与索引是页号。
+
+### init 结构与它保护的字段
+
+db->init 记录加载进行态：busy（正在重放，解析器看到后不产生代码）、iDb（正在加载的库号）、newTnum（新表的页号）、oldmask（哪些库的 schema 需要重读）、cookie（当前库的 schema cookie）等。db->init.busy 是一个全局标志 —— 加载期间所有库的解析都不会产生代码。
+
+### 两个哈希之外：sqlite_stat
+
+除 tblHash 之外，分析器读的统计信息（sqlite_stat1 等）是另一张普通表 —— 它在 schema 加载完成后由 sqlite3AnalysisLoad 单独读。换句话说 schema 加载只建结构对象，统计信息在之后另一步。两者分开放让「只改了统计」的变更不需要重读 schema。
+
+### sqlite_schema 的等价名
+
+sqlite_master 与 sqlite_schema 是同一张表：SQLite 把 sqlite_master 作为历史名字，sqlite_schema 是正式名字（3.33 之后）。加载时读的是这张表的数据行 —— 它的 rootpage 记在文件头偏移 28 的 4 字节里（schema format 4 时）。schema 加载本质上就是把这一页读出来解析。
+
+### 名字唯一性与 objTab
+
+Schema 对象还有 objTab：一个（名字，类型）到对象的唯一性表。解析 sqlite_master 时会用它检查「同名（同一类型）」是否冲突 —— 这既是加载时对损坏文件的防御，也是 CREATE 时的重名检查。它是建对象时顺手填的，不属于某个表。
+
+### 列与索引对象的字段
+
+表对象的 aCol 是列数组：每列有名字（zCnName）、类型（zCnType）、列尺寸（szEst）、默认值（zDflt）等；pIndex 是一条链表，链上每个 Index 带 zName、pTable、aiColumn[]（索引列号）与 aiRowLogEst（统计估计）。这些字段全部由 sqlite_master 里的 SQL 文本解析出来，所以「schema 就是 SQL 文本的重放结果」这句话对每一层结构都成立。
+
+### sqlite_schema 的等价名
+
+sqlite_master 与 sqlite_schema 是同一张表：SQLite 把 sqlite_master 作为历史名字，sqlite_schema 是正式名字（3.33 之后）。加载时读的是这张表的数据行 —— 它的 rootpage 记在文件头偏移 28 的 4 字节里（schema format 4 时）。schema 加载本质上就是把这一页读出来解析。
+
+### 名字唯一性与 objTab
+
+Schema 对象还有 objTab：一个（名字，类型）到对象的唯一性表。解析 sqlite_master 时会用它检查「同名（同一类型）」是否冲突 —— 这既是加载时对损坏文件的防御，也是 CREATE 时的重名检查。它是建对象时顺手填的，不属于某个表。
+
+## 一次操作里数据怎么变
+
+**一次加载**：① sqlite3ReadSchema → 若 init.busy 返回 OK；② sqlite3Init → 逐库 sqlite3InitOne；③ sqlite3InitOne：在 aDb[iDb].pSchema 上建新 Schema；④ 读 schema cookie 与文件头比对；⑤ 从 sqlite_master 读行（按 type,name,tbl_name,rootpage,sql 五列）；⑥ 对每行调 sqlite3InitCallback → 解析该行的 sql 文本 → 在 init.busy 下建 Table/Index/Trigger/View 对象 → 插入相应的哈希表；⑦ 全部成功把 schema_cookie 写入 Schema 对象；⑧ 释放临时内存并恢复 init 状态。
+
+**一次失效判定**：SELECT 前 sqlite3ReadSchema 比较文件头 cookie 与 db->schema 的 cookie；不同则 sqlite3Init 重新做第 ③ 步起的事。
+
+**一次加载失败**：某行解析报错 → sqlite3InitOne 返回错误码；已经建好的对象由 schema 清理路径释放（不完整状态不会留下）。
+
+### 一次 sqlite3InitOne 的读取步骤
+
+sqlite3InitOne(db, iDb)：先把该库的 pSchema 设成 NULL 表示正在重建；if( db->init.busy ) 之外不做重入；然后以一条简单的 SELECT 取 sqlite_master 的 type,name,tbl_name,rootpage,sql 五列（走 sqlite3_exec + sqlite3InitCallback）；每行回调里解析 sql 文本并追加对象到 Schema 的三个哈希；完成后把 schema_cookie 写进 Schema；最后恢复 init.busy 与 init.iDb。任何一步失败都返回错误码。
+
+### 一次回调里的解析
+
+sqlite3InitCallback 拿到当前行的五列后：type=table → sqlite3InitCallback 调 sqlite3StartTable 类路径建 Table，把列定义、pIndex 链挂上；type=index → 驻 sqlite3CreateIndex；type=view → 建 Table 带 VIEW 标志；type=trigger → sqlite3InitCallback 写 Trigger 的分步程序。解析时 init.busy 为真，所以 CREATE VIEW/TRIGGER 这类语句被 build.c 的特殊分支拦下、只登记不生成。
+
+### 一次 cookie 的比较位置
+
+schema_cookie 在文件头偏移 40（4 字节，也是 meta 槽 SQLITE_SCHEMA_FORMAT 位）；sqlite3InitOne 读它并与上一次（或 db->schema 的）比对。sqlite3ReadSchema 则检查 db->schema 是否读过（为 0 就调 Init）以及 cookie 是否匹配；不匹配就走重载。
+
+### 一次只读链接的加载
+
+只读连接同样要读 schema：它读 sqlite_master 一行行解析建立对象，但因为只读不能写文件。若 schema cookie 与文件头不匹配（比如文件是别的版本写的），它不会改库而是报 SQLITE_NOTADB 之类错误；这正是「只读库的 schema 一次性定死」的后果。
+
+### 一次重载后的语句失效
+
+schema cookie 被人改了（别的连接建了表）之后，本连接在 SQLITE_SCHEMA 的处理里会把已有的 VDBE 语句标成要重编译：sqlite3ExpirePreparedStatements 让它们过期。所以「加载 schema」不只是内存重建对象，它触发的那一次 schema_cookie 变化还会让所有引用了旧 schema 的语句失效。
+
+### 一次只读链接的加载
+
+只读连接同样要读 schema：它读 sqlite_master 一行行解析建立对象，但因为只读不能写文件。若 schema cookie 与文件头不匹配（比如文件是别的版本写的），它不会改库而是报 SQLITE_NOTADB 之类错误；这正是「只读库的 schema 一次性定死」的后果。
+
+### 一次重载后的语句失效
+
+schema cookie 被人改了（别的连接建了表）之后，本连接在 SQLITE_SCHEMA 的处理里会把已有的 VDBE 语句标成要重编译：sqlite3ExpirePreparedStatements 让它们过期。所以「加载 schema」不只是内存重建对象，它触发的那一次 schema_cookie 变化还会让所有引用了旧 schema 的语句失效。
+
+## 边界与常见误解
+
+- **以为 schema 存成结构化描述表**：不是 —— 它是一张 SQL 文本表，schema 对象由解析这些文本得到。
+- **以为重放会执行语句**：init.busy 为真时解析器不生成也不执行代码。
+- **以为 sqlite_master 可以随便改**：绕过 SQL 改 sqlite_master 会让重放结果与旧 cookie 对不上，下一次读 schema 可能报错。
+- **以为视图是独立类型**：视图以 type=view 存在 tblHash 里（与表同表）。
+- **以为 cookie 变了就直接报错**：会先重载 schema 再继续；读操作强迫重读。
+- **以为 temp 库的模式表是 sqlite_master**：是 sqlite_temp_master（SCHEMA_TABLE 宏按 iDb 取）。
+- **以为加载只会读 sqlite_master**：还会读 sqlite_schema 等价的名字、读 schema 版本记在最前面（magic 里）。
+- **以为加载失败会留半截 schema**：失败后 Schema 对象会被丢弃，下次会重来。
+
+### 失败的半截 schema 怎么处理
+
+sqlite3InitOne 在失败路径上会调用 sqlite3ResetOneSchema 之类把 Schema 丢掉 —— 不会留下半成品给后续 prepare 用。这也是为什么可以安全地「失败后重来」：下一次 sqlite3ReadSchema 看到 schema 为空会重新 Init。init 的恢复用 SEH 保护（Windows）与保存旧值兜底。
+
+### sqlite_stat 与 schema 的分界
+
+分析器的统计信息不是 schema 的一部分：它由 sqlite3AnalysisLoad 从 sqlite_stat1（以及 4 之后的 sqlite_stat4）表读进 Index 的 aiRowLogEst。加载 schema 时只建对象，不读统计。一个只改了统计表内容的事务不需要改 schema cookie。
+
+### sqlite_stat 与 schema 的分界
+
+分析器的统计信息不是 schema 的一部分：它由 sqlite3AnalysisLoad 从 sqlite_stat1（以及 4 之后的 sqlite_stat4）表读进 Index 的 aiRowLogEst。加载 schema 时只建对象，不读统计。一个只改了统计表内容的事务不需要改 schema cookie。
 
 ## 机制是什么
 

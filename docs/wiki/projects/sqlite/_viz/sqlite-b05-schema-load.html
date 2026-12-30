@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SQLite 模式表加载：把 sqlite_master 当脚本重放</title>
+<!-- viz: project=sqlite feature: schema-load
+ source: src/prepare.c#sqlite3InitOne
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">SQLITE / SCHEMA / INIT</div>
+<h1>模式表加载：把 sqlite_master 里的 SQL 重放一遍</h1>
+<p class="sub">sqlite_master 每行一句 CREATE 文本；模式加载就是把它当脚本逐行解析，在 init.busy 下只建 Table/Index/Trigger 内存对象、不生成 VDBE。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {t:'1. 入口：sqlite3ReadSchema 与 init.busy',c:['sqlite3ReadSchema 是薄包装：init.busy 非零直接返回 OK（重放中不允许递归加载）','否则按各库的 schema cookie 是否过期决定要不要 sqlite3Init','init.busy 非零时解析器只建对象、不生成也不执行 VDBE：重放无副作用'],mid:'sqlite_master 的列：type / name / tbl_name / rootpage / sql',foot:'schema 挂在 db->aDb[iDb].pSchema 上，tblHash / idxHash / trigHash 三个哈希表。',n:'TEMP 库的模式表是 sqlite_temp_master（SCHEMA_TABLE 宏）。'},
+ {t:'2. sqlite3Init：从 sqlite_master 读行并重放',c:['sqlite3InitOne(db, iDb, ...) 打开该库的模式表，准备读它的行','对每一行取 sql 列（CREATE 语句文本），交给 sqlite3_exec/解析器执行','执行时 init.busy 为真 → 只建结构对象不生成代码；解析失败记错误'],mid:'视图以 type=view 存在 tblHash 里；触发器、索引各进自己的哈希',foot:'成功后在 schema 上记录 schema_cookie，与文件头比对判断是否过期。',n:'sqlite3Init 遍历所有库；sqlite3InitCallback 处理每一行的回调。'},
+ {t:'3. 内存对象与 cookie：模式何时失效',c:['每个表对象有 iDb 与 tbl_name；索引的 pIndex 链挂在表上','schema_cookie 存在文件头 meta 槽位：写模式变更时加一','读到不同的 cookie 就从文件重读整份模式（sqlite3ResetOneSchema）'],mid:'db->init.busy 是全局标志；init.iDb 指定正在加载哪个库',foot:'加载过程用 aDb[iDb].pSchema 的 tblHash 做表名到表对象的查找。',n:'sqlite3ResetAllSchemasOfConnection 把全部 schema 置 NULL 强制重来。'},
+ {t:'4. 加载过程中的错误与回滚',c:['解析某行 SQL 失败 → 错误信息带上行号与库名，返回 SQLITE_CORRUPT/ERROR','加载中途失败会释放已建对象并恢复 init.busy 与 init.iDb 的旧值','init 用 SEH/异常包装（在 Windows 下）保护内存映射访问'],mid:'sqlite3AnalysisLoad 读 sqlite_stat 表：统计分析在模式之后单独加载',foot:'schema 读完后 sqlite3Prepare 才按 sqlite_master 里的行编译语句。',n:'对只读库，cookie 不匹配意味着错的模式，返回 SQLITE_NOTADB 一类错误。'}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
