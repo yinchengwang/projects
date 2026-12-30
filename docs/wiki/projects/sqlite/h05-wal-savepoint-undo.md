@@ -2,7 +2,7 @@
 project: sqlite
 feature: wal-savepoint-undo
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/wal.c
     symbols: [sqlite3WalSavepoint, sqlite3WalSavepointUndo, sqlite3WalUndo]
@@ -10,9 +10,137 @@ refs:
 
 # WAL 保存点与撤销
 
+<figure class="wiki-viz" data-viz="sqlite-h05-wal-savepoint-undo" data-kind="flow-chart" data-title="SQLite WAL 保存点：退写指针而不回放内容"></figure>
+
 ## 一句话职责
 
 在 WAL 模式下，把「写事务推进到了 WAL 的第几帧」这一位置记成保存点，并在 `ROLLBACK TO SAVEPOINT` 时把 WAL 的写指针退回到该位置，使保存点之后写入的帧不再可见。
+
+## 先讲个场景
+
+在 WAL 模式下写了两个保存点、又 ROLLBACK TO 其中较早的一个，SQLite 不会去读原始页内容再写回，而是把「有效帧数」mxFrame 退回到保存点记录的数值。被撤销的帧还在文件里占着字节，但它们已经不再可见，等下次写入把它们覆盖。
+
+这就是 WAL 保存点与回滚日志模式最根本不同的地方：回滚日志用 sub-journal 存旧内容，WAL 用退指针的方式把「新内容」作废。这一页讲保存点采集了哪 4 个值、撤销时这四步怎么走、以及整事务撤销为什么还要逐个回调把页从缓存里踢掉。
+
+### 两种「撤销」的分工
+
+保存点撤销（sqlite3WalSavepointUndo）退回到某个保存点、事务继续；整事务撤销（sqlite3WalUndo）把本写事务写入的全部未提交帧作废、事务结束。前者只有一个调用点（pagerPlaybackSavepoint），后者也只由 pagerRollbackWal 调用。
+
+### 为什么写事务天然是线性的
+
+WAL 是只追加的日志：写事务把被修改的页一帧一帧追加到尾部，提交时才追加带页数的提交帧。事务中已写入的帧位于 WAL 文件的固定偏移上，所以「退回到某处」就等价于「把有效帧数改小」。
+
+## 数据结构长什么样
+
+保存点相关的状态分散在三个结构上：
+
+- **PagerSavepoint（pager.c）**：保存点除了 WAL 上下文外还记录子日志位置（iSubRec、iOffset、nOrig、nSubRec、pInSavepoint 位图）。aWalData 是 u32 aWalData[WAL_SAVEPOINT_NDATA]，仅在 #ifndef SQLITE_OMIT_WAL 下存在。
+- **WAL 的 4 个 u32**（下标固定）：[0]=hdr.mxFrame（当前帧数）、[1]=aFrameCksum[0]、[2]=aFrameCksum[1]、[3]=pWal->nCkpt（checkpoint 序号）。
+- **Wal 字段**：hdr（含 mxFrame、aFrameCksum、iChange、nPage）、iReCksum（提交时从哪帧重算校验和）、nCkpt、writeLock、readLock。
+- **wal-index**：aPgno[] 帧号到页号、哈希表；walCleanupHash 把它们超出 mxFrame 的条目清掉。
+
+WAL_SAVEPOINT_NDATA 定义在 wal.h，值为 4；被撤销的帧「退出可见范围」靠改 mxFrame，而不是 ftruncate。
+
+### PagerSavepoint 的其他字段
+
+PagerSavepoint 还记着 iOffset（子日志里的字节偏移）、iSubRec（子日志记录号）、nOrig（数据库原始页数）、nSubRec（子日志记录数）、pInSavepoint（记录页集合的位图，仅回滚日志模式用）。这些在 WAL 模式下大多无用，但 struct 仍保留，aWalData 只在 WAL 下有。
+
+### Wal 上与保存点有关的字段
+
+Wal.hdr.mxFrame 是可见的最后一帧；hdr.aFrameCksum[2] 是链式校验和的当前值；nCkpt 是文件头的 checkpoint 序号；writeLock 非零表示持锁；iReCksum 的注释是 On commit, recalculate checksums from here。
+
+### wal-index 的两张表
+
+walCleanupHash 用 iLimit = pWal->hdr.mxFrame 作界线：哈希表里 sLoc.aHash[i] 大于 iLimit 的条目清零，页号数组 aPgno 对应条目也清掉；它只处理 mxFrame 所在的那一张哈希表，更靠后的表等 mxFrame 重新推进到那个位置时自动重建。
+
+### 三个函数长的签名
+
+sqlite3WalSavepoint(Wal*, u32*) 返回 void；sqlite3WalSavepointUndo(Wal*, u32*) 返回 int（错误码）；sqlite3WalUndo(Wal*, int (*xUndo)(void*, Pgno), void*) 返回 int。撤销回调 xUndo 收的是「帧对应的数据库页号」。
+
+### 位图 pInSavepoint 是什么
+
+PagerSavepoint.pInSavepoint 是一个指向位图的指针（PgHdr 位图），记录该保存点之后哪些页被改过——回滚日志模式靠它决定要回放哪些页。WAL 模式保存点不记页集合，所以这个位图在 WAL 下不会被用来做保存点回滚。
+
+### nOriginal 与 nPage
+
+PagerSavepoint.nOrig 是保存点打开时的数据库页数，回滚时用来恢复页数；WAL 模式下页数由 WAL 头的 nPage 决定。撤销之后 WAL 头的 nPage 回到保存点时的值，两者对得上才说明撤销完整。
+
+### 保存点在 pager 里的数组
+
+Pager 对象上有 aSavepoint 数组指针、nSavepoint 与 nSAVEPOINT（容量）；打开保存点由 pagerOpenSavepoint 把 aNew[ii].aWalData 填上。WAL 模式下数组每项都带一份 4 个 u32 的 WAL 上下文。
+
+### 几个常量的取值
+
+WAL_SAVEPOINT_NDATA 是 4；SAVEPOINT_BEGIN、SAVEPOINT_RELEASE、SAVEPOINT_ROLLBACK 是三种操作码；iSavepoint 参数为 -1 表示整事务（sqlite3PagerRollback 就这样传）。
+
+### 校验和字段的大小
+
+hdr.aFrameCksum 是一个 u32[2] 数组：两个分量由 walChecksumBytes 成对累加得出（s1 与 s2），每帧的校验和以上一帧结果为初值计算，所以保存点必须把两个分量一起存、一起回退。
+
+### Pgno 与帧号的区别
+
+Pgno 是数据库页号（1 起的页编号），帧号是 WAL 里的序号（同样 1 起）。walFramePgno(pWal, iFrame) 把帧号翻译成页号；两边编号独立，所以撤销循环里要逐帧查表。
+
+## 一次操作里数据怎么变
+
+### 一次 ROLLBACK TO 在 WAL 层的路径
+
+1. vdbe.c 的 OP_Savepoint 处理 SAVEPOINT / RELEASE / ROLLBACK TO。
+2. btree.c 的 sqlite3BtreeSavepoint(p, op, iSavepoint) 先 saveAllCursors，再调 sqlite3PagerSavepoint。
+3. pager.c 的 sqlite3PagerSavepoint 算 nNew = iSavepoint + (op==ROLLBACK ? 1 : 0)，销毁多余保存点，在 pagerUseWal 分支调 pagerPlaybackSavepoint。
+4. pagerPlaybackSavepoint 回放子日志的最后，以 sqlite3WalSavepointUndo(pWal, pSavepoint->aWalData) 退写指针（唯一调用点），然后继续回放子日志中该保存点之后的记录。
+5. sqlite3WalSavepointUndo：nCkpt 变了就清零保存点帧号；mxFrame 变小则同时回退两个校验和分量；walCleanupHash 清哈希；iReCksum 超界则清零。
+
+### 一次整事务回滚
+
+pagerRollbackWal 调 sqlite3WalUndo，之后遍历脏页链表对每个页再调 pagerUndoCallback；sqlite3PagerRollback 以 iSavepoint=-1 调 sqlite3PagerSavepoint 表示撤销整个事务。
+
+### 一次保存点撤销的四步与断言
+
+sqlite3WalSavepointUndo 的四步依次是：nCkpt 检查、mxFrame 与校验和的回退、walCleanupHash、iReCksum 修正。函数开头断言 aWalData[3]!=pWal->nCkpt 或者 aWalData[0]<=pWal->hdr.mxFrame——如果 nCkpt 没变，保存点帧号必须不大于当前帧号。
+
+### 一次整事务撤销的 memcpy
+
+sqlite3WalUndo 先把 pWal->hdr 整体覆盖回 walIndexHdr(pWal) 的当前值：共享内存里的头才是权威值，内存副本可能因为本事务的写入而领先。然后对 iFrame 从新的 hdr.mxFrame+1 到 iMax 逐帧调 xUndo；iMax 与新 mxFrame 不同就 walCleanupHash；最后 iReCksum 置 0。
+
+### 一次 RELEASE 为什么不动写指针
+
+sqlite3PagerSavepoint 的 SAVEPOINT_RELEASE 分支只销毁保存点与 pInSavepoint 位图、截断内存子日志，不触碰 aWalData；所以 WAL 写指针在 RELEASE 时保持不变，事务提交时才追加提交帧。
+
+### 一次保存点打开的采集
+
+pagerOpenSavepoint 在 pagerUseWal(pPager) 为真时调 sqlite3WalSavepoint(pPager->pWal, aNew[ii].aWalData)，把当前 hdr.mxFrame、两个 aFrameCksum、nCkpt 记进去；此时写事务在进行中，mxFrame 正是此刻已追加的帧数。
+
+### 一次 iReCksum 修正的细节
+
+若 pWal->iReCksum 大于 pWal->hdr.mxFrame（说明需要重算校验和的起始帧已经被撤销），则把 iReCksum 置 0。否则保留原值：下一次提交时从那一帧起重算即可。
+
+### 一次撤销后的页缓存
+
+整事务撤销循环里 xUndo 对每一帧调用 pagerUndoCallback：若 sqlite3PagerLookup 到的页引用计数为 1 就 sqlite3PcacheDrop，否则 readDbPage 从数据库文件重新读入并 xReiniter 重新初始化。保存点撤销不逐个回调，只把写指针退回去。
+
+### 一次整事务撤销的脏页清理
+
+pagerRollbackWal 在调完 sqlite3WalUndo 之后，还要遍历 sqlite3PcacheDirtyList(pPager->pPCache) 返回的脏页链表，对每个脏页再调一次 pagerUndoCallback——WAL 撤销循环只覆盖「帧号范围」，脏页链表覆盖的是「还在缓存里的脏页」。
+
+## 边界与常见误解
+
+边界与常见误解：
+
+- 以为 ROLLBACK TO 会结束事务：不结束，事务仍在进行，可以继续写入并最终提交；被撤销的内层保存点全部作废。
+- 以为保存点回滚是 ftruncate：只是把 hdr.mxFrame 改小，WAL 文件的字节长度不变。
+- 以为校验和不用动：它是链式的，只改 mxFrame 而不回退 aFrameCksum，后续帧的校验和就对不上。
+- 以为保存点里记了「哪些页被改过」：WAL 模式只记 4 个 u32，没有页集合位图。
+- 以为保存点必然有效：nCkpt 变了（WAL 被重置）时帧号无意义，只能认定为「保存点之后没有有效帧」。
+- 以为 walCleanupHash 清所有哈希表：只处理 mxFrame 所在的那一张，更靠后的表等 mxFrame 推进时自动重建。
+- 以为 RELEASE 也会动 WAL 写指针：不会，RELEASE 只销毁保存点与位图，aWalData 不动。
+- 以为已 checkpoint 的帧还能被 ROLLBACK TO 撤销：不能，写指针只作用于 WAL。
+
+- 以为 nCkpt 变了保存点就没救：源码的处理是把 aWalData[0] 置 0、aWalData[3] 置为当前 nCkpt，认定「保存点之后没有任何有效帧」，让撤销安全走完。
+- 以为 walCleanupHash 会出错退出：它包在 SEH_TRY 里，异常被转成 SQLITE_IOERR_IN_PAGE；越界访问共享内存并不让程序崩溃而是返回错误码。
+- 以为 sqlite3WalUndo 要返回 SQLITE_DONE：它返回 SQLITE_OK。
+- 以为回滚后校验和会重算：它不清哈希以外的内容，只把 iReCksum 清零，重算发生在下一次提交时。
+- 以为保存点记录的是页集合：WAL 只记 4 个 u32，没有页位图。
 
 ## 机制是什么
 

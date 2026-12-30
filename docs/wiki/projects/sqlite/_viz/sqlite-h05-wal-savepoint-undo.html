@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SQLite WAL 保存点：退写指针而不回放内容</title>
+<!-- viz: project=sqlite feature: wal-savepoint-undo
+ source: src/wal.c#sqlite3WalSavepointUndo
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">SQLITE / WAL / SAVEPOINT</div>
+<h1>WAL 保存点与撤销：退写指针，不回放内容</h1>
+<p class="sub">WAL 模式下没有 sub-journal：ROLLBACK TO 只把写指针 mxFrame 退回到保存点记录的帧号，并把链式校验和一并回退。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {t:'1. 保存点上下文：4 个 u32 记下写位置',c:['aWalData[0] 是 hdr.mxFrame，当前 WAL 的帧数','aWalData[1] 与 [2] 是 aFrameCksum 的两个分量','aWalData[3] 是 pWal->nCkpt，checkpoint 序号'],mid:'WAL_SAVEPOINT_NDATA 的值是 4',foot:'函数开头 assert(pWal->writeLock)：必须在持有写锁时采集。调用方是 pager.c 的 pagerOpenSavepoint，在 pagerUseWal 分支里调 sqlite3WalSavepoint 写进 PagerSavepoint.aWalData。',n:'「截断」是逻辑性的：WAL 文件字节长度不变，只是 hdr.mxFrame 被改小；被撤销的帧后续写入会覆盖掉它们的位置。'},
+ {t:'2. 第一步：WAL 被重置了吗',c:['若 aWalData[3] 不等于 pWal->nCkpt，说明保存点之后 WAL 被回绕过','此时 aWalData[0] 置 0，aWalData[3] 置为当前 nCkpt','认定「保存点之后没有任何有效帧」'],mid:'nCkpt 每次 walRestartHdr 都加一',foot:'源码注释说明的情形：保存点紧接着写事务开始后打开，随后写者决定回绕到日志开头。帧号已无意义，所以只能清零。',n:'此时校验和不需要改：起点已经归零，后续提交从头部重算。'},
+ {t:'3. 第二步到第四步：回退指针、清哈希、修正起点',c:['若 aWalData[0] 小于 hdr.mxFrame：mxFrame 置为 aWalData[0]，两个校验和分量一并回退','walCleanupHash：把哈希表中帧号大于新 mxFrame 的条目清零','若 iReCksum 大于 mxFrame 则置 0'],mid:'校验和是链式的：只改 mxFrame 不改 aFrameCksum，后续帧的校验和就对不上',foot:'walCleanupHash 只处理 mxFrame 所在的那一张哈希表，更靠后的表等 mxFrame 推进到那个位置时自动重建；它在 SEH_TRY 里调用，越界异常转成 SQLITE_IOERR_IN_PAGE。',n:'开头的断言：nCkpt 没变时，保存点帧号必须不大于当前帧号。'},
+ {t:'4. 整事务撤销：sqlite3WalUndo 与回调',c:['记下 iMax = hdr.mxFrame，再把 hdr 整体覆盖回 walIndexHdr(pWal)（共享内存才是权威值）','对 iFrame 从 hdr.mxFrame+1 到 iMax，调 xUndo(pCtx, walFramePgno(pWal, iFrame))','收尾：iMax 不同则 walCleanupHash，并把 iReCksum 置 0'],mid:'xUndo 的实际实现是 pagerUndoCallback：引用计数为 1 就 sqlite3PcacheDrop，否则 readDbPage 重新读入再 xReiniter',foot:'循环里断言 walFramePgno(pWal, iFrame) 不为 1：第 1 页在提交前从不写入 WAL，所以撤销循环碰不到它。调用方是 pager.c 的 pagerRollbackWal。',n:'sqlite3PagerRollback 以 iSavepoint = -1 调 sqlite3PagerSavepoint 表示撤销整个事务。'}
+];
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
