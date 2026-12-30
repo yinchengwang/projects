@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SQLite 页缓存：spill、截断与单页丢弃</title>
+<!-- viz: project=sqlite feature: pcache-eviction
+ source: src/pcache.c#sqlite3PcacheFetchStress
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">SQLITE / PCACHE / EVICTION</div>
+<h1>页缓存淘汰：spill、截断与单页丢弃</h1>
+<p class="sub">装不下新页时从脏链表尾部挑一页写回（spill）；提交或库变小时把页号过阈值的条目整体丢弃；回滚时只丢恰有一个引用的页。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {t:'1. 两层结构与页的脏净状态',c:['pcache.c 的 PCache 是管理层：脏页双向链表 pDirty 与 pDirtyTail、pSynced 加速指针','pcache1.c 的 PCache1 是默认实现：真正的页内存加按页号索引的哈希表','nRef 是引用计数，只有归零的脏页才选得到'],mid:'PGHDR_CLEAN 0x001 不在脏链表；PGHDR_DIRTY 0x002 在脏链表；PGHDR_NEED_SYNC 0x008 写回前须同步日志',foot:'eCreate 的三档含义：0 不分配新页、1 便宜时分配、2 不惜代价也要分配——eCreate==2 时缓存里没有可 spill 的对象。',n:'pSynced 指向脏链表里「最近一个 NEED_SYNC 已清除」的页附近，注释说它只是个优化，指不准也只多扫几页。'},
+ {t:'2. 选页：先找不需要同步的，再退而求其次',c:['第一轮从 pSynced 起沿 pDirtyPrev 向更老方向找','跳过 nRef 非零的页，也跳过带 PGHDR_NEED_SYNC 的页','找不到就第二轮从 pDirtyTail 起，只跳 nRef 非零的页，接受任意未引用脏页'],mid:'前提：sqlite3PcachePagecount(pCache) 大于 pCache->szSpill',foot:'为什么优先不需要同步的：这类页写回时不必先 fsync 回滚日志，省一次同步；spill 是缓存行为，不应顺带制造额外的日志同步。',n:'矛盾点：eCreate==2 直接返回 0 不做任何事——此时缓存里没有脏页或不是可回收缓存。'},
+ {t:'3. spill：调 xStress 写回，再强行分配新页',c:['xStress(pCache->pStress, pPg) 回调到 pager.c 的 pagerStress','pagerStress 计数 PAGER_STAT_SPILL，WAL 下 pagerWalFrames，回滚日志下 syncJournal 再 pager_write_pagelist','成功后 sqlite3PcacheMakeClean 把页变干净并摘出脏链表'],mid:'xStress 返回非 OK 且非 BUSY 就传播错误；最后无论如何 xFetch(pCache, pgno, 2)',foot:'SQLITE_BUSY 不当作失败，继续尝试分配新页；xFetch 失败返回 SQLITE_NOMEM_BKPT。',n:'pagerStress 在 doNotSpill 置了 SPILLFLAG_ROLLBACK 或 SPILLFLAG_OFF 时直接返回 SQLITE_OK 不写盘。'},
+ {t:'4. 截断与丢弃：阈值以上整体丢，单页要恰一个引用',c:['sqlite3PcacheTruncate(pCache, pgno)：遍历脏链表，页号过阈值的 MakeClean','pgno 为 0 且 nRefSum 非零：取第 1 页 memset 清零数据区，pgno 改成 1，内容空但对象保留','xTruncate(pCache->pCache, pgno+1)：hash 表里 iKey 不小于 iLimit 的页摘下并释放'],mid:'sqlite3PcacheDrop(p)：assert(p->nRef==1)；脏页先从脏链表摘，nRefSum--，xUnpin(pPage, 1)',foot:'少量删除时 pcache1TruncateUnsafe 只扫可能命中的几个哈希桶，否则扫整张哈希表；sqlite3PcacheShrink 转发 xShrink（临时把 nMaxPage 置 0）。',n:'sqlite3PcacheIterateDirty 只在 SQLITE_CHECK_PAGES 或 SQLITE_DEBUG 下编译：调试与生产路径分离。'}
+];
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>

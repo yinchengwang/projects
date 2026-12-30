@@ -2,7 +2,7 @@
 project: sqlite
 feature: pcache-eviction
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/pcache.c
     symbols: [sqlite3PcacheShrink, sqlite3PcacheTruncate, sqlite3PcacheIterateDirty, sqlite3PcacheDrop]
@@ -10,9 +10,139 @@ refs:
 
 # 页缓存淘汰与截断
 
+<figure class="wiki-viz" data-viz="sqlite-i03-pcache-eviction" data-kind="flow-chart" data-title="SQLite 页缓存：spill、截断与单页丢弃"></figure>
+
 ## 一句话职责
 
 当页缓存装不下新页时，从脏页链表的尾部挑一页把它写回磁盘腾出位置（spill），并在事务提交或数据库变小时把页号大于阈值的缓存条目整体丢弃。
+
+## 先讲个场景
+
+页缓存满了怎么办？SQLite 不会把缓存里的页随便扔掉，而是先把「脏的、没人引用的」那页写回磁盘（spill）腾出位置；事务提交或数据库变小时，再把页号超过阈值的缓存条目整批丢掉。这一页讲的就是这批「离开缓存」的动作。
+
+两条不同的路先要分清：spill 只把脏页变干净并腾出位置，页面对象还在缓存里；truncate 按页号前缀整批丢弃；drop 只丢一页且要求它恰好有一个引用。三者都作用在页缓存层，不是数据库文件的操作。
+
+### 谁会触发这些动作
+
+spill 由 sqlite3PcacheFetchStress 触发（Fetch 取不到页之后）；truncate 由 pager_end_transaction 在事务结束时调，参数是 pPager->dbSize；drop 由 pagerUndoCallback、pagerAcquireMapPage 的错误分支与 pagerMovepage 调用；shrink 由 sqlite3_db_release_memory 一路转发。
+
+### 一次数据库变小会发生什么
+
+UPDATE 删掉大段数据后数据库缩小，提交时 pager_end_transaction 调 sqlite3PcacheTruncate(pPager->pPCache, pPager->dbSize)：页号大于新 dbSize 的缓存条目整批丢弃；若 pgno 为 0（清空整个库）而缓存里还有引用，则保留第 1 页对象只清内容。
+
+## 数据结构长什么样
+
+状态集中在 PCache 与 PgHdr 上：
+
+- **PCache（pcache.c）**：pDirty（脏链表头）、pDirtyTail（最老端）、pDirtyNext / pDirtyPrev（链指针）、pSynced（加速搜索的指针）、szPage、szSpill（spill 阈值，初值 1）、nRefSum（所有页引用计数之和）、nPage、eCreate、pStress / pStressArg、xStress 回调。
+- **PCache1（pcache1.c）**：pGroup（页组）、哈希表（buckets）、nMaxPage、nPurgeable、iMaxKey、nHash、bPurgeable（可回收页）。
+- **PgHdr 的标志位**：PGHDR_CLEAN（0x001，不在脏链表）、PGHDR_DIRTY（0x002，在脏链表）、PGHDR_NEED_SYNC（0x008，写回前须同步日志）；另有 flags 里的 PGHDR_WRITEABLE、PGHDR_OTHER（CDBADR）。
+- **eCreate 三档**：0 不分配新页、1 便宜时分配、2 不惜代价也要分配。
+
+PCache 是管理层（决定「选哪一页、什么时候扔」），PCache1 是默认实现（持有真正的页内存并用哈希表按页号索引）。
+
+### PCache 上各字段的用途
+
+szSpill 是「什么时候开始 spill」的阈值（大于 szSpill 的页数就进入 spill 分支）；nRefSum 是所有页引用计数之和，截断 pgno==0 时用它判断第 1 页是否还在被用；eCreate 记本次分配策略；pStress / pStressArg 与 xStress 决定 spill 时回调谁；xFetch、xUnpin、xRekey、xTruncate、xDestroy 是下层实现提供的函数表。
+
+### PCache1 与页组
+
+PCache1 持有一个 PGroup（同池页共享），哈希表按页号索引（buckets 与 nHash），nMaxPage 是页组上限，nPurgeable 是可回收页计数，iMaxKey 是当前最大页号。bPurgeable 为真说明这些页可被回收（内存库为假）。
+
+### 页对象的引用计数
+
+PgHdr 的 nRef 是引用次数，nRefSum 是它们的和；sqlite3PcachePageRefcount(pPg) 读单页的 nRef。页对象还带 pData（数据区指针）、pExtra、pCache（所属缓存）、pgno、szPage、zMalloc（自身分配的内存）。
+
+### 哈希表与 iMaxKey
+
+pcache1TruncateUnsafe 判定的条件是 iKey 不小于 iLimit：把这样的页从哈希链上摘下并释放。iMaxKey 是当前最大页号，用来算「要删的页数」(iMaxKey - iLimit) 与哈希桶数 nHash 的比值，据此决定扫全部还是扫部分桶。
+
+### PgHdr 的额外标志位
+
+除 PGHDR_CLEAN / DIRTY / NEED_SYNC 外，还有 PGHDR_WRITEABLE（可写，与 DIRTY 成对出现）、PGHDR_OTHER、PGHDR_NEED_CHECKPOINT 一类标志；sqlite3PcachePageSanity 把这些写成断言（如 WRITEABLE 蕴含 DIRTY、净页不得在脏链表上）。
+
+### pSynced 是怎么维护的
+
+pcacheManageDirtyList 在把一个页加进脏链表时检查它的 PGHDR_NEED_SYNC：若 pSynced 为空且新页不需要同步，就把 pSynced 指向它；当链表里被 pSynced 指向的页变干净或被摘掉时，它会被往前推。注释明确说 pSynced is just an optimization。
+
+### PCache 的函数表与 trace 钩子
+
+PCache 上有 pcache2 的函数表（xFetch、xUnpin、xRekey、xTruncate、xDestroy、xStress 由上层填），sqlite3GlobalConfig.pcache2 是全局实现；在 SQLITE_DEBUG 下还有 trace 与 pagehash 相关字段供 sqlite3PcacheTrace 输出。
+
+### 计数与限额字段
+
+nMin、nMax、nPage 分别是最小保留页数、最大页数、当前页数；numberOfCachePages 按 szCache 的符号换算页数（负值口径下上限 1000000000 页）。szSpill 的初值是 1，可在连接打开后调整。
+
+### 三种脏链表操作的标志
+
+pcacheManageDirtyList(p, op) 的三个操作：PCACHE_DIRTYLIST_REMOVE（摘除）、PCACHE_DIRTYLIST_ADD（加到尾部）、PCACHE_DIRTYLIST_FRONT（挪到头部）。头部是最新，尾部是最老，选页时从 pSynced 往更老的方向回溯。
+
+## 一次操作里数据怎么变
+
+### 一次 spill 的步骤
+
+1. 触发点：sqlite3PcacheFetchStress 在 Fetch 返回空之后被 pager.c 的 sqlite3PagerGet 调用。
+2. eCreate==2 返回 0 不做；否则若 sqlite3PcachePagecount(pCache) 大于 szSpill 进入 spill 分支。
+3. 第一轮从 pSynced 沿 pDirtyPrev 回溯，跳 nRef 非零与带 NEED_SYNC 的页；找不到就第二轮从 pDirtyTail 起只跳 nRef 非零。
+4. 调 xStress(pStress, pPg)：pagerStress 计数、WAL 下 pagerWalFrames、回滚日志下 syncJournal 后 pager_write_pagelist，成功后 sqlite3PcacheMakeClean。
+5. 返回值非 OK 且非 BUSY 就传播；最后无条件 xFetch(pCache->pCache, pgno, 2)，失败返回 SQLITE_NOMEM_BKPT。
+
+### 一次截断
+
+sqlite3PcacheTruncate(pCache, pgno) 遍历脏链表把页号大于 pgno 的 MakeClean；若 pgno 为 0 且 nRefSum 非零则取第 1 页清零数据区并把阈值改成 1；最后 xTruncate(pCache->pCache, pgno+1)。pcache1TruncateUnsafe 扫描哈希表把 iKey 不小于 iLimit 的页摘下释放。
+
+### 一次单页丢弃
+
+sqlite3PcacheDrop 要求 p->nRef==1；脏页先从脏链表移除，再 nRefSum--，最后 xUnpin(pCache->pCache, p->pPage, 1)——第三个参数 1 表示「丢弃」而不是「解除固定」。
+
+### 一次 Fetch 取不到页之后
+
+sqlite3PagerGet 调 sqlite3PcacheFetch 返回空之后，调 sqlite3PcacheFetchStress：它先按 eCreate 与页数决定是否 spill，选页调 xStress，再无条件 xFetch(pCache->pCache, pgno, 2) 强行分配。分配成功返回新页；失败返回 SQLITE_NOMEM_BKPT。
+
+### 一次 MakeClean 的连锁动作
+
+sqlite3PcacheMakeClean 把页摘出脏链表并置 PGHDR_CLEAN；若该页引用为 0，则立刻 pcacheUnpin 交还底层。截断循环里对页号过阈值的页调它，所以这些页随后就变成可复用或被 unpin。
+
+### 一次 pcache1Shrink
+
+pcache1Shrink 仅在 bPurgeable 为真时生效：持组互斥量把 pGroup->nMaxPage 临时置 0，调 pcache1EnforceMaxPage，再恢复原值；enforce 的循环条件是 nPurgeable 大于 nMaxPage 且候选页不是锚页（isAnchor==0），每轮把一页 pin 住并从哈希表移除。
+
+### 一次 pager_end_transaction 的末尾
+
+在 rc == SQLITE_OK 时先 sqlite3PcacheCleanAll 或 sqlite3PcacheClearWritable，再调 sqlite3PcacheTruncate(pPager->pPCache, pPager->dbSize)；SQLITE_CHECK_PAGES 下还调 IterateDirty(pPCache, pager_set_pagehash) 为每个脏页重算 page hash。
+
+### 一次 pcacheUnpin 的两条路
+
+净页引用归零后调 pcache2.xUnpin 把页交还底层；pcache1 的 xUnpin 在 bPurgeable 为真时把页挪到空闲链或 LRU 链，否则只减引用。（内存库 bPurgeable 为假。）
+
+### 一次 xRekey 在 Move 里
+
+sqlite3PcacheMove(p, newPgno) 改页号：先在目标页号上查已有页并用 sqlite3PcacheDrop 清掉，再调 xRekey 把 p 从旧哈希桶挪到新桶，并更新 iMaxKey。
+
+### 一次 pagerAcquireMapPage 的错误分支
+
+这些调用点都在 pager.c：后者 readDbPage(pPg) 失败时丢弃刚取到的页，pagerUndoCallback 只看 sqlite3PcachePageRefcount(pPg)==1 的页才丢；pagerMovepage 里旧页引用数大于 1 就报 SQLITE_CORRUPT_BKPT，临时库则改用 sqlite3PcacheMove 挪走。
+
+### 一次 sqlite3PcacheRelease
+
+sqlite3PcacheRelease(p) 把一个引用减掉：若新 nRef 仍大于 0 什么都不做；为 0 时，净页（PGHDR_CLEAN）调 pcacheUnpin，脏页则 pcacheManageDirtyList(p, PCACHE_DIRTYLIST_FRONT) 把它挪到脏链表头上。
+
+## 边界与常见误解
+
+边界与常见误解：
+
+- 以为 spill 会把页从缓存里扔掉：不会，它只把页变干净并摘出脏链表，对象还在哈希表里。
+- 以为选页按纯 LRU：第一轮优先不需要日志同步的脏页，第二轮才退到任意未引用脏页；被引用的页两轮都跳过。
+- 以为 xStress 失败就放弃：返回 SQLITE_BUSY 不算失败，照常尝试分配新页；只有其他错误码才向上传播。
+- 以为 pgno 为 0 截断会把第 1 页对象丢掉：只要 nRefSum 非零就保留对象、只清空它的数据区并把阈值改为 1。
+- 以为 sqlite3PcacheDrop 可对任意页调用：要求恰好一个引用，且调用后 p 即失效。
+- 以为 pSynced 必须精确：注释写明它只是个优化，指得不准只会多扫几页。
+- 以为 IterateDirty 是生产接口：只在 SQLITE_CHECK_PAGES 或 SQLITE_DEBUG 下编译。
+- 以为 truncate 会触发写盘：它只是丢弃缓存条目，写盘发生在 spill 与提交路径。
+
+- 以为 nRef 是缓存自己维护的固定值：每次 sqlite3PcacheRef / Release 都改它；Release 到 0 时净页调 pcacheUnpin，脏页则被挪到脏链表头部（标成刚用过）。
+- 以为 pDirtyTail 是最新端：它是最老的一端，pDirty 指向最新端，第二轮从 tail 起向更老方向回溯。
+- 以为 Truncate 之后第 1 页一定被清空：只在 pgno 为 0 且 nRefSum 非零时才清数据区。
 
 ## 机制是什么
 
