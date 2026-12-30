@@ -2,7 +2,7 @@
 project: sqlite
 feature: vfs-abstraction
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/os.c
     symbols: [sqlite3OsOpen, sqlite3OsRead, sqlite3OsWrite, sqlite3OsLock, sqlite3OsUnlock, sqlite3_vfs_register]
@@ -10,9 +10,129 @@ refs:
 
 # VFS 抽象层
 
+<figure class="wiki-viz" data-viz="sqlite-j01-vfs-abstraction" data-kind="flow-chart" data-title="SQLite VFS 抽象层：sqlite3Os 包装与 VFS 注册表"></figure>
+
 ## 一句话职责
 
 把 SQLite 上层（pager、wal、btree）对文件的读写与加锁操作，统一收敛到一组 `sqlite3OsXXX` 包装函数，再由这些包装函数转发到具体的 `sqlite3_io_methods` / `sqlite3_vfs` 实现；同时提供 VFS 的注册、查找与默认项切换机制。
+
+## 先讲个场景
+
+SQLite 从 pager 往下碰文件，调用的不是 open()、read()、write()，而是一组 sqlite3OsRead / sqlite3OsWrite / sqlite3OsLock 这样的包装函数。它们把请求转给 pVfs->xOpen 返回的 sqlite3_io_methods 里的方法指针。所谓 VFS（Virtual File System）就是「一套可替换的文件系统实现」：posixize 的 unix VFS、Windows 的 win32 VFS、内存库的 memdb，以及用 zip 文件做存储的 zipvfs。
+
+场景一：在 Linux 上打开数据库。pager 用 sqlite3_vfs_find(0) 拿到缺省 VFS（unix），调 sqlite3OsOpen 把目录上的文件打开成 sqlite3_file；之后所有读写都经 pFile->pMethods 这张方法表。
+
+场景二：注册一个自定义 VFS。调用 sqlite3_vfs_register(&myvfs, 1) 把它加到 vfsList 的表头 —— makeDflt 参数为 1 表示设为缺省；之后新开的连接都用它。
+
+这一页讲三件事：两张接口表的形状（机制）、sqlite3OsOpen 这条唯一入口（实现）、以及 VFS 注册表与缺省项（取舍）。
+
+### 为什么要 VFS 而不是直接调 POSIX
+
+SQLite 要跑在磁盘文件、内存、嵌入式闪存、甚至在浏览器或 VFS 自定义的 zip 文件里；如果到处写 open/read/lseek，每换一个环境就要改一遍。VFS 把「怎么读文件」这件事做成可替换的一组函数指针，上层代码一次写死，换平台只换一份实现。这也是 SQLite 跨平台的一个关键手段。
+
+### 三层结构
+
+最上层是 btree / pager / wal，它们只调 sqlite3OsXXX；中间是 os.c 的薄包装（加些断言与统一返回值）；最下层是 platform 实现（os_unix.c、os_win.c）或自定义 VFS。sqlite3_vfs 描述「一套文件系统」，sqlite3_io_methods 描述「一个已打开的文件」。前者像工厂，后者像工厂产出的对象。
+
+## 数据结构长什么样
+
+相关的结构、方法表与常量：
+
+- **sqlite3_vfs**：iVersion、szOsFile、mxPathname、pNext（注册链表）、zName，以及 xOpen/xDelete/xAccess/xFullPathname/xRandomness/xSleep/xCurrentTime/xGetLastError/xCurrentTimeInt64 等方法。
+- **sqlite3_io_methods**：iVersion、xClose、xRead、xWrite、xTruncate、xSync、xFileSize、xLock、xUnlock、xCheckReservedLock、xFileControl、xSectorSize、xDeviceCharacteristics。
+- **方法表版本**：v1 基本 I/O；v2 加 xShmMap/xShmLock/xShmBarrier/xShmUnmap；v3 加 xFetch/xUnfetch（mmap 读页）。
+- **文件标志**：SQLITE_OPEN_READONLY、READWRITE、CREATE、DELETEONCLOSE、WAL、MAIN_DB 等；VFS 通过 pOutFlags 回传实际标志（例如只读或内存）。
+- **VFS 注册表**：vfsList 静态链表（SQLITE_WSD 声明），按 zName 查找。
+- **锁路径**：sqlite3OsLock/Unlock 只是把请求转给 pMethods，具体语义（SHARED/RESERVED/PENDING/EXCLUSIVE）由 VFS 实现。
+
+### sqlite3_vfs 的字段
+
+sqlite3_vfs 有 iVersion（方法表支持到第几版）、szOsFile（一个 sqlite3_file 需要多大）、mxPathname（最长路径）、zName（唯一名字）、pAppData，以及 xOpen/xDelete/xAccess/xFullPathname/xRandomness/xSleep/xCurrentTime/xGetLastError/xCurrentTimeInt64 等函数指针。其中 xOpen 是唯一产生 sqlite3_file 的方法；其余是文件级的工具函数。
+
+### sqlite3_io_methods 的三个版本
+
+v1：iVersion、xClose、xRead、xWrite、xTruncate、xSync、xFileSize、xLock、xUnlock、xCheckReservedLock、xFileControl、xSectorSize、xDeviceCharacteristics。v2 追加 xShmMap、xShmLock、xShmBarrier、xShmUnmap（共享内存）。v3 追加 xFetch、xUnfetch（内存映射）。方法表按版本分段，老实现只填前一段也能工作。
+
+### 文件标志与 VFS 的约定
+
+sqlite3OsOpen 的 flags 是 SQLITE_OPEN_* 的组合（READONLY、READWRITE、CREATE、EXCLUSIVE、DELETEONCLOSE、MAIN_DB、WAL、TEMP_DB 等）；VFS 通过 pOutFlags 回传实际拿到的标志，例如它可能把请求改成 READONLY，或发现是内存文件时设 SQLITE_OPEN_MEMORY。pager 打开后凭这些位决定 memDb、readOnly 与是否走 WAL。
+
+### VFS 注册表与锁
+
+vfsList 是一个静态链表（SQLITE_WSD 声明，线程安全由 SQLITE_MUTEX_STATIC_VFS 一类互斥量保护）。sqlite3_vfs_register 从头插入，sqlite3_vfs_unregister 摘链，sqlite3_vfs_find 按名字查找（空名字返回缺省）。vfsList 的缺省项有标记（bMakeDflt），注册时可以指定把新项设为缺省。
+
+### xOpen 的参数与返回
+
+xOpen(sqlite3_vfs*, const char *zName, sqlite3_file *pFile, int flags, int *pOutFlags) 返回 SQLITE_OK 或其他错误码。它要负责：按 flags 打开文件或内存对象；把实现的方法表指针写进 pFile->pMethods；通过 pOutFlags 回报实际标志。若返回错误，pFile 的内容不作要求。
+
+### 加锁方法的一组约定
+
+xLock 接受一个锁级别（SHARED、RESERVED、PENDING、EXCLUSIVE）并试图升级；xUnlock 降级；xCheckReservedLock 只查询不改变。SQLite 的锁协议（先 SHARED 再 RESERVED、PENDING、EXCLUSIVE）由 pager 驱动，VFS 只实现「怎么锁」—— 文件锁、字节范围锁还是 fcntl 锁都由实现决定。
+
+### xFullPathname 与 xRandomness
+
+xFullPathname 把相对路径换算成绝对路径，写到调用方给的缓冲区里 —— 每份 VFS 都要实现它（例如用 getcwd 组合）。xRandomness 填一段随机字节，供回滚日志的 salt 与 WAL 的随机数使用。xSleep 用于忙等待时的退避；xCurrentTime 返回儒略日。它们都不是「打开文件」的一部分，却都挂在 sqlite3_vfs 上 —— 因为操作系统相关的行为必须可替换。
+
+### 临时目录与缺省扩展名
+
+tempDirectory 是 VFS 上的一个可写字段（默认 TEMP_DIR 空串），用来放临时文件（例如排序溢出），可通过 sqlite3_temp_directory 修改。方法表里并没有独立字段，但 sqlite3OsTempFileName 之类入口会读它。szOsFile 也常被当作「文件对象的最小尺寸」，自定义 VFS 要把它设成 sizeof(自己的 sqlite3_file 派生结构)。
+
+## 一次操作里数据怎么变
+
+**一次打开**：sqlite3OsOpen(pVfs, zPath, pFile, flags, pOutFlags)：① 调 pVfs->xOpen(pVfs, zPath, pFile, flags, pOutFlags)，返回码原样上抛；② 成功时 pFile->pMethods 指向该实现的方法表；③ 调用方（pager）随后用 sqlite3OsRead 等方法读写。
+
+**一次查找 VFS**：sqlite3_vfs_find(zVfs)：zVfs 为 0 返回缺省 VFS；否则遍历 vfsList 找名字相等的项。
+
+**一次注册**：sqlite3_vfs_register(vfs, makeDflt)：把 vfs 插到链表头（同名先去旧）；makeDflt 为真时把它标记为缺省。
+
+**一次文件控制**：sqlite3OsFileControl(id, op, pArg) → id->pMethods->xFileControl(id, op, pArg)，未识别的操作码返回 SQLITE_NOTFOUND。
+
+### 一次打开到读写的完整路径
+
+pager 调 sqlite3OsOpen(pVfs, zPath, pFile, flags, &outFlags) → pVfs->xOpen。xOpen 填好 pFile->pMethods 并返回。随后 pager 读写走 sqlite3OsRead(pFile, buf, n, off) → pFile->pMethods->xRead。加锁走 sqlite3OsLock → xLock。每个包装都是直接转发，只在错误处理与断言上有区别。
+
+### 一次查找缺省 VFS
+
+sqlite3_vfs_find(0)：先看 vfsList 里是否有被标记为缺省的 VFS（vfsList->bMakeDflt 之类），若有返回它，否则返回表头。也就是说缺省 VFS 取决于注册顺序与 makeDflt 参数，而不是写死的名字 —— win32/unix 谁被 sqlite3_os_init 先注册谁在头。
+
+### 一次已打开文件的操作分派
+
+文件对象（sqlite3_file）的第一个字段是 pMethods 指针 —— 它指向这张文件的方法表。所有 sqlite3OsRead/Write/Truncate/Sync/Lock 都先解引用 pMethods 再调对应方法。pMethods 为空表示这个文件没有成功打开（nOpen 失败），sqlite3OsFileControl 会据此返回 SQLITE_NOTFOUND。
+
+### 一次设备能力查询
+
+sqlite3OsDeviceCharacteristics(pFile) 与 sqlite3OsSectorSize(pFile) 也是包装：前者返回 VFS 报告的特性位（IOCAP_ATOMIC、IOCAP_SEQUENTIAL、POWERSAFE_OVERWRITE 等），pager 据此调整写回的同步与扇区对齐行为；后者报告扇区大小，用于「扇区大于页」时的处理。
+
+### 一次 VFS 级调用的例：xDelete
+
+文件还没打开（或要删一个文件）时用 VFS 级方法：sqlite3OsDelete(pVfs, zPath, syncDir) 转给 pVfs->xDelete。同样地 xAccess 用来问文件是否存在、可读可写；xFullPathname 求全路径；xRandomness 供随机数。这些方法的共同点是「不需要已打开的文件」。
+
+### 一次 sqlite3OsRead 的转发
+
+sqlite3OsRead(pFile, pBuf, amt, offset) 做两件事：检查 pFile->pMethods 非空（否则空指针）；调 pMethods->xRead 并原样返回其返回值。xRead 的约定是读到的字节数可能少于请求，调用方必须处理短读 —— 这是 POSIX 语义的直接透传。sqlite3OsWrite 同理，xWrite 允许写少于请求的字节。
+
+### 一次 xSync 与设备特性
+
+sqlite3OsSync(pFile, flags) 转发 xSync(id, flags)；flags 为 0 时 sqlite3OsSync 直接返回 OK（os.c 的 sqlite3OsSync 就写 flags ? xSync : OK）。sqlite3OsDeviceCharacteristics 返回 pMethods->xDeviceCharacteristics 的结果，pager 用它决定扇区对齐与同步方式 —— 一个位（如 IOCAP_SEQUENTIAL）就能改变写回策略，这在 G/H 组里会引用。
+
+## 边界与常见误解
+
+- **以为 sqlite3OsOpen 是唯一打开文件的入口**：还有 VFS 级的 xAccess 与 xDelete，用于检查是否存在与删文件。
+- **以为 VFS 只负责读写**：它还提供当前时间、随机数、睡眠 —— 不能依赖 C 库提供这些。
+- **以为 pFile 由 VFS 分配**：内存由调用方按 szOsFile 先分配好传给 xOpen。
+- **以为 sqlite3OsLock 会自己决定锁级别**：它只是转发；锁语义在 VFS 实现里。
+- **以为 VFS 名字是任意字符串**：注册表按名字唯一，同名注册会替换旧项。
+- **以为 WAL 在所有 VFS 上都可用**：需要 iVersion>=2 且提供 xShmMap，不满足时 sqlite3PagerOpenWal 返回 SQLITE_CANTOPEN。
+- **以为 mmap 是可选的却能随便用**：xFetch/xUnfetch 是 v3 方法；VFS 没实现时 sqlite3OsFetch 返回 NULL，调用方回退普通读。
+- **以为 pOutFlags 可以忽略**：VFS 可能回传内存或只读标志（例如 FILE MEMORY），pager 据此调整行为。
+
+### 自定义 VFS 的坑
+
+写自定义 VFS 要填对三个整数字段：iVersion（别声称高于自己实现的方法）、szOsFile（至少放得下 sqlite3_file 加自己的字段）、mxPathname（路径长度上限，小于它会被拒）。如果 VFS 的 xOpen 返回的 pFile 没设 pMethods，后续任何一个 sqlite3Os* 都会因空指针失败 —— 打开失败的清理路径要求 xClose 可重入。
+
+### 缺省 VFS 的确定顺序
+
+sqlite3_os_init 在 lite 初始化阶段调用 sqlite3_vfs_register(&unix_vfs, 1)（或 win32_vfs）；如果不注册，第一个注册项自然成为缺省。之后应用可以 sqlite3_vfs_register(other, 1) 抢占缺省 —— 顺序取决于谁最后以 makeDflt=1 注册。这也解释了为什么「缺省是 win32」在 Windows 只是默认行为而不是硬约定。
 
 ## 机制是什么
 
