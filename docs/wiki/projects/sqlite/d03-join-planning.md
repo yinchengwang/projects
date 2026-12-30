@@ -2,7 +2,7 @@
 project: sqlite
 feature: join-planning
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/select.c
     symbols: [sqlite3ProcessJoin, sqlite3JoinType, sqlite3SelectExpand]
@@ -10,9 +10,145 @@ refs:
 
 # 连接顺序与外连接
 
+<figure class="wiki-viz" data-viz="sqlite-d03-join-planning" data-kind="flow-chart" data-title="SQLite 连接顺序与外连接：三段流水线与 EP_OuterON 标记"></figure>
+
 ## 一句话职责
 
+SELECT * FROM a JOIN b ON a.x=b.y WHERE a.z>1 里面的连接涉及三件事：连接类型（内连接）、连接条件（ON，折进 WHERE 并打标记）、执行顺序（先扫哪张表再查哪张）。这三件事分别由三段代码决定：sqlite3JoinType 定类型并写入 SrcItem.fg.jointype；sqlite3ProcessJoin 把 NATURAL/ON/USING 的条件折进 WHERE 并打标记；where.c 的规划器在标记约束下排嵌套循环顺序。
+
+场景一：A JOIN B。内连接：条件折进 WHERE，规划器可任意排顺序（A→B 或 B→A）。
+
+场景二：A LEFT JOIN B ON ...。外连接：B 侧可能补 NULL 行，所以条件不能被随意下推到 B 上，规划器必须让 A 在外层。
+
+场景三：NATURAL JOIN 与 USING。语法糖：展开成等值 ON，转成 EP_InnerON 项。
+
+这一页讲三件事：三段流水线各产出什么（机制）、连接类型位掩码（实现）、外连接的标记约束（边界）。
+
 连接规划负责把 FROM 子句里的一串表变成一个可执行的连接语义：先在解析期确定每个连接算子的类型（内连接 / 交叉连接 / 左外连接 / 右外连接 / 全外连接 / 自然连接），再在展开期把 NATURAL、ON、USING 三种连接条件统一折进 WHERE 子句并打上 `EP_OuterON` / `EP_InnerON` 标记，最后由 WHERE 循环规划器在这些标记的约束下决定各表实际的嵌套循环顺序。
+
+## 先讲个场景
+
+### 为什么连接规划要走三段
+
+连接不是一条指令能表达的东西：类型（内/外）、条件（ON/USING）、顺序（谁先扫）是三件不同层次的事。SQLite 把它们放在编译流水线的不同阶段：解析期只认语法、展开期只看语义、规划期只做代价估算。三段各管一摊，修改其中一段不会把别的段搅乱。
+
+### 外连接为什么特别
+
+INNER 连接的两个表可以任意交换顺序；LEFT JOIN 不行 —— 左表必须在右表前面，因为「左表没匹配的行走 NULL 补行」这件事依赖左表的外层循环。规划器必须知道每条连接的 jointype 才敢决定顺序。
+
+### 场景四：显式 ON 与 WHERE 的条件移项陷阱
+
+SELECT * FROM a LEFT JOIN b ON a.x=b.y WHERE b.z IS NULL —— WHERE 里的条件在外连接之后才生效，所以查的是「右表匹配不到（全 NULL）的行」，而不是「右表没有 z 的行」。连接条件折进 WHERE 时带标记，正是为了保留这个差别。
+
+### 场景五：多表连接的顺序爆炸
+
+A JOIN B JOIN C 有六种顺序可枚举。SQLite 用 wherePathSolver 剪枝：只保留按代价排序后最有希望的那些 —— 表到十张以上时，它不会枚举所有排列。
+
+## 数据结构长什么样
+
+连接类型位掩码：sqliteInt.h 定义了七个连接类型位，挂在 SrcItem.fg.jointype 上，按位组合 —— 这样「是不是外连接」「是不是自然连接」的判断都是一次位与。JOIN 的类型有 INNER、CROSS、LEFT、RIGHT、FULL、NATURAL 等。
+
+SrcItem 是 FROM 里的一张来源表：zName、zAlias、pItem、pSelect、iCursor、fg.jointype、fg.isNested 等。连接规划就改 SrcItem 上的这些字段。
+
+Expr 上的 EP_OuterON 与 EP_InnerON 位标志：在 WHERE 列表上，标记某项是「连接条件」还是「普通 WHERE」。它们来自 sqliteInt.h 的 EP_* 位。
+
+边界：本页负责连接顺序、外连接语义展开与结果列生成；不负责单表索引选择（D02）、不负责连接结果的物化（D04）。
+
+### SrcItem 与 SrcList
+
+SrcList 是一组 SrcItem（nSrc 个）：每张来源表的 zName 表名、zAlias 别名、pItem（表或子查询的对象）、iCursor 游标号、fg.jointype、fg.isNested 嵌套。连接规划就改这里：jointype 被 sqlite3JoinType 写进 fg；条件项由 sqlite3ProcessJoin 折进 WHERE。
+
+### JOIN 类型位的七个成员
+
+sqliteInt.h 里七个 JT_ 常量：JT_INNER、JT_LEFT、JT_RIGHT、JT_OUTER、JT_CROSS、JT_NATURAL、JT_LTORJ 等。位掩码的组合能表达「LEFT JOIN」= JT_LEFT|JT_OUTER 之类。这套设计让组合判断 O(1)，不用查表。
+
+### WHERE 列表上的 ON 标记
+
+Expr 的 flags 里 EP_OuterON 与 EP_InnerON 表明这一项来自连接条件：外连接条件用 EP_OuterON、内连接条件用 EP_InnerON。规划器看到 EP_OuterON 的条件项就不能把它下推到该连接的右表上 —— 这是外连接语义的约束。
+
+### ExprList 的条件项
+
+WHERE 的项列表是一个 ExprList（Expr* 数组）：nExpr 个数、a[i].pExpr 表达式、a[i].fg 标志。连接条件折进 WHERE 后，它们与用户写的 WHERE 条件在同一个列表里，靠 EP_* 标记区分来源与用途。
+
+### fg 子结构里的连接标记
+
+SrcItem 上的 fg 是一个 fg 结构（fg.jointype、fg.isNested、fg.notExists 等）。jointype 是连接类型位掩码；isNested 表示这张表是「嵌套子查询」；notExists 表示来自 NOT EXISTS。连接规划改它之前要先看它是不是子查询（子查询要单独做展开）。
+
+### 结果列与连接的关系
+
+连接结果的列由各来源表的列拼起来 —— 外连接时右表的列可能是 NULL（当左表行没有匹配）。这决定了结果的「列数固定、取值可为空」。这一点和「列的类型」无关：SQLite 的列是可变的类型。
+
+### 连接类型的位常量怎么拼
+
+JT_LEFT 与 JT_OUTER 两个位同时置上就是「左外连接」的语义；JT_RIGHT 同理；JOIN 不带方向时只有 JT_INNER。位掩码的好处是：代码里判断「是不是某个方向的外连接」只要 (fg.jointype & JT_LEFT) 之类的判断，而不是查字符串表。
+
+### 来源表与结果的对应：iCursor 与列号
+
+FROM 里每张表在 prepare 时分配一个游标号（iCursor），也就是 Expr.iTable 存的那个数。连接规划不需要动它 —— 但排顺序时要确认哪个游标当前有效（外连接补 NULL 行阶段，右表的游标可能是「没有」）。这一点在做执行计划时能从 EXPLAIN 里的 SCAN 顺序看出来。
+
+## 一次操作里数据怎么变
+
+一次 sqlite3JoinType(pParse, pA, pB, pC)：查语法单词（LEFT/RIGHT/INNER/CROSS/NATURAL 与 FULL）组合成一个位掩码，写进 SrcItem.fg.jointype；不合法组合（例如 INNER LEFT）报错。
+
+一次 sqlite3ProcessJoin(pParse, pSelect)：对 FROM 里的每个 join 逐个展开 —— NATURAL 按两表同名的列生成相等条件；USING（col 列表）按给定列生成；ON 直接取表达式。所有条件项被追加进 WHERE 的 ExprList，并置上 EP_OuterON/EP_InnerON 标志。
+
+一次 where.c 的规划：whereLoopAddAll 给每个表生成可用的循环（全表扫、索引查找）；wherePathSolver 在枚举顺序时读 jointype 与 ON 的标记：外连接要求左表在右表之前，EP_OuterON 的条件项只在外连接应用后生效。
+
+实现外连接：生成代码时对 B 的每个匹配行先处理匹配，最后再补一行全 NULL 的「无匹配」输出 —— 这种「匹配优先、最后补 NULL」的次序就是 LEFT JOIN 的执行形态。
+
+### 一次 NATURAL JOIN 的展开
+
+sqlite3ProcessJoin 对 NATURAL 连接做两步：先从两边的表里找新式列名（同名且类型相容），生成等值表达式；若没有同名列，NATURAL JOIN 退化成 CROSS JOIN。生成的条件项加到 WHERE 并带 EP_InnerON。
+
+### 一次 USING 的展开
+
+USING (a, b)：对每个列名找两表的对应列，生成 a1=a2 与 b1=b2 条件；同时把结果列去重（USING 列在 SELECT * 时只出现一次）。这些条件同样折进 WHERE 并打上标记。
+
+### 一次外连接的生成代码
+
+对 A LEFT JOIN B：先扫 A 的每一行；然后在内层为 B 生成匹配查找（索引），若找到就执行匹配部分；若一个都没找到（或没有合格的），就给 B 的列为 NULL 输出一行。这个「先匹配、最后补空」的顺序决定了 LEFT JOIN 的结果。
+
+### 一次规划的约束传播
+
+where.c 在枚举连接顺序时：A LEFT JOIN B 要求 A 在 B 前；EP_OuterON 的条件只能在两个表都出现之后应用；INNER 连接的项可以更早地用来筛外层表。约束的传播就发生在 wherePathSolver 的排序检查里。
+
+### 一次 FULL JOIN 的特殊处理
+
+FULL JOIN 要求两遍处理：先 A 找 B 的匹配行，pre上补 B 没匹配的部分缺 A；再扫 B 找 A 没匹配的，补 A 的 NULL 行。代码生成靠记录「上一轮是否达到某状态」的标记来判断哪些已输出。
+
+### 一次 ON 条件折进 WHERE 的影响
+
+折进 WHERE 之后，连接条件项与用户 WHERE 项同在列表里。规划器要能认出哪些项是连接条件（EP_OuterON/EP_InnerON 标记）；INNER 连接的项可以自由使用，OUTER 太早用会破坏外连接语义。）
+
+## 边界与常见误解
+
+不负责单表索引选择（D02）、不负责连接结果的物化（D04）。
+
+边界：SQLite 没有哈希连接；连接一律是嵌套循环加索引查找。所谓「连接顺序优化」就是在枚举：先扫哪张表，再对每行查哪张表。
+
+- 本页不管什么
+
+单表索引选择（D02）、连接结果的物化（D04）不在本页。
+
+- SQLite 没有哈希连接
+
+所有连接都是嵌套循环：外层每行对内层的一次查（索引或全表扫）。连接顺序优化就是在枚举：先扫哪张表、后查哪张表。
+
+- NATURAL JOIN 的坑
+
+NATURAL 只按「列名相同」匹配。一列名字恰好相同但语义无关时也会被用来连接 —— 因此生产代码里通常用 ON 显式列出条件。
+
+- CROSS JOIN 也是内连接
+
+CROSS JOIN 相当于没条件的 INNER：两个表的笛卡尔积。优化器把它当内连接处理（可以任意换顺序、下推条件）。
+
+### JOIN 与 IN 的连接
+
+IN （子查询）在优化器里可以被改写成连接（D 组的 flatten 之类）；这类改写依赖本页的连接语义，因此 IN 与 JOIN 共享同一套规划。
+
+### 连接顺序与索引密切相关
+
+同一个连接顺序下，「每张表怎么访问」（全表扫/走索引/缓存）也决定代价。连接顺序优化与单表索引选择（D02）在这里交汇：优化器在同一轮枚举里两者一起考。
 
 ## 机制是什么
 
