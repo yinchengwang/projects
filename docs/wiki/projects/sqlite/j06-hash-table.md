@@ -2,7 +2,7 @@
 project: sqlite
 feature: hash-table
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/hash.c
     symbols: [sqlite3HashInit, sqlite3HashClear, sqlite3HashInsert, sqlite3HashFind]
@@ -10,9 +10,140 @@ refs:
 
 # 哈希表
 
+<figure class="wiki-viz" data-viz="sqlite-j06-hash-table" data-kind="flow-chart" data-title="SQLite 哈希表：全局链表、桶数组与 rehash"></figure>
+
 ## 一句话职责
 
 给 SQLite 全库提供一套按字符串键索引的通用符号表：负责插入、查找、删除与桶数调整，让模式对象（表 / 索引 / 触发器 / 外键）、连接级函数、排序规则与虚拟表模块都能按名字 O(1) 命中。
+
+## 先讲个场景
+
+SQLite 内部到处要回答「这个名字对应哪个对象」：CREATE TABLE 之后要按表名找到 Table，CREATE FUNCTION 之后要按函数名找到 FuncDef，排序规则、虚拟表模块也各有一张按名字索引的表。src/hash.c 就是这张通用符号表：哈希表本体是桶数组，元素同时串在一条全局双向链表上；键不拷贝，比较不区分 ASCII 大小写。
+
+这页讲它怎么用三个结构体、几种返回值语义和一次 rehash 把这套映射撑住，以及它在什么情况下退化成线性扫描。
+
+### 这张表被谁用
+
+模式对象（表、索引、触发器、外键）挂在 Schema 的 tblHash、trigHash 等表上；连接级的函数、排序规则、虚拟表模块挂在 sqlite3 的 aFunc、aCollSeq、aModule 上；select.c 的 sqlite3ColumnsFromExprList 还会起一张局部表来检测结果列名冲突。
+
+### 为什么键不拷贝
+
+sqlite3HashInsert 的注释明写 The key is not copied in this instance：HashElem.pKey 只存指针，覆盖已有键时把 pKey 一起换掉。省掉每次插入一次字符串拷贝，代价是键必须活得比哈希表长——函数名靠 FuncDef 的存活来保证。
+
+## 数据结构长什么样
+
+具体字段：
+
+- **struct Hash**：htsize（桶数）、count（元素总数）、first（全局双向链表头）、ht（struct _ht 桶数组指针）。
+- **struct _ht**：count（落在本桶的元素数）、chain（本桶链首，指向全局链上的某个元素）。
+- **struct HashElem**：next/prev（全局双向链表指针）、data（用户数据）、pKey（键指针，不拷贝字符串）、h（键的哈希值）。
+- **遍历宏**：sqliteHashFirst、sqliteHashNext、sqliteHashData、sqliteHashCount。
+
+哈希函数 strHash 逐字节取 0xdf 掩码（EBCDIC 下 0xbf，清掉 ASCII 的 0x20 位）后累乘 0x9e3779b1，因此 A 与 a 折叠成同一个值。
+
+### 三个结构体的关系
+
+Hash 是表本身：htsize 与 count 两个计数、first 全局链头、ht 桶数组；每个 _ht 桶只有一个 count 与一个 chain；每个 HashElem 带 next/prev 双向链指针、data、pKey、h。桶链不独立成链，而是全局链的一段子链。
+
+### 静态的 nullElement
+
+findElementWithHash 找不到时返回函数内的 static HashElem nullElement（各字段为 0），它的 data 为 0，于是 sqlite3HashFind 返回的可读指针就是 NULL；insert 路径也用它来判断「没找到」。
+
+### 桶数组的尺寸
+
+桶数组是 sqlite3Malloc(new_size * sizeof(struct _ht)) 一把分配的连续内存，new_size 由 rehash 决定；struct _ht 是两个指针字段，sizeof 依平台而定。SQLITE_MALLOC_SOFT_LIMIT 默认 1024 字节，桶数因此有上限。
+
+### 桶数组退 Earl 化的三种形态
+
+一是 ht 与 htsize 同时为 0：查找走全表线性扫描，插入也不建桶（count 不到 5 时不会 rehash）。二是桶数组存在但很稀疏：htsize 由 count*3 得来，负载因子约三分之一。三是桶数封顶在 soft limit：桶数组不再增长，桶链会变长。
+
+### 结构体大小决定的上限
+
+SQLITE_MALLOC_SOFT_LIMIT 是 1024 字节。rehash 把 new_size*sizeof(struct _ht) 裁到不超过它，因此能放的桶数约为 1024/sizeof(struct _ht)；在 64 位平台上 _ht 是两个指针字段（16 字节），于是约 64 个桶。
+
+### 哈希值字段与键的比较
+
+每个元素缓存着自己的哈希值 h，查找时先比 h 再比字符串（sqlite3StrICmp，大小写不敏感）。比较用的大小写折叠与 strHash 的掩码 0xdf 一致，所以「A」与「a」既同哈希也同比较结果。
+
+### 软上限的裁剪判断
+
+rehash 里 #if SQLITE_MALLOC_SOFT_LIMIT>0 分支先判断 new_size*sizeof(struct _ht) 是否超过 SQLITE_MALLOC_SOFT_LIMIT，超了就把 new_size 收敛成 SQLITE_MALLOC_SOFT_LIMIT/sizeof(struct _ht)；裁剪后 new_size 与 htsize 相等则直接返回 0，什么也不做。
+
+### 分配失败后的路径
+
+分配新桶失败时 rehash 返回 0，旧桶数组保持不变；sqlite3HashInsert 不检查返回值，继续把新元素插进旧桶数组。rehash 被 sqlite3BeginBenignMalloc 包着，意思就是这里的内存失败能被容忍。
+
+### 遍历宏的形态
+
+sqliteHashFirst(H) 取 H->first；sqliteHashNext(E) 取 E->next；sqliteHashData(E) 取 E->data；sqliteHashCount(H) 取 H->count。它们只是宏，配合 for 循环就能遍历整张表的所有元素。
+
+### 元素节点的分配方式
+
+新元素由 sqlite3Malloc(sizeof(HashElem)) 单独分配，与桶数组分开；释放时也是单个 sqlite3_free(elem)。键指针来自调用方（例如 FuncDef 里折成小写的函数名），哈希表不拥有它。
+
+## 一次操作里数据怎么变
+
+### 一次 sqlite3HashInsert
+
+1. 先 findElementWithHash 找到元素（找不到得到的是静态 nullElement，其 data 为 0）。
+2. 若 data 非空且元素不存在：sqlite3Malloc(sizeof(HashElem))，填 pKey/h/data，count 加一，insertElement 挂链，返回 0。
+3. 若 data 非空且元素存在：换掉 elem->data 与 elem->pKey，返回旧数据指针。
+4. 若 data 为 0（删除语义）：元素存在就 removeElement 摘链并返回旧数据指针，否则返回 0。
+5. 扩容判定：count 不小于 5 且 count 大于 2 倍 htsize 时 rehash(pH, count*3)。
+
+### 一次查找
+
+有桶数组时定位 ht[h % htsize]，从 chain 起沿 next 走桶内 count 步；无桶数组时从 first 起走全表 count 步；两种路径的循环上限都是结构体里记录的 count，不是走到 NULL 为止。
+
+### 一次 rehash 的作文
+
+rehash(pH, new_size) 先按 soft limit 裁剪 new_size，若与 htsize 相等直接返回 0；再 sqlite3Malloc 新数组并 memset 清 0；成功后 sqlite3_free(old) 并 htsize = sqlite3MallocSize(new_ht)/sizeof(struct _ht)（按实际分配回算）；然后遍历全局链，把每个元素按 h % new_size 重新 insertElement；返回 1。
+
+### 一次 removeElement 的四个动作
+
+从全局双向链摘除（维护前后指针与 first）；有桶数组时把该桶 chain 推进到 elem->next（仅当 chain==elem）并 count--；sqlite3_free(elem)；pH->count--。随后若 count 为 0 就 sqlite3HashClear(pH) 释放桶数组。
+
+### 一次初始化的产物
+
+sqlite3HashInit 把 first、count、htsize、ht 全置 0，即「空表且无桶数组」的初始态；sqlite3HashClear 则释放 ht 后置 ht=0、htsize=0，再沿全局链逐个 sqlite3_free 掉 HashElem，最后 count=0。
+
+### 一次 sqlite3HashFind
+
+sqlite3HashFind(pH, pKey) 只是 findElementWithHash(pH, pKey, 0)->data 的薄封装，第三个参数传 0 表示不需要回填哈希值。返回值是 data 指针，找不到就是 NULL。
+
+### 一次删除被删空
+
+removeElement 把元素从全局链与桶链摘掉后 sqlite3_free(elem)，再 pH->count--；若 count 变成 0，就调 sqlite3HashClear(pH) 把 ht 与 htsize 一并清零，回到「无桶数组」的初始态。删除不存在的键不报错。
+
+### 一次插入的返回值三态
+
+返回值共有三种含义：键不存在且 data 非空，建新元素并返回 0；键已存在，覆盖并返回旧数据指针；data 为 0 即删除语义，键存在时返回旧数据指针、不存在返回 0。调用方据此判断插入是否成功或被替换。
+
+### 一次桶内查找的边界
+
+有桶时从 pEntry->chain 开始，沿 elem->next 恰好走 pEntry->count 步；因为桶链是全局链的子链，走多了就会走到别的桶去，所以是不是用记录下来的 count 作上限，这叫用「边界」而不是靠 sentinel。
+
+### 插入时把元素挂在哪里
+
+insertElement 把新元素插到全局链表的表头，并让对应桶的 chain 指向它、count 加一。由于全局链表头插入，桶链里的元素也总是新的在前；查找仍然只按 count 步数比较。
+
+## 边界与常见误解
+
+边界与常见误解：
+
+- 以为用开放寻址：不是，是链地址法，而且桶链是全局链的子链。
+- 以为小表也建桶：htsize 与 ht 可以为 0，此时查找退化成对全局链的线性扫描。
+- 以为插入失败返回 NULL：分配失败时返回传进来的 data 本身，调用方靠「返回值等于自己刚传的」来识别失败。
+- 以为删除是另一个函数：sqlite3HashInsert(pH, pKey, 0) 就是删除，返回被删元素的旧数据指针。
+- 以为 rehash 失败会让插入失败：它返回 0 且旧桶数组保留，sqlite3HashInsert 不检查这个返回值。
+- 以为键字符串会被拷贝：注释明写 The key is not copied，pKey 只是指针，生命周期由调用方负责。
+- 以为表被删空后桶数组还在：removeElement 在 count 为 0 时调 sqlite3HashClear，回到无桶初始态。
+
+- 以为哈希表总能用 O(1) 命中：无桶数组时是线性扫描，表很小时反而更快。
+- 以为桶链与全局链是两条独立的链：不是，insertElement 同时挂到全局链与桶链上，桶链只是全局链里的一段。
+
+- 以为覆盖已有键会返回成功标记：它返回的是被换掉的旧数据指针，调用方要自己判断要不要释放。
+- 以为 hash 值相等就命中：还要 sqlite3StrICmp 相等才算命中。
 
 ## 机制是什么
 
