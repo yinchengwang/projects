@@ -2,7 +2,7 @@
 project: sqlite
 feature: reprepare
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/prepare.c
     symbols: [sqlite3Reprepare]
@@ -10,9 +10,147 @@ refs:
 
 # 模式变更后的语句重编译
 
+<figure class="wiki-viz" data-viz="sqlite-b06-reprepare" data-kind="flow-chart" data-title="SQLite 语句重编译：expired、reprepare 与重试上限"></figure>
+
 ## 一句话职责
 
 当数据库模式（schema）发生变化导致已编译语句失效时，用保存下来的原始 SQL 文本把这条语句重新编译一遍，让调用方感觉不到模式变更的存在。
+
+## 先讲个场景
+
+一条准备好的语句你可以一直用：sqlite3_step 取一行、再取一行。但如果这段时间里别的连接 CREATE INDEX 了、或者你自己 DROP TABLE 了，这条语句里的字节码就过时了。SQLite 的处理办法是：v2 接口把原始 SQL 文本存在语句对象里，发现过期就悄悄重新编译，再把它从头跑一遍。
+
+调用方看到的是「语句还能用」，看不到背后的重编译。这一页讲它怎么判断「过期」（expired 与三条触发路径）、reprepare 具体做哪几步、以及重试次数的两道上限。
+
+### 为什么 step 才知道过期
+
+prepare 时并不知道别的连接之后会改模式；到期这件事只有在执行那一刻才与 schema cookie 比对得出来。因此 OP_Transaction 在 P5 非零时做比对，sqlite3Step 看到 expired 非零就把结果换成 SQLITE_SCHEMA，外层 sqlite3_step 才去重编译。
+
+### 为什么值得自动做
+
+不保存 SQL 文本的旧接口，把 SQLITE_SCHEMA 抛给应用，应用得自己保存 SQL 再 prepare 一次——这是 SQLite 3.7 前后最常听到的抱怨。v2 把这件重复劳动收进来，代价是每条语句常驻一份 SQL 字符串。
+
+## 数据结构长什么样
+
+重编译相关的状态：
+
+- **Vdbe.expired**：1 立即失效、2 建议性失效；sqlite3ExpirePreparedStatements 把它置为 iCode+1，sqlite3ExpireStmtsUsingSchema 只失效指定 schema。
+- **Vdbe.prepFlags**：prepare 时的标志位，含 SQLITE_PREPARE_SAVESQL（0x80）与 SQLITE_PREPARE_PERSISTENT 等，重编译时要原样带上。
+- **Vdbe.zSql**：原始 SQL 文本，由 sqlite3VdbeSetSql 保存，仅带 SAVESQL 时保留；sqlite3_sql() 读同一份。
+- **Vdbe.expmask / smimask**：绑定参数会不会影响计划的两个掩码；sqlite3VdbeSwap 时 pB 或上 pA。
+- **Vdbe.explain / minWriteFileFormat / savedPc**：EXPLAIN 模式继承、trace 抑制、重跑时判断之前跑到哪。
+- **Parse.pReprepare**：指向正在被重编译的旧 VM，编译期据此读旧绑定值与是否重新规划。
+
+两个上限：SQLITE_MAX_SCHEMA_RETRY 默认 50（vdbeInt.h），SQLITE_MAX_PREPARE_RETRY 默认 25（prepare.c）。
+
+### 旧语句与重编译的关系
+
+sqlite3PrefixedKeywords 一类细节不提，重点是两个对象：旧 Vdbe（调用方手里的指针，句柄不变）与新编译出的 pNew。sqlite3VdbeSwap 直接把两者内容互换，所以旧对象立刻变成新字节码，pNew 变成旧壳，随后被 finalize。
+
+### 重试计数与预置常量
+
+SQLITE_MAX_SCHEMA_RETRY 定义在 vdbeInt.h（默认 50，可用 #ifndef 覆盖）；SQLITE_MAX_PREPARE_RETRY 定义在 prepare.c（默认 25，注释写明是给 SQLITE_ERROR_RETRY 用的）；SQLITE_PREPARE_SAVESQL 是 vdbe.h 里 0x80 的标志。
+
+### 解释模式与 trace 抑制的字段
+
+Vdbe.explain 标记这条语句是 EXPLAIN 还是 EXPLAIN QUERY PLAN；minWriteFileFormat 被重试路径设为 254，是给 OP_Init 与 OP_Trace 的信号，避免重复发 SQLITE_TRACE_STMT 事件（源码 tag 20220401a）；savedPc 是重编译前跑到哪的判断依据。
+
+### Vdbe 上的这些字段各自干什么
+
+expired 的取值有语义区分（见 sqlite3ExpirePreparedStatements 注释）：1 立即失效、2 建议性失效；prepFlags 是 prepare 时的标志位；zSql 是保存下来的 SQL 原文（sqlite3VdbeSetSql 写入，sqlite3_sql 读出）；expmask 与 smimask 是 32 位掩码，记录参数会不会让计划失效；explain 区分 EXPLAIN 与普通模式；minWriteFileFormat 被重试路径设成 254 作 trace 抑制信号。
+
+### 两个结构的依赖方向
+
+Parse 上有 pReprepare 指向旧 VM，编译期据此读取旧绑定值并决定是否需要重新规划；Vdbe 上则通过 aCounter[] 记录 REPREPARE 计数与全量语句统计（票 SQLITE_STMTSTATUS_REPREPARE）。两边的对应关系就是「新语句在编译时看得见旧语句」。
+
+### 语句链表与主动失效
+
+db->pVdbe 是连接上所有语句的说法链表；sqlite3ExpirePreparedStatements 遍历它把每条语句的 expired 置为 iCode+1（iCode 非零时）；sqlite3ExpireStmtsUsingSchema 只把用了指定 schema 的语句置 1，并有 pExcept 参数排除某一条。
+
+### 掩码的粒度
+
+两个掩码都是 32 位：expmask 标「绑定这个参数会让当前语句的计划失效」，smimask 标「只有值在 0 与 1 之间来回变化时才失效」。第 32 个及以后的变量共用最高位。sqlite3_clear_bindings 与 sqlite3_bind_* 都按它们决定 p->expired。
+
+### 两个重试常量的出处
+
+SQLITE_MAX_SCHEMA_RETRY 在 src/vdbeInt.h，注释写的是「Maximum number of times that we will try again to prepare a statement」；SQLITE_MAX_PREPARE_RETRY 在 src/prepare.c，注释写的是给 SQLITE_ERROR_RETRY 用的。两者都带 #ifndef 保护，可编译期覆盖。
+
+## 一次操作里数据怎么变
+
+### 一次 sqlite3Reprepare 的四步
+
+1. zSql = sqlite3_sql(p)，断言非空（注释说 Reprepare only called for prepare_v2 statements）。
+2. prepFlags = sqlite3VdbePrepareFlags(p)，解释模式也从旧语句继承：sParse.explain = sqlite3_stmt_isexplain(pReprepare)。
+3. sqlite3LockAndPrepare(db, zSql, -1, prepFlags, p, &pNew, 0)：第 5 个参数 pOld 非空，写进 sParse.pReprepare。
+4. 换壳三连：sqlite3VdbeSwap(pNew, p) → sqlite3TransferBindings(pNew, p) → sqlite3VdbeResetStepResult(pNew) → sqlite3VdbeFinalize(pNew)。
+
+### 一次 sqlite3_step 的重试循环
+
+while ((rc = sqlite3Step(v)) == SQLITE_SCHEMA && cnt++ < SQLITE_MAX_SCHEMA_RETRY)：循环体内 sqlite3Reprepare(v)，成功则 sqlite3_reset(pStmt) 从头跑；失败时把错误信息从 db->pErr 复制进 v->zErrMsg 并 v->rc = rc = sqlite3ApiExit(db, rc)。
+
+### 一次编译层的重试
+
+sqlite3LockAndPrepare 的 do-while：ERROR_RETRY 且 cnt<=SQLITE_MAX_PREPARE_RETRY 继续；或 SCHEMA 且 cnt==1 时先 sqlite3ResetOneSchema(db,-1,0) 再重试一次。
+
+### 一次 OP_Transaction 的检测
+
+OP_Transaction 的 P5 非零时，比较 pOp->p3 与 Op 链接所在库的 schema cookie（iMeta），以及 pSchema->iGeneration 与 pOp->p4.i 的 generation counter；不相等就置 p->expired = 1、rc = SQLITE_SCHEMA。
+
+### 一次绑定的过期判定
+
+当 host parameter 影响查询计划选择（位于 LIKE/GLOB 左侧，或与索引列比较且启用 SQLITE_ENABLE_STAT4）时，expmask 或 smimask 会被置位；sqlite3_bind_int64 命中 expmask 且 smimask 未命中时新旧值不同就置 expired，命中 smimask 时只在 0/1 区间翻转才置。
+
+### 一次 sqlite3VdbeSwap
+
+它整体交换两个 Vdbe 结构体内容，再交换链表指针 pVNext/ppVPrev 与 zSql，并把 expmask、smimask 取或合并，把 aCounter 拷过去，最后 pB->aCounter[SQLITE_STMTSTATUS_REPREPARE]++ 记一次重编译计数。
+
+### 一次重编译失败时
+
+重编译失败时错误信息已进入 db->pErr；sqlite3_step 把它复制进 v->zErrMsg 并令 v->rc = rc = sqlite3ApiExit(db, rc)；若 db->mallocFailed 为真则改走 v->zErrMsg=0、v->rc = SQLITE_NOMEM_BKPT。
+
+### 一次主动失效
+
+连接上所有语句的失效由 sqlite3ExpirePreparedStatements 完成；也可以用 sqlite3ExpireStmtsUsingSchema 只失效某个 schema（如某个 ATTACH 进来的库）上的语句。OP_Expire 是字节码层面的主动失效：P1==0 走全连接失效，P1!=0 只失效当前语句。
+
+### 一次重编译前的准备
+
+sqlite3Reprepare 先取原始 SQL 与 prepFlags，再 sqlite3LockAndPrepare 编译：第 5 个参数 pOld 非空写进 sParse.pReprepare；解释模式由 sParse.explain = sqlite3_stmt_isexplain(pReprepare) 继承；编译前 sqlite3Prepare 还会检查模式锁。
+
+### 一次重编译后的复位
+
+成功后 sqlite3_reset(pStmt) 把语句复位到 VDBE_READY_STATE；若重编译前语句已经跑过一段（savedPc 非负），会把 v->minWriteFileFormat 设为 254 用作 trace 抑制信号。
+
+### 一次 sqlite3Step 的检查
+
+sqlite3Step(v)：当 p->eVdbeState==VDBE_READY_STATE 且 p->expired 非零时置 p->rc = SQLITE_SCHEMA；若语句带 SQLITE_PREPARE_SAVESQL 标志（0x80）则错误码直接返回，否则只回一个笼统的 SQLITE_ERROR。
+
+### 一次被换出来的旧 VM 怎么销毁
+
+sqlite3VdbeFinalize 内部先按状态调 sqlite3VdbeReset() 再 sqlite3VdbeDelete()；sqlite3VdbeResetStepResult 把 p->rc 置回 SQLITE_OK。两步都在换壳之后，保证调用方拿到的语句对象是新的那一份。
+
+### 一次 minimize 的跳过
+
+sqlite3Prepare 先看 db->aDb 各库的 schema 锁：sqlite3BtreeSchemaLocked(pBt) 返回非零就报 database schema is locked，不再解析。
+
+## 边界与常见误解
+
+边界与常见误解：
+
+- 以为旧接口 sqlite3_prepare 也会自动重编译：它不保存 SQL 文本，模式变了 step 直接返回 SQLITE_SCHEMA，由应用处理。
+- 以为重编译是断点续跑：成功后 sqlite3_reset 把 pc 归零，语句从头再来。
+- 以为绑定参数会丢：sqlite3TransferBindings 逐个 sqlite3VdbeMemMove 搬 aVar，并断言新旧 nVar 相等。
+- 以为重试无限：执行期上限 50、编译期上限 25，各自独立计数、独立触发条件。
+- 以为重编译期间的错误不会留痕：错误被复制进语句的 zErrMsg，finalize 或 reset 后 errmsg 仍能给出原因。
+- 以为解释模式不继承：sParse.explain 从旧语句读，切换 EXPLAIN 时 sqlite3_stmt_explain 也是显式 reprepare 调用方。
+- 以为模式锁是小事：sqlite3Prepare 在解析前先查 sqlite3BtreeSchemaLocked，被锁报 database schema is locked。
+
+- 以为重编译只发生在 schema 变化时：参数值变化（影响计划选择的那种）同样让语句 expired。
+- 以为 sqlite3_stmt_explain 只能切换模式：模式下若无需重新生成就直接改 v->explain，否则调 sqlite3Reprepare，失败时把 explain 回滚为 savedMode。
+- 以为 sqlite3_expired 永远可用：它受 SQLITE_OMIT_DEPRECATED 保护。
+
+- 以为 sqlite3Reprepare 能重编译任何语句：注释写明 Reprepare only called for prepare_v2 statements，旧接口语句没有 zSql，无法重编译。
+- 以为重编译失败就静默：错误码经 sqlite3ApiExit 返回，错误消息复制进 v->zErrMsg。
+- 以为 SQLITE_LOCKED 意味着致命：它表示别的连接锁住了 sqlite3_schema 表导致暂时无法重编译。
 
 ## 机制是什么
 

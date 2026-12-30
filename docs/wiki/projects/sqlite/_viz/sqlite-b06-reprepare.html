@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SQLite 语句重编译：expired、reprepare 与重试上限</title>
+<!-- viz: project=sqlite feature: reprepare
+ source: src/prepare.c#sqlite3Reprepare
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">SQLITE / REPREPARE / SCHEMA</div>
+<h1>模式变更后的语句重编译：expired、reprepare 与重试上限</h1>
+<p class="sub">v2 接口把原始 SQL 文本存在语句对象里，模式一变 step 就自动重新编译、换壳、搬绑定值，再从头跑一遍。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {t:'1. 两代接口：谁负责重编译',c:['旧接口 sqlite3_prepare 不保留原始 SQL，模式一变 step 返回 SQLITE_SCHEMA','v2/v3 语句对象里保存了原始 SQL 文本，step 自动 sqlite3Reprepare 再从头跑','sqlite3_expired 查询语句是否已失效（受 SQLITE_OMIT_DEPRECATED 保护）'],mid:'SQLITE_PREPARE_SAVESQL 标志值 0x80 是自动重编译的前提',foot:'为什么字节码会过期：编译那一刻的表、索引、亲和性都嵌进了 opcode；模式一变这段字节码就不再正确。',n:'主动失效：sqlite3ExpirePreparedStatements 把 db->pVdbe 链表的 expired 置为 iCode+1；sqlite3ExpireStmtsUsingSchema 只失效用了指定 schema 的。'},
+ {t:'2. 两条失效触发路径：运行期检测与参数变化',c:['OP_Transaction 在 P5 非零时比对 schema cookie 与 generation counter','不一致就置 p->expired = 1 并令 rc = SQLITE_SCHEMA','绑定参数值若影响查询计划选择也置 expired：LIKE/GLOB 左侧或与索引列比较且 STAT4 开启'],mid:'Vdbe.expired：1 立即失效，2 建议性失效（语句可跑完再编译）',foot:'sqlite3VdbeSwap 时把 pA->expmask 并进 pB->expmask；sqlite3_bind_int64 的判定：命中 expmask 且 smimask 未命中时，新旧值不同即置 expired；命中 smimask 则仅在 0/1 区间翻转时置。',n:'SQLITE_MAX_SCHEMA_RETRY 默认 50（vdbeInt.h），SQLITE_MAX_PREPARE_RETRY 默认 25（prepare.c）。'},
+ {t:'3. sqlite3Reprepare：取 SQL、编译、换壳三连',c:['zSql = sqlite3_sql(p)，断言 zSql 非空——旧接口根本不保存文本','取 prepFlags = sqlite3VdbePrepareFlags(p)，调 sqlite3LockAndPrepare(db, zSql, -1, prepFlags, p, &pNew, 0)','成功后 sqlite3VdbeSwap(pNew, p)：交换整个结构体、链表指针与 zSql，合并掩码，累加 REPREPARE 计数'],mid:'sqlite3TransferBindings(pNew, p)：逐个 sqlite3VdbeMemMove 搬 aVar[]，断言 nVar 相同',foot:'返回：成功 OK；别的连接锁住 sqlite3_schema 导致无法重编译返回 SQLITE_LOCKED；其他错误返回 SQLITE_SCHEMA；NOMEM 先 sqlite3OomFault 再原样返回。',n:'最后调 sqlite3VdbeFinalize(pNew) 销毁被换出来的旧 VM；sqlite3VdbeResetStepResult 把 rc 复回 SQLITE_OK。'},
+ {t:'4. 重试循环：执行期与编译期两条独立上限',c:['sqlite3_step：while sqlite3Step(v)==SQLITE_SCHEMA 且 cnt 小于 50，就 sqlite3Reprepare + sqlite3_reset 再跑','sqlite3LockAndPrepare：ERROR_RETRY 且 cnt 不大于 25，或 SCHEMA 且 cnt 等于 1 时 ResetOneSchema 后重试','sqlite3Prepare：编译前查 sqlite3BtreeSchemaLocked，被锁则报 database schema is locked'],mid:'重试成功后 sqlite3_reset(pStmt) 复位到 VDBE_READY_STATE，语句从头执行',foot:'若重编译前语句已跑过一段（savedPc 非负），把 minWriteFileFormat 置 254——注释说这是给 OP_Init 与 OP_Trace 的信号，不要重复发 SQLITE_TRACE_STMT 事件。',n:'sqlite3_stmt_explain 也是显式调用方：切换 EXPLAIN 模式时若无须重新生成就直接改 explain，否则 reprepare，失败回滚 savedMode。'}
+];
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
