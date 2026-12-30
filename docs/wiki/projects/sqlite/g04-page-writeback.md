@@ -2,7 +2,7 @@
 project: sqlite
 feature: page-writeback
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/pager.c
     symbols: [sqlite3PagerFlush, sqlite3PagerSync, sqlite3PagerTruncateImage, sqlite3PagerUnrefNotNull]
@@ -10,9 +10,111 @@ refs:
 
 # 脏页写回与同步
 
+<figure class="wiki-viz" data-viz="sqlite-g04-page-writeback" data-kind="flow-chart" data-title="SQLite 脏页写回与同步：flush、sync、truncate"></figure>
+
 ## 一句话职责
 
 把页缓存里已经被标记为脏、且当前没有其他引用的页写回数据库文件，并按 `PRAGMA synchronous` 决定的强度把文件同步到磁盘；同时在事务提交时按需把文件截断到新的页数。
+
+## 先讲个场景
+
+一次事务提交，缓存里攒了几十页改过的内容，要按页写进数据库文件，然后 fsync，最后可能还要把文件截短。这段流程在 pager.c 里：sqlite3PagerFlush 把没有引用的脏页刷出去；pagerStress 在缓存满时回收一页；pager_write_pagelist 把页内容写到 (pgno-1)*pageSize 的偏移；sqlite3PagerSync 负责同步。
+
+场景一：缓存溢出回收到一个脏页。pagerStress 先判断这个页带不带 NEED_SYNC、是不是在 SPILLFLAG_NOSYNC 保护下。回滚日志模式下先调 syncJournal 把日志同步到磁盘，再把页内容写进数据库文件 —— 顺序不能反：页先落地而日志没落盘，崩溃后旧内容就找不回了。
+
+场景二：提交时文件要缩小。sqlite3PagerTruncateImage 只是把 dbSize 改成新页数；写回时一句 pgno<=dbSize 就把超出镜像的脏页挡在磁盘之外。
+
+这一页讲三件事：写回、同步、截断三个动作（机制），pager_write_pagelist 的细节（实现），以及同步强度与已知取舍。
+
+### 三个动作各自的问题
+
+写回回答「这一页的新内容该放到文件哪里」；同步回答「这些字节什么时候真正落到盘上」；截断回答「文件中多出来的尾巴怎么办」。三件事都落在同一个文件描述符 fd 上，所以放在同一层处理；但它们也是三个独立的决策点 —— 数据库可以在某些配置（synchronous=OFF）下只写回不同步，也可以在回滚后把脏页全部丢弃而不写回。
+
+### WAL 模式下的同一批脏页去哪了
+
+WAL 模式下脏页不写主文件，而是由 pagerStress 调 pagerWalFrames 写成 WAL 帧；主库文件的同步落到检查点上。sqlite3PagerSync 仍然存在，但它的同步意义在 WAL 模式下变了：对主文件的 sync 不再承担事务持久化的职责，持久化由 WAL 文件上的同步保证。本页描述的三条路是回滚日志模式的路径。
+
+## 数据结构长什么样
+
+相关结构与常量：
+
+- **Pager 的写回字段**：fd（主文件）、eState、eLock、dbSize（新镜像页数）、dbFileSize（磁盘上已写的页数）、dbHintSize、pageSize、syncFlags、noSync、doNotSpill、aStat[]。
+- **同步级别**：PAGER_SYNCHRONOUS_OFF / NORMAL / FULL / EXTRA（一基编号）；PAGER_FULLFSYNC 位决定 syncFlags 用 SQLITE_SYNC_FULL(3) 还是 SQLITE_SYNC_NORMAL(2)；noSync 为真时 syncFlags=0。
+- **溢出标志**：SPILLFLAG_OFF（cache_spill=OFF 时置）、SPILLFLAG_ROLLBACK、SPILLFLAG_NOSYNC；doNotSpill 存这些位。
+- **统计下标**：PAGER_STAT_WRITE=2、PAGER_STAT_SPILL=3，aStat 数组里用来计数。
+- **页标志**：PGHDR_NEED_SYNC（写前同步日志）、PGHDR_DONT_WRITE（可跳过写回）、PGHDR_MMAP（走内存映射释放路径）；PGHDR_DIRTY/CLEAN 的翻转在 pcache.c 里。
+- **文件头位置**：change counter 在页内偏移 24 与 92，偏移 96 写 SQLITE_VERSION_NUMBER。
+
+### 文件大小相关的三个量
+
+dbSize 是事务将要抵达的页数（镜像大小），由 sqlite3PagerTruncateImage 改；dbFileSize 是已经写进文件的页数，只在 pager_write_pagelist 里随写入更新；dbHintSize 是已经向 VFS 预告过的文件大小。三者按 dbHintSize <= dbFileSize <= dbSize 的关系推进 —— 写回时的 pgno<=dbSize 判断比的正是第一个量（镜像），所以超界页不会被写下。
+
+### eLock 与 eState 的配合
+
+pager_write_pagelist 断言 eLock==EXCLUSIVE_LOCK：写数据库文件之前必须先持有排他锁，否则别的连接可能同时写同一页。eState 在提交前必须达到 PAGER_WRITER_CACHEMOD 或更高；截断（pager_truncate）要求 eState>=PAGER_WRITER_DBMOD 或 PAGER_OPEN。这两个字段是状态的单一来源，写回与截断都要先看它们。
+
+### 文件头里的 change counter
+
+数据库文件的第一页是页 1，它的文件头里有 change counter（偏移 24）与 version-valid-for（偏移 92），后者等于前者时这个计数器才算可信；偏移 96 是 SQLite 版本号。每次提交更新 change counter，并把 dbFileVers 读回内存。pager_write_pagelist 在写页 1 之前先调用 pager_write_changecounter 完成这些写入。
+
+### aStat 与统计页
+
+pager 的 aStat[] 数组记录写回次数、溢出次数、读次数等；在 sqlite3PagerOpen 时被作废，之后在写到页、spill 时累加。统计信息在 sqlite_stat1 这类页里不直接出现，但 sqlite3PagerFlush 与 pagerStress 每次操作都会改它 —— 所以 PAGER_STAT_WRITE=2、PAGER_STAT_SPILL=3 这些下标是状态的一部分。
+
+### 内存映射页与普通页的释放差别
+
+PgHdr 带 PGHDR_MMAP 时它是从内存映射的文件直接读来的页，释放走 pagerReleaseMapPage，把映射引用放回；否则走 sqlite3PcacheRelease 减引用计数。写回机制里只有在释放页引用（Unref）时才需要区分这两条路 —— 写内容本身不区分。
+
+### Pager 上写回相关的函数指针
+
+pagerStress 以回调的形式注册给页缓存（sqlite3PcacheOpen 的第五个参数）；页缓存满了要回收脏页时调它。这个回调的契约是「返回 OK 表示这页可以丢掉或写完了」。pPager->xReinit 是页重新初始化的回调，打开时由 Btree 传入。写回与缓存之间就靠这两条回调联系，没有直接的结构体引用。
+
+### 扇区大小与写回粒度
+
+sectorSize 是设备的扇区大小，SQLite 写回时的假设是「写一页不能破坏同一扇区里别的页」。当扇区大小大于页大小时（例如页 512、扇区 4096），pagerWriteLargeSector 会把这一扇区里的所有页都视为已被改动。页大小的选择也与扇区大小相关（见 G01），所以这两个字段不是孤立设置的。
+
+## 一次操作里数据怎么变
+
+**一次 sqlite3PagerFlush**：① rc = pPager->errCode，非零就带着这个错误返回；② MEMDB 直接跳过（内存库没有文件）；③ pList = sqlite3PcacheDirtyList(pPCache) 拿到按页号排序的脏页链；④ 遍历每个脏页，nRef==0 的调 pagerStress，其余跳过。
+
+**一次 pagerStress(pPager, pPg)**：① errCode 非零（NEVER(errCode)）就返回；② doNotSpill 命中 ROLLBACK/OFF 返回，带 NEED_SYNC 且 NOSYNC 命中返回；③ aStat[SPILL]++；④ WAL 模式：subjournalPageIfRequired 后 pagerWalFrames 写帧；⑤ 回滚模式：先 syncJournal(pPager, 1)，再 pager_write_pagelist(pPager, pPg)；⑥ 成功则 sqlite3PcacheMakeClean(pPg)。
+
+**一次 sqlite3PagerSync**：sqlite3OsFileControl(fd, SQLITE_FCNTL_SYNC, zSuper)，NOTFOUND 归一成 OK；若 OK 且 !noSync 再调 sqlite3OsSync(fd, syncFlags)。
+
+### 一次 pager_write_pagelist 的逐页循环
+
+pager_write_pagelist 遍历一条脏页链表：对每一页先判断 pgno<=dbSize 且不带 DONT_WRITE，满足才写；写之前若页号是 1 要先更新 change counter；写入的偏移是 (pgno-1)*pageSize，长度是 pageSize；写完更新 dbFileSize 与 aStat[WRITE]，并调 sqlite3BackupUpdate 通知备份。无论有没有写，最后都调 pager_set_pagehash 更新页哈希。整条链处理完，这一批脏页的「是否已写」状态就都确定了。
+
+### 一次提交阶段的完整顺序
+
+sqlite3PagerCommitPhaseOne 在非 WAL 分支里依次：pager_incr_changecounter 更新 change counter；writeSuperJournal 把主日志名写进日志；syncJournal 同步回滚日志；sqlite3PcacheDirtyList 取脏页；pager_write_pagelist 写进文件；sqlite3PcacheCleanAll 把所有页标干净；需要时 pager_truncate 补截；最后若 !noSync 调 sqlite3PagerSync 同步数据库文件。顺序不可调：日志必须比页先落盘，否则崩溃后旧内容回不来。
+
+### 一次同步的两级入口
+
+sqlite3PagerSync 先把同步这件事交给 VFS：发 SQLITE_FCNTL_SYNC（操作码 21），参数是 zSuper 字符串指针；VFS 不认识就回 SQLITE_NOTFOUND，被归一为 OK。只有这一步成功后，且 noSync 为假，才调 sqlite3OsSync(fd, syncFlags)。sqlite3OsSync 本身也有一层短路：flags 为 0 直接返回 OK，不进 VFS。
+
+### 一次溢出回收的两种模式
+
+pagerStress 开头检查 doNotSpill 是否命中 SPILLFLAG_ROLLBACK 或 SPILLFLAG_OFF，命中就直接返回 —— 回滚进行中不让缓存往外写页，关了 cache_spill 也不让。随后若页带 NEED_SYNC 而当前又处于 SPILLFLAG_NOSYNC，同样返回。通过之后 WAL 模式走 pagerWalFrames，回滚模式先 syncJournal 再写文件，成功后调 sqlite3PcacheMakeClean 把页标干净。
+
+### 一次 WAL 溢出的子日志
+
+WAL 模式下 pagerStress 写帧之前先 subjournalPageIfRequired(pPg)：如果页的旧内容需要进子日志，这一步先把原像记下来；之后 pagerWalFrames(pPager, pPg, 0, 0) 把页写成 WAL 帧。这说明同一个 pagerStress 入口两种模式下做的事不同，而差异被限制在这几行里、后面共享的只有置净那一步。
+
+## 边界与常见误解
+
+- **以为 flush 会刷所有脏页**：只刷 nRef==0 的页 —— 正在被上层使用的页不能动。
+- **以为同步总是进 VFS**：syncFlags 为 0（noSync）时 sqlite3OsSync 直接返回 SQLITE_OK，连 xSync 都不调。
+- **以为 SQLITE_NOTFOUND 是错误**：sqlite3OsFileControl 返回 NOTFOUND 被归一成 SQLITE_OK（VFS 不认识这个操作码），只有别的错误才上抛。
+- **以为 sqlite3PagerTruncateImage 会改文件**：它只改内存里的 dbSize；真正改文件的是 pager_truncate，而且只在提交路径里调用。
+- **以为扩大文件用 truncate 就行**：扩大时不改现有内容，只补写一个零页并用 SIZE_HINT 预告最终大小。
+- **以为 DONT_WRITE 是永久的**：它只是跳过这一次写回，cached 页若再被修改会被置脏并清掉该位。
+- **以为 PGHDR_NEED_SYNC 只影响这一页**：它决定写回之前是否要先 syncJournal，是一个与日志一致性挂钩的页级标记。
+- **以为 page1 可以用 UnrefNotNull 释放**：它明确只用于非 page1 的引用，page1 要用 sqlite3PagerUnrefPageOne。
+
+### 扇区比页大时
+
+pagerWriteLargeSector 处理扇区大于页大小的情况：写一页会连带改到扇区里其他页的字节，所以必须把同一扇区内的所有页一并登记进日志。它的循环用 sqlite3PagerGet 取页，pager_write 逐页处理，最后用 sqlite3PagerUnrefNotNull 释放引用 —— 这正是 release 原语的一个使用点。
 
 ## 机制是什么
 

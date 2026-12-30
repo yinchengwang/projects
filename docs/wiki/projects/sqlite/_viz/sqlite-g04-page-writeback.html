@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SQLite 脏页写回与同步：flush、sync、truncate</title>
+<!-- viz: project=sqlite feature: page-writeback
+ source: src/pager.c#sqlite3PagerFlush
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">SQLITE / PAGER / WRITEBACK</div>
+<h1>脏页写回：先把日志同步，再把页写进文件</h1>
+<p class="sub">sqlite3PagerFlush 只刷没有引用的脏页；pagerStress 先 syncJournal 再写回，成功后置净；sqlite3PagerSync 先问 VFS 的 FCNTL_SYNC，再按 syncFlags 决定是否真的 xSync。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {t:'1. 入口：sqlite3PagerFlush 只刷 nRef 为 0 的脏页',c:['errCode 非四则带着它返回；MEMDB 没有文件可写，直接跳过','sqlite3PcacheDirtyList 按页号排序取脏页链表，从头遍历','pList->nRef==0 才调 pagerStress 刷出去；有引用的页正在被上层用着，跳过'],mid:'aStat[PAGER_STAT_SPILL] 每次溢出回收加一（下标 3）',foot:'flush 与提交路径共用 pager_write_pagelist，区别只是谁先拿到脏页链表。',n:'pagerStress 若已处于错误态（NEVER(errCode)）直接返回 SQLITE_OK，不把半写状态落盘。'},
+ {t:'2. 落盘：pager_write_pagelist 与页号边界',c:['断言 !pagerUseWal 且 eLock==EXCLUSIVE：回滚模式下写文件必须排他','pgno<=pPager->dbSize 且不带 PGHDR_DONT_WRITE 才写；偏移是 (pgno-1)*pageSize','文件大小预告：dbHintSize<dbSize 时先发 SIZE_HINT，告诉 VFS 最终大小'],mid:'第 1 页写之前调 pager_write_changecounter：偏移 24 与 92 写计数器，96 写版本号',foot:'写完更新 dbFileSize、aStat[PAGER_STAT_WRITE]（下标 2）、通知 sqlite3BackupUpdate，再 set_pagehash。',n:'pgno 大于 dbSize 的页不写：sqlite3PagerTruncateImage 收缩镜像后把它们拦在磁盘之外。'},
+ {t:'3. 同步：sqlite3PagerSync 的三步',c:['先 sqlite3OsFileControl(fd, SQLITE_FCNTL_SYNC(21), zSuper)：给 VFS 专门处理同步的机会','VFS 不认识这个操作码返回 SQLITE_NOTFOUND，就地归一成 SQLITE_OK','再若 !noSync 调 sqlite3OsSync(fd, syncFlags)；flags 为 0 时根本不进 VFS'],mid:'syncFlags：PAGER_FULLFSYNC 时 SQLITE_SYNC_FULL(3)，否则 SQLITE_SYNC_NORMAL(2)',foot:'noSync 由 SetFlags 在 tempFile 或 synchronous=OFF 时置位，此时 syncFlags=0。',n:'SetFlags 的警告：synchronous=FULL 不等于 SQLITE_SYNC_FULL（后者是 macOS 的 F_FULLFSYNC）。'},
+ {t:'4. 截断与提交顺序：truncate 是推迟执行的状态',c:['sqlite3PagerTruncateImage 只写 pPager->dbSize = nPage，不动文件','真正改文件的是 pager_truncate：缩小时 sqlite3OsTruncate；扩大时补写一页零页并预告大小','提交时 dbSize>dbFileSize 才补截一次（末页被移进 freelist 的情况）'],mid:'eState 需 >= PAGER_WRITER_DBMOD 或为 PAGER_OPEN 才能截断',foot:'PhaseOne 顺序：change-counter → writeSuperJournal → syncJournal → 写脏页 → CleanAll → truncate → Sync。',n:'sqlite3PagerUnrefNotNull 只用于非 page1 的引用；page1 用 sqlite3PagerUnrefPageOne。'}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
