@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SQLite JSON 函数：JSONB 树、路径求值与编辑</title>
+<!-- viz: project=sqlite feature: json-functions
+ source: src/json.c#jsonParseFuncArg
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">SQLITE / JSON / JSONB</div>
+<h1>JSON 函数：一套 JSONB 树，三条路线共用</h1>
+<p class="sub">文本先解析成 JSONB 树，再按路径查找与就地改写，最后渲染回文本或 BLOB；json_ 与 jsonb_ 变体只差是否跳过解析这一趟。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {t:'1. 统一参数入口：jsonParseFuncArg',c:['NULL 参数直接返回 NULL；否则先查 auxdata 上的 JsonCache','命中缓存且只要读就复用同一份；要可写就把 aBlob 复制一份','未命中走文本路径：value_text 取串，空串算 malformed，再转 JSONB'],mid:'BLOB 输入先判 jsonArgIsJsonb：首字节低 4 位不超对象类型、长度自洽',foot:'不是 JSONB 的 BLOB 会退化成按文本解析，这是为兼容历史行为保留的。',n:'缓存条目数上限 JSON_CACHE_SIZE 为 4，命中移到数组末尾实现 LRU。'},
+ {t:'2. 文本到 JSONB 的翻译与深度上限',c:['jsonTranslateTextToBlob 递归下降：对象、数组递归，识别 JSON-5 扩展','每进一层判 ++iDepth 是否超 JSON_MAX_DEPTH（默认 1000）','jsonbValidityCheck 做严格校验，返回首个错误位置'],mid:'JSONB 低 4 位是类型码，高 4 位与后续字节编长度',foot:'json_error_position 把字节偏移换算成字符偏移，用的是数非续接字节个数。',n:'带 JSON_KEEPERROR 时解析失败也返回对象，由上层决定怎么报错。'},
+ {t:'3. 路径求值：jsonLookupStep 的递归下降',c:['返回五种状态：ERROR / NOTFOUND / NOTARRAY / TOODEEP / PATHERROR','对象标签逐个比，命中后递归；数组下标越界给 NOTFOUND','jsonCreateEditSubstructure 在 set、insert 时为不存在的路径补中间节点'],mid:'JSON_LOOKUP_ISERROR(x) 判 x >= JSON_LOOKUP_PATHERROR',foot:'jsonBadPathError 把状态码翻成 bad JSON path、not an array element 或 too deep。',n:'路径 \' $ \'（根）做替换时 jsonBlobEdit 覆盖整棵树；array_insert 报 NOTARRAY。'},
+ {t:'4. 编辑与输出：jsonInsertIntoBlob 到 jsonReturnParse',c:['四个编辑函数共用 jsonInsertIntoBlob，差别在 aEditType 表的编辑码','jsonFunctionArgToBlob 把 SQL 值映射成 JSONB 节点：NULL、整数、浮点、文本','jsonReturnParse 按 JSON_BLOB 位选 result_blob 或 result_text，文本带 JSON_SUBTYPE'],mid:'eEdit：DEL、REPL、INS、SET、AINS 五种编辑码',foot:'json_group_array 与 json_group_object 走 WAGGREGATE 注册，jsonb_ 变体把 JSON_BLOB 放进 user-data。',n:'json_extract 带 JSON_JSON 恒回 JSON 文本，带 JSON_SQL 恒回 SQL 值，都不带看节点类型。'}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>

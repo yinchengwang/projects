@@ -2,7 +2,7 @@
 project: sqlite
 feature: json-functions
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/json.c
     symbols: [sqlite3RegisterJsonFunctions]
@@ -10,9 +10,107 @@ refs:
 
 # JSON 函数
 
+<figure class="wiki-viz" data-viz="sqlite-l04-json-functions" data-kind="flow-chart" data-title="SQLite JSON 函数：JSONB 树、路径求值与编辑"></figure>
+
 ## 一句话职责
 
 `src/json.c` 用一套内部的二进制解析树表示（JSONB）承载 JSON，把外部的 JSON 文本解析成这棵树、在树上按路径查找与改写、再从树渲染回文本或 BLOB，并在此基础上注册 `json`/`jsonb`/`json_extract`/`json_set`/`json_patch`/`json_group_array` 等一整组 SQL 函数与 `->`/`->>` 两个运算符。
+
+## 先讲个场景
+
+SELECT json_extract(doc, '$.user.name') FROM docs 里，doc 一列存的是一段 JSON 文本。SQLite 不会每次都从文本上直接找键：src/json.c 先把文本翻译成一棵 JSONB 二进制树（aBlob 字节数组），在树上按路径一步一步下降，拿到节点后再决定返回 SQL 值还是 JSON 文本。
+
+场景一：对同一列反复提取同一个 JSON 的多个字段。第一次调用把文本转成 JSONB 并存进 sqlite3_get_auxdata（_auxdata 缓存，最多 4 条），后面几次直接复用那份已解析的树。场景二：想改写这段 JSON —— json_set、json_replace、json_insert、json_array_insert 四个函数共用一条编辑流程：查路径、算新字节、把 aBlob 里对应区间换掉，再渲染回文本。
+
+场景三：jsonb_set 这类 jsonb_ 变体返回的是 BLOB（JSONB 本身），省掉了「渲染回文本」这一步；json_group_array 这类聚合函数则边扫行边累积。
+
+这一页讲三件事：JSOnParse 这棵树的模样（机制）、文本解析与路径查找怎么走（实现）、以及缓存与子类型（subtype）这些只在调用现场出现的东西。
+
+### 三种调用者共用一棵树
+
+同一条 SELECT 里可能同时出现 json_extract、json_set 和 json_type。它们各自调用 jsonParseFuncArg 拿同一棵 JSONB 树：只读的函数直接共享缓存里那份；要改写的函数拿到的是 aBlob 的一份私有拷贝，改完不会污染缓存。这样既省掉了重复解析（缓存最多 4 条），又保证了写操作的安全。
+
+### 为什么要有 JSONB 这种格式
+
+文本 JSON 每次按路径找键都要扫描字符串、跳过转义、判断嵌套；而 JSONB 是把结构直接编码成字节序列：每个元素前面有类型字节，后面跟长度与值。有了它，按路径下降就变成「读类型字节 → 算长度 → 跳到下一个元素」，查找、遍历与编辑都快得多，代价是要先解析一次，且字节格式要能被严格校验。
+
+## 数据结构长什么样
+
+主要结构体与常量：
+
+- **JsonParse**：aBlob 与 nBlob（JSONB 字节）、zJson 与 nJson（原始文本）、iErr（错误在原文中的字节偏移）、iDepth（当前嵌套深度）、eEdit（编辑类型）、nErr / oom / hasNonstd 三个标志。
+- **JsonString**：输出累加器，zBuf / nAlloc / nUsed 三个字段，bStatic 标记是否还指着栈上的 zSpace[100]，eErr 是错误位。
+- **JsonCache**：挂在 auxdata 上的文本到 JSONB 的缓存，条目上限 JSON_CACHE_SIZE = 4，魔数 JSON_CACHE_ID = -429938。
+- **JSONB 类型码**：JSONB_NULL(0) 到 JSONB_OBJECT(12) 共 13 个，低 4 位是类型，高 4 位与后续字节编长度。
+- **路径查找状态码**：JSON_LOOKUP_ERROR(0xffffffff)、NOTFOUND(0xfffffffe)、NOTARRAY(0xfffffffd)、TOODEEP(0xfffffffc)、PATHERROR(0xfffffffb)。
+- **函数标志位**：JSON_JSON、JSON_SQL、JSON_ABPATH、JSON_ISSET、JSON_AINS、JSON_BLOB，以及 JSON_INSERT_TYPE 掩码。
+- **深度上限**：JSON_MAX_DEPTH 默认 1000（可被 SQLITE_JSON_MAX_DEPTH 覆盖）。
+
+### 三个结构体各自的职责
+
+JsonParse 是一次解析、一次调用里的工作台：它既要保管原始文本 zJson（为了报错时给字节偏移），又要保管 JSONB 字节 aBlob；iDepth 记录当前递归深度，eEdit 记录本次编辑的类型，nErr 与 oom 告诉上层边界情况。JsonString 是输出时的缓冲区，默认用 zSpace[100] 这块栈上小数组，不够才去堆上分配，bStatic 标志区分两种。JsonCache 则不属于单个调用，它挂在语句的 auxdata 上，让同一条语句反复执行时复用解析结果。
+
+### JSONB 的字节布局
+
+每个元素第一个字节的低 4 位是类型码（JSONB_NULL 到 JSONB_OBJECT 共 13 种），高 4 位是长度信息：长度小于 12 时直接编进高 4 位，否则后面跟一个载荷长度字节；对象与数组元素是「标签元素 + 值元素」成对出现。长度不要求最小编码，允许预留空间后回填 —— 这让编辑时可以直接就地改写一大段而不必搬动后面的字节。
+
+### 路径与状态码
+
+路径以 $ 开头，后面是 .label、[下标]、[#-n] 这样的段。jsonLookupStep 的返回值不是普通下标：非负数是命中的元素下标，负数是五种状态码 —— ERROR、NOTFOUND、NOTARRAY、TOODEEP、PATHERROR。JSON_LOOKUP_ISERROR(x) 把「是错误」的判定统一成 x >= JSON_LOOKUP_PATHERROR，调用方据此决定是跳过、补建还是报错。
+
+### 函数标志位与 user-data
+
+aJsonFunc 表里每一项用 JFUNCTION 宏展开成 FuncDef：名字、参数个数、几个布尔量（是否用缓存、是否设 subtype、是否 jsonb 输出）和一个函数体。布尔量被打包进 user-data 这个整数里：低几位是函数自己的参数（iArg），JSON_BLOB 位表示输出 BLOB。因此调用方只看 user-data 的位就能知道自己是哪个变种，不用另外传参。
+
+### 输入与输出的计数单位
+
+nJson 是原始文本的字节数，nBlob 是 JSONB 字节数，两者不同：文本里的"\u0041"这类转义在 JSONB 里被压成一个字符。iErr 记的是在 zJson 里的字节偏移，json_error_position 再把它换算成字符偏移（统计非续接字节的个数）。这种「字节偏移 + 按需换算」的设计让错误报告不依赖解析时的字符解码。
+
+### 值的种类与 SQL 类型
+
+JSON 只有五种值：null、true/false、数字、字符串、数组与对象（后两者合称容器）。SQLite 的 JSONB 把 true 与 false 分成 JSONB_TRUE 与 JSONB_FALSE 两个类型码，数字分整数与浮点（各有一个「可转成 5 字节」的变体 INT5/FLOAT5），字符串按是否被转义分成 TEXT、TEXTJ、TEXT5、TEXTRAW 几种。返回 SQL 值时：NULL 转 NULL，TRUE/FALSE 转 1/0，数字转整数或浮点，字符串转 TEXT。
+
+### 两张编辑码表
+
+azInsType 把 eInsType 译成错误信息里的函数名（insert、set、array_insert），aEditType 把同一个 eInsType 译成编辑码 JEDIT_INS、JEDIT_SET、JEDIT_AINS。这样同一个 jsonInsertIntoBlob 入口就能分别实现三种插入语义：不覆盖已存在、覆盖、仅在数组中插入。
+
+## 一次操作里数据怎么变
+
+**一次 json_extract**：① VDBE 调 jsonExtractFunc，先调 jsonParseFuncArg(flags) 取树；② 该函数：参数 NULL 直接返回 NULL；否则 jsonCacheSearch 查 auxdata 缓存，指针或内容命中就复用；未命中则 sqlite3_value_text 取文本、jsonConvertTextToBlob 转 JSONB，再 jsonCacheInsert 缓存；③ 逐路径段调 jsonLookupStep 下降，返回节点下标 j；④ 按 user-data 标志（JSON_JSON / JSON_SQL）决定 jsonReturnFromBlob（SQL 值）还是 jsonReturnString（文本），文本结果置 JSON_SUBTYPE。
+
+**一次 json_set**：① jsonSetFunc 用 JSON_INSERT_TYPE(flags) 算出 eInsType，查 azInsType 与 aEditType 得到编辑码；② 参数必须奇数个（路径与值成对），否则 jsonWrongNumArgs；③ jsonInsertIntoBlob 遍历每对 (path, value)，值先经 jsonFunctionArgToBlob 转成 JSONB 节点；④ 路径为 NULL 跳过，不以 $ 开头报 bad JSON path，$ 根直接替换整棵树；⑤ 中间节点不存在时 jsonCreateEditSubstructure 补建；⑥ 最后由 jsonReturnParse 输出。
+
+### 一次文本解析的过程
+
+jsonConvertTextToBlob 包着 jsonTranslateTextToBlob：后者从第一个非空白字符开始递归下降，遇到对象填 JSONB_OBJECT 并逐对（标签、冒号、值）翻译，遇到数组填 JSONB_ARRAY，字符串要处理转义再输出成 JSONB_TEXT 或 JSONB_TEXTJ，数字按整数或浮点分别编码。每进入一层对象或数组都会判 ++iDepth > JSON_MAX_DEPTH，超了就记下错误位置并停下。解析完成后返回 aBlob，调用方再决定是存进缓存还是直接输出。
+
+### 缓存命中与可写拷贝
+
+jsonCacheSearch 在 JsonCache 的 a 数组里线性找：先比指针（zJson == zJson），再退化为长度相等加 memcmp 比内容；命中后把该条目移到数组末尾（LRU）。若调用方只要读，直接给这份树加一引用并返回；若是 json_set 这类要写的，就把 aBlob 复制一份给新的 JsonParse，再返回。没命中就解析，完成后若原始文本是 RCStr 就把树存进缓存。
+
+### 一次渲染回文本
+
+jsonReturnParse 拿到结果树后：若 user-data 带 JSON_BLOB 位就 sqlite3_result_blob 返回 aBlob，否则调 jsonReturnString 把树渲染成文本 —— 渲染时逐个元素输出类型对应的内容，字符串加引号并转义，缩进按 json_pretty 的规则。文本结果还会 sqlite3_result_subtype(ctx, JSON_SUBTYPE) 标上「这是 JSON」，值为 74（ASCII 的 J）。
+
+### 一次聚合的累积
+
+json_group_array 每来一行调一次 jsonArrayStep，把当前行值经 jsonFunctionArgToBlob 转成 JSONB 节点后追加到上下文里的数组（追加前补上逗号）；扫完所有行后 jsonArrayCompute 补个右方括号并去掉多余的一个字符；上下文为空（没有行）时返回空数组，jsonb_ 变体返回单字节的类型码。json_group_object 同理，只是每行多收一个标签参数。
+
+## 边界与常见误解
+
+- **以为 json_extract 与 -> 一样**：-> 恒返回 JSON 文本，->> 恒返回 SQL 值，json_extract 两参数时看节点类型决定，多参数时返回 JSON 数组。
+- **以为缓存可以无限长大**：auxdata 缓存只有 JSON_CACHE_SIZE = 4 条，超出按 LRU 淘汰；且可写解析不会放回缓存。
+- **以为 BLOB 输入一定被当成 JSONB**：jsonArgIsJsonb 失败时按文本解析（历史兼容行为）。
+- **以为 json_valid 的第二参数只是开关**：它是 1 到 15 的位掩码，默认 1（严格 RFC-8259），0x02 放宽 JSON5，0x04 表面像 JSONB，0x08 严格 JSONB。
+- **以为路径里的数组下标可以任意**：下标越界得到 NOTFOUND；写入时 array_insert 报 NOTARRAY。
+- **以为 json_object 的标签是任意类型**：标签必须是 TEXT，参数个数必须为偶数。
+- **以为 json_patch 用 RFC 7386 的 null 删除语义**：这里实现的是 RFC 7396 MergePatch，补丁值为 null 时删除同名键。
+- **以为超深嵌套只是慢**：JSON_MAX_DEPTH 保护的是 C 栈，超深返回 TOODEEP 或解析错误。
+- **以为 jsonb_ 与 json_ 返回类型一样**：jsonb_ 变体返回 JSONB BLOB，json_ 变体返回 TEXT 并带 subtype。
+
+### 类型判断与校验的边界
+
+json_type 不是把 JSONB 渲染成文本再判断，而是取节点的类型码去索引 jsonbType[]；JSONB_INT 与 JSONB_INT5 都映射为 integer，JSONB_FLOAT 与 JSONB_FLOAT5 都映射为 real，所以对外只有 8 种类型名。json_valid 的第二个参数是 4 位掩码：0x01 严格文本、0x02 允许 JSON5、0x04 表面像 JSONB、0x08 严格 JSONB；默认值 1，所以只写 json_valid(x) 时 JSON5 文本（如尾随逗号、单引号）会判为非法。
 
 ## 机制是什么
 
