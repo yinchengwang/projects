@@ -2,7 +2,7 @@
 project: sqlite
 feature: triggers
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/trigger.c
     symbols: [sqlite3CodeRowTrigger, sqlite3BeginTrigger, sqlite3FinishTrigger, sqlite3DeleteTrigger]
@@ -10,9 +10,118 @@ refs:
 
 # 触发器
 
+<figure class="wiki-viz" data-viz="sqlite-k03-triggers" data-kind="flow-chart" data-title="SQLite 触发器：登记、触发时机与 TriggerStep 子程序"></figure>
+
 ## 一句话职责
 
 给 SQLite 的写入路径挂上一套**行级事件回调**：在 INSERT / UPDATE / DELETE 真正落到表之前或之后，按行把预先登记好的触发器程序编译成 VDBE 子程序并调用它；触发器本身的登记（`CREATE TRIGGER`）、删除（`DROP TRIGGER`）与生命周期管理也归这里。
+
+## 先讲个场景
+
+建一张表并挂上 CREATE TRIGGER ... BEFORE INSERT ON t BEGIN ... END 之后，触发器在 SQLite 里不是运行期解释的钩子，而是**编译期生成的 VDBE 子程序**：DML 编译时调 sqlite3TriggersExist 拿到会点燃的触发器链表，再用 sqlite3CodeRowTrigger 按行生成 OP_Program 指令。
+
+这一页讲：触发器怎么被登记（BeginTrigger 与 FinishTrigger 两段）、怎么被查找与按行调用、触发器体的每条语句怎么编进独立的 sub-vdbe，以及删除与守卫。
+
+触发器体里可以写 INSERT/UPDATE/DELETE 等语句，它们被解析成一串 TriggerStep。编译 DML 时，sqlite3TriggersExist 先查这张表上有哪些触发器会在本次操作里点燃（按事件、时机、UPDATE OF 列清单过滤），再把它们按行编译成 OP_Program。
+
+CREATE TRIGGER 的原文会被存进 sqlite_schema（type 为 trigger），模式重载时再解析回来。因此触发器在所有连接上可见、跨进程持久，不是某个会话里的临时回调；TEMP 触发器则是例外，只存在 TEMP 库。
+
+触发器与 CHECK 约束、外键约束的差别在于「时机」：CHECK 在写之前看新行，外键在写前后查引用，而触发器可以指定 BEFORE（改之前看）或 AFTER（改之后看），并且能把任意的 SQL 语句作为体执行。这也是为什么它的编译产物是一段可调用的子程序，而不是一个布尔判定。
+
+## 数据结构长什么样
+
+触发器对象 Trigger 的关键字段：zName（名字）、table（表名）、op（TK_INSERT/TK_UPDATE/TK_DELETE）、tr_tm（TRIGGER_BEFORE=1 或 TRIGGER_AFTER=2）、pWhen（WHEN 表达式，用 sqlite3ExprDup 带 EXPRDUP_REDUCE 复制）、pColumns（UPDATE OF 列清单）、step_list（TriggerStep 链表）、nSelect、bReturning。每个 TriggerStep 带 pWhere、pExprList、pSelect、pIdList、pUpsert、pSrc 等。
+
+两个步骤上限：SQLITE_LIMIT_TRIGGER_STEPS 常量值 14、硬上限 SQLITE_MAX_TRIGGER_STEPS 默认 65000；表级级联与触发器共用 Trigger 结构，但外键的级联动作由 fkActionTrigger 在 fkey.c 里手工构造并缓存，走 sqlite3CodeRowTriggerDirect 而不是通用路径。
+
+### Trigger 与 TriggerStep
+
+Trigger 上还有 pNext（同表上的下一条触发器，形成 pTab->pTrigger 链表）与 pSchema；trigHash 以触发器名为键，用来判重与模式重载时查找。TriggerStep 的 pWhere 是该步的 WHERE（或 VALUES）、pExprList 是 SET 列表或 VALUES 列表、pSelect 是其上的 SELECT 查询、pUpsert 是冲突处理。
+
+### 时机的表示
+
+时机用两个常量 TRIGGER_BEFORE=1、TRIGGER_AFTER=2 编码；INSTEAD OF 在 BeginTrigger 里被翻译成 BEFORE，因此运行期的时机只有两种。Trigger.op 则用 TK_INSERT/TK_UPDATE/TK_DELETE 三个记号常量表示。
+
+### 表上的触发器链表
+
+每张表有一个 pTrigger 链表（Trigger.pNext 串起），按库分开：模式加载时 sqlite3FinishTrigger 会把触发器插进 db->aDb[iDb].pSchema->trigHash，并在其 pSchema==pTabSchema 时挂到表链表头部。查找时 sqlite3TriggerList 就沿这条链表走。
+
+### 与 RETURNING 的共用结构
+
+RETURNING 也用 Trigger 结构承载一个瞬态触发器，标记 bReturning=1；sqlite3DeleteTrigger 开头就短路跳过它（if( pTrigger==0 || pTrigger->bReturning ) return）。
+
+### 名字与哈希
+
+trigHash 是 Schema 上的哈希表，键是触发器名；sqlite3BeginTrigger 用 sqlite3HashFind(&(db->aDb[iDb].pSchema->trigHash), zName) 判重，重名时报 trigger %T already exists。模式重载时 sqlite3FinishTrigger 又把每个触发器 sqlite3HashInsert 进去。
+
+### 以什么身份被存
+
+trigger 在 sqlite_schema 里是一行：type=trigger、name、tbl_name（所属表名）、rootpage=0、sql=CREATE TRIGGER 原文。重载时这几列被解析回 Trigger 对象——rootpage 为 0 说明它没有 B-tree 页，数据本身在 sql 文本里。
+
+### 与 TriggerStep 的界限
+
+Trigger 是「触发器」，TriggerStep 是「触发器里的一条语句」。一个 Trigger 的 step_list 可以由多条语句组成，每条语句分别编译，共用同一个子程序的出口。
+
+### 一个 CREATE TRIGGER 里的静态校验条件
+
+BeginTrigger 的校验是一条条条件语句：TEMP 触发器带库名限定报错（pName2->n>0 且 isTemp）；表名不存在走 trigger_orphan_error；虚表报 cannot create triggers on virtual tables；只读影子表报 cannot create triggers on shadow tables；系统表名以 sqlite_ 开头报 cannot create trigger on system table（除非编译 SQLITE_ALLOW_TRIGGERS_ON_SYSTEM_TABLES）；视图上的 BEFORE/AFTER 与表上的 INSTEAD OF 也都报错。
+
+### 名字冲突与 if-not-exists
+
+sqlite3CheckObjectName 先检查名字是否合法；若 trigHash 里已有同名触发器，noErr 为假时报 already exists；noErr 为真且 db->init.busy 非零时置空错误消息（由 corruptSchema 生成）；否则调 sqlite3CodeVerifySchema，并在调试构建下置 pParse->ifNotExists=1。
+
+### 挂到哪个库
+
+触发器落在哪个库由 iDb 决定：TEMP 表上的触发器且名字未限定时 iDb 改为 1（TEMP 库）；名字限定时 sqlite3TwoPartName 解析库名、返回负值即出错；表名里的库名与实际库不符时在 db->init.busy && iDb!=1 分支把表名中的库名抹掉。
+
+### 触发器上的临时字段
+
+pNewTrigger 是解析期间挂在 Parse 上的临时指针，FinishTrigger 接手后再清空；pSelect、pIdList 等只在构造 TriggerStep 时用到。
+
+## 一次操作里数据怎么变
+
+以 BEFORE INSERT 触发器为例：① CREATE TRIGGER 解析到 BEGIN 之前调 sqlite3BeginTrigger：解析库名与表名（TEMP 触发器不能带库名限定）、表必须存在、虚表与只读影子表不能挂、名字不能与已有对象冲突、系统表默认禁止；② 时机校验通过后构造 Trigger：op 取 TK_INSERT、tr_tm 取 TRIGGER_BEFORE、pWhen 复制、pColumns 保存列清单，挂到 pParse->pNewTrigger；③ END 之后调 sqlite3FinishTrigger：把 TriggerStep 链挂上并回填 pStep->pTrig、统计步数、校验上限、把 CREATE TRIGGER 原文写进 sqlite_schema、调 sqlite3VdbeAddParseSchemaOp 与 sqlite3ChangeCookie 让模式 cookie 递增；④ INSERT 编译时 sqlite3TriggersExist 查出该表上会点燃的触发器与掩码，sqlite3CodeRowTrigger 按行生成 OP_Program，P4 为 SubProgram；⑤ 运行时执行到 OP_Program 就进入子程序执行触发器体，RETURNING 用的瞬态触发器 bReturning=1 不由 sqlite3DeleteTrigger 释放。
+
+### 按行调用的入口
+
+sqlite3CodeRowTrigger 的入参里有掩码 mask、时机 tr_tm 与 pTab，它决定这一行要不要调：先检查触发器列表里哪几条匹配（op 与时机、UPDATE OF 列、WHEN 条件），再为每条生成 OP_Program 调用。codeRowTrigger 才是真正把 TriggerStep 链接成子程序的地方。
+
+### 触发器体里的 ON CONFLICT 与 RAISE
+
+触发器体内的语句可带冲突子句（OR IGNORE、OR REPLACE 等），也可以 RAISE() 直接中止；RAISE(IGNORE) 的语义是跳过本行剩余动作而继续循环。
+
+### 子程序怎么被建起来
+
+codeRowTrigger 为一条触发器建 SubProgram，codeTriggerProgram 把 TriggerStep 链接进它，生成 OP_Program（P4 为 SubProgram 指针），最后挂到主 VDBE 的程序表上。执行时主 VDBE 跑到 OP_Program 就切换到那个子程序，跑完再返回。
+
+### 递归与层数
+
+触发器可以再触发别的触发器，层数受 PRAGMA recursive_triggers 与内部的深度上限约束；递归开关关着时，同一个触发器不会在自己的执行中被再次点燃。
+
+### 什么时候不生成调用
+
+TriggersExist 返回的掩码若不含某个时机，就不为该时机生成调用；UPDATE OF 列清单若与本次 SET 的列无交集，也不生成；WHEN 条件在运行时求值为假，则跳过这次调用。这三道过滤分别发生在编译期（掩码与列清单）与运行期（WHEN）。
+
+### 和 generator 的关系
+
+同一个触发器在循环里被逐行调用时，每次调用是一次 OP_Program 的进入与返回，所以里面不能持久保存状态；它的输出只能通过写表或 RAISE 反映出来。
+
+## 边界与常见误解
+
+- **以为触发器是运行期解释执行**：每条触发器体在编译期就被 codeTriggerProgram 编进独立的 sub-vdbe，运行时只是调子程序。
+- **以为视图能挂 BEFORE/AFTER**：视图只能挂 INSTEAD OF，表不能挂 INSTEAD OF；而且 INSTEAD OF 在 BeginTrigger 里被就地翻译成 BEFORE 以简化后续代码。
+- **以为触发器体无限长**：SQLITE_LIMIT_TRIGGER_STEPS 常量值 14，硬上限默认 65000。
+- **以为触发器名可与已有对象重名**：sqlite3CheckObjectName 与 trigHash 查找都会拦下重名。
+- **以为系统表可以随便挂触发器**：默认禁止，只有编译了实验性的 SQLITE_ALLOW_TRIGGERS_ON_SYSTEM_TABLES 才行。
+- **以为触发器体里的表名随意解析**：FinishTrigger 用 sqlite3FixInit/sqlite3FixTriggerStep/sqlite3FixExpr 把表名绑定到触发器所在库。
+
+- 以为 TriggerStep 链只在内存里：CREATE TRIGGER 的原文（Token all）会写进 sqlite_schema 的 sql 列，模式重载时再解析回来。
+- 以为触发器执行还能改模式：触发器体内不允许 DDL，因为模式在编译期已经定了。
+- 以为 WHEN 条件写着就一定触发：还要通过时机、事件、UPDATE OF 列清单以及递归触发器开关的过滤。
+
+- 以为触发器能回查到触发它的那一行：触发器体内用 OLD.*/NEW.* 伪表读该行的旧值与新值，这些值在调用前已被填进寄存器。
+- 以为 RAISE(ABORT) 与 ROLLBACK 等价：ABORT 回滚当前语句，ROLLBACK 回滚整个事务。
+- 以为 DROP TRIGGER 只删名字：sqlite3DeleteTrigger 会递归释放每一个 TriggerStep 的各字段与 Trigger 本体。
 
 ## 机制是什么
 
