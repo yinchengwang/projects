@@ -144,7 +144,6 @@ refs:
 
 **看「于是前两行一个枚举名小写、一个计数」**。
 
-**看「本节到此为止」**。
 
 
 **看「第一张表第三行 `number_of_replicas`」**：`getNumberOfReplicas()`。
@@ -153,7 +152,6 @@ refs:
 
 **看「于是前四行是索引的配置与主分片数」**。
 
-**看「本节到此为止」**。
 
 
 **看「第一张表第五行 `active_shards`」**：`getActiveShards()`。
@@ -162,7 +160,6 @@ refs:
 
 **看「于是五到八行是三种分片计数」**。
 
-**看「本节到此为止」**。
 
 
 **看「第二张表第九行 `status`」**：`writeByte(status.value())` / `ClusterHealthStatus.readFrom(in)`。
@@ -171,7 +168,6 @@ refs:
 
 **看「于是这两行都不用 `writeVInt`」**。
 
-**看「本节到此为止」**。
 
 
 **看「第一张表第七行 `initializing_shards`」**：`getInitializingShards()`。
@@ -180,7 +176,6 @@ refs:
 
 **看「于是它俩是计数里最后两个 `writeVInt` 的」**。
 
-**看「本节到此为止」**。
 
 
 **看「第一张表第九行 `unassigned_primary_shards`」**：`getUnassignedPrimaryShards()`。
@@ -189,7 +184,6 @@ refs:
 
 **看「于是第九行每次写、第十行看条件」**。
 
-**看「本节到此为止」**。
 
 
 **看「第三张表第一行 `computeStatus`」**：初值 `GREEN`。
@@ -198,56 +192,49 @@ refs:
 
 **看「于是第一行是枚举、其余六行是计数」**。
 
-**看「本节到此为止」**。
 
 
 **看「第二张表第四行 `activePrimaryShards`」**：`writeVInt` 与 `readVInt`。
 
 **看「于是第七句就是 `relocatingShards`」**。
 
-**看「本节到此为止」**。
 
 
 **看「第一张表第二行 `number_of_shards` 与 `number_of_replicas`」**：两个配置值。
 
 **看「于是它们与 `indexMetadata` 里的一致」**。
 
-**看「本节到此为止」**。
 
 
 **看「第一张表第八行 `unassigned_shards` 与第五到八行」**：四个状态计数。
 
 **看「于是它们都来自 `ClusterShardHealth` 汇总」**。
 
-**看「本节到此为止」**。
 
 
 **看「第一张表里 `active_primary_shards` 与 `unassigned_primary_shards`」**：两个主分片计数。
 
 **看「于是它们一个数活跃、一个数未分配」**。
 
-**看「本节到此为止」**。
 
 
 **看「第一张表最后一行 `shards` 的取值是 `仅 level == SHARDS 时输出`」**：条件。
 
 **看「于是它与其他九行不同」**。
 
-**看「本节到此为止」**。
 
 
 **看「第一张表前九行与第十行」**：前九行无条件、第十行有条件。
 
 **看「于是这张表恰好十个键」**。
 
-**看「本节到此为止」**。
 
 
 **看「第二张表第二行 `numberOfShards` 与第三行 `numberOfReplicas`」**：两个 `writeVInt`。
 
 **看「于是它们紧跟字符串」**。
 
-**看「本节到此为止」**。
+**本章补记**：`ClusterIndexHealth` 的字段可分三组。第一组是身份：`index`（索引名字符串）与 `shards`（以分片号为键的 `ClusterShardHealth` 表）。第二组是五个计数：`activeShards`、`relocatingShards`、`initializingShards`、`unassignedShards`、`activePrimaryShards`。第三组是判定：`status`、`numberOfReplicas`、`isPrimaryActive`、`validationFailures`。`getNumberOfShards()` 返回 `shards.size()`，不是某个字段。`toXContent` 写出的十个键正是来自这几组，而 `level=shards` 时多出的 `shards` 段是这张 Map 的内容。
 
 ## 怎么实现的
 
@@ -384,112 +371,106 @@ refs:
 
 **看「于是与 `equals` 的十一字段一致」**。
 
-**看「本节到此为止」**。
 
 
 **看「`equals` 里 `Objects.equals(index, that.index)` 排第一」**：字符串。
 
 **看「于是 `status == that.status` 排倒数第二」**。
 
-**看「本节到此为止」**。
 
 
 **看「`toString()` 里 `shards == null ? "null" : shards.size()`」**：三目。
 
 **看「于是 `shards` 为 `null` 也能打」**。
 
-**看「本节到此为止」**。
 
 
 **看「`writeTo` 里 `out.writeByte(status.value())` 排第九句」**：字节。
 
 **看「于是 `unassignedPrimaryShards` 排最后」**。
 
-**看「本节到此为止」**。
 
 
 **看「`toXContent` 最后 `builder.endObject(); return builder;`」**：收尾。
 
 **看「于是每次调用都返回同一个 `builder`」**。
 
-**看「本节到此为止」**。
 
 
 **看「`equals` 里 `Objects.equals(shards, that.shards)` 排最后」**：`Map`。
 
 **看「于是它排在 `status == that.status` 之后」**。
 
-**看「本节到此为止」**。
 
 
 **看「`ClusterIndexHealth` 主构造器里 `shards.put(shardId, new ClusterShardHealth(...))`」**：两条路各一次 `put`。
 
 **看「于是 `shards` 的键是 `shardId`」**。
 
-**看「本节到此为止」**。
 
 
 **看「`toString()` 里 `numberOfShards=` 出现一次」**：手拼。
 
 **看「于是它把八个 `int` 全拼进去」**。
 
-**看「本节到此为止」**。
 
 
 **看「`toXContent` 里 `builder.field(NUMBER_OF_SHARDS, getNumberOfShards())`」**：第二句。
 
 **看「于是 `number_of_shards` 落在 JSON 里」**。
 
-**看「本节到此为止」**。
 
 
 **看「`writeTo` 最后一句 `out.writeVInt(unassignedPrimaryShards)`」**：第 11 句。
 
 **看「于是读侧也 `unassignedPrimaryShards = in.readVInt()`」**。
 
-**看「本节到此为止」**。
 
 
 **看「`toString()` 里 `shards.size` 这几个字」**：字面量。
 
 **看「于是它不叫 `shards=`」**。
 
-**看「本节到此为止」**。
 
 
 **看「`getInactivePrimaryHealth` 不在本类」**：分片级。
 
 **看「于是本类的状态只来自 `ClusterShardHealth.getStatus()`」**。
 
-**看「本节到此为止」**。
 
 
 **看「`writeTo` 第六句 `out.writeVInt(relocatingShards)`」**：第六句。
 
 **看「于是读侧也如此」**。
 
-**看「本节到此为止」**。
 
 
 **看「`writeTo` 第三句 `out.writeVInt(numberOfReplicas)`」**：第三个计数。
 
 **看「于是 `numberOfShards` 是第二句」**。
 
-**看「本节到此为止」**。
 
 
 **看「`writeTo` 第八句 `out.writeVInt(unassignedShards)`」**：第八句。
 
 **看「于是 `unassignedPrimaryShards` 就不在这一串里、它在最后一句」**。
 
-**看「本节到此为止」**。
 
 
 **看「`writeTo` 第五句 `out.writeVInt(activeShards)`」**：第五句。
 
 **看「于是 `activePrimaryShards` 在第四句」**。
 
-**看「本节到此为止」**。
+
+看一次「索引级健康」怎么从分片级数据拼出来。
+
+1. 输入是 `IndexRoutingTable` 与索引名。构造器遍历 `indexRoutingTable.getIndices()` 下的分片路由。
+2. 每个 `ShardRouting` 被包成一个 `ClusterShardHealth`，并入 `shards` 这个以分片号为键的 Map。
+3. 同时按分片的 `primary`/`replica` 与是否活动，把各计数累加到索引级：`activeShards`、`relocatingShards`、`initializingShards`、`unassignedShards`。
+4. 索引的 `status` 由 `ClusterHealthStatus` 的聚合规则取各分片里最差的一档：只要有一个分片是 `RED`，整个索引就是 `RED`；否则若有 `YELLOW` 则为 `YELLOW`；全 `GREEN` 才 `GREEN`。
+5. 构造函数里的 `isPrimaryActive` 若为假，同样能把索引推到 `RED`。
+
+再走一遍 `toXContent`：当 `level=shards` 时它会展开 `shards` 里的每个分片对象；否则只有索引的十个键。十个键的取值全部来自构造时算好的那几项计数，方法体内不再重新数分片。
 
 ## 关键取舍
 

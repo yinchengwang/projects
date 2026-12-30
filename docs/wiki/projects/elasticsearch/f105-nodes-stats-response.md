@@ -129,7 +129,6 @@ refs:
 
 **看「于是前两行与第三行一个 `return` 一个不带」**。
 
-**看「本节到此为止」**。
 
 
 **看「第一张表第四行 `xContentChunks`」**：`protected`、`@Override`。
@@ -138,7 +137,6 @@ refs:
 
 **看「于是五个成员里四个带 `@Override`」**。
 
-**看「本节到此为止」**。
 
 
 **看「第二张表第二行「第一层」`outerParams`」**：赋值给自己。
@@ -147,14 +145,12 @@ refs:
 
 **看「于是前两层都叫 `DelegatingMapParams`」**。
 
-**看「本节到此为止」**。
 
 
 **看「第二张表第一行「判断」`outerParams.param(...) == null`」**：条件。
 
 **看「于是它只看这一个参数在不在」**。
 
-**看「本节到此为止」**。
 
 
 **看「第三张表第一行「外层」`"nodes"`」**：字面量。
@@ -163,14 +159,12 @@ refs:
 
 **看「于是第一行固定、第二行随节点变」**。
 
-**看「本节到此为止」**。
 
 
 **看「第三张表第三行「第一个字段」`"timestamp"`」**：字面量。
 
 **看「于是每个节点对象里 `timestamp` 排第一」**。
 
-**看「本节到此为止」**。
 
 
 **看「第一张表第二行 `readNodesFrom` 的方法体」**：`return TransportAction.localOnly();`。
@@ -179,49 +173,43 @@ refs:
 
 **看「于是两行一个是表达式、一个是语句」**。
 
-**看「本节到此为止」**。
 
 
 
 
 **看「于是第二行与第三行都是 `DelegatingMapParams`」**。
 
-**看「本节到此为止」**。
 
 
 **看「第二张表第二行与第三行」**：两层 `DelegatingMapParams`。
 
 **看「于是第二行改写 `outerParams`、第三行新开 `finalOuterParams`」**。
 
-**看「本节到此为止」**。
 
 
 **看「第三张表第一行「外层」是 `ChunkedToXContentHelper.object` 的第一实参」**：一处。
 
 **看「于是它包住全部节点」**。
 
-**看「本节到此为止」**。
 
 
 **看「第二张表里三层」**：判断、第一层、第二层。
 
 **看「于是第二层永远覆盖 `INCLUDE_OFF_HEAP`」**。
 
-**看「本节到此为止」**。
 
 
 **看「第一张表里 `readNodesFrom` 与 `writeNodesTo` 的返回类型」**：一个是 `List<NodeStats>`、一个是 `void`。
 
 **看「于是两个方法签名不一样」**。
 
-**看「本节到此为止」**。
 
 
 **看「第三张表里「第一个字段」与 `timestamp`」**：同一项。
 
 **看「于是每个节点对象的开头就是它」**。
 
-**看「本节到此为止」**。
+**本章补记**：`NodesStatsResponse` 的字段全部来自父类 `BaseNodesXContentResponse<NodeStats>`：`clusterName`、`nodes`、`failures`。它自己只实现两个桥接方法 `readNodesFrom` 与 `writeNodesTo`，都只写了 `return TransportAction.localOnly();`——这个响应不打算在节点之间来回流，所以没有任何分节点写读代码。`hasFailures`、`getNodes`、`getClusterName` 这些访问器都在父类。
 
 ## 怎么实现的
 
@@ -355,119 +343,112 @@ refs:
 
 **看「于是为 `null` 时包一层」**。
 
-**看「本节到此为止」**。
 
 
 **看「`outerParams = new ToXContent.DelegatingMapParams(...)`」**：第一层。
 
 **看「于是这里把 `outerParams` 自己换了」**。
 
-**看「本节到此为止」**。
 
 
 **看「`var finalOuterParams = new ToXContent.DelegatingMapParams(...)`」**：第二层。
 
 **看「于是它后面被传进 `toXContentChunked`」**。
 
-**看「本节到此为止」**。
 
 
 **看「`nodeStats.toXContentChunked(finalOuterParams)`」**：第二段。
 
 **看「于是每个节点自己产出其余字段」**。
 
-**看「本节到此为止」**。
 
 
 **看「`ChunkedToXContentHelper.endObject()`」**：第三段。
 
 **看「于是每个节点对象在它这里关掉」**。
 
-**看「本节到此为止」**。
 
 
 **看「`toString()` 里 `Strings.toTruncatedString(this, true, true)`」**：两个 `true`。
 
 **看「于是它截断输出」**。
 
-**看「本节到此为止」**。
 
 
 **看「`ChunkedToXContentHelper.object(...)` 的第一个实参 `"nodes"`」**：字面量。
 
 **看「于是整个响应的顶层键就是它」**。
 
-**看「本节到此为止」**。
 
 
 **看「`Iterators.concat(...)` 把三段串起来」**：三段。
 
 **看「于是每个节点一个三段」**。
 
-**看「本节到此为止」**。
 
 
 **看「`getNodes()` 拿节点列表」**：父类方法。
 
 **看「于是 `iterator()` 再 `flatMap`」**。
 
-**看「本节到此为止」**。
 
 
 **看「`Iterators.single(...)` 只包一个 lambda」**：单元素。
 
 **看「于是每个节点先由它开对象」**。
 
-**看「本节到此为止」**。
 
 
 **看「`nodeStats.getNode().getId()` 做内层对象名」**：方法链。
 
 **看「于是每个节点各是一个对象」**。
 
-**看「本节到此为止」**。
 
 
 **看「`toString()` 里没有 `builder`」**：只调 `Strings.toTruncatedString`。
 
 **看「于是它不复用 `xContentChunks`」**。
 
-**看「本节到此为止」**。
 
 
 **看「`xContentChunks` 里没有任何 `writeTo` 相关的东西」**：没有。
 
 **看「于是它只负责非流式的那一部分输出」**。
 
-**看「本节到此为止」**。
 
 
 **看「`readNodesFrom(in)` 与 `writeNodesTo(out, nodes)` 里都只有一行 `TransportAction.localOnly()`」**：一行。
 
 **看「于是它们两者都不碰流」**。
 
-**看「本节到此为止」**。
 
 
 **看「`xContentChunks` 的第一个动作是判断 `param`」**：第一步。
 
 **看「于是它比其他那些方法更长」**。
 
-**看「本节到此为止」**。
 
 
 **看「构造器只调用了 `super(clusterName, nodes, failures)`」**：一句。
 
 **看「于是 `nodes` 与 `failures` 交给父类」**。
 
-**看「本节到此为止」**。
 
 
 **看「`xContentChunks` 里 `finalOuterParams` 被传给 `toXContentChunked`」**：一个实参。
 
 **看「于是它并没有传给 `single` 那个 lambda」**。
 
-**看「本节到此为止」**。
+
+看一次 `GET _nodes/stats` 在响应对象里走了哪些步。
+
+1. `nodeResponses` 是一组 `NodeStats`，由上游 `TransportNodesStatsAction` 收集；构造器里把 `clusterName` 与这组响应、失败列表一起交给父类 `BaseNodesXContentResponse<NodeStats>`。
+2. `toXContentChunked(outerParams)` 起头，父类先写 `cluster_name` 与 `nodes` 键的外壳。
+3. `toXContentChunked` 在自己的分块里写 `nodes` 对象：以每个 `NodeStats.getNode()` 的 `id` 为键，值时 `nodeStats.toXContentChunked(finalOuterParams)`。
+4. 若带 `use_overridden_params`，父类的 `restToXContent` 会把额外参数合并进 `outerParams`；没有覆盖参数时直接用请求的 `Level` 与参数。
+5. `failures` 那一节若无失败就不写；有失败时每个 `FailedNodeException` 写自己那一块。
+
+这里的「数据变化」非常少：这个类几乎只是外壳，真正的工作在 `NodeStats` 与父类里。`localOnly()` 那种「只在本地聚合」的形态由动作层的 `newResponse` 决定，与本响应类无关。
 
 ## 关键取舍
 

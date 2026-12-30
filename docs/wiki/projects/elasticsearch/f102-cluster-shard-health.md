@@ -153,7 +153,6 @@ refs:
 
 **看「于是第一张表第二行是唯一的枚举字段」**。
 
-**看「本节到此为止」**。
 
 
 **看「第一张表第五行 `initializingShards`」**：`int`。
@@ -164,14 +163,12 @@ refs:
 
 **看「于是这五行计数是连在一起的」**。
 
-**看「本节到此为止」**。
 
 
 **看「第一张表第八行 `primaryActive`」**：`boolean`。
 
 **看「于是它与 `primary_active` 键对应」**。
 
-**看「本节到此为止」**。
 
 
 **看「第二张表里 `status` 取 `name().toLowerCase(Locale.ROOT)`」**：小写。
@@ -180,7 +177,6 @@ refs:
 
 **看「于是前两行一个枚举名、一个布尔」**。
 
-**看「本节到此为止」**。
 
 
 **看「第三张表第二行 `status`」**：`writeByte(status.value())` / `ClusterHealthStatus.readFrom(in)`。
@@ -189,7 +185,6 @@ refs:
 
 **看「于是第二行是唯一一个不用 `writeVInt` 的整数类字段」**。
 
-**看「本节到此为止」**。
 
 
 **看「第二张表第三行 `active_shards`」**：`getActiveShards()`。
@@ -198,7 +193,6 @@ refs:
 
 **看「于是三到六行是四个分片计数」**。
 
-**看「本节到此为止」**。
 
 
 **看「第二张表第五行 `unassigned_shards`」**：`getUnassignedShards()`。
@@ -207,49 +201,43 @@ refs:
 
 **看「于是这两行都是未分配的分片数」**。
 
-**看「本节到此为止」**。
 
 
 **看「第二张表最后一行 `unassigned_primary_shards`」**：`getUnassignedPrimaryShards()`。
 
 **看「于是它与第六行 `unassigned_shards` 是兄弟」**。
 
-**看「本节到此为止」**。
 
 
 **看「第二张表第一行 `status`」**：`getStatus().name().toLowerCase(Locale.ROOT)`。
 
 **看「于是键名与字段名不完全一致（键 `status` 小写、字段 `status` 枚举）」**。
 
-**看「本节到此为止」**。
 
 
 **看「第三张表里第 6 句 `unassignedShards` 与第 8 句 `unassignedPrimaryShards` 都是 `writeVInt`」**：两个。
 
 **看「于是第 7 句 `primaryActive` 夹在中间」**。
 
-**看「本节到此为止」**。
 
 
 **看「第一张表第一行 `shardId`」**：`int`、分片号。
 
 **看「于是它既做字段也做 `toXContent` 的外层对象名」**。
 
-**看「本节到此为止」**。
 
 
 **看「第一张表与第二张表对照」**：第二张表比第一张表少一行 `shardId`。
 
 **看「于是 `shardId` 不出现在七个键里」**。
 
-**看「本节到此为止」**。
 
 
 **看「第二张表第三行 `active_shards` 与第一张表第三行 `activeShards`」**：同一个数。
 
 **看「于是键名与字段名只差下划线与大小写」**。
 
-**看「本节到此为止」**。
+**本章补记**：这个类的不可变是靠「只有构造器给字段赋值」实现的：七个字段都是 `final`，没有任何 setter。`ClusterIndexHealth` 在构造时把每个分片路由逐个包进来，得到的实例随索引健康对象一起存放在 `shards` 这个 `Map<String, ClusterShardHealth>` 里。要注意 `shardId` 里带着索引名与分片号，而 `primary` 这个布尔只在 `UNASSIGNED` 与「是否活动」两处被读到；它不参与 `activeShards` 的加法，那一步只按路由状态决定。
 
 ## 怎么实现的
 
@@ -407,105 +395,99 @@ refs:
 
 **看「于是五个计数之后才写 `primaryActive`」**。
 
-**看「本节到此为止」**。
 
 
 **看「`equals` 里 `shardId == that.shardId` 排第一」**：第一个比较。
 
 **看「于是 `status == that.status` 排最后」**。
 
-**看「本节到此为止」**。
 
 
 **看「`new ClusterShardHealth(shardId, shardRoutingTable)` 里 `computeActiveShards` 初值是 0」**：从零数。
 
 **看「于是五个计数器都从 0 开始」**。
 
-**看「本节到此为止」**。
 
 
 **看「`writeTo` 第二句是 `out.writeByte(status.value())`」**：写字节。
 
 **看「于是 `readFrom` 读回时按 `ClusterHealthStatus.readFrom(in)`」**。
 
-**看「本节到此为止」**。
 
 
 **看「`getInactivePrimaryHealth(shardRouting, true)`」**：两参版。
 
 **看「于是 `hasLocalRecoveryRetries` 为真时返回 `RED`」**。
 
-**看「本节到此为止」**。
 
 
 **看「`toXContent` 里 `builder.field(STATUS, getStatus().name().toLowerCase(Locale.ROOT))`」**：第一句 `field`。
 
 **看「于是 `status` 这个键在 `primary_active` 之前」**。
 
-**看「本节到此为止」**。
 
 
 **看「`fromString` 与 `readFrom` 都不在本类」**：在 `ClusterHealthStatus`。
 
 **看「于是本类只 `ClusterHealthStatus.readFrom(in)`」**。
 
-**看「本节到此为止」**。
 
 
 **看「`toXContent` 里 `builder.field(PRIMARY_ACTIVE, isPrimaryActive())`」**：第二句 `field`。
 
 **看「于是 `primary_active` 是布尔值」**。
 
-**看「本节到此为止」**。
 
 
 **看「`toXContent` 里 `builder.field(ACTIVE_SHARDS, getActiveShards())`」**：第三句 `field`。
 
 **看「于是后面连着五个 `field`」**。
 
-**看「本节到此为止」**。
 
 
 **看「`prepareResponse` 里 `setStatus(ClusterHealthStatus.RED)` 并不在本类」**：本类只算。
 
 **看「于是本类只读、不改输入」**。
 
-**看「本节到此为止」**。
 
 
 **看「`new ClusterShardHealth(in)` 里 `primaryActive = in.readBoolean()`」**：第 7 句。
 
 **看「于是布尔夹在两个 `readVInt` 之间」**。
 
-**看「本节到此为止」**。
 
 
 **看「`toString()` 输出的是 JSON 形态」**：`Strings.toString(this)`。
 
 **看「于是它会把七个键全打出来」**。
 
-**看「本节到此为止」**。
 
 
 **看「`hashCode()` 里 `Objects.hash(...)` 传八个实参」**：八个。
 
 **看「于是与 `equals` 的八字段一致」**。
 
-**看「本节到此为止」**。
 
 
 **看「`getInactivePrimaryHealth(shardRouting, false)` 与单参版结果相同」**：同一个。
 
 **看「于是 `hasLocalRecoveryRetries` 决定是否多一条 `RED`」**。
 
-**看「本节到此为止」**。
 
 
 **看「`toString()` 里只有一个实参 `this`」**：一个。
 
 **看「于是它走 `ToString` 的默认输出、取 `toXContent`」**。
 
-**看「本节到此为止」**。
+
+把分片健康放进一次查询里看：一个分片对象怎样从 `ShardRouting` 变成七项计数。
+
+1. 输入是 `ShardRouting`。`ClusterShardHealth` 先看路由状态：若是 `INITIALIZING` 或 `RELOCATING`，计入 `initializingShards`；若是 `RELOCATING`，则既算活动分片也另计迁移中；若是 `UNASSIGNED`，按 `primary()` 落到「未分配主分片」或「未分配副本」。
+2. 未分配主分片令 `activeShards=0`，`isPrimaryActive` 为 `false`；`status` 因此直接是 `RED`。
+3. 有主分片但活动副本不足时，状态是 `YELLOW`；活动主分片与副本都齐，状态是 `GREEN`。
+4. 结果对象保留 `shardId`、`activeShards`、`relocatingShards`、`initializingShards`、`unassignedShards`、`status`、`primaryActive` 这七项，供上游聚合到索引级。
+
+需要注意的输入差异：`ClusterIndexHealth` 是由若干 `ClusterShardHealth` 加索引名聚合出来的，`status` 取其中最差的一档；而单个分片类里的字段是构造时定死的，没有 setter。
 
 ## 关键取舍
 

@@ -144,7 +144,6 @@ refs:
 
 **看「于是三行一起构成常量区」**。
 
-**看「本节到此为止」**。
 
 
 **看「第一张表第四行 `indexNameExpressionResolver`」**：`IndexNameExpressionResolver`、`private final`。
@@ -155,7 +154,6 @@ refs:
 
 **看「于是后三行是三个实例字段」**。
 
-**看「本节到此为止」**。
 
 
 **看「第二张表前四行」**：构造器、`checkBlock`、`masterOperation`、`waitForEventsAndExecuteHealth`。
@@ -166,14 +164,12 @@ refs:
 
 **看「于是前六行按文件顺序排」**。
 
-**看「本节到此为止」**。
 
 
 **看「第二张表后六行」**：`getWaitCount`、`validateRequest`、`TimeoutState`、`sendResponse`、`prepareResponse`、`clusterHealth`。
 
 **看「于是后六行里只有 `prepareResponse` 是包级 `static`」**。
 
-**看「本节到此为止」**。
 
 
 **看「第二张表第九行 `TimeoutState`」**：枚举三值 `OK`、`TIMED_OUT`、`ZERO_TIMEOUT`。
@@ -184,49 +180,42 @@ refs:
 
 **看「于是九到十一行都在文件末尾附近」**。
 
-**看「本节到此为止」**。
 
 
 **看「第一张表里 `logger` 一行」**：`LogManager.getLogger(TransportClusterHealthAction.class)`。
 
 **看「于是 `logger` 是 `private static final Logger`」**。
 
-**看「本节到此为止」**。
 
 
 **看「第二张表最后一行 `clusterHealth`」**：六个形参、返回 `ClusterHealthResponse`。
 
 **看「于是它调两次 `new ClusterHealthResponse(...)`」**。
 
-**看「本节到此为止」**。
 
 
 **看「第二张表第十六行 `prepareResponse` 的说明里四个形参」**：`request`、`response`、`project`、`indexNameExpressionResolver`。
 
 **看「于是 `project` 是 `ProjectMetadata`」**。
 
-**看「本节到此为止」**。
 
 
 **看「第二张表第八行 `validateRequest`」**：`prepareResponse(...) == waitCount`。
 
 **看「于是它是一行返回」**。
 
-**看「本节到此为止」**。
 
 
 **看「第二张表第七行 `getWaitCount`」**：`private static int`、一个形参 `request`。
 
 **看「于是它返回一个 `int`」**。
 
-**看「本节到此为止」**。
 
 
 **看「第二张表第六行 `executeHealth`」**：七个形参。
 
 **看「于是最后一个形参是 `Consumer<ClusterState> onNewClusterStateAfterDelay`」**。
 
-**看「本节到此为止」**。
 
 
 **看「第二张表第三行 `masterOperation`」**：四个形参、返回 `void`。
@@ -235,14 +224,12 @@ refs:
 
 **看「于是前四行都在文件前段」**。
 
-**看「本节到此为止」**。
 
 
 **看「第二张表第五行 `submitUnbatchedTask`」**：两个形参 `source` 与 `task`。
 
 **看「于是它返回 void」**。
 
-**看「本节到此为止」**。
 
 
 
@@ -250,7 +237,11 @@ refs:
 
 **看「于是 `TYPE` 把 `NAME` 包进去」**。
 
-**看「本节到此为止」**。
+**类本身不存任何状态。** 三个字段都是构造器注入的服务引用：`indexNameExpressionResolver` 用来把索引表达式解析成具体索引名，`allocationService` 用来取在途迁移数，`projectResolver` 用来取当前项目标识。真正随每次请求变化的东西——`waitCount`、`projectId`、剩余超时、`CancellableTask`——全都在方法形参里，不落字段。这意味着同一个 `TransportClusterHealthAction` 实例能同时服务许多并发请求而不会互相干扰。
+
+**`TimeoutState` 是唯一嵌套在类里的类型**，三个取值分别表示「等到了」「等超时」「一开始就是零超时」。它只出现在 `sendResponse` 的形参里，不参与任何字段，也不参与 `prepareResponse` 的计数。`sendResponse` 之后 `timedOut` 的取值是 `valid == false || timeoutState == TimeoutState.TIMED_OUT`，也就是说零超时那一档即使 `valid` 为真也不会把 `timedOut` 置真——除非内容本身没达标。
+
+**方法之间的调用层次是**：`masterOperation` 是入口；它调 `getWaitCount`、`projectResolver.getProjectId`，然后按 `waitForEvents` 是否为空分别走 `waitForEventsAndExecuteHealth` 或 `executeHealth`。`executeHealth` 是唯一的观察者建立点，它调 `validateRequest` 做每次判定；`validateRequest` 内部又调 `clusterHealth` 造响应、调 `prepareResponse` 数条件。`sendResponse` 把同一套调用再走一遍，只是附带把结果交给 `ActionListener`。
 
 ## 怎么实现的
 
@@ -433,112 +424,107 @@ refs:
 
 **看「于是 `executeHealth` 与 `sendResponse` 都用 `cancellableTask`」**。
 
-**看「本节到此为止」**。
 
 
 **看「`waitForEventsAndExecuteHealth` 的 `source` 字符串」**：`"cluster_health (wait_for_events [" + request.waitForEvents() + "])"`。
 
 **看「于是日志里会带优先级名」**。
 
-**看「本节到此为止」**。
 
 
 **看「`waitForEventsAndExecuteHealth` 的 `local` 分支里 `request.timeout(newTimeout)`」**：改写请求：`timeout`。
 
 **看「于是 `executeHealth` 里 `request.timeout().millis()` 就是剩下的毫秒」**。
 
-**看「本节到此为止」**。
 
 
 **看「`waitForEventsAndExecuteHealth` 的 else 分支里 `ClusterStateUpdateTask.execute` 返回 `currentState`」**：原样。
 
 **看「于是它不产生新状态、只等事件发布」**。
 
-**看「本节到此为止」**。
 
 
 **看「`sendResponse` 里 `task.ensureNotCancelled()`」**：在 `completeWith` 的 lambda 里。
 
 **看「于是取消的请求不会产出响应」**。
 
-**看「本节到此为止」**。
 
 
 **看「`executeHealth` 里 `observer.waitForNextChange(stateListener, validationPredicate, request.timeout())`」**：三个实参。
 
 **看「于是 `request.timeout()` 作为等待上限」**。
 
-**看「本节到此为止」**。
 
 
 **看「`prepareResponse` 里 `waitForActiveShards.enoughShardsActive(response.getActiveShards())`」**：用活跃分片数判断。
 
 **看「于是计数加一」**。
 
-**看「本节到此为止」**。
 
 
 **看「`getWaitCount(request)` 里 `request.waitForStatus() != null`」**：计数加一。
 
 **看「于是六项各占一个 `if`」**。
 
-**看「本节到此为止」**。
 
 
 **看「`prepareResponse` 里 `waitForStatus` 的判断 `response.getStatus().value() <= request.waitForStatus().value()`」**：比较。
 
 **看「于是当前状态不比要求更差就加一」**。
 
-**看「本节到此为止」**。
 
 
 **看「`executeHealth` 里 `executor.execute(() -> onNewClusterStateAfterDelay.accept(newState))`」**：回投 executor。
 
 **看「于是不在回调线程上直接算」**。
 
-**看「本节到此为止」**。
 
 
 **看「`executeHealth` 里 `if (validationPredicate.test(currentState))`」**：先试。
 
 **看「于是命中就不再建 observer」**。
 
-**看「本节到此为止」**。
 
 
 **看「`prepareResponse` 里 `IndexNotFoundException` 的 catch 块只有一句 `response.setStatus(ClusterHealthStatus.RED);`」**：置红。
 
 **看「于是计数不加、等下一轮」**。
 
-**看「本节到此为止」**。
 
 
 **看「`prepareResponse` 里 `if (request.waitForNoRelocatingShards() && response.getRelocatingShards() == 0)`」**：两个条件。
 
 **看「于是计数加一」**。
 
-**看「本节到此为止」**。
 
 
 **看「`sendResponse` 里 `response.setTimedOut(valid == false || timeoutState == TimeoutState.TIMED_OUT)`」**：两个条件。
 
 **看「于是 `valid` 为假或者 `TIMED_OUT` 都置超时」**。
 
-**看「本节到此为止」**。
 
 
 **看「`clusterHealth` 里 `if (logger.isTraceEnabled())`」**：判断级别。
 
 **看「于是 trace 时记一句版本号」**。
 
-**看「本节到此为止」**。
 
 
 **看「`sendResponse` 里 `ActionListener.completeWith(listener, () -> {...})`」**：回调包一层。
 
 **看「于是 lambda 里返回 `response`」**。
 
-**看「本节到此为止」**。
+
+看一次真实的调用：请求里设了 `waitForStatus=YELLOW`、`waitForNodes=2`，没有设 `waitForEvents`，超时十秒。
+
+1. `masterOperation` 先 `getWaitCount(request)`：`waitForStatus` 非空、`waitForNodes` 非空，各贡献一项，`indices` 为空、`waitForActiveShards` 未设，得到 `waitCount=2`。接着 `projectResolver.getProjectId()` 取得项目标识。
+2. `request.waitForEvents()` 是 `null`，于是走直接路径：`executeHealth(..., clusterState -> sendResponse(..., TimeoutState.OK, listener))`，观察者给的状态初始是 `OK`。
+3. `executeHealth` 里先查取消、再查 `request.timeout().millis() == 0`；十秒不等于零，于是建 `validationPredicate`，让它去算 `validateRequest`。
+4. 如果当前状态已经满足「至少 YELLOW、节点数至少 2」，`predicate.test(currentState)` 为真，`sendResponse` 立即返回，`timedOut` 为 `false`。
+5. 若不满足，建 `ClusterStateObserver` 并 `waitForNextChange`。之后每来一次集群状态变化，观察者用同一个 predicate 再判一次；一旦 `readyCounter == waitCount`，`validateRequest` 返回真，观察者调 `onNewClusterState`，里面 `executor.execute(() -> onNewClusterStateAfterDelay.accept(newState))`，真正 `sendResponse` 落回 `MANAGEMENT` 线程。
+6. 若十秒内始终不满足，`onTimeout` 走 `sendResponse(..., TIMED_OUT)`，此时 `valid == false`，`setTimedOut` 置真。
+
+如果第 1 步里 `waitForEvents` 不是 `null`，路径会先被事件等待挡一下：`local` 分支用 `LocalMasterServiceTask`、非 local 用 `ClusterStateUpdateTask`，两者都是「等编排完成后把剩余超时重算一遍、再回到 `MANAGEMENT` 线程执行 `executeHealth`」。`ProcessClusterEventTimeoutException` 被翻译成 `TIMED_OUT` 响应而不是错误；其它异常里只有 `NotMasterException` 记 `TRACE`，其余记 `ERROR` 后原样 `onFailure`。
 
 ## 关键取舍
 

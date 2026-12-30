@@ -140,7 +140,6 @@ refs:
 
 **看「于是十六行里前两行形参名与常量名完全对应」**。
 
-**看「本节到此为止」**。
 
 
 **看「第一张表第十一行 `setAdaptiveSelection`」**：`adaptiveSelection` → `ADAPTIVE_SELECTION`。
@@ -149,7 +148,6 @@ refs:
 
 **看「于是这两行都是驼峰转大写下划线」**。
 
-**看「本节到此为止」**。
 
 
 **看「第一张表第十三行 `setIndexingPressure`」**：`indexingPressure` → `INDEXING_PRESSURE`。
@@ -158,7 +156,6 @@ refs:
 
 **看「于是第十三行名字对应、第十四行名字不对应」**。
 
-**看「本节到此为止」**。
 
 
 **看「第一张表第十五行 `setRepositoryStats`」**：`repositoryStats` → `REPOSITORIES`。
@@ -167,7 +164,6 @@ refs:
 
 **看「于是这两行都是名字不对应的」**。
 
-**看「本节到此为止」**。
 
 
 **看「第二张表第一行 `all()` 调 `request.all()`」**：同名。
@@ -176,7 +172,6 @@ refs:
 
 **看「于是前四行都是方法名一一对应」**。
 
-**看「本节到此为止」**。
 
 
 **看「第三张表第一行构造器」**：1 个。
@@ -185,21 +180,18 @@ refs:
 
 **看「第三行一个实参 setter」**：18 个。
 
-**看「本节到此为止」**。
 
 
 **看「第三张表第四行私有 helper」**：1 个。
 
 **看「于是三类加起来 22 个成员（含构造器）」**。
 
-**看「本节到此为止」**。
 
 
 **看「第一张表第十五行 `setAllocationStats` 与 `setRepositoryStats`」**：两个不对应名。
 
 **看「于是最后两行都是这种」**。
 
-**看「本节到此为止」**。
 
 
 **看「第二张表第五行 `setBreaker(boolean)` 调 `addOrRemoveMetric(breaker, Metric.BREAKER)`」**：两个实参。
@@ -208,14 +200,12 @@ refs:
 
 **看「于是后两行都不是直转」**。
 
-**看「本节到此为止」**。
 
 
 **看「第二张表第三行 `setIndices(boolean)` 与第四行 `setIndices(CommonStatsFlags)`」**：两个重载。
 
 **看「于是它们都调 `request.indices(...)`」**。
 
-**看「本节到此为止」**。
 
 
 **看「第一张表第十行 `setDiscovery`」**：`discovery` → `DISCOVERY`。
@@ -224,35 +214,31 @@ refs:
 
 **看「于是这两行的形参名都是纯小写的单词」**。
 
-**看「本节到此为止」**。
 
 
 **看「第二张表头两行的 javadoc」**：`all` 写 `Sets all the request flags.`、`clear` 写 `Clears all stats flags.`。
 
 **看「于是它们都带注释」**。
 
-**看「本节到此为止」**。
 
 
 **看「第二张表里前四行都是直转」**：`all`、`clear`、两个 `indices`。
 
 **看「于是它们不走 helper」**。
 
-**看「本节到此为止」**。
 
 
 **看「第三张表第一列的四类成员」**：构造器、无参、一参、helper。
 
 **看「于是合计 22 个」**。
 
-**看「本节到此为止」**。
 
 
 **看「第一张表第十六行 `setAllocationStats`」**：全集最后一个。
 
 **看「于是十六行到此结束」**。
 
-**看「本节到此为止」**。
+**本章补记**：builder 自己只有一个父类字段 `request`，类型是 `NodesStatsRequest`；没有别的状态。构造函数把 `client`、`NodesStatsAction.INSTANCE` 与这个请求交给 `ActionRequestBuilder`。所有以 `set` 开头或直接以开关名命名的方法，都在做同一件事：把名字与参数原样交给 `request`，然后 `return this`。这与请求类里每个布尔一个 setter 的形状一一对应，看图表时可以把两张表上下叠起来看。
 
 ## 怎么实现的
 
@@ -384,35 +370,30 @@ refs:
 
 **看「于是 `false` 走 `else` 的 `request.removeMetric(metric)`」**。
 
-**看「本节到此为止」**。
 
 
 **看「`addOrRemoveMetric(true, Metric.BREAKER)`」**：加 `BREAKER`。
 
 **看「于是 `includeMetric` 为 `true` 一定走到 `addMetric`」**。
 
-**看「本节到此为止」**。
 
 
 **看「`addOrRemoveMetric(false, Metric.OS)`」**：减 `OS`。
 
 **看「于是 `includeMetric` 为 `false` 一定走到 `removeMetric`」**。
 
-**看「本节到此为止」**。
 
 
 **看「`request.addMetric(metric)` 与 `request.removeMetric(metric)`」**：两个分支。
 
 **看「于是调用方只给一个布尔值」**。
 
-**看「本节到此为止」**。
 
 
 **看「`request.all()` 把动作转给请求对象」**：转发。
 
 **看「于是 `all()` 与 `clear()` 是直通的」**。
 
-**看「本节到此为止」**。
 
 
 **看「`setIndices(true)` 调 `request.indices(true)`」**：布尔。
@@ -421,105 +402,100 @@ refs:
 
 **看「于是同名方法有两个重载」**。
 
-**看「本节到此为止」**。
 
 
 **看「`setOs(false)` 后请求里少一个 `OS`」**：减。
 
 **看「于是「传 `false`」的意思是「排除这个指标」」**。
 
-**看「本节到此为止」**。
 
 
 **看「`addOrRemoveMetric` 里 `request.` 出现两次」**：加与减。
 
 **看「于是它在同一方法里调了两个不同方法」**。
 
-**看「本节到此为止」**。
 
 
 **看「`setIndices(CommonStatsFlags)` 传进去的 `flags`」**：一个对象。
 
 **看「于是重载靠实参类型区分」**。
 
-**看「本节到此为止」**。
 
 
 **看「`builder.setRepositoryStats(true)`」**：`addOrRemoveMetric(true, Metric.REPOSITORIES)`。
 
 **看「于是名字不对应只是命名、行为还是加」**。
 
-**看「本节到此为止」**。
 
 
 **看「`setBreaker(true)` 后请求里多一个 `BREAKER`」**：加。
 
 **看「于是「传 `true`」的意思是「纳入这个指标」」**。
 
-**看「本节到此为止」**。
 
 
 **看「`builder.setHttp(false)`」**：`request.removeMetric(Metric.HTTP)`。
 
 **看「于是它只是减掉 `HTTP` 这一个指标」**。
 
-**看「本节到此为止」**。
 
 
 **看「`builder.setJvm(true)`」**：`request.addMetric(Metric.JVM)`。
 
 **看「于是它只是加上 `JVM` 这一个指标」**。
 
-**看「本节到此为止」**。
 
 
 **看「`builder.setFs(true)`」**：`request.addMetric(Metric.FS)`。
 
 **看「于是 `setFs` 与 `setHttp` 一个加一个减」**。
 
-**看「本节到此为止」**。
 
 
 **看「`builder.setTransport(true)`」**：`request.addMetric(Metric.TRANSPORT)`。
 
 **看「于是它只是加上 `TRANSPORT` 这一个指标」**。
 
-**看「本节到此为止」**。
 
 
 **看「链式 `setOs(true).setBreaker(false)` 里第一个方法返回 `this`」**：同一个对象。
 
 **看「于是第二个 `setBreaker(false)` 是在同一个构建器上调的」**。
 
-**看「本节到此为止」**。
 
 
 **看「`setThreadPool(false)` 与 `setDiscovery(true)` 混着调」**：各自独立。
 
 **看「于是前一个减、后一个加、互不影响」**。
 
-**看「本节到此为止」**。
 
 
 **看「`setAdaptiveSelection(true)` 与 `setScriptCache(true)`」**：各三次调用。
 
 **看「于是 `Metric.ADAPTIVE_SELECTION` 与 `Metric.SCRIPT_CACHE` 各被加一次」**。
 
-**看「本节到此为止」**。
 
 
 **看「`setIndexingPressure(true)`、`setRepositoryStats(true)`、`setAllocationStats(true)`」**：末尾三个。
 
 **看「于是它们各自加 `INDEXING_PRESSURE`、`REPOSITORIES`、`ALLOCATIONS`」**。
 
-**看「本节到此为止」**。
 
 
 **看「类里有没有一个叫 `setStyle` 的 setter」**：没有。
 
 **看「于是十六个布尔 setter 的名字与 `Metric` 枚举名基本一致」**。
 
-**看「本节到此为止」**。
+
+看一次 fluent 调用链在 builder 里怎么落到请求上。
+
+1. `new NodesStatsRequestBuilder(client, NodesStatsRequest.of(nodeIds))`：构造器把 `client`、`NodesStatsAction.INSTANCE` 与那个 `NodesStatsRequest` 交给父类。
+2. `.clear()`：转发 `request.clear()`，把该请求全部指标位清空。
+3. `.jvm(true)`：转发 `request.jvm(true)`，把 JVM 这一位打开。
+4. `.fs(true).os(true)`：两个 setter 各自返回 `this`，链式调用在同一个 builder 上继续。
+5. 最后 `get()` 或 `execute()` 由 `ActionRequestBuilder` 发出请求，封装的 request 就是被反复改写的那个。
+
+所有 setter 的形状一致：先调 `request.<同名>(flag)`，再 `return this`；少数方法（如 `indices`、`addMetrics`）是直接对内部 `String[]` 做替换或合并。因为没有延迟复制，一个 builder 只对应一个请求对象，改完再发。
 
 ## 关键取舍
 

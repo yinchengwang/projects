@@ -160,14 +160,12 @@ refs:
 
 **看「于是前十二行都是「是」」**。
 
-**看「本节到此为止」**。
 
 
 **看「第一张表第十六行 `ALLOCATIONS`」**：否。
 
 **看「于是它是唯一一个「否」」**。
 
-**看「本节到此为止」**。
 
 
 **看「第二张表第一行 `indices()`」**：第 1 个实参。
@@ -176,28 +174,24 @@ refs:
 
 **看「于是前两行不是 `metrics.contains`」**。
 
-**看「本节到此为止」**。
 
 
 **看「第二张表最后一行 `REPOSITORIES`」**：第 17 个实参。
 
 **看「于是它是 `nodeService.stats` 的最后一个形参」**。
 
-**看「本节到此为止」**。
 
 
 **看「第三张表里 `merge` 是 `private static`」**：唯一一个静态方法。
 
 **看「于是其他方法都是实例方法」**。
 
-**看「本节到此为止」**。
 
 
 **看「第三张表里 `TYPE` 与两个字段」**：三个状态。
 
 **看「于是它是 `public static final` 加两个 `private final`」**。
 
-**看「本节到此为止」**。
 
 
 **看「第一张表里 `BREAKER` 排第八」**：是。
@@ -206,7 +200,6 @@ refs:
 
 **看「于是它们都在「是」那一类里」**。
 
-**看「本节到此为止」**。
 
 
 **看「第二张表第三行 `OS`」**：第 3 个实参。
@@ -215,14 +208,12 @@ refs:
 
 **看「于是从第三行起全是 `metrics.contains`」**。
 
-**看「本节到此为止」**。
 
 
 **看「第二张表第四行之后」**：全是 `metrics.contains(...)`。
 
 **看「于是 3 到 17 行一共十五行」**。
 
-**看「本节到此为止」**。
 
 
 **看「第一张表里 `FS` 排第五」**：是。
@@ -231,42 +222,37 @@ refs:
 
 **看「于是它俩都在「是」那一类里」**。
 
-**看「本节到此为止」**。
 
 
 **看「第二张表前两行」**：`indices()` 与 `includeShardsStats()`。
 
 **看「于是它们也叫实参但不叫布尔」**。
 
-**看「本节到此为止」**。
 
 
 **看「第二张表与第一张表对照」**：第二张表比第一张表多一行（17 对 16）。
 
 **看「于是它多出的是 `indices()` 与 `includeShardsStats()` 那两行」**。
 
-**看「本节到此为止」**。
 
 
 **看「第二张表最后一行」**：`REPOSITORIES`。
 
 **看「于是它之后没有别的实参」**。
 
-**看「本节到此为止」**。
 
 
 **看「第三张表里 `NodeStatsRequest` 是内部类」**：`public static`。
 
 **看「于是它在类末以 `public static class` 的形式出现」**。
 
-**看「本节到此为止」**。
 
 
 **看「第三张表里有两个字段 `nodeService` 与 `client`」**：两个。
 
 **看「于是它们都 `private final`」**。
 
-**看「本节到此为止」**。
+**本章补记**：这条动作线的状态都在几个对象里：`NodesStatsRequestParameters` 承载指标集合与索引参数，`NodeStats` 承载单节点的十四个统计块，`NodesStatsResponse` 把 `List<NodeStats>` 与 `failures` 一起包住。动作类本身不存这些值，它只是把请求参数从外层搬到内层、再把两路结果合并。`NodeStatsRequest` 这个内部类只有三个字段：`nodesStatsRequestParameters`、以及从父类继承来的节点 id 与超时相关项。
 
 ## 怎么实现的
 
@@ -328,49 +314,42 @@ refs:
 
 **看「于是每个 `NodeStats` 各自对应一条 `NodeAllocationStats`」**。
 
-**看「本节到此为止」**。
 
 
 **看「`TransportNodesStatsAction` 的构造器里 `ThreadPool.Names.MANAGEMENT`」**：常量。
 
 **看「于是它传进 `executor`」**。
 
-**看「本节到此为止」**。
 
 
 **看「`TransportNodesStatsAction` 的 `merge` 里 `.toList()` 收尾」**：最后一步。
 
 **看「于是它返回 `List<NodeStats>`」**。
 
-**看「本节到此为止」**。
 
 
 **看「`TransportNodesStatsAction` 的 `newNodeResponse` 里 `assert` 后面紧跟 `return new NodeStats(in)`」**：先断言。
 
 **看「于是失败时抛 `AssertionError`」**。
 
-**看「本节到此为止」**。
 
 
 **看「`TransportNodesStatsAction` 的 `NodeStatsRequest(StreamInput in)` 先 `super(in)`」**：先父类。
 
 **看「于是 `new NodesStatsRequestParameters(in)` 跟在后面」**。
 
-**看「本节到此为止」**。
 
 
 **看「`TransportNodesStatsAction` 的 `merge` 里 `.map(...)` 是一行 lambda」**：一行。
 
 **看「于是它没有用大的晴天/雨循环」**。
 
-**看「本节到此为止」**。
 
 
 **看「`TransportNodesStatsAction` 里 `response.getNode().getId()` 出现一次」**：在 `merge` 里。
 
 **看「于是每次对每个 `NodeStats` 取一次 id」**。
 
-**看「本节到此为止」**。
 
 ## 一次操作里数据怎么变
 
@@ -412,112 +391,108 @@ refs:
 
 **看「于是任一命中就发请求」**。
 
-**看「本节到此为止」**。
 
 
 **看「`RestUtils.REST_MASTER_TIMEOUT_DEFAULT` 作为兜底值」**：缺少时用它。
 
 **看「于是 `Objects.requireNonNullElse` 把 `null` 变成默认值」**。
 
-**看「本节到此为止」**。
 
 
 **看「`new TaskId(clusterService.localNode().getId(), task.getId())`」**：两个实参。
 
 **看「于是 `TaskId` 由节点 id 与任务 id 拼成」**。
 
-**看「本节到此为止」**。
 
 
 **看「`SubscribableListener.newForked(l -> {...})`」**：建 fork。
 
 **看「于是 lambda 里的 `l` 是回调、最后被 `execute` 或 `onResponse` 用」**。
 
-**看「本节到此为止」**。
 
 
 **看「`new NodesStatsResponse(clusterService.getClusterName(), ..., failures)`」**：三实参。
 
 **看「于是 `failures` 原样透传」**。
 
-**看「本节到此为止」**。
 
 
 **看「`andThenApply(getAllocationStatsResponse -> new NodesStatsResponse(...))`」**：链式。
 
 **看「于是它在拿到上下文结果后才构造响应」**。
 
-**看「本节到此为止」**。
 
 
 **看「`.addListener(listener)` 挂在 `andThenApply` 之后」**：最后一个调用。
 
 **看「于是结果通过 `listener` 交回调用方」**。
 
-**看「本节到此为止」**。
 
 
 **看「`NodeStatsRequest.createTask` 里匿名 `CancellableTask` 的描述实参是空串 `""`」**：空串。
 
 **看「于是描述不在构造时给、而是由 `getDescription` 动态拼」**。
 
-**看「本节到此为止」**。
 
 
 **看「`writeTo` 先把 `super.writeTo(out)` 调了」**：先父类。
 
 **看「于是 `nodesStatsRequestParameters.writeTo(out)` 跟在后面」**。
 
-**看「本节到此为止」**。
 
 
 **看「`ParentTaskAssigningClient` 的构造器收三个实参」**：`client`、`clusterService.localNode()`、`task`。
 
 **看「于是父任务被指派到这个子客户端」**。
 
-**看「本节到此为止」**。
 
 
 **看「`.execute(TransportGetAllocationStatsAction.TYPE, new Request(...), l)`」**：三个实参。
 
 **看「于是它把 `l` 当回调传进去」**。
 
-**看「本节到此为止」**。
 
 
 **看「`if (metrics.contains(Metric.FS) || metrics.contains(Metric.ALLOCATIONS))`」**：条件。
 
 **看「于是这个 `if` 决定发不发问 master 的请求」**。
 
-**看「本节到此为止」**。
 
 
 **看「`createActionContext` 里 `final` 类修饰符在返回值里出现」**：泛型。
 
 **看「于是返回类型是 `SubscribableListener<TransportGetAllocationStatsAction.Response>`」**。
 
-**看「本节到此为止」**。
 
 
 **看「`new ParentTaskAssigningClient(client, clusterService.localNode(), task)`」**：三参。
 
 **看「于是它只在这一处构造」**。
 
-**看「本节到此为止」**。
 
 
 **看「`NodeStatsRequest` 的 `getNodesStatsRequestParameters()` 返回 `nodesStatsRequestParameters` 字段」**：一共一个 getter。
 
 **看「于是 `nodeOperation` 就用它拿到指标」**。
 
-**看「本节到此为止」**。
 
 
 **看「`nodeService.stats(...)` 的返回值直接用 `return` 返回」**：没有中间变量。
 
 **看「于是 `nodeOperation` 里就只有一句 `return`」**。
 
-**看「本节到此为止」**。
+
+看一次完整的「先取分配统计、再合并」路径：请求里打开了 `FS` 与 `ALLOCATIONS`。
+
+1. `nodeOperation` 在每个节点上跑：它读 `nodesStatsRequestParameters.requestedMetrics()`，把十六个 `metrics.contains(...)` 布尔交给 `nodeService.stats(...)`，得到这个节点自己的 `NodeStats`（各块按开关决定是不是 `null`）。
+2. `createActionContext` 同时发起第二件事：只要指标里含 `FS` 或 `ALLOCATIONS`，就通过 `ParentTaskAssigningClient` 向 `TransportGetAllocationStatsAction.TYPE` 发一次请求，拿到 `Response`；否则直接 `l.onResponse(null)`。
+3. `newResponseAsync` 等两件事都回来。它看 `actionContext`：是 `null` 就直接用原来那组 `responses`；非 `null` 就走 `merge`。
+4. `merge` 对每个 `NodeStats` 调 `withNodeAllocationStats(allocationStats.get(response.getNode().getId()), masterThresholdSettings)`：按节点 id 从 Map 里取该节点的分配统计，并把主节点那套磁盘水位设置带进去重算 `fs` 的生效水位。取不到时该参数就是 `null`，`NodeStats` 内部按缺省处理。
+5. `NodesStatsResponse` 用合并后的列表与 `failures` 构造出来，交给 `addListener(listener)`。
+
+顺带一提：`newNodeResponse` 里有一句断言，说明在传输线程上反序列化节点统计太贵，所以读侧总会换到其它线程去。
+
+`nodeOperation` 内部则按 `request` 的十四个布尔逐个 `if` 调 `nodeService.stats(...)`，没开的块是 `null`。同步的 `nodeOperation` 才是真正的实现，`nodeOperationAsync` 不存在在这里。
 
 ## 关键取舍
 

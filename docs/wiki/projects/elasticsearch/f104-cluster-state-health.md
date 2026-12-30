@@ -157,7 +157,6 @@ refs:
 
 **看「于是前两行都是节点数」**。
 
-**看「本节到此为止」**。
 
 
 **看「第一张表第三行 `activeShards`」**：`int`。
@@ -168,7 +167,6 @@ refs:
 
 **看「于是三到八行是六个分片计数」**。
 
-**看「本节到此为止」**。
 
 
 **看「第一张表第六行 `initializingShards`」**：`int`。
@@ -179,7 +177,6 @@ refs:
 
 **看「于是三到八行连六个计数」**。
 
-**看「本节到此为止」**。
 
 
 **看「第一张表第九行 `activeShardsPercent`」**：`double`。
@@ -190,21 +187,18 @@ refs:
 
 **看「于是后三行是百分比、状态与索引映射」**。
 
-**看「本节到此为止」**。
 
 
 **看「第二张表第三行 `relocatingShards` 与第四行 `initializingShards`」**：两个 `writeVInt`。
 
 **看「于是第七行是 `numberOfDataNodes`」**。
 
-**看「本节到此为止」**。
 
 
 **看「第二张表第二行 `activeShards` 与第一行 `activePrimaryShards`」**：两个 `writeVInt`。
 
 **看「于是第六行是 `numberOfNodes`」**。
 
-**看「本节到此为止」**。
 
 
 **看「第三张表里第一行 `八个 int` 用 `==`」**：一种。
@@ -213,56 +207,49 @@ refs:
 
 **看「于是第三行是 `status` 用 `==`」**。
 
-**看「本节到此为止」**。
 
 
 **看「第二张表第五行 `unassignedShards` 与第六行 `numberOfNodes`」**：两个 `writeVInt`。
 
 **看「于是第七行是 `numberOfDataNodes`」**。
 
-**看「本节到此为止」**。
 
 
 **看「第二张表第一行 `activePrimaryShards` 与第二行 `activeShards`」**：两个 `writeVInt`。
 
 **看「于是第三行 `relocatingShards`、第四行 `initializingShards`」**。
 
-**看「本节到此为止」**。
 
 
 **看「第二张表第五行 `unassignedShards` 与第六行 `numberOfNodes`」**：两个 `writeVInt`。
 
 **看「于是第九行是 `writeMapValues(indices)`」**。
 
-**看「本节到此为止」**。
 
 
 **看「第二张表第七行 `numberOfDataNodes` 与第八行 `status`」**：一个 `writeVInt`、一个 `writeByte`。
 
 **看「于是第十行是 `writeDouble(activeShardsPercent)`」**。
 
-**看「本节到此为止」**。
 
 
 **看「第一张表与第二张表对照」**：两张表都是十一项、一一对应。
 
 **看「于是两张表都是十一项」**。
 
-**看「本节到此为止」**。
 
 
 **看「第一张表最后一行 `indices` 的键是 `String`」**：索引名。
 
 **看「于是 `Map` 的第二类型参数是 `ClusterIndexHealth`」**。
 
-**看「本节到此为止」**。
 
 
 **看「第二张表第九行 `indices`」**：`writeMapValues` 与 `readMapValues`。
 
 **看「于是它是唯一不用 `writeVInt` 或 `writeDouble` 的计数类字段」**。
 
-**看「本节到此为止」**。
+**本章补记**：`ClusterStateHealth` 的构造器直接从 `ClusterState` 派生一切，不持有任何对 `ClusterState` 的引用；`indices` 是 `Map<String, ClusterIndexHealth>`，键是索引名。它没有 `getIndices` 之外的其他入口去改计数，九个整数计数与状态字段都由构造器一次性算好。这也解释了为什么 `ClusterHealthResponse` 里能直接把 `ClusterStateHealth` 的字段抄到自己的计数上——它先造这份健康对象，再把字段逐个搬过去。
 
 ## 怎么实现的
 
@@ -387,112 +374,106 @@ refs:
 
 **看「于是与 `equals` 的十一字段一致」**。
 
-**看「本节到此为止」**。
 
 
 **看「`equals` 里 `Double.compare(that.activeShardsPercent, activeShardsPercent) == 0`」**：比较。
 
 **看「于是 `double` 不进 `==`」**。
 
-**看「本节到此为止」**。
 
 
 **看「`writeTo` 第九句 `out.writeMapValues(indices)`」**：写 `Map`。
 
 **看「于是读侧 `in.readMapValues(ClusterIndexHealth::new, ClusterIndexHealth::getIndex)`」**。
 
-**看「本节到此为止」**。
 
 
 **看「`getIndices()` 返回 `Collections.unmodifiableMap(indices)`」**：只读。
 
 **看「于是调用方拿到的是视图」**。
 
-**看「本节到此为止」**。
 
 
 **看「`toString()` 里 `indices == null ? "null" : indices.size()`」**：三目。
 
 **看「于是 `indices` 为 `null` 也能打」**。
 
-**看「本节到此为止」**。
 
 
 **看「`writeTo` 第十句 `out.writeDouble(activeShardsPercent)`」**：第十句。
 
 **看「于是读侧 `activeShardsPercent = in.readDouble()`」**。
 
-**看「本节到此为止」**。
 
 
 **看「`toString()` 里 `indices.size=` 这几个字」**：字面量。
 
 **看「于是它不叫 `indices=`」**。
 
-**看「本节到此为止」**。
 
 
 **看「`writeTo` 第十一句 `out.writeVInt(unassignedPrimaryShards)`」**：第 11 句。
 
 **看「于是它排在 `writeDouble` 之后」**。
 
-**看「本节到此为止」**。
 
 
 **看「`writeTo` 第七句 `out.writeVInt(numberOfDataNodes)`」**：第七句。
 
 **看「于是第八句是 `writeByte(status.value())`」**。
 
-**看「本节到此为止」**。
 
 
 **看「`writeTo` 第六句 `out.writeVInt(numberOfNodes)`」**：第六句。
 
 **看「于是第五句是 `writeVInt(unassignedShards)`」**。
 
-**看「本节到此为止」**。
 
 
 **看「`writeTo` 第四句 `out.writeVInt(initializingShards)`」**：第四句。
 
 **看「于是第三句是 `out.writeVInt(relocatingShards)`」**。
 
-**看「本节到此为止」**。
 
 
 **看「`writeTo` 第二句 `out.writeVInt(activeShards)`」**：第二句。
 
 **看「于是第一句是 `out.writeVInt(activePrimaryShards)`」**。
 
-**看「本节到此为止」**。
 
 
 **看「`writeTo` 开头的两句是 `activePrimaryShards` 与 `activeShards`」**：头两句。
 
 **看「于是 `writeTo` 一共十一句、跟读侧一一对应」**。
 
-**看「本节到此为止」**。
 
 
 **看「`readMapValues` 第二实参 `ClusterIndexHealth::getIndex`」**：方法引用。
 
 **看「于是键由每个 `ClusterIndexHealth` 自己取」**。
 
-**看「本节到此为止」**。
 
 
 **看「`readMapValues` 与 `getIndex` 的组合」**：按索引名做键。
 
 **看「于是每个 `ClusterIndexHealth` 的 `getIndex()` 就是它的键」**。
 
-**看「本节到此为止」**。
 
 
 **看「`ClusterStateHealth` 主构造器里 `indices.put(indexHealth.getIndex(), indexHealth)`」**：两个实参都是索引名与对象。
 
 **看「于是 `indices` 立刻有内容」**。
 
-**看「本节到此为止」**。
+
+看 `ClusterStateHealth` 怎样把整个 `ClusterState` 压成一份健康报告。
+
+1. 构造器先读 `ClusterState` 的 `metadata`，枚举其中的索引名；再遍历 `routingTable().indicesRouting()`。
+2. 对每个索引调用 `ClusterIndexHealth`，把结果放进 `indices` Map，并按同样规则累加活动、迁移中、初始化中、未分配这四类计数。
+3. 每个索引的 `ClusterHealthStatus` 取回来后，与全局状态比较取较差者；`ClusterStateHealth` 拿到的 `isPrimaryActive` 同样参与，任一假即 `RED`。
+4. 如果没有任何索引（`indices` 为空），`status` 仍由「主分片是否活动」决定；如果某个索引被全局块阻断，它的健康状态按被阻断处理，`numberOfBlockedIndices` 随之非零，全局状态被置为 `RED`。
+5. 优化路径：只要当前全局状态已经是 `GREEN`，索引循环里的状态比较对每个索引都可以短路，因为已经不可能再变差。
+
+最终对象里字段有 `activeShards` 等九个计数、`indices` 的 `Map<String, ClusterIndexHealth>`、`status`、`numberOfBlockedIndices`、`activePrimaryShards`、`validationFailures`。`level` 参数不影响这些计数的计算，只影响 `toXContent` 展开到哪一层。
 
 ## 关键取舍
 

@@ -138,7 +138,6 @@ refs:
 
 **看「于是三行取值两两不同」**。
 
-**看「本节到此为止」**。
 
 
 **看「第二张表第一行 `ClusterHealthStatus(byte value)`」**：枚举构造器。
@@ -149,7 +148,6 @@ refs:
 
 **看「于是前两行是构造与 getter」**。
 
-**看「本节到此为止」**。
 
 
 **看「第二张表第四行 `readFrom(StreamInput in)`」**：`public static ClusterHealthStatus`。
@@ -158,21 +156,18 @@ refs:
 
 **看「于是后两行都是静态工厂」**。
 
-**看「本节到此为止」**。
 
 
 **看「第一张表里三行都写 `(byte)`」**：三处强制转换。
 
 **看「于是值都是 `byte` 字面量」**。
 
-**看「本节到此为止」**。
 
 
 **看「第二张表里前两行有返回类型」**：`public byte` 与构造器无返回。
 
 **看「于是 `value()` 是 `public byte`」**。
 
-**看「本节到此为止」**。
 
 
 **看「第三张表第一行」**：`value` 不是 0/1/2 → 抛 `IllegalArgumentException`。
@@ -181,49 +176,43 @@ refs:
 
 **看「于是这两行都是异常的情形」**。
 
-**看「本节到此为止」**。
 
 
 **看「第二张表里第一行构造器没有修饰符」**：包级。
 
 **看「于是它与枚举声明写在一起」**。
 
-**看「本节到此为止」**。
 
 
 **看「第二张表里 `writeTo` 带 `@Override`」**：一处。
 
 **看「于是另外四个方法都没有它」**。
 
-**看「本节到此为止」**。
 
 
 **看「第一张表里 `GREEN` 的写法 `((byte) 0)`」**：双括号。
 
 **看「于是枚举实参里带强制转换」**。
 
-**看「本节到此为止」**。
 
 
 **看「第二张表里最后一行 `fromString` 的说明 `三个 equalsIgnoreCase`」**：三个比较。
 
 **看「于是它不走 `switch`」**。
 
-**看「本节到此为止」**。
 
 
 **看「第二张表里 `value()` 的说明是 `返回 value`」**：一行。
 
 **看「于是它与字段同名」**。
 
-**看「本节到此为止」**。
 
 
 **看「第三张表里第三行写 `"GREEN"`、`"Green"` 之类返回 `GREEN`」**：大小写。
 
 **看「于是第三行与第一行都是正常路径」**。
 
-**看「本节到此为止」**。
+**本章补记**：`ClusterHealthStatus` 在响应对象里的位置是 `ClusterHealthResponse` 的 `status` 字段，它以字符串形式写进 JSON 的 `status` 键。三个值对应的字符串就是枚举常量名本身，没有别的拼法；读侧 `value()` 给出的整数是它们在枚举里的序号，`readFrom` 按字节定义把它读回枚举。枚举自己只有四个方法：`value()`、`writeTo`、`readFrom` 与 `fromString`，没有做「取较差者」组合运算的方法；哪个状态更差由调用方按 `value()` 比大小来定。因此看这个类时不要指望它承担合并逻辑，它只是一个带序的三值标签。
 
 ## 怎么实现的
 
@@ -384,126 +373,117 @@ refs:
 
 **看「于是 `GREEN`（0）不比任何要求更差」**。
 
-**看「本节到此为止」**。
 
 
 **看「`out.writeByte(value)` 把 `GREEN` 写成 `0`」**：一字节。
 
 **看「于是 `readFrom` 读回来还是 `GREEN`」**。
 
-**看「本节到此为止」**。
 
 
 **看「`ClusterHealthStatus.fromString("yellow")`」**：返回 `YELLOW`。
 
 **看「于是 `"YELLOW"` 也返回 `YELLOW`」**。
 
-**看「本节到此为止」**。
 
 
 **看「`status.writeTo(out)` 后 `out.writeByte(value)` 的实参是字段 `value`」**：不是 `ordinal`。
 
 **看「于是与 `readFrom` 的 `readByte()` 配对」**。
 
-**看「本节到此为止」**。
 
 
 **看「`ClusterHealthStatus.readFrom(in)` 读到 0」**：`case 0 -> GREEN`。
 
 **看「于是 `GREEN` 就是 0」**。
 
-**看「本节到此为止」**。
 
 
 **看「`ClusterHealthStatus.fromString("red")`」**：返回 `RED`。
 
 **看「于是三个小写名都认」**。
 
-**看「本节到此为止」**。
 
 
 **看「`fromString("GREEN")`」**：返回 `GREEN`。
 
 **看「于是大写也认」**。
 
-**看「本节到此为止」**。
 
 
 **看「`fromString("Red")`」**：返回 `RED`。
 
 **看「于是 `"red"`、`"RED"`、`"Red"` 都行」**。
 
-**看「本节到此为止」**。
 
 
 **看「`readFrom(in)` 读到 1」**：`case 1 -> YELLOW`。
 
 **看「于是 `YELLOW` 就是 1」**。
 
-**看「本节到此为止」**。
 
 
 **看「`ClusterHealthStatus.fromString("green")`」**：第一个 `if` 命中。
 
 **看「于是不再看后面两个分支」**。
 
-**看「本节到此为止」**。
 
 
 **看「`readFrom` 读到 2」**：`case 2 -> RED`。
 
 **看「于是 `RED` 就是 2」**。
 
-**看「本节到此为止」**。
 
 
 **看「`fromString("blue")` 抛的异常消息」**：`unknown cluster health status [blue]`。
 
 **看「于是括号里是原样输入」**。
 
-**看「本节到此为止」**。
 
 
 **看「`out.writeByte(value)` 是 `writeTo` 里唯一一句」**：一行方法体。
 
 **看「于是 `writeTo` 什么都没多做」**。
 
-**看「本节到此为止」**。
 
 
 **看「`readFrom(in)` 读到 3 时 `switch` 走 `default`」**：词。
 
 **看「于是异常被抛出来、调用方要么 catch 要么往上抛」**。
 
-**看「本节到此为止」**。
 
 
 **看「`value()` 被调时返回 `0`、`1` 或 `2`」**：三个可能。
 
 **看「于是比较时不用 `ordinal()`」**。
 
-**看「本节到此为止」**。
 
 
 **看「`writeTo(out)` 之后 `out` 上多了一个字节」**：一字节。
 
 **看「于是 `readFrom` 读的就是它」**。
 
-**看「本节到此为止」**。
 
 
 **看「`fromString("green")` 与 `fromString("GREEN")` 结果一样」**：都 `GREEN`。
 
 **看「于是大小写不影响」**。
 
-**看「本节到此为止」**。
 
 
 **看「`readFrom(in)` 读到 4 也走 `default`」**：同理。
 
 **看「于是消息里的数字变成 4」**。
 
-**看「本节到此为止」**。
+
+把状态枚举放进一次请求里看：`waitForStatus(YELLOW)` 之后，`prepareResponse` 做的是 `response.getStatus().value() <= request.waitForStatus().value()`。
+
+1. 响应先由 `clusterHealth` 算出 `ClusterHealthStatus`：索引全绿得 `GREEN`，有未分配或初始化分片得 `YELLOW` 或 `RED`。
+2. `prepareResponse` 读 `request.waitForStatus()`，非空时执行上面的 `<=` 比较；`GREEN` 的 `value()` 比 `YELLOW` 小，因此满足时 `waitForCounter` 加一。
+3. 计数累加完后与 `waitCount` 对比：相等就是「等到了」。
+4. 若十个条件里有任何一项不满足，`readyCounter != waitCount`，响应被标成超时，这一轮请求以 `TIMED_OUT` 收场。
+
+枚举在此处承担两个角色：既是 `ClusterHealthResponse` 的 `status` 字段可取值，又是 `waitForStatus` 的判定目标。它自己的 `GREEN`/`YELLOW`/`RED` 表示「由好到差」这个顺序，`value()` 给出它们固定的字节值 `0/1/2`，`readFrom` 再按字节读回枚举。注意 `waitForStatus` 置 `null` 就表示不等待状态：这一项不进 `getWaitCount`，比较那一步也被 `!= null` 的短路挡掉。
 
 ## 关键取舍
 
