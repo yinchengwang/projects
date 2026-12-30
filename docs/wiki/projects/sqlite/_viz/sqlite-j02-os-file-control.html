@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SQLite 文件控制与共享内存：FCNTL 操作码、shm 映射与 fetch</title>
+<!-- viz: project=sqlite feature: os-file-control
+ source: src/os.c#sqlite3OsFileControl
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">SQLITE / OS / FCNTL</div>
+<h1>文件控制与共享内存：一层薄薄的控制面</h1>
+<p class="sub">os.c 的三个入口：FileControl 下发带操作码的旁路命令（Hint 变体不关心失败），FileSize 问字节数，ShmMap/ShmLock 与 Fetch 给 WAL 与 mmap 提供共享内存与映射页。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {t:'1. FileControl：两个入口，两种契约',c:['sqlite3OsFileControl：pMethods==0 返回 NOTFOUND；SQLITE_TEST 下除四个特例先跑 DO_OS_MALLOC_TEST','四个例外：COMMIT_PHASETWO、LOCK_TIMEOUT、CKPT_DONE、CKPT_START（提交已完成，注入 OOM 会失真）','Hint 变体丢弃返回值：文件没打开就跳过；失败不该让事务失败的用它'],mid:'操作码 SQLITE_FCNTL_LOCKSTATE=1 到 FILESTAT=45，小于 100 保留给内核，自定义 VFS 用大于 100',foot:'VFS 不认识的操作码回 SQLITE_NOTFOUND；unix 与 win 都没实现 FCNTL_SYNC，只有 kvvfs 处理它。',n:'sqlite3PagerSync 靠 NOTFOUND 判断要不要回退到 sqlite3OsSync。'},
+ {t:'2. FileSize 与 shm 映射：xShmMap 的粒度',c:['sqlite3OsFileSize 两行：DO_OS_MALLOC_TEST 后转发 xFileSize','unixFileSize 把长度为 1 的空库改报为 0（旧 bug 绕过的残留）','unixShmMap：shm 文件名 -shm 后缀；区域固定 32KB；nShmPerMap 由系统页大小决定'],mid:'要映射的区域数向上取整到 nShmPerMap 的倍数；不够大时按 4096 字节一页写最后一字节撑开文件',foot:'映射成功后 *pp = apRegion[iRegion]，否则 0；isReadonly 时返回码改成 SQLITE_READONLY。',n:'winShmMap 用 winHandleTruncate 扩文件；进程内模式则 sqlite3_malloc64 + memset。'},
+ {t:'3. ShmLock：进程内计数 + POSIX 锁',c:['四种合法组合：LOCK/UNLOCK 与 SHARED/EXCLUSIVE；SLITE_SHM_NLOCK=8 个槽','mask = (1<<(ofst+n)) - (1<<ofst)；只处理三种真变化，其余幂等返回 OK','独占先扫 aLock[] 有非零就 BUSY；成功则 POSIX F_WRLCK 并把每槽置 -1'],mid:'UNIX_SHM_BASE = (22+SQLITE_SHM_NLOCK)*4 = 120；DMS 字节在 128',foot:'锁序约定（阻塞式加锁不得持更靠后的锁）：恢复 2 → 检查点 1 → 写 0 → 读 3..7。',n:'WAL 侧的四个包装函数在 exclusiveMode 非零时直接返回 SQLITE_OK，退化为空操作。'},
+ {t:'4. Fetch 与 Unfetch：mmap 读页的另一条路',c:['SQLITE_MAX_MMAP_SIZE 为 0 时两个函数是空壳：Fetch 置 *pp=0 返回 OK','unixFetch 要求 mmapSize >= iOff+nAmt+256（nEofBuffer 给损坏库留过量读缓冲）','给不到指针不是错误，返回 OK，调用方回退普通 xRead'],mid:'nFetchOut++ 配对 Unfetch 的 --；Unfetch(p=0) 表示整段映射失效，走 unixUnmapfile',foot:'pagerFixMaplimit 设 bUseFetch=(sz>0) 并要 iVersion>=3 才有 xFetch/xUnfetch。',n:'SQLITE_DEFAULT_MMAP_SIZE 默认 0 —— 编译上限再大，默认也不开 mmap。'}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
