@@ -2,7 +2,7 @@
 project: sqlite
 feature: wal-readers
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/wal.c
     symbols: [sqlite3WalBeginReadTransaction, sqlite3WalEndReadTransaction, sqlite3WalSnapshotGet, sqlite3WalSnapshotOpen]
@@ -10,9 +10,115 @@ refs:
 
 # WAL 读事务与快照
 
+<figure class="wiki-viz" data-viz="sqlite-h04-wal-readers" data-kind="flow-chart" data-title="SQLite WAL 读事务与快照：read-mark、读锁与可见帧"></figure>
+
 ## 一句话职责
 
 读者在 WAL 中定位自己可见的帧范围（锁定某个 read-mark 对应的读锁并冻结可见帧号），建立与结束只读事务；并支持把当前视图固化成快照对象，供另一个连接按该快照开启读事务。
+
+## 先讲个场景
+
+WAL 模式下写者在 -wal 尾部不断追加帧，读者却要看到「自己开始时那一刻」的一致视图。读事务建立时就冻结两样东西：可见帧上界，和「哪些页可以直接从主库文件读」。这两件事都由 wal-index 头里的 read-mark 数组回答。
+
+场景一：一个长读事务在持有读锁，写者把 30 帧追加到 WAL 后面。读者看到的还是旧版本 —— 因为它拿的是 WAL_READ_LOCK(N) 的共享锁，read-mark 数组里第 N 个槽记着它的上界；checkpoint 扫一遍数组就知道这些帧还不能回填。
+
+场景二：一个连接想把当前的一致视图交给另一个连接，再让后者按这个视图读下去。sqlite3WalSnapshotGet 把私有头复制一份做快照；对方 sqlite3WalSnapshotOpen 装入它、开始读事务时就会按快照的 mxFrame 收窄可见范围。
+
+这一页讲三件事：read-mark 与读锁的关系（机制）、walTryBeginRead 的候选挑选与复核（实现）、以及快照的寿命与失效（取舍）。
+
+### 读者与写者为什么不互相阻塞
+
+WAL 的并发承诺是：读不阻塞写，写不阻塞读，只有写者之间互斥。读者拿的是一个共享读锁，写者拿的是排他写锁 —— 两者作用于不同的锁字节。但可见性还有第二层约束：读者不能看到「它开始时还没提交」的帧。这个约束不由锁完成，而由 read-mark 里的帧号完成：读者只会读 mxFrame 之前的帧。
+
+### 一个连接能同时有多个读者吗
+
+同一时刻的活跃读事务最多五个（WAL_NREADER），因为 read-mark 只有五槽。同一个连接里多个读事务共享同一个 Wal 对象，靠 readLock 指向它占的那个槽。这个上限是 SQLite 选定的权衡：多几个槽就多几把锁、多几份共享内存；五个槽对常见并发已经够用。
+
+## 数据结构长什么样
+
+相关常量与字段：
+
+- **锁编号**：SQLITE_SHM_NLOCK=8，WAL_WRITE_LOCK(0)、WAL_CKPT_LOCK(1)、WAL_RECOVER_LOCK(2)、WAL_READ_LOCK(I)=3+I，WAL_NREADER=5。
+- **read-mark**：pInfo->aReadMark[5] 数组，每个元素是一个帧号；槽位 0 保留给「完全不用 WAL」的语义。
+- **Wal 对象里的读状态**：readLock（-1 未持锁，0 不用 WAL，大于 0 时可用 WAL）、minFrame（已回填部分的帧号加一）、pSnapshot 与 bGetSnapshot（快照与取快照模式）、pChanged 输出。
+- **重试常量**：WAL_RETRY=-1、WAL_RETRY_PROTOCOL_LIMIT=100、WAL_RETRY_BLOCKED_MASK=0x10000000、WAL_SHM_RDONLY=2。
+- **快照对象**：一份 WalIndexHdr 的拷贝（iVersion、mxFrame、aSalt、aFrameCksum、nPage 等）；对 WAL 模块之外是不透明指针。
+- **错误码**：SQLITE_ERROR_SNAPSHOT = SQLITE_ERROR | (3<<8)；SQLITE_READONLY_CANTINIT 用于共享内存只读且头未变的情形。
+
+### read-mark 数组与 nBackfill
+
+wal-index 头里 aReadMark 是五个 32 位帧号：槽 0 恒为 0；槽 1 到 4 由读者抬升。nBackfill 是已经回填进主库的帧数，nBackfillAttempted 是 checkpoint 尝试过回填的帧号。读者拿到的 minFrame = nBackfill+1：比它小的帧已经在主库里，读页时可以直接读主库而不进 WAL。
+
+### 快照对象长什么样
+
+一个快照就是一份 WalIndexHdr 的拷贝：iVersion、mxFrame（快照可见的最后一帧）、aSalt（WAL 文件的重置标识）、aFrameCksum（帧校验和）、nPage。调用方拿到的指针不透明，只能交给 sqlite3_snapshot_open 或 sqlite3_snapshot_free。
+
+### readLock 的三种含义
+
+-1：没持任何读锁；0：持 READ_LOCK(0)，承诺完全不读 WAL；大于 0：持 READ_LOCK(readLock) 的共享锁，不会读超过 aReadMark[readLock] 的帧。useWal 为 1 时成功后 readLock 必大于 0。walTryBeginRead 的注释把这三态写得很清楚。
+
+### 退避参数与掩码
+
+cnt 是重试计数；cnt>5 开始睡，初始 nDelay=1 微秒；cnt>=10 时 nDelay=(cnt-9)*(cnt-9)*39 微秒。WAL_RETRY_PROTOCOL_LIMIT 是 100 次。设置锁超时的构建里，SQLITE_BUSY_TIMEOUT 会被记到 cnt 的 WAL_RETRY_BLOCKED_MASK（0x10000000）位。
+
+### 五个读锁槽位与实际读者
+
+WAL_READ_LOCK(1) 到 WAL_READ_LOCK(4) 是四个普通的读锁槽，READ_LOCK(0) 是「忽略 WAL」的保留槽。每个槽对应的 read-mark 就是该槽读者的可见上界：读者读页时把帧号与这个上界比较，小于等于则去 WAL 找那一帧，否则读主库文件。槽位是共享资源，多个读者可以同时持有同一个槽的共享锁，前提是它看到的 read-mark 不比自己的 mxFrame 更大。
+
+### Wal 对象里与读相关的字段
+
+hdr 是私有的 WalIndexHdr 副本（最近一次读到的共享头）；minFrame 是读页时的下界（早于它的帧已经回填到主库）；pSnapshot 指向装入的快照（若无为 0）；bGetSnapshot 标记正在 sqlite3_snapshot_get 的途中。另有 pChanged 是「头变过」的输出标记、readOnly 的 WAL_SHM_RDONLY 位。这些字段全部在 Wal 对象里，是单个连接私有的。
+
+### 不透明快照的内存契约
+
+sqlite3WalSnapshotGet 用 sqlite3_malloc(sizeof(WalIndexHdr)) 分配，失败返回 SQLITE_NOMEM_BKPT。快照里除了头本身还有一份 aFrameCksum；调用方用完要调 sqlite3_snapshot_free 释放。注释说快照内容对其他子系统完全不透明 —— 所以 WAL 模块以后可以往里面加字段而不影响任何人。
+
+## 一次操作里数据怎么变
+
+**一次建立读事务**：① sqlite3WalBeginReadTransaction 调 walBeginReadTransaction（SEH 包裹）；② 若 pWal->pSnapshot 非空，先取共享 WAL_CKPT_LOCK、比较快照头与当前头；③ 循环调 walTryBeginRead 直到不是 WAL_RETRY；④ 若头变过，复核盐值与 nBackfillAttempted 是否仍然允许这个快照；⑤ 释放 WAL_CKPT_LOCK。
+
+**一次 walTryBeginRead 的三段**：① 计数加一，cnt>5 起退避睡眠，cnt>=10 时延迟是 (cnt-9)^2*39 微秒，超过 100 返回 SQLITE_PROTOCOL；useWal 为 0 时先 walIndexReadHdr 读头；② nBackfill==hdr.mxFrame 时走全回填快速路径：取 READ_LOCK(0)、barrier 后比对实时头，相同才成功；③ 否则在 read-mark 数组里找合格的最大槽位，必要时试着独占抬 mark，再取共享读锁，最后复核 aReadMark 与头。
+
+**一次结束**：sqlite3WalEndReadTransaction 先 EndWriteTransaction（清 writeLock 等），再解锁 READ_LOCK(readLock)，readLock 置 -1。
+
+### 一次全回填的快速路径
+
+当 AtomicLoad(&pInfo->nBackfill)==pWal->hdr.mxFrame（WAL 已被完全回填），且没有待用快照时，读者可以完全不用 WAL：取共享 WAL_READ_LOCK(0)、barrier 后比对实时 wal-index 头与私有头；相同就设 readLock=0 返回 OK，不同则解锁并返回 WAL_RETRY。这条路径之后 walFindFrame 直接返回 0，readDbPage 改走 sqlite3OsRead 从主库文件读。
+
+### 一次抬 read-mark
+
+在可写的共享内存上，若 mxReadMark<mxFrame 或 mxI==0，读者会尝试独占一个读锁槽位（walLockExclusive），成功后把 AtomicStore(pInfo->aReadMark+i, mxFrame) 把 mark 抬到自己的可见上界，然后立刻解锁。这样做的目的：让 checkpoint 尽快推进，因为更大的 read-mark 表示有读者愿意看到更多帧。
+
+### 一次快照公开 API 的顺序
+
+sqlite3_snapshot_get：要求 db->autoCommit==0；先 sqlite3PagerSnapshotOpen(pPager, 全零占位)（触发 bGetSnapshot 路径，让读事务不会去拿 READ_LOCK(0)）；再 sqlite3BtreeBeginTrans 开启读事务；随后 sqlite3PagerSnapshotOpen(pPager, 0) 清掉占位；最后 sqlite3PagerSnapshotGet 取快照。sqlite3_snapshot_open 则是：若已有事务且没有活跃语句，先 SnapshotCheck 校验，通过就提交旧事务；再 SnapshotOpen 装入快照、BeginTrans 开新事务、释放校验时的锁。
+
+### 一次只读共享内存的读事务
+
+共享内存只读（readOnly 带 WAL_SHM_RDONLY）且 mxI==0（没有可用的 mark）时，walShmBarrier 之后比对实时头与私有头：相同就返回 SQLITE_READONLY_CANTINIT —— 告诉上层「读是可以读，但没法初始化索引，请走别的路」；不同就落到 mxI==0 的 WAL_RETRY 分支。这种连接之后会走 bShmUnreliable 的私有堆内存索引路径。
+
+### 一次头变化后的页缓存重置
+
+pagerBeginReadTransaction 调完 sqlite3WalBeginReadTransaction 后：若返回码不是 OK 或 changed 为真，就调 pager_reset(pPager) 清空页缓存（之前缓存的页可能来自旧快照）；USEFETCH 为真时还要 sqlite3OsUnfetch 丢掉预取页。调用它的 pagerBeginReadTransaction 之前还会先补调一次 EndReadTransaction —— 独占锁模式下上次事务结束时可能没调过 EndRead。
+
+## 边界与常见误解
+
+- **以为读者各自维护帧号**：没有 —— 可见性存在共享的 read-mark 数组与所持的读锁里，checkpoint 扫数组就能知道所有读者的水位。
+- **以为 readLock=0 等于没加锁**：它是「完全不读 WAL、只从主库文件读」的承诺，所以要占住 READ_LOCK(0) 并核对头没有变化。
+- **以为读锁取到之后不用再查**：取锁后必须同时复核 aReadMark[mxI] 与整份头，任何一项变了都要 WAL_RETRY。
+- **以为重试是忙等**：前 5 次不睡，第 6 次起 1 微秒，第 10 次起平方增长，第 100 次约 323 毫秒。
+- **以为 SQLITE_BUSY 只有一种来源**：xShmMap 返回 BUSY、恢复锁被占、以及 SQLITE_BUSY_RECOVERY 是三种不同的情形；取读锁失败被转成 WAL_RETRY。
+- **以为快照只记一个帧号**：它复制整份 WalIndexHdr（含 salt、校验和、nPage），失效判定靠这些字段。
+- **以为快照失效会自动回退到最新**：不会 —— 返回 SQLITE_ERROR_SNAPSHOT，不静默降级。
+- **以为空 WAL 也能取快照**：头部帧校验和全零时返回 SQLITE_ERROR，*ppSnapshot 置 0。
+
+### 快照在什么情况下失效
+
+两条判据：salt 变了（WAL 被重置，比如最后一个连接关闭后重新打开）；或者 pNew->mxFrame < nBackfillAttempted（已有 checkpoint 尝试把该快照之后的帧回填进主库）。任一成立 sqlite3WalSnapshotCheck 返回 SQLITE_ERROR_SNAPSHOT 并释放 WAL_CKPT_LOCK。快照是只读 API（SQLITE_ENABLE_SNAPSHOT），没有它时相关函数不编译。
+
+### 快照与 minFrame 的配合
+
+使用非当前快照时，walBeginReadTransaction 把 pWal->minFrame 强制设为 1：checkpoint 可能因为有快照之后的同页新版本而跳过更早的帧，所以读者不能忽略 WAL 开头的帧。
 
 ## 机制是什么
 

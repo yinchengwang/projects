@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SQLite WAL 读事务与快照：read-mark、读锁与可见帧</title>
+<!-- viz: project=sqlite feature: wal-readers
+ source: src/wal.c#sqlite3WalBeginReadTransaction
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">SQLITE / WAL / READERS</div>
+<h1>WAL 读事务：用一个 read-mark 表达可见帧上界</h1>
+<p class="sub">读者不维护自己的帧号：它在五个 read-mark 槽位里挑一个，取对应的 WAL_READ_LOCK 共享锁，再拿 nBackfill 与头部的 mxFrame 定出可见范围。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {t:'1. 建立读事务：入口与重试循环',c:['sqlite3WalBeginReadTransaction 用 SEH 包住 walBeginReadTransaction，异常交给 walHandleException','有快照时先取共享的 WAL_CKPT_LOCK，比较 pSnapshot 与 pWal->hdr','do { rc = walTryBeginRead(...) } while( rc == WAL_RETRY )，WAL_RETRY 是内部信号 -1'],mid:'快照复核：盐不变且 pSnapshot->mxFrame >= nBackfillAttempted 才有效，否则 SQLITE_ERROR_SNAPSHOT',foot:'校验失败先调 sqlite3WalEndReadTransaction 收尾，再释放 WAL_CKPT_LOCK。',n:'使用非当前快照时 minFrame 强制设为 1：不能忽略 WAL 开头的任何帧。'},
+ {t:'2. 读锁与 read-mark：五个槽位',c:['八个锁字节：写锁 0、检查点 1、恢复 2、读锁 3+I，WAL_NREADER 是 5','read-mark 数组 aReadMark[5]：条件 mxReadMark<=thisMark && thisMark<=mxFrame，取最大者并记下槽位','可写 shm 且 mxReadMark<mxFrame 或 mxI==0 时，试着独占一个槽把 read-mark 抬到 mxFrame'],mid:'readLock 取值：-1 未持锁，0 表示完全不读 WAL，大于 0 表示不会读超 aReadMark[readLock] 的帧',foot:'取共享读锁 walLockShared(mxI)；返回 BUSY 时转 WAL_RETRY 重新来。',n:'只读 shm 且 mxI==0：头相同返回 SQLITE_READONLY_CANTINIT，不同则走重试。'},
+ {t:'3. 可见性校验：取锁后复核两样东西',c:['取锁成功后 minFrame = AtomicLoad(&pInfo->nBackfill)+1，意思是更早的帧已回填可直接读主库','walShmBarrier 之后检查 AtomicLoad(aReadMark+mxI) 仍是 mxReadMark','再 memcmp 实时 walIndexHdr 与私有 hdr，任一不成立就解锁并 WAL_RETRY'],mid:'为什么复核：拿到锁之前日志可能回绕，或 mxFrame 之后的帧被 checkpoint 写进主库',foot:'通过则 readLock = mxI；之后 walFindFrame 在 readLock==0 时直接返回帧号 0。',n:'WAL_RETRY_PROTOCOL_LIMIT 为 100，超过就返回 SQLITE_PROTOCOL。'},
+ {t:'4. 结束事务与快照对象',c:['sqlite3WalEndReadTransaction：先 EndWriteTransaction，再解锁 READ_LOCK(readLock)，readLock 置 -1','sqlite3WalSnapshotGet：读事务内且不在写事务中；头部校验和全零返回 SQLITE_ERROR','成功就 malloc 一份 WalIndexHdr 并 memcpy 进返回对象；内容对模块外不透明'],mid:'sqlite3WalSnapshotOpen：占位快照（iVersion==0）只设 bGetSnapshot=1，其余设 pWal->pSnapshot 并清该位',foot:'SQLITE_ERROR_SNAPSHOT = SQLITE_ERROR | (3<<8)，快照失效时显式报错，不会回退到读最新状态。',n:'sqlite3_snapshot_get 的公开流程：装入占位 → BeginTrans 读事务 → 清占位 → SnapshotGet。'}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
