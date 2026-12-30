@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SQLite 内存分配器：策略层、软硬上限与压力信号</title>
+<!-- viz: project=sqlite feature: memory-allocator
+ source: src/malloc.c#sqlite3Malloc
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">SQLITE / MALLOC / STRATEGY</div>
+<h1>内存分配器：策略层、软硬上限与压力信号</h1>
+<p class="sub">sqlite3Malloc 等入口把每次申请记账进状态计数器，并按软/硬堆上限在临界点释放页缓存或拒绝分配。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {t:'1. 入口：两道闸门与统计开关',c:['n 为 0 或超过 SQLITE_MAX_ALLOCATION_SIZE 直接返回空指针','bMemstat 为假时直接 xMalloc，完全跳过统计与上限检查','bMemstat 为真则持 mem0.mutex 进 mallocWithAlarm'],mid:'SQLITE_MAX_ALLOCATION_SIZE 默认 2147483391',foot:'分配器由 sqlite3GlobalConfig.m 里的函数指针转发：xMalloc / xFree / xRealloc / xSize / xRoundup / xInit / xShutdown；默认实现是 src/mem1.c 的 sqlite3MemSetDefault。',n:'bMemstat 由 sqlite3_config(SQLITE_CONFIG_MEMSTATUS, ...) 决定：关掉它是拿「可观测性」换吞吐。'},
+ {t:'2. mallocWithAlarm：取整、记高水位、判阈值',c:['nFull = xRoundup(n)（默认 ROUND8，向上取整到 8 的倍数）','sqlite3StatusHighwater 记录本次申请尺寸的高水位','读 nUsed，若 nUsed 不小于 alarmThreshold 减 nFull 则置 nearlyFull 并 sqlite3MallocAlarm'],mid:'mem0 的字段：mutex、alarmThreshold（软上限）、hardLimit（硬上限）、nearlyFull（原子标志）',foot:'若 hardLimit 非 0 且 nUsed 不小于 hardLimit 减 nFull，则置空指针返回失败；没到软上限则把 nearlyFull 置 0。',n:'sqlite3MallocAlarm 先 sqlite3_mutex_leave(mem0.mutex)，再 sqlite3_release_memory(nByte)，然后重新进入互斥量——先放锁再释放内存。'},
+ {t:'3. 调用底层并记账',c:['xMalloc(nFull) 成功则 sqlite3MallocSize 回读尺寸','累加 SQLITE_STATUS_MEMORY_USED，SQLITE_STATUS_MALLOC_COUNT 加 1','仅 SQLITE_ENABLE_MEMORY_MANAGEMENT 下：首次失败且软上限有效时 alarm 一次再重试'],mid:'释放：sqlite3_free 先扣 USED 与 COUNT，再 xFree(p)',foot:'统计关闭时两条路径都不记账；SQLITE_ENABLE_MEMORY_MANAGEMENT 未定义时 sqlite3_release_memory 是返回 0 的空操作。',n:'释放路径先扣账再 xFree，这意味着计数与底层实际占用可能短暂不一致。'},
+ {t:'4. 软/硬上限与压力信号的下游',c:['sqlite3_soft_heap_limit64 负值只查询；n 超过硬上限或为 0 时被收敛到硬上限','sqlite3_hard_heap_limit64 设 n 时顺带把软上限压到不超过 n','sqlite3HeapNearlyFull 只做一次 AtomicLoad(&amp;mem0.nearlyFull)'],mid:'nearlyFull 是缓存标志，不是现场读计数器算出来的',foot:'下游：pcache1UnderMemoryPressure 在页缓存条目比预分配 szSlot 小时读自己的 bUnderPressure，否则返回 sqlite3HeapNearlyFull()；vdbesort.c 的 PMA 扩容判定也用这个信号。',n:'sqlite3DbMallocSize 先判指针是否落在 db->lookaside 区间：落在 pMiddle 之上返回 LOOKASIDE_SMALL（128），pStart 到 pMiddle 之间返回 szTrue，否则 xSize。'}
+];
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
