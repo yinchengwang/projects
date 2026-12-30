@@ -127,3 +127,4 @@ RocksDB 与主核（多模态数据库内核 `engine/db/`，PostgreSQL 风格）
 3. **「不可变产物支撑共享」**——block cache 之所以能无锁共享，是因为块写完后永不修改；agent 的缓存条目也应尽量不可变。
 4. **「策略与执行分离」**——`CompactionPicker` 只选资源、`CompactionJob` 只做动作；agent 的调度器与执行器也应拆开，调度不做 I/O。
 5. **「优化必须带指标与可查询状态」**——bloom 命中/未命中计数、缓存占用与 pin 量都要可见；agent 的每一步加速都要能回答「有没有效、为什么」。
+- **v2 新增**：[`f01-write-batch-v2.md`](f01-write-batch-v2.md) —— RocksDB WriteBatch 的 12 字节头与变长 Op 记录
