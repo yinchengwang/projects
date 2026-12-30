@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SQLite WAL 帧：写入、校验和链与哈希查找</title>
+<!-- viz: project=sqlite feature: wal-frames
+ source: src/wal.c#walFrames
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #787bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">SQLITE / WAL / FRAMES</div>
+<h1>WAL 帧：写入、校验和链与哈希查找</h1>
+<p class="sub">把地址修改后的数据库页编码成带校验和的 WAL 帧追加到日志（提交帧另带数据库页数），再按帧号把页数据读回。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {t:'1. 写帧的入口：检查锁、尝试重置、写头',c:['walFrames 断言 writeLock 非零；(isCommit 非零) 与 (nTruncate 非零) 同真同假','walRestartLog 只在 readLock==0 且 nBackfill大于 0 时取 WAL_READ_LOCK(1) 排他锁','mxFrame==0 时写 WAL 头：魔数、版本、页大小、nCkpt、两个 salt，必要时 syncHeader'],mid:'帧偏移 = 32 + (iFrame - 1) * (szPage + 24)',foot:'WAL 头 32 字节（WAL_HDRSIZE），每帧 24 字节帧头加一整页；WAL_MAX_VERSION 为 3007000，魔数 0x377f0682 按本机字节序置位。',n:'重置：nCkpt 加一、mxFrame 置 0、第一个 salt 加一、第二个 salt 换随机值，nBackfill 与 nBackfillAttempted 清零。'},
+ {t:'2. 逐页：命中旧帧就覆盖，否则追加新帧',c:['遍历脏页链表 pList，按 p->pDirty 前进','已有帧号不小于 iFirst 时只写页数据并置 iReCksum 为该帧号（取更小者）','否则 walWriteOneFrame：先写 24 字节帧头，再写一整页数据'],mid:'walEncodeFrame：页号、nTruncate（非提交帧为 0）、salt、两个校验和字',foot:'walChecksumBytes 按 32 位字成对累加得 s1、s2；nByte 须是 8 的倍数且在 8..65536 之间；字节序不同则先 BYTESWAP32。',n:'正常追加时把 salt 与校验和填好；iReCksum 非零时帧头偏移 8 起的 16 字节清零，留待提交时重算。'},
+ {t:'3. 提交：重算校验和、补扇区、截断',c:['iReCksum 非零时 walRewriteChecksums 从该帧起逐帧回读重算','padToSectorBoundary 时重复写最后一页直到跨过扇区边界，重复帧数记 nExtra','truncateOnCommit 且 mxWalSize 不小于 0 时 walLimitSize 截断 WAL'],mid:'nDbSize = (isCommit 且没有后续脏页) 时取 nTruncate，否则为 0',foot:'提交时还要把新帧登记进 wal-index：仅对带 PGHDR_WAL_APPEND 的页调 walIndexAppend，提交时 iChange 加一、nPage 设为 nTruncate 并 walIndexWriteHdr。',n:'只有 iSyncPoint==iOffset 时才直接 sqlite3OsSync；否则靠重复写最后一页把同步点凑到扇区边界。'},
+ {t:'4. 读帧：哈希查帧号，再按帧号取页数据',c:['walFindFrame 从 hdr.mxFrame 取可见最后一帧 iLast，为 0 则返回 0','从第 iLast 帧所在哈希页往 minFrame 倒查：键 walHash(pgno)，冲突按 walNextHash 线性推进','sqlite3WalReadFrame 按 walFrameOffset(iRead) + 24 读 nOut 字节'],mid:'候选帧须满足：帧号不大于 iLast、不小于 minFrame、aPgno 页号相等',foot:'读帧时把 pWal->hdr.szPage 从压缩编码还原：sz = (sz 与 0xfe00) + ((sz 与 1) 左移 16)；nOut 大于真实页大小则多余部分清零并收窄。',n:'帧号为 0 时 readDbPage 回退到 sqlite3OsRead 直接读数据库文件；读入口异常返回 SQLITE_IOERR_IN_PAGE，冲突耗尽报 SQLITE_CORRUPT_BKPT。'}
+];
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
