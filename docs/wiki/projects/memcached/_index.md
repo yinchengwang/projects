@@ -23,6 +23,7 @@ Memcached 是纯内存键值缓存（C），数据放在 `item` 结构里，按 
 
 ## 怎么实现的
 
+- [f02 文本协议的分派](f02-text-protocol-dispatch.md)：一行命令从读缓冲到处理函数的路径，按命令字长度分档与 text_cmd_entries[] 第二张表。
 - [f01 item 头与 LRU 四段](f01-item-header-and-lru.md)：字段布局、`ITEM_key`/`ITEM_data`/`ITEM_ntotal` 宏、`do_item_alloc` 的分配与 `do_item_get` 的命中搬运。
 
 ## 关键取舍
