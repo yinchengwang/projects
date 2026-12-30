@@ -19,7 +19,7 @@ refs:
 
 本页读的正是这个请求对象本身：它继承 `LocalClusterStateRequest`（父类里放 `masterNodeTimeout`），实现 `IndicesRequest.Replaceable`，所以也参与索引表达式的展开与改写。
 
-一个实际的例子能说明这个对象在链路里的位置：ClusterStateRequestBuilder 在客户端侧持有它，ll()、clear()、setNodes(...) 这些方法都只是转调；cluster.state 动作把请求送到处理侧，最终由 TransportClusterStateAction 在本地节点上过滤 ClusterState 后再写回。也就是说，**这个类只负责把「要哪几块、等到哪一版、限定哪些索引」记下来**，真正把过滤做出来的是别处。
+一个实际的例子能说明这个对象在链路里的位置：ClusterStateRequestBuilder 在客户端侧持有它，`all()`、clear()、setNodes(...) 这些方法都只是转调；cluster.state 动作把请求送到处理侧，最终由 TransportClusterStateAction 在本地节点上过滤 ClusterState 后再写回。也就是说，**这个类只负责把「要哪几块、等到哪一版、限定哪些索引」记下来**，真正把过滤做出来的是别处。
 
 还有两个容易记错的点。其一是 indices 的缺省值：它是空数组，语义是「不过滤索引」而不是「一个索引都不取」；想清空索引过滤也是赋回空数组，所以 clear() 里那句 indices = Strings.EMPTY_ARRAY 是在「撤掉过滤」而不是「取零个」。其二是 waitForMetadataVersion 用 Long 而不是 long：
 ull 表示「不等」，只要调用过 setter 就一定是至少为 1 的值。
@@ -95,7 +95,7 @@ public class ClusterStateRequest extends LocalClusterStateRequest
 
 ### 字段声明处就地拿到的初值
 
-五个布尔的初值写在同一处：每个都以 	rue 结尾，因为 ClusterStateRequest 默认认为「这次请求想要全部」。相比之下，multiproject 以 alse 结尾：它表示「按老的多项目结构输出」这个**新行为**，所以必须显式打开；新开一个字段、把旧行为保留为缺省，是 Elasticsearch 给请求类加开关时常见的一种做法。
+五个布尔的初值写在同一处：每个都以 `true` 结尾，因为 ClusterStateRequest 默认认为「这次请求想要全部」。相比之下，multiproject 以 `false` 结尾：它表示「按老的多项目结构输出」这个**新行为**，所以必须显式打开；新开一个字段、把旧行为保留为缺省，是 Elasticsearch 给请求类加开关时常见的一种做法。
 
 waitForMetadataVersion 声明为 Long，没有初值语句，因此缺省为 
 ull。这个 
@@ -107,24 +107,26 @@ indices 与 indicesOptions 都标了 @Override。前者返回 Strings.EMPTY_ARRA
 
 | 形态 | 例子 | 返回 |
 |---|---|---|
-| 布尔 getter | outingTable() | oolean |
-| 布尔链式 setter | outingTable(boolean) | 	his |
-| 接口实现 | indices()、indices(String...)、indicesOptions() | 字段或 	his |
-| 只读 getter | includeDataStreams() | 恒 	rue |
+| 布尔 getter | 
+outingTable() | `boolean` |
+| 布尔链式 setter | 
+outingTable(boolean) | `this` |
+| 接口实现 | indices()、indices(String...)、indicesOptions() | 字段或 `this` |
+| 只读 getter | includeDataStreams() | 恒 `true` |
 
 ### getDescription() 的拼接顺序
 
-描述里五个布尔按字段声明顺序出现：outing table、
-odes、metadata、locks、customs；接着是恒有的 local。之后才是两个条件段：设过 waitForMetadataVersion 时拼 {@code wait for metadata version [N] with timeout [T]}，indices 非空时拼 {@code indices [...]}。最后恒拼 {@code master timeout [T]} 与右方括号。
+描述里五个布尔按字段声明顺序出现：
+outing table、`nodes、metadata、`blocks、customs；接着是恒有的 local。之后才是两个条件段：设过 waitForMetadataVersion 时拼 {@code wait for metadata version [N] with timeout [T]}，indices 非空时拼 {@code indices [...]}。最后恒拼 {@code master timeout [T]} 与右方括号。
 
 这个顺序是可以断言的：五个布尔段出现在 local 之前，而两个条件段出现在 local 之后。顺序固定，说明描述字符串只取决于字段取值，没有其他输入。
 
-最后看一眼 multiproject 的声明：它是唯一没有 @Override、也没有在任何批量操作里被碰过的布尔。围绕它只有两个方法：一个返回 oolean 的 multiproject() 与一个收 oolean 的 multiproject(boolean multiproject)。若把它当成「第六个普通开关」，就会误以为 ll() 会把它置为 	rue——它不会。
+最后看一眼 multiproject 的声明：它是唯一没有 @Override、也没有在任何批量操作里被碰过的布尔。围绕它只有两个方法：一个返回 `boolean` 的 multiproject() 与一个收 `boolean` 的 multiproject(boolean multiproject)。若把它当成「第六个普通开关」，就会误以为 `all()` 会把它置为 `true`——它不会。
 
 ### 这些字段之间没有耦合
 
-outingTable 与 
-odes 互相不做检查；metadata 关掉时 indices 仍可以设；waitForMetadataVersion 与 waitForTimeout 也不互相要求。换句话说，这十个字段是十个独立格子，除了 ll() 与 clear() 会同时改六个之外，没有哪一处会去读另一个字段来决定自己的值。这个「彼此不耦合」的性质让调用方可以按任意顺序调 setter。
+
+`routingTable` 与 `nodes` 互相不做检查；metadata 关掉时 indices 仍可以设；waitForMetadataVersion 与 waitForTimeout 也不互相要求。换句话说，这十个字段是十个独立格子，除了 `all()` 与 clear() 会同时改六个之外，没有哪一处会去读另一个字段来决定自己的值。这个「彼此不耦合」的性质让调用方可以按任意顺序调 setter。
 
 ## 怎么实现的
 
@@ -180,10 +182,9 @@ waitForMetadataVersion 最终怎么被消费不在本类里：本类只负责记
 
 另一个相关点是任务描述。createTask 里 getDescription() 被用来填 CancellableTask 的描述字段，于是「这个请求看哪些块」也能在任务列表里被看见。任务的中止并不等同于请求失效：这个请求对象本身没有取消状态，取消是任务层面的事。
 
-再看一次描述字符串怎么随调用变化。出发点是 
-ew ClusterStateRequest(TimeValue.timeValueSeconds(30))：此时 getDescription() 是 cluster state [routing table, nodes, metadata, blocks, customs, local, master timeout [30s]]。调用 clear() 之后，五个布尔段全部消失，只剩 cluster state [local, master timeout [30s]]。再调 metadata(true) 与 indices("logs-*", "metrics-*")，描述变成 cluster state [metadata, local, indices [logs-*, metrics-*], master timeout [30s]]。
+再看一次描述字符串怎么随调用变化。出发点是 `new ClusterStateRequest(TimeValue.timeValueSeconds(30))`：此时 getDescription() 是 cluster state [routing table, nodes, metadata, blocks, customs, local, master timeout [30s]]。调用 clear() 之后，五个布尔段全部消失，只剩 cluster state [local, master timeout [30s]]。再调 metadata(true) 与 indices("logs-*", "metrics-*")，描述变成 cluster state [metadata, local, indices [logs-*, metrics-*], master timeout [30s]]。
 
-把这条序列与字段对照：第 1 步之后五个布尔与 indices 都回到「什么都不取」的状态，但 waitForTimeout 仍是一分钟、indicesOptions 仍是 lenientExpandOpen()、multiproject 仍是 alse；第 2 步只让 metadata 一项复活；第 3 步把 indices 从空数组换成两项的新数组。整条序列只调用了四个方法，其余字段一个都没动。
+把这条序列与字段对照：第 1 步之后五个布尔与 indices 都回到「什么都不取」的状态，但 waitForTimeout 仍是一分钟、indicesOptions 仍是 lenientExpandOpen()、multiproject 仍是`false`；第 2 步只让 metadata 一项复活；第 3 步把 indices 从空数组换成两项的新数组。整条序列只调用了四个方法，其余字段一个都没动。
 
 再看「等到某一版」的调用：waitForMetadataVersion(7) 先被调用，此时 waitForTimeout 仍是一分钟；随后 waitForTimeout(TimeValue.timeValueSeconds(10)) 把它改掉。这两步不改变任何布尔，所以描述里前面的五个段原封不动，只在 local 之后多出 {@code wait for metadata version [7] with timeout [10s]}。若反过来先设超时再设版本，最终描述相同——两者谁先谁后不影响结果，因为 getDescription() 读的是合并后的字段值。
 
@@ -206,14 +207,15 @@ ew ClusterStateRequest(TimeValue.timeValueSeconds(30))：此时 getDescription()
 - **以为 `all()` 会把等待参数也重置：** 它只改六个字段。
 - **以为 `waitForTimeout` 的名字是方法参数名：** 字段叫 `waitTimeout`，getter 也按它来。
 
-- **以为 multiproject 和另外五个开关同属一组：** 它不在 ll() / clear() 里，缺省也是 alse；要打开只能单独调 multiproject(boolean)。
+- **以为 multiproject 和另外五个开关同属一组：** 它不在 `all()` / clear() 里，缺省也是`false`；要打开只能单独调 multiproject(boolean)。
 - **以为 indices() 会返回拷贝：** 它把数组引用原样交出去，indices(String...) 也只是把这个引用换成新数组，没有逐元素复制。
 - **以为 getDescription() 的结果不随 setter 变化：** 它每次调用都现拼，clear() 之后五个布尔段就全没了；只有在 createTask 里它才会被取一次并交给 CancellableTask。
 - **以为给 indices 传空数组等于「什么都不取」：** 空数组在描述里根本不出现（indices.length > 0 才拼那一段），在过滤那边也表示不过滤。
 - **以为该类有取消逻辑：** 它没有取消字段；createTask 返回的 CancellableTask 是任务层面的对象，请求对象本身不保存取消状态。
 - **以为 waitForTimeout 的缺省是 0：** 它指向 DEFAULT_WAIT_FOR_NODE_TIMEOUT，等于一分钟；显式设一个超时才会改变描述里 with timeout [...] 的值。
 - **以为 indicesOptions 的缺省是严格模式：** 初值是 IndicesOptions.lenientExpandOpen()，它的特点是宽松展开与打开语义。
-- **以为这几个条件各要一类方法：** 本类的方法只有 getter、setter 与两个批量开关三类，ll() 与 clear() 是唯一的批量入口。createTask 会真正读一次 getDescription()，而描述字符串是即拼即用的。另一个容易被忽略的细节是 masterTimeout() 来自父类 LocalClusterStateRequest，本类没有它自己的字段，因此修改 master 超时只能走父类的入口。至于 ClusterStateRequest 与 RemoteClusterStateRequest 的分工，本类注释写明自己是「local-only」；远端那份请求是另一个类，不在本页范围内。\n- **以为 alidate() 失败会返回消息字符串：** 它要么返回 
+- **以为这几个条件各要一类方法：** 本类的方法只有 getter、setter 与两个批量开关三类，`all()` 与 clear() 是唯一的批量入口。createTask 会真正读一次 getDescription()，而描述字符串是即拼即用的。另一个容易被忽略的细节是 masterTimeout() 来自父类 LocalClusterStateRequest，本类没有它自己的字段，因此修改 master 超时只能走父类的入口。至于 ClusterStateRequest 与 RemoteClusterStateRequest 的分工，本类注释写明自己是「local-only」；远端那份请求是另一个类，不在本页范围内。
+- **以为 `validate()` 失败会返回消息字符串：** 它要么返回 
 ull，要么在这个类里根本不返回非空——这与其它请求类可能返回消息的做法不同，读调用处时不要按老印象假设。
 
 ## 源码落点
