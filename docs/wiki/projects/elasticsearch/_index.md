@@ -259,3 +259,4 @@ Elasticsearch 把 Lucene 的段式倒排索引包装成一个可水平扩展的�
 - **v2 新增**：[`f107-transport-nodes-stats-action.md`](f107-transport-nodes-stats-action.md) —— Elasticsearch 的 TransportNodesStatsAction（先问 master 再合并分配统计）
 - **v2 新增**：[`f108-node-stats.md`](f108-node-stats.md) —— Elasticsearch 的 NodeStats（395 行：十七个可空统计块的读写与 chunk 拼装）
 - **v2 新增**：[`f109-transport-await-cluster-state-version-applied-action.md`](f109-transport-await-cluster-state-version-applied-action.md) —— Elasticsearch 的 TransportAwaitClusterStateVersionAppliedAction（在节点上等集群状态版本被应用）
+- **v2 新增**：[`f110-cluster-state-request.md`](f110-cluster-state-request.md) —— Elasticsearch 的 ClusterStateRequest（本地取回部分集群状态，五个布尔开关、两个等待参数）
