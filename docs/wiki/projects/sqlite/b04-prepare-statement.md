@@ -2,7 +2,7 @@
 project: sqlite
 feature: prepare-statement
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/prepare.c
     symbols: [sqlite3_prepare_v2, sqlite3Prepare]
@@ -10,9 +10,144 @@ refs:
 
 # 语句编译入口
 
+<figure class="wiki-viz" data-viz="sqlite-b04-prepare-statement" data-kind="flow-chart" data-title="SQLite 语句编译入口：LockAndPrepare、sqlite3Prepare 与重试"></figure>
+
 ## 一句话职责
 
 `sqlite3_prepare_v2` 把一段 SQL 文本编译成一条可执行的预编译语句（`sqlite3_stmt`）并返回语句句柄：`sqlite3Prepare` 负责真正的编译（建 Parse 上下文、查模式锁、跑解析器、产出 VDBE 程序），外层的 `sqlite3LockAndPrepare` 负责加锁、重试与错误码收敛。
+
+## 先讲个场景
+
+sqlite3_prepare_v2(db, "SELECT a FROM t WHERE b=?", -1, &st, &tail) 把一段 SQL 变成可反复 step 的 sqlite3_stmt。返回的这个指针其实是一个 Vdbe 结构 —— 编译产出物就是字节码程序。三个公开接口（_prepare、_prepare_v2、_prepare_v3）只在 prepFlags 上不同：v2 传 SAVESQL 保留原文，v3 再叠加用户给的公开位。
+
+场景一：同一条 SQL 文本里有多条语句。prepare 编完第一条就把 tail 指到这条末尾，让调用方沿着 tail 继续 prepare 下一条 —— 这是 pzTail 的用处。
+
+场景二：prepare 失败。要求的错误码与信息挂在连接上（sqlite3_errmsg），不是挂在语句上；而且失败时 *ppStmt 保证为 0，不留半成品。
+
+场景三：模式变了之后重编译。v2 保存了 SQL 原文，所以能自动重编译；老版 sqlite3_prepare 不保存，模式变了 step 直接返回 SQLITE_SCHEMA。
+
+这一页讲三件事：三层包装的调用链（机制）、LockAndPrepare 的锁与重试（实现）、以及 sqlite3Prepare 里的编译步骤（细节）。
+
+### 为什么 sqlite3_stmt 就是一个 Vdbe
+
+SQLite 的编译结果不是一棵语法树也不是一个执行计划结构，而是一段 VDBE 字节码程序 —— 它由 sqlite3VdbeAddOp 系列写进 Vdbe 的 aOp 数组。sqlite3_stmt* 与 Vdbe* 是同一个对象，公开头文件里只有 typedef 看不到内部。所以「prepare 一条语句」的字面解释就是「生成一个 Vdbe」。执行时 sqlite3_step 让 pc 指针在 aOp 上跑。
+
+### 一条 SQL 文本里有几段
+
+prepare 一次只编一条语句：编译器从 SQL 开头跑到第一个语句结束（分号且后面是空白/注释之类），把结尾位置回填到 pzTail。调用方再对 tail 调 prepare 编下一条。这让「一次调用 uprepare 一大段 SQL」成为可能 —— 上层库（例如命令行）就是循环着调 prepare 直到 tail 为空。
+
+## 数据结构长什么样
+
+相关标志、结构与常量：
+
+- **prepFlags**：SQLITE_PREPARE_SAVESQL=0x80（保留 SQL 文本）；SQLITE_PREPARE_PERSISTENT=0x01（长期保留，提示不用 lookaside）；SQLITE_PREPARE_MASK=0x3f（公开位掩码）。
+- **重试**：SQLITE_ERROR_RETRY 重试上限 SQLITE_MAX_PREPARE_RETRY=25；SQLITE_SCHEMA 只重试一次（sqlite3ResetOneSchema 之后）。
+- **长度上限**：db->aLimit[SQLITE_LIMIT_SQL_LENGTH]，默认 SQLITE_MAX_SQL_LENGTH=1000000000。
+- **Parse 结构**：pVdbe、pVdbeTail、rc、zErrMsg、pTriggerPrg、disableLookaside、pReprepare、pToplevel、checkSchema 等字段；db->pParse 指向栈上的这一份。
+- **Vdbe 上的字段**：zSql（保存的 SQL 原文）、expmask/smimask（绑定参数是否会让计划过期）、usesStmtJournal。
+- **错误码**：SQLITE_NOMEM、SQLITE_NOMEM_BKPT、SQLITE_LOCKED_SHAREDCACHE、SQLITE_TOOBIG、SQLITE_SCHEMA、SQLITE_MISUSE_BKPT。
+
+### Parse 上下文的字段
+
+Parse 是编译期的临时上下文：pVdbe 指向正在生成的 VDBE，pVdbeTail 是它的结尾；rc 放错误码、zErrMsg 放错误消息；pTriggerPrg 是解析期的触发程序链；disableLookaside 是 lookaside 禁用计数；pReprepare 指向要重编译的旧语句；pToplevel 是外层 Parse（触发器用）；checkSchema 决定失败时是否要 schemaIsValid。它分配在栈上，函数结束前必须 ParseObjectReset。
+
+### Vdbe 上的 SQL 文本与过期掩码
+
+sqlite3VdbeSetSql 保存 SQL 原文到 p->zSql；同时如果 prepFlags 没有 SAVESQL 位，它把 expmask 与 smimask 清零 —— 这两个掩码记录「绑定这些参数会让计划过期」。有原文的语句在 schema 变更后能自动重编译；没有原文的只能报 SQLITE_SCHEMA。
+
+### 两个层级的锁与两个重试
+
+LockAndPrepare 先拿 db->mutex 再 sqlite3BtreeEnterAll（把连接打开的所有 Btree 互斥量都拿住）；这一步让「编译期间别的线程无法改 schema」成立。重试分两类：SQLITE_ERROR_RETRY 是临时错误（例如忙），最多 25 次；SQLITE_SCHEMA 是 schema 变了，先 ResetOneSchema 再试一次。
+
+### 错误码家族的来源
+
+同一个 prepare 可以因为不同阶段失败得到不同错误码：开头 mallocFailed → SQLITE_NOMEM；模式锁被占 → SQLITE_LOCKED_SHAREDCACHE；SQL 太长 → SQLITE_TOOBIG（statement too long）；解析器发现 schema 不对 → SQLITE_SCHEMA；参数 misuse → SQLITE_MISUSE_BKPT。重试逻辑只处理其中两种。
+
+### pzTail 的指针约定
+
+pzTail 是调用方给的输出参数：prepare 在结尾把 (sParse.zTail - zSql) 换算回原串的字节偏移并写入。zTail 指向「编译到的位置」——分号之后的开头（跳过空白）。如果一次只编一条，它以原串中的相对偏移表示；若调用方给的字符串不是 NUL 结尾而是显式长度，解析器用的是复制的副本，换算靠减法（指针相减）完成。
+
+### aLimit 与 SQL 长度
+
+db->aLimit 是连接级的上限数组（可用 sqlite3_limit 调整）；SQLITE_LIMIT_SQL_LENGTH 那个槽默认 10 亿（SQLITE_MAX_SQL_LENGTH）。sqlite3Prepare 在复制或解析之前比长度：nBytes > aLimit 就 SQLITE_TOOBIG 并给消息 statement too long。这是防内存耗尽的限制，也是 sqlite3_limit 的一个典型可调项。
+
+### 触发器程序链表
+
+pTriggerPrg 是编译期结果之一：每条触发器对应一段子程序（SubProgram）挂在 VDBE 的 pPrograms 链上。sParse 的 pTriggerPrg 是「尚未挂上去的」这些程序；sqlite3Prepare 收尾时逐个释放它们，防止编译中途失败时泄漏。
+
+### pzTail 的指针约定
+
+pzTail 是调用方给的输出参数：prepare 在结尾把 (sParse.zTail - zSql) 换算回原串的字节偏移并写入。zTail 指向「编译到的位置」——分号之后的开头（跳过空白）。如果一次只编一条，它以原串中的相对偏移表示；若调用方给的字符串不是 NUL 结尾而是显式长度，解析器用的是复制的副本，换算靠减法（指针相减）完成。
+
+### aLimit 与 SQL 长度
+
+db->aLimit 是连接级的上限数组（可用 sqlite3_limit 调整）；SQLITE_LIMIT_SQL_LENGTH 那个槽默认 10 亿（SQLITE_MAX_SQL_LENGTH）。sqlite3Prepare 在复制或解析之前比长度：nBytes > aLimit 就 SQLITE_TOOBIG 并给消息 statement too long。这是防内存耗尽的限制，也是 sqlite3_limit 的一个典型可调项。
+
+### 触发器程序链表
+
+pTriggerPrg 是编译期结果之一：每条触发器对应一段子程序（SubProgram）挂在 VDBE 的 pPrograms 链上。sParse 的 pTriggerPrg 是「尚未挂上去的」这些程序；sqlite3Prepare 收尾时逐个释放它们，防止编译中途失败时泄漏。
+
+## 一次操作里数据怎么变
+
+**一次 sqlite3_prepare_v2**：① 调 sqlite3LockAndPrepare(db, zSql, nBytes, SQLITE_PREPARE_SAVESQL, 0, ppStmt, pzTail)；② 置 *ppStmt=0，SafetyCheckOk 与 zSql 校验；③ 进 db->mutex 与 sqlite3BtreeEnterAll；④ 循环调 sqlite3Prepare；⑤ 返回 SQLITE_ERROR_RETRY 且 cnt<=25 就继续；返回 SQLITE_SCHEMA 且 cnt==1 就 ResetOneSchema 再试一次；⑥ sqlite3BtreeLeaveAll 后 sqlite3ApiExit 收敛错误码；⑦ 解锁，断言失败时 *ppStmt 为 0。
+
+**一次 sqlite3Prepare**：① 内联清零建 Parse 上下文，db->pParse = &sParse；② 处理重编译（pReprepare 继承 EXPLAIN 状态）；③ PERSISTENT 位则 disableLookaside++；④ 非 shared cache 时逐库 sqlite3BtreeSchemaLocked；⑤ nBytes 显式且末字节非零就复制 zSqlCopy 再解析；⑥ sqlite3RunParser；⑦ 回填 *pzTail，非 init.busy 时 sqlite3VdbeSetSql 保存 SQL；⑧ 失败则 schemaIsValid 与 sqlite3VdbeFinalize，成功则 *ppStmt = pVdbe、ErrorClear；⑨ 清 TriggerPrg，ParseObjectReset。
+
+### 一次首字节显式长度的处理
+
+当 nBytes>=0 且最后一个字节不是 0 时（调用方给了长度、字符串不保证 NUL 结尾），sqlite3Prepare 复制一份 sqlite3DbStrNDup(db, zSql, nBytes)，因为解析器会原地改写文本（把 SQL 分段、写 0 之类）；解析完再用 sParse.zTail - zSqlCopy 的差值把 tail 换算回调用方的原串偏移。nBytes<0 时直接用原串（要求它以 0 结尾）。
+
+### 一次 schema cookie 不符的失败
+
+若解析器在编译中检查 schema 失败，sqlite3Prepare 在失败分支调 schemaIsValid：对每个未开事务的 Btree 开事务、读 meta 的 BTREE_SCHEMA_VERSION 与内存 schema_cookie 比较；不等且模式已加载就置 rc=SQLITE_SCHEMA 并 sqlite3ResetOneSchema。外层 LockAndPrepare 看到 SQLITE_SCHEMA 会重试一次 —— 这次重试就是用新 schema 重编。
+
+### 一次没有产出的失败
+
+失败分支的顺序很重要：先（若有 checkSchema）schemaIsValid，再 sqlite3VdbeFinalize(sParse.pVdbe) 把已生成的字节码释放，然后 rc = sParse.rc，按 zErrMsg 是否非空调 sqlite3ErrorWithMsg 或 sqlite3Error。这样连接上留下的是这次失败的码与消息，语句句柄为 0。
+
+### 一次 Btree 锁的进出
+
+LockAndPrepare 用 sqlite3BtreeEnterAll(db) 拿住所有 Btree 互斥量（并把 btree 的共享缓存表锁也检查进去），然后在退出前 sqlite3BtreeLeaveAll(db)。在这段期间无需另外获取模式锁：别的线程根本无法进入本连接的 prepare 或改 schema。这也解释了为何模式锁检查只是一个查询（sqlite3BtreeSchemaLocked），而不是加锁动作。
+
+### 一次绑定的重编译
+
+SQLITE_SCHEMA 重试时，sqlite3ResetOneSchema 会把 db 上缓存的 schema 重置；随后 sqlite3Prepare 再次完整编译：SQL 原文已保存（v2），所以这里能重来。老接口没保存原文，重试无从谈起 —— 只能 step 返回 SQLITE_SCHEMA 让应用自己重新 prepare。
+
+### 一次重编译时旧语句的去向
+
+重编译由 pReprepare 指向旧 Vdbe：sqlite3Prepare 在开始处把它接过来（sParse.pReprepare = pReprepare），成功后新程序接管、旧程序由调用方 finalize。重编译时 sqlite3Prepare 还会从旧语句继承 EXPLAIN 状态（sqlite3_stmt_isexplain）。这条路径让「schema 变了但仍要有结果」的语句能自动接到新程序上。
+
+### 一次 Btree 锁的进出
+
+LockAndPrepare 用 sqlite3BtreeEnterAll(db) 拿住所有 Btree 互斥量（并把 btree 的共享缓存表锁也检查进去），然后在退出前 sqlite3BtreeLeaveAll(db)。在这段期间无需另外获取模式锁：别的线程根本无法进入本连接的 prepare 或改 schema。这也解释了为何模式锁检查只是一个查询（sqlite3BtreeSchemaLocked），而不是加锁动作。
+
+### 一次绑定的重编译
+
+SQLITE_SCHEMA 重试时，sqlite3ResetOneSchema 会把 db 上缓存的 schema 重置；随后 sqlite3Prepare 再次完整编译：SQL 原文已保存（v2），所以这里能重来。老接口没保存原文，重试无从谈起 —— 只能 step 返回 SQLITE_SCHEMA 让应用自己重新 prepare。
+
+## 边界与常见误解
+
+- **以为 prepare 只需要解析**：还包含模式锁检查、长度上限检查、SQL 文本保存与错误转移 —— 每一步都可能返回不同错误码。
+- **以为失败时语句句柄还可能非空**：断言保证失败时 *ppStmt 为 0；失败分支会 finalize 已生成的 VDBE。
+- **以为 SQLITE_SCHEMA 会一直重试**：只重试一次（cnt==1），之后视为永久错误。
+- **以为 SQLITE_ERROR_RETRY 无限重试**：上限 25 次（SQLITE_MAX_PREPARE_RETRY）。
+- **以为 v2 与 v3 是不同实现**：同一个 sqlite3Prepare，差在 prepFlags；v3 的公开位用 SQLITE_PREPARE_MASK 隔离。
+- **以为旧版 prepare 也会自动重编译**：旧的 prepFlags=0，不保存 SQL 文本，模式变了 step 报 SQLITE_SCHEMA。
+- **以为 PERSISTENT 位只是提示优化**：当前实现会让语句不再用 lookaside（disableLookaside++），避免长期语句占满 lookaside。
+- **以为错误信息挂在语句上**：挂在 db 上，用 sqlite3_errmsg(db) 读。
+- **以为 schema 锁只有 shared cache 时才查**：非 shared cache 时也逐个 Btree 查 sqlite3BtreeSchemaLocked。
+
+### 一次 SQLITE_PREPARE_PERSISTENT 的副作用
+
+提示说「这条语句会长期保留」，实现方式是不给它用 lookaside 内存：sParse.disableLookaside++ 之后 sParse 里所有分配走堆。这样它不会把 lookaside 的槽位长期占住（lookaside 默认只有 1200 与 128 两种槽）。代价是编译期的分配更贵。
+
+### prepare 会不会自己改数据库
+
+prepare 期间 sqlite3RunParser 只做语法分析与代码生成，不执行语句；唯一可能有副作用的是 sqlite3BtreeSchemaLocked 等检查（只读元数据）。如果 prepare 过程中需要读 schema，它读的是内存里的 db->schema —— 那就需要之前已经调过 sqlite3ReadSchema（Init）。
+
+### prepare 会不会自己改数据库
+
+prepare 期间 sqlite3RunParser 只做语法分析与代码生成，不执行语句；唯一可能有副作用的是 sqlite3BtreeSchemaLocked 等检查（只读元数据）。如果 prepare 过程中需要读 schema，它读的是内存里的 db->schema —— 那就需要之前已经调过 sqlite3ReadSchema（Init）。
 
 ## 机制是什么
 

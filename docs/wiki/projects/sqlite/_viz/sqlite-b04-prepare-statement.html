@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SQLite 语句编译入口：LockAndPrepare、sqlite3Prepare 与重试</title>
+<!-- viz: project=sqlite feature: prepare-statement
+ source: src/prepare.c#sqlite3_prepare_v2
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">SQLITE / PREPARE / VDBE</div>
+<h1>语句编译：一次 prepare 就是造一个 VDBE 程序</h1>
+<p class="sub">三个 prepare 接口只差 prepFlags：SAVESQL 决定存不存 SQL 文本；LockAndPrepare 负责加锁、重试与错误收敛；sqlite3Prepare 里 sParse.pVdbe 就是那个 sqlite3_stmt。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {t:'1. 四个公开接口汇到一处：只差 prepFlags',c:['sqlite3_prepare 传 flags=0；_v2 传 SQLITE_PREPARE_SAVESQL(0x80)；_v3 再加公开位 & MASK(0x3f)','_v2 注释：与 _v3 传零 prepFlags 完全等价','public flags 与内部位在同一 u32 里，靠 MASK 隔离'],mid:'三个都转调 sqlite3LockAndPrepare(db, zSql, nBytes, prepFlags, 0, ppStmt, pzTail)',foot:'UTF-16 版 sqlite3Prepare16 先转 UTF-8 再走 sqlite3_prepare。',n:'sqlite3_prepare 不保留 SQL 文本：schema 变了 step 会返回 SQLITE_SCHEMA。'},
+ {t:'2. LockAndPrepare：加锁、重试、收尾',c:['*ppStmt=0；SafetyCheckOk 失败或 zSql==0 → SQLITE_MISUSE_BKPT','mutex_enter(db->mutex) 之后 sqlite3BtreeEnterAll(db)','循环调 sqlite3Prepare：SQLITE_ERROR_RETRY 最多 25 次；SQLITE_SCHEMA 只重试 1 次（先 ResetOneSchema）'],mid:'SQLITE_MAX_PREPARE_RETRY=25 定义在 prepare.c 自身',foot:'BtreeLeaveAll → sqlite3ApiExit → 清 busyHandler.nBusy → mutex_leave。',n:'两条断言固化不变量：失败时 *ppStmt 必为 0，不留半成品句柄。'},
+ {t:'3. sqlite3Prepare：真正的编译流程',c:['内联 memset 建 Parse 上下文：PARSE_HDR/PARSE_TAIL，pOuterParse=db->pParse，db->pParse 指向它','pReprepare 非空时继承 EXPLAIN 状态；PERSISTENT 位让 disableLookaside++','非 shared cache 时逐库查 sqlite3BtreeSchemaLocked；否则 SQLITE_LOCKED_SHAREDCACHE'],mid:'长度显式且末字节非零时复制 sqlite3DbStrNDup 再解析（解析器会原地改文本）',foot:'跑 sqlite3RunParser → sqlite3VdbeSetSql 保存 SQL → 失败则 schemaIsValid 与 Finalize。',n:'SQLITE_LIMIT_SQL_LENGTH 默认 10 亿字节，超了报 statement too long。'},
+ {t:'4. 产出物与错误语义',c:['成功：*ppStmt = (sqlite3_stmt*)sParse.pVdbe，rc=OK，sqlite3ErrorClear(db)','失败：rc=sParse.rc，按 zErrMsg 是否存在调 sqlite3ErrorWithMsg 或 sqlite3Error（挂在 db 上）','错误码：NOMEM、TOOBIG、LOCKED_SHAREDCACHE、SCHEMA、MISUSE_BKPT 五类来源'],mid:'SQLITE_PREPARE_PERSISTENT 提示语句会长期保留，当前实现是不用 lookaside 内存',foot:'清理 TriggerPrg 链表，再 sqlite3ParseObjectReset(&sParse) 归还 Parse 资源。',n:'SQLITE_SCHEMA 一次重置后仍失败视为永久错误（源码注释）。'}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
