@@ -149,7 +149,7 @@ Memcached 的文本协议散在三处：`memcached.c` 里 `try_read_command_asci
 
 ### 类型对不对要看参数解析的返回询
 
-分档只属于命令字，参数在之后解析：`_process_request_storage`、`_process_request_simple`、`_process_request_gat`、`_process_request_mset` 这些函数把它们的返回值亠给 `ret`；任何一个失败都会让 `process_request` 提前返回 `PROCESS_REQUEST_BAD_FORMAT` 之类。这就是“先认命令、再认参数、后分派”的三步，任一步出错都不进分派。
+分档只属于命令字，参数在之后解析：`_process_request_storage`、`_process_request_simple`、`_process_request_gat`、`_process_request_mset` 这些函数把它们的返回值写给 `ret`；任何一个失败都会让 `process_request` 提前返回 `PROCESS_REQUEST_BAD_FORMAT` 之类。这就是“先认命令、再认参数、后分派”的三步，任一步出错都不进分派。
 
 ### 并发与不共享状态
 
@@ -161,7 +161,7 @@ Memcached 的文本协议散在三处：`memcached.c` 里 `try_read_command_asci
 
 ### 改状态的位置在哪边
 
-命令处理函数里改状态的发生在两个地方：一是处理函数内部（如 `process_update_command` 能 `conn_set_state(c, conn_nread)`）；二是 `process_command_ascii` 的每个 `case` 末尾（如 `CMD_MN` 设 `conn_mwrite`）。两处都在修改同一个连接状态字段，这是为什么“同一条命令有时往后距两步”。
+命令处理函数里改状态的发生在两个地方：一是处理函数内部（如 `process_update_command` 能 `conn_set_state(c, conn_nread)`）；二是 `process_command_ascii` 的每个 `case` 末尾（如 `CMD_MN` 设 `conn_mwrite`）。两处都在修改同一个连接状态字段，这是为什么“同一条命令的状态可能被两处改动”。
 
 ### 还有一层：`process_update_cmd_start`
 
