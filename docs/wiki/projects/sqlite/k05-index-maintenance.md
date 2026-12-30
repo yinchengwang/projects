@@ -2,7 +2,7 @@
 project: sqlite
 feature: index-maintenance
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/delete.c
     symbols: [sqlite3GenerateIndexKey, sqlite3GenerateRowIndexDelete]
@@ -12,9 +12,141 @@ refs:
 
 # 索引维护
 
+<figure class="wiki-viz" data-viz="sqlite-k05-index-maintenance" data-kind="flow-chart" data-title="SQLite 索引维护：GenerateRowIndexDelete、GenerateIndexKey 与 RefillIndex"></figure>
+
 ## 一句话职责
 
 本页负责 SQLite 中「表数据变化后，索引键值如何同步更新」的代码路径：从索引键的组装（`sqlite3GenerateIndexKey`）、到按索引逐个删除旧键（`sqlite3GenerateRowIndexDelete`）、再到建索引时把整张表回填进索引（`sqlite3CreateIndex` 调用的 `sqlite3RefillIndex`）。索引该被谁使用（查询计划的选择）、索引键在 B-Tree 里怎么落盘，都不在本页范围内。
+
+## 先讲个场景
+
+表里改一行，索引就要跟着变。SQLite 的索引维护分成三个动作、三条代码路径：删旧键（sqlite3GenerateRowIndexDelete，在 delete.c）、组装键（sqlite3GenerateIndexKey，也在 delete.c）、建索引回填（sqlite3RefillIndex，在 build.c，由 sqlite3CreateIndex 调用）。
+
+场景一：UPDATE 一行。生成代码先对每个索引组装旧键、在索引 B-tree 里找到它并删掉，然后写新行、再对新键插入。
+
+场景二：INSERT OR REPLACE 撞上唯一约束。冲突处理要先删掉冲突行的索引旧键 —— 否则新键插进去会重复。
+
+场景三：CREATE INDEX 在建一个空索引之后，要用 sqlite3RefillIndex 把全表灌进去；REINDEX 也走同一条路。
+
+这一页讲三件事：三条路径各自干什么（机制）、键如何组装与删除（实现）、以及部分索引和 NULL 值这些边界（取舍）。
+
+### 为什么维护索引要生成代码
+
+索引更新不是运行时的「后处理」，而是被编译器直接写进 VDBE 程序的一串指令：OP_IdxDelete 删旧键、OP_IdxInsert 插新键。这样每一条 DML 语句（INSERT/UPDATE/DELETE）都自带自己的索引维护子程序，执行到哪里就做到哪里，和事务的原子性天然对齐。
+
+### 一行可能动到很多索引
+
+一个表可能有 5 个索引，一次 UPDATE 就要对这 5 个各删一次旧键、插一次新键 —— 指令数随索引数线性增长。这也是为什么「表上索引太多会拖慢写入」：每一个索引都是一份要同步的副本。
+
+## 数据结构长什么样
+
+相关结构、字段与常量：
+
+- **Index 对象**：zName、pTable、aiColumn[]（索引列号）、nKeyCol、nColumn、onError、pPartIdxWhere（部分索引的 WHERE 表达式）、idxType（普通/唯一/主键）。
+- **Table 对象**：pIndex（索引链表头）、iPKey（rowid 列号，若无则 -1）、nCol、tnum。
+- **寄存器约定**：生成代码里键的地址、键长度、ioff/ireg 等输出寄存器；sqlite3GenerateIndexKey(pParse, pIdx, iDataCur, regOut, &regBase, ...) 返回键的寄存器。
+- **OP_Found**（在索引里找键）、**OP_IdxInsert**（插键）、**OP_IdxDelete**（删键）、**OP_IdxRowid**（从索引取 rowid）。
+- **部分索引**：pIdx->pPartIdxWhere 非空时，只有满足 WHERE 的行才进索引；删除时要相应处理。
+- **sqlite3RefillIndex 的参数**：pParse、pIndex、iMem（临时键的寄存器）。
+
+### Index 对象里与维护有关的字段
+
+Index 上维护相关的字段：aiColumn[]（每列在表中的列号，-1 表示 rowid 列）、nKeyCol 与 nColumn（键列数/总列数）、onError（唯一冲突策略）、pPartIdxWhere（部分索引的 WHERE 表达式节点）、idxType（SQLITE_IDXTYPE_INDEX/UNIQUE/PRIMARYKEY）、zName、pTable（所属表）。
+
+### 索引的 cursor 与寄存器的分配
+
+生成代码时每个索引有自己的 B-tree 游标（在 iIdxCur 起的一串寄存器里）；键用到的寄存器（regBase 起的键字段）与键长度的寄存器由调用方（例如 GenerateRowDelete）统一分配。这些寄存器约定在 delete.c/insert.c 之间共享，是「生成代码」这一层的隐式接口。
+
+### 三种索引类型
+
+普通索引（INDEX）、唯一索引（UNIQUE）、主键索引（PRIMARY KEY）。主键索引与 rowid 有特殊关系：INTEGER PRIMARY KEY 就是 rowid，不建索引 B-tree；非 INTEGER 主键则建唯一索引。这些差异体现在 aiColumn、idxType 与键的构造上。
+
+### OP_IdxDelete 与 OP_IdxInsert
+
+两者都用索引的 cursor 与键寄存器：OP_IdxDelete 在索引里找键并删除（找不到不报错）；OP_IdxInsert 在键存在时按 onError 处理冲突（IGNORE/REPLACE/ABORT）。OP_IdxRowid 从索引条目取出 rowid —— 索引扫描与回表都靠它。
+
+### 索引键的组成：列值 + rowid
+
+一个索引条目就是一条记录：先是索引各列的值（按 aiColumn 顺序、按各自排序规则 COLLATE 编码），最后是 rowid（整数或变长整数）。如果索引列本身包含了主键列（非 INTEGER 主键），rowid 用主键的值。键的唯一性由此保证：唯一索引上 (列值, rowid) 一起才唯一。
+
+### 部分索引的 WHERE 表达式
+
+部分索引（CREATE INDEX ... WHERE x > 0）带一个 pPartIdxWhere 表达式节点。建索引时逐行求值该表达式，为真才插键；删除时按同样条件判断 —— 维护代码在 GenerateRowIndexDelete 里用该表达式生成的判断跳不参与的行。所以部分索引的删除必须「先判断再删」，而不能盲目删。
+
+### 索引维护用到的四个 opcode
+
+- OP_Found：在某个 cursor 的 B-tree 里找键，找到就按 p4 给的消息设结果码。
+- OP_IdxInsert：把键插进索引 cursor。唯一索引冲突时走 onError 逻辑。
+- OP_IdxDelete：按 cursor 位置删掉这一条索引条目。
+- OP_IdxRowid：从当前索引条目取 rowid，回表查行用它。
+
+这几个 opcode 的共同点是「取键」「往索引写」「从索引读」三种动作的角色分工清楚。
+
+### 索引键的组成：列值 + rowid
+
+一个索引条目就是一条记录：先是索引各列的值（按 aiColumn 顺序、按各自排序规则 COLLATE 编码），最后是 rowid（整数或变长整数）。如果索引列本身包含了主键列（非 INTEGER 主键），rowid 用主键的值。键的唯一性由此保证：唯一索引上 (列值, rowid) 一起才唯一。
+
+### 部分索引的 WHERE 表达式
+
+部分索引（CREATE INDEX ... WHERE x > 0）带一个 pPartIdxWhere 表达式节点。建索引时逐行求值该表达式，为真才插键；删除时按同样条件判断 —— 维护代码在 GenerateRowIndexDelete 里用该表达式生成的判断跳不参与的行。所以部分索引的删除必须「先判断再删」，而不能盲目删。
+
+## 一次操作里数据怎么变
+
+**一次删旧键**：sqlite3GenerateRowIndexDelete(pParse, pTab, iDataCur, iIdxCur, aRegIdx, ...)：① 遍历 pTab->pIndex 链表；② 对每个索引 sqlite3GenerateIndexKey 组装旧键（可能先用某个寄存器判断该索引是否真的命中）；③ OP_Found 查索引 B-tree 中该键是否存在；④ 存在则 OP_IdxDelete 删掉；⑤ 每个索引有自己的 cursor（在 iIdxCur 里）。
+
+**一次组装键**：sqlite3GenerateIndexKey(pParse, pIdx, iDataCur, regOut, ...)：按 aiColumn 逐列取值并 MakeRecord 编码（含排序规则 COLLATE 的影响）；末尾拼 rowid；返回键所在寄存器。
+
+**一次建索引回填**：sqlite3CreateIndex 分配索引根页、写 sqlite_master 行；随后 sqlite3RefillIndex(pParse, pIdx, iMem)：扫描表（对每行 sqlite3GenerateIndexKey + OP_IdxInsert），重建时先清空旧索引。
+
+**一次 REINDEX**：parse 出 sqlite3CodeRefillIndex，走 sqlite3RefillIndex 用 SQL 文本重填。
+
+### 一次 INSERT 的索引动作
+
+INSERT 一行：先组键（sqlite3GenerateIndexKey），再用 OP_IdxInsert 插每个索引。若 OR REPLACE 且键冲突，冲突处理会先删冲突行的索引键，再删冲突行本身，最后插入新行。整个过程在同一个写事务内，失败则回滚。
+
+### 一次 UPDATE 的索引动作
+
+UPDATE 会先按旧值删掉相关索引的旧键，写新行，再按新值插新键。若更新涉及主键列，rowid 变了 —— 那么所有索引的键都要改（键里含 rowid）。这是「更新一个 INTEGER PRIMARY KEY」代价高的原因。
+
+### 一次 DELETE 的索引动作
+
+DELETE 一行：GenerateRowDelete 先调 GenerateRowIndexDelete 对每个索引查键并删掉，然后删行本身（OP_Delete）。若该行本来就因部分索引条件未入索引，则 OP_Found 不会命中，跳过删除 —— 这就是 OP_Found 检查的意义。
+
+### 一次 CREATE INDEX 的回填
+
+sqlite3CreateIndex 先建索引的 B-tree 根页（分配页号、写 sqlite_master 行），再调 sqlite3RefillIndex 把整张表扫一遍、每行组键插入。建完之后如果开启了自动分析，会为这个索引生成统计（sqlite_stat1）。
+
+### 一次 OR REPLACE 的冲突处理
+
+INSERT OR REPLACE 遇到唯一冲突时：先按冲突键找到冲突行的 rowid，然后删除冲突行的全部索引键（GenerateRowIndexDelete）并删掉这一行，再插入新行（插全部索引键）。冲突的查找与删除都在插入前完成 —— 不然索引里会留下两条同键。
+
+### 一次索引重建的 sqlite_master 改动
+
+CREATE INDEX 会在 sqlite_master 里插一行（type=index、rootpage=新页号、sql=原文），并打开写事务；然后 RefillIndex 扫表填键。对象插入先于数据回填 —— 若回填失败（例如磁盘满），整个事务回滚，索引行一并消失。
+
+### 一次 OR REPLACE 的冲突处理
+
+INSERT OR REPLACE 遇到唯一冲突时：先按冲突键找到冲突行的 rowid，然后删除冲突行的全部索引键（GenerateRowIndexDelete）并删掉这一行，再插入新行（插全部索引键）。冲突的查找与删除都在插入前完成 —— 不然索引里会留下两条同键。
+
+### 一次索引重建的 sqlite_master 改动
+
+CREATE INDEX 会在 sqlite_master 里插一行（type=index、rootpage=新页号、sql=原文），并打开写事务；然后 RefillIndex 扫表填键。对象插入先于数据回填 —— 若回填失败（例如磁盘满），整个事务回滚，索引行一并消失。
+
+## 边界与常见误解
+
+- **以为索引键就是列值**：键里还带 rowid；行唯一标识靠它。
+- **以为删旧键总成功**：要先 OP_Found 确认键存在 —— 部分索引的行可能不在索引里；唯一索引的 NULL 也不出现。
+- **以为触发器影响索引顺序**：索引维护是 DELETE/UPDATE 代码生成的一部分，触发器程序是另一层。
+- **以为 UPDATE 只改一个索引**：它把所有 pIndex 的旧键都删掉重建。
+- **以为 CREATE INDEX 可以只读库做**：建索引要写 sqlite_master 与索引 B-tree，走写事务。
+- **以为 REINDEX 只是建新索引**：它重填已有索引（sqlite3CodeRefillIndex），不创建对象。
+- **以为唯一索引里多个 NULL 会冲突**：SQLite 的唯一索引允许任意多个 NULL（NULL 互不相等）。
+- **以为索引键的编码与查询不同**：生成的键与查询用的键编码完全一致（MakeRecord），否则查不到。
+- **以为建索引时不锁**：要写事务并建立索引 B-tree。
+
+### 删除时的 NULL 键
+
+索引里 NULL 值是被记录的（普通索引），只是唯一索引里多个 NULL 不互相冲突。删除一行时如果该列是 NULL，键里那一项是 NULL 编码 —— OP_Found 照样能命中（若行确实进了索引）。另一类边界是部分索引：pPartIdxWhere 不满足的行根本不在索引里，删除时 OP_Found 找不到键就跳过。
 
 ## 机制是什么
 

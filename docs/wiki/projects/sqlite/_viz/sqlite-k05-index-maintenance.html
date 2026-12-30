@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SQLite 索引维护：GenerateRowIndexDelete、GenerateIndexKey 与 RefillIndex</title>
+<!-- viz: project=sqlite feature: index-maintenance
+ source: src/delete.c#sqlite3GenerateRowIndexDelete
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">SQLITE / INDEX / MAINTAIN</div>
+<h1>索引维护：删旧键、组装键、回填索引</h1>
+<p class="sub">表数据一变，对应的每个索引都要跟着变：先按索引删除旧键，再把新行组装成键插进去；CREATE INDEX 则是一趟把全表灌进索引。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {t:'1. 三条路径：谁在维护索引',c:['删旧键 sqlite3GenerateRowIndexDelete（delete.c）：DELETE/UPDATE/REPLACE 冲突先删','组装键 sqlite3GenerateIndexKey（delete.c）：把一行变成某个索引的键','建索引回填 sqlite3RefillIndex（build.c，由 sqlite3CreateIndex 调用）'],mid:'三件事分居两个文件：delete.c 管行级维护，build.c 管建索引',foot:'索引的选择（查询计划）与 B-tree 写入（F03）不在本页范围。',n:'索引键 = 索引的列值 + 行键（rowid 或 PRIMARY KEY 列），多个索引各一份。'},
+ {t:'2. 组装键：sqlite3GenerateIndexKey 的组成',c:['按索引的列清单（aiColumn）把各列值在表达式中取出、按索引的排序规则编码','唯一索引与主键索引带自增列时另有处理；rowid 放在键的末尾','写出到寄存器（输出键的地址与键长）供后续插入 B-tree 用'],mid:'键的编码走 MakeRecord 一类函数：整数、文本用不同 tag 区分',foot:'生成的键与查询计划里使用的键编码完全一样 —— 索引才能被查到。',n:'索引列为 NULL：普通索引记录 NULL；唯一索引里 NULL 值不冲突。'},
+ {t:'3. 删旧键：sqlite3GenerateRowIndexDelete 的循环',c:['遍历表的 pIndex 链，对每个索引调 sqlite3GenerateIndexKey 组装旧键','用 OP_Found 在索引 B-tree 中查找该键是否真实存在（可能存在可不存在的条目）','存在则 OP_IdxDelete 删除；整个过程用中断检查绑定'],mid:'只在索引条目确实存在时才删 —— 有些索引可能是「部分索引」（WHERE 子句）',foot:'对 REPLACE 冲突：删除冲突行前先删它的索引旧键，避免键重复。',n:'sqlite3GenerateRowDelete 调它，再删行本身。'},
+ {t:'4. 回填索引：sqlite3RefillIndex 的两段',c:['先删掉已有索引内容（若重建），再对表做全扫描','对每行调 sqlite3GenerateIndexKey 组键并 OP_IdxInsert 插入','扫描期间禁用一部分优化（如暂不更新统计），完成后重新分析'],mid:'CREATE INDEX 在 sqlite_master 里写一行，rootpage 指向新的 B-tree 根',foot:'重建不改变索引名与 SQL，只重填内容。',n:'建索引需要写事务；只读库无法建索引。'}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
