@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SQLite LIKE 与 GLOB：compareInfo、patternCompare 与查询优化器</title>
+<!-- viz: project=sqlite feature: like-and-glob-matching
+ source: src/func.c#patternCompare
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">SQLITE / FUNC / LIKE</div>
+<h1>LIKE 与 GLOB：一张 compareInfo 表撑起两种匹配</h1>
+<p class="sub">like 与 glob 共用 patternCompare，差异全在常量表里；likeFunc 做前置检查，sqlite3IsLikeFunction 把匹配器契约交给优化器，isLikeOrGlob 据此剥前缀。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {t:'1. 模式常量表：globInfo / likeInfoNorm / likeInfoAlt',c:['compareInfo 四个字段：matchAll、matchOne、matchSet、noCase','globInfo = 星号、问号、左方括号：通配任意长串与单字符、支持字符集、区分大小写','likeInfoNorm = 百分号、下划线：不支持字符集、忽略大小写（likeInfoAlt 只把 noCase 变 0）'],mid:'matchOther 槽位复用：LIKE 把它当 ESCAPE 用，GLOB 把它当字符集起始符用',foot:'likeFunc 用 sqlite3_user_data(context) 取出比较表来区分两套语义。',n:'SQLITE_CASE_SENSITIVE_LIKE 宏决定内建表用 likeInfoAlt 还是 likeInfoNorm。'},
+ {t:'2. patternCompare：先吃通配符，再逐字符比',c:['按 matchOne/matchAll/noCase 解出局部量，Utf8Read 逐字符推进','遇到 matchAll：跳过连续 matchAll，跳过的每个 matchOne 要从输入串吃掉一个字符','末尾 * 直接返回 SQLITE_MATCH；否则看下一个模式字符决定快慢路径'],mid:'三态返回：SQLITE_MATCH / SQLITE_NOMATCH / SQLITE_NOWILDCARDMATCH',foot:'模式用完时输入串也必须刚好用完，否则不匹配。',n:'NOWILDCARDMATCH 用来区分：模式里有通配符但没命中，与纯字面量比较失败。'},
+ {t:'3. likeFunc：前置检查与错误分支',c:['BLOB 参数且 SQLITE_LIKE_DOESNT_MATCH_BLOBS 时直接结果 0','模式字节数超 SQLITE_LIMIT_LIKE_PATTERN_LENGTH（硬上限 50000）报 too complex','三参数校验 ESCAPE 必须是单个字符；转义符不能同时是通配符，否则复制比较表置位'],mid:'sqlite3_value_bytes 返回字节数，不是字符数',foot:'escape 缺省取 pInfo->matchSet：LIKE 为 0 表示无转义，GLOB 为左方括号。',n:'patternCompare(zB, zA, pInfo, escape) == SQLITE_MATCH 才 result 1。'},
+ {t:'4. 交给优化器：sqlite3IsLikeFunction 与 isLikeOrGlob',c:['要求 x.pList 存在、找到的 FuncDef 带 SQLITE_FUNC_LIKE 标志','memcpy 三个通配符字节进 aWc；ESCAPE 必须是单字节字符串字面量','isLikeOrGlob 统计第一个通配符前的字节数 cnt 当索引用前缀'],mid:'pnoCase = (funcFlags & SQLITE_FUNC_CASE) == 0；pDef 没这个位才算 nocase',foot:'GLOB 内建恒带 SQLITE_FUNC_CASE，PRAGMA case_sensitive_like 只重装 like 的 2/3 参数版本。',n:'sqlite3RegisterLikeFunctions 由 pragma.c 的 PragTyp_CASE_SENSITIVE_LIKE 调用。'}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>

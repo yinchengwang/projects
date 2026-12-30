@@ -2,7 +2,7 @@
 project: sqlite
 feature: like-and-glob-matching
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/func.c
     symbols: [sqlite3RegisterLikeFunctions, sqlite3_strlike, sqlite3_strglob, sqlite3IsLikeFunction]
@@ -10,9 +10,113 @@ refs:
 
 # LIKE 与 GLOB 匹配
 
+<figure class="wiki-viz" data-viz="sqlite-l05-like-and-glob-matching" data-kind="flow-chart" data-title="SQLite LIKE 与 GLOB：compareInfo、patternCompare 与查询优化器"></figure>
+
 ## 一句话职责
 
 `src/func.c` 用同一套递归匹配引擎 `patternCompare` 支撑 SQL 的 `LIKE` 与 `GLOB` 两个运算符：模式里用到的通配符、大小写折叠规则都收在一个 `compareInfo` 结构里，`LIKE` 与 `GLOB` 各自对应一张常量表；`sqlite3RegisterLikeFunctions` 负责按「是否区分大小写」重新登记 `like` 函数，`sqlite3IsLikeFunction` 则向查询优化器暴露「这个表达式是不是 LIKE 风格函数」的判定能力。
+
+## 先讲个场景
+
+用户在 WHERE 里写 name LIKE '%abc%'，或写 path GLOB '*.c'，两个看起来毫不相干的运算符，在 src/func.c 里落到同一个递归函数 patternCompare 上。差别全部收在 compareInfo 这张四字段的小表里：哪两个字符算通配符、有没有字符集、要不要折叠大小写。
+
+场景一：应用想查「所有以 abc 开头」的列，写了 LIKE 'abc%'，期望优化器把它当成范围条件。[the] whereexpr.c 的 isLikeOrGlob 会先问 sqlite3IsLikeFunction：这是不是 LIKE 风格函数、通配符长什么样、忽不忽略大小写？得到肯定答案并把 ESCAPE 拆干净之后，前缀 abc 才能变成索引上的范围边界。
+
+场景二：同一张表要区分大小写地搜索。PRAGMA case_sensitive_like 打开后，pragma.c 调 sqlite3RegisterLikeFunctions 把 like 的 2 参数与 3 参数两个 FuncDef 重装成 likeInfoAlt；glob 不受影响。
+
+这一页讲三件事：这三张常量表怎么定义语义（机制）、patternCompare 如何逐字符推进（实现）、以及匹配器怎样把自己的契约交给优化器（优化器接口）。
+
+### 一个 WHERE 子句里的三问
+
+写 WHERE name LIKE 'abc%' 时，SQLite 要回答三个问题：这是不是 LIKE 风格函数（还是用户自定义的同名函数）？它的通配符是 % 还是 *？它区分大小写吗？这三个答案都由 sqlite3IsLikeFunction 从 FuncDef 的标志与 user_data 里读出；只有函数确实由 SQLite 内建提供、且带 SQLITE_FUNC_LIKE 标志时，优化器才敢把 abc 当作索引上的范围边界。
+
+### 同一张表，两种大小写策略
+
+LIKE 默认忽略大小写，这是 SQL-92 的行为；但 SQLite 同时提供 PRAGMA case_sensitive_like 让连接改回区分大小写的语义。这条 pragma 不是设置一个全局开关，而是调用 sqlite3RegisterLikeFunctions 重新登记 like 函数（2 参数与 3 参数两条 FuncDef 都要重装），并给新建的 FuncDef 设上或清掉 SQLITE_FUNC_CASE。GLOB 是另一个函数，不在重装范围内。
+
+## 数据结构长什么样
+
+主要结构与常量：
+
+- **compareInfo**：四个字符/布尔字段 —— matchAll、matchOne、matchSet、noCase。三张实例表：globInfo（* ? [ 0）、likeInfoNorm（% _ 0 1）、likeInfoAlt（% _ 0 0）。
+- **三个返回码**：SQLITE_MATCH（0）、SQLITE_NOMATCH（1）、SQLITE_NOWILDCARDMATCH（2）。
+- **likeFunc 的局部量**：pInfo（来自 user_data）、escape（来自第三参数或 matchSet）、backupInfo（转义符冲突时复制出来的比较表）。
+- **aWc[4]**：sqlite3IsLikeFunction 的输出数组 —— 前三个是 matchAll、matchOne、matchSet，第四个是 ESCAPE 字符（无 ESCAPE 时为 0）。
+- **File/连接级上限**：db->aLimit[SQLITE_LIMIT_LIKE_PATTERN_LENGTH]，硬上限 SQLITE_MAX_LIKE_PATTERN_LENGTH = 50000，定义在 sqliteLimit.h。
+- **FuncDef 标志**：SQLITE_FUNC_LIKE（0x0004）与 SQLITE_FUNC_CASE（0x0008），前者是「这是 LIKE 风格函数」，后者是「它区分大小写」。
+
+### compareInfo 的四个字段各自管什么
+
+matchAll 与 matchOne 是两个通配字符；matchSet 非零表示支持 [abc] 这样的字符集；noCase 非零表示匹配时忽略大小写。likeFunc 里还有 escape 这个局部变量：两参数调用时它取 pInfo->matchSet（LIKE 为 0 表示没有转义，GLOB 为 [ 表示字符集），三参数调用时取第三个参数。若转义符恰好等于 matchAll 或 matchOne，就把 pInfo 复制到 backupInfo，并把那个通配字符置 0 —— 转义符与通配符不能是同一个字符。
+
+### 需要的局部量与输出槽
+
+likeFunc 里的 nPat 用来和上限比较（SQLITE_LIMIT_LIKE_PATTERN_LENGTH，默认取硬上限 50000）；zEsc、escape、zA、zB 是各参数的字符串指针；patternCompare 的递归里还有 nx、ny、zStop 等。sqlite3_value_bytes 返回的是字节数不是字符数 —— 上限按字节算，所以一个多字节字符也算多个。
+
+### aWc 与两张表
+
+sqlite3IsLikeFunction 的输出参数 aWc 是一个 4 字节数组：前三个字节从 pDef->pUserData 拷来的 compareInfo 头部（matchAll、matchOne、matchSet），第四字节是 ESCAPE 字符（无 ESCAPE 为 0）。源码里有三条 assert 固化「三个字段在结构体开头连续排列」这一假设 —— 谁调整字段顺序，这三条断言就会兜住。
+
+### 两张内置表怎么选
+
+like 的两条 FuncDef（2 参数、3 参数）在 sqlite3RegisterBuiltinFunctions 里登记，按 SQLITE_CASE_SENSITIVE_LIKE 宏二选一：打开用 likeInfoAlt（noCase=0）并置 SQLITE_FUNC_CASE，关闭用 likeInfoNorm（noCase=1）。glob 只登记了 2 参数一条，恒用 globInfo 且恒带 SQLITE_FUNC_CASE。
+
+### 三个返回码就是三个整数
+
+SQLITE_MATCH 是 0，SQLITE_NOMATCH 是 1，SQLITE_NOWILDCARDMATCH 是 2。前两个与 C 语言的 strcmp 习惯一致（0 表示匹配），第三个是 SQLite 自己加的：它告诉调用方「模式里确实有通配符，但没匹配上」。likeFunc 只把 SQLITE_MATCH 映射成 1，别的都映射成 0；sqlite3_strlike 与 sqlite3_strglob 则把非 0 当作不匹配。
+
+### 上限与标志位
+
+SQLITE_MAX_LIKE_PATTERN_LENGTH 定义在 sqliteLimit.h，值为 50000；连接级值 db->aLimit[SQLITE_LIMIT_LIKE_PATTERN_LENGTH] 初始化时从 aHardLimit 复制，可用 sqlite3_limit 下调。FuncDef 的两个标志位来自 sqliteInt.h：SQLITE_FUNC_LIKE 是 0x0004，SQLITE_FUNC_CASE 是 0x0008。likeFunc 取比较表的入口是 sqlite3_user_data(context)，返回的就是注册时传入的 compareInfo 指针。
+
+### 模式串与输入串的形状
+
+两个串都是 C 字符串，以 0 结尾；patternCompare 用 Utf8Read 宏读取，ASCII 走单字节快路径，非 ASCII 调 sqlite3Utf8Read 解码。模式串是指向原始模式的指针，转义时用 zEscaped 记住「转义字符之后」的位置，以便在普通字符比较里排除它被当成通配符的可能。
+
+## 一次操作里数据怎么变
+
+一次 like(B, A, esc) 的调用：① VDBE 走 OP_Function 进入 likeFunc，从 user_data 取出 compareInfo；② 若编译了 SQLITE_LIKE_DOESNT_MATCH_BLOBS 且任一参数是 BLOB，直接结果 0；③ 取 nPat = sqlite3_value_bytes(argv[0])，超 db->aLimit[...] 就报错 too complex 并返回；④ 三参数时校验 ESCAPE：sqlite3Utf8CharLen 必须为 1，若该字符等于 matchAll 或 matchOne，则复制 pInfo 到 backupInfo 并把相应通配符置 0；⑤ 两参数时 escape = pInfo->matchSet；⑥ 取 zB（模式）与 zA（串），调 patternCompare(zB, zA, pInfo, escape)，返回 SQLITE_MATCH 才 result 1。
+
+一次注册：PRAGMA case_sensitive_like 触发 sqlite3RegisterLikeFunctions(db, bool) —— 选 likeInfoAlt 或 likeInfoNorm，对 nArg=2、3 各调一次 sqlite3CreateFunc 重建 like，再 sqlite3FindFunction 取回 FuncDef 设上 SQLITE_FUNC_LIKE 与 SQLITE_FUNC_CASE，并清掉 SQLITE_FUNC_UNSAFE。
+
+### patternCompare 的一次推进
+
+patternCompare 先按 compareInfo 解出 matchOne、matchAll、noCase。遇到 matchAll 时先跳过连续的 matchAll，若 matchOne 非零则每跳过一个 matchOne 就从输入串消费一个字符（输入串到头就返回 SQLITE_NOWILDCARDMATCH）；之后若模式串已结束（末尾是通配符）直接 SQLITE_MATCH。若当前字符是 ASCII，用 strcspn 加一个两字节停止集一次跳过不可能匹配的位置；非 ASCII 则逐字符推进。普通字符比较时要求 c==c2，或 noCase 且两者都 <0x80 且 tolower 相同；matchOne 且不是被转义字符且输入未结束时匹配一个字符。
+
+### 一次 GLOB 字符集匹配
+
+字符集分支只在 GLOB 上生效：读到 [ 后读输入的第一个字符，若模式下一个字符是 ^ 就置 invert（取反），若是 ] 则只有输入本身是 ] 才算命中；随后循环读模式的字符，遇 - 且后面不是 ] 也不是结尾、且 prior_c > 0 时按区间 c>=prior_c && c<=c2 判断，否则按单字符相等判断。循环以 ] 结束；如果模式没闭合或 (seen ^ invert)==0 就返回 SQLITE_NOMATCH。
+
+### 一次注册里改了哪些位
+
+sqlite3RegisterLikeFunctions 调用 sqlite3CreateFunc 重建 like 的 2 参数与 3 参数 FuncDef，再 sqlite3FindFunction 取回，把 SQLITE_FUNC_LIKE 置上（并确保 SQLITE_FUNC_UNSAFE 被清掉）；区分大小写时再按参数置 SQLITE_FUNC_CASE。替换本身走的是覆盖注册路径，需要处理活动语句（nVdbeActive）与让计划过期，与 L02 里讲过的注册流程一致。
+
+### 一组调用中参数怎么流
+
+VDBE 把 like 的三个参数按顺序压在寄存器栈上：argv[0] 是模式，argv[1] 是被匹配串，argv[2] 是可选的 ESCAPE。likeFunc 先调 sqlite3_value_bytes(argv[0]) 拿模式的字节数（这一步可能触发从整数或浮点到文本的转换），再调 sqlite3_value_text 拿两串的文本指针；如果转换失败（内存不足或值太大），对应的指针为 0，likeFunc 直接返回而不调用 patternCompare。
+
+### 优化器那一条岔路
+
+除了执行，LIKE 还有一个只读模式契约的使用者：whereexpr.c 的 isLikeOrGlob 在生成 WHERE 计划时调用 sqlite3IsLikeFunction。它先按表达式函数名与参数个数查 FuncDef，检查 SQLITE_FUNC_LIKE；拿到 aWc 之后统计第一个通配符之前的字节数 cnt，把它当作索引前缀长度，能走范围查找就把 LIKE 改写成范围条件。ESCAPE 必须是字符串字面量才能剥掉；若是绑定变量，整个优化放弃。
+
+## 边界与常见误解
+
+- **以为 LIKE 一定忽略大小写**：默认如此，但 SQLITE_CASE_SENSITIVE_LIKE 编译宏或 PRAGMA case_sensitive_like 可以让它区分；GLOB 永远区分大小写。
+- **以为 GLOB 也能被 PRAGMA 影响**：sqlite3RegisterLikeFunctions 只重装 like 的两条 FuncDef，glob 用的是内建表里带 SQLITE_FUNC_CASE 的独立项。
+- **以为 ESCAPE 可以放任意长度字符串**：必须是单个 UTF-8 字符，否则报错；ESCAPE 是绑定变量时优化器不认（要求 TK_STRING 字面量），拿不到索引优化。
+- **以为 LIKE 的字符集和转义是可分离的两件事**：LIKE 的 matchSet 为 0，所以 matchOther 槽位在 LIKE 里被当成 ESCAPE；GLOB 的 matchSet 非零，同一个槽位又被当成字符集起始符。
+- **以为 matchAll 后面紧跟的 matchOne 无所谓**：% 后每跳过一个 _ 就要从输入串消费一个字符，否则直接 NOWILDCARDMATCH。
+- **以为大小写折叠是 Unicode 语义**：只在 c<0x80 且 c2<0x80 时折叠；非 ASCII 不折叠。
+- **以为返回 0 就是匹配**：三态里只有 SQLITE_MATCH 是匹配，NOWILDCARDMATCH 是不匹配但模式里有通配符。
+- **以为 strlike 的转义就是 LIKE 的 ESCAPE**：sqlite3_strlike 把调用方给的 esc 直接作为 matchOther 传入，语义与 SQL 的 ESCAPE 一致但入口不同。
+
+### 模式长度是按字节算的
+
+代码用 sqlite3_value_bytes(argv[0]) 与 SQLITE_LIMIT_LIKE_PATTERN_LENGTH 比较，单位是字节。一个 UTF-8 汉字占三字节，所以上限 50000 对中文模式来说只有约 1.6 万个字符。超限返回的错误消息是 LIKE or GLOB pattern too complex，长度问题与递归复杂度问题共用这一条消息。
+
+### 空指针与 NULL 参数
+
+sqlite3_strlike 与 sqlite3_strglob 先判空：串为空指针时返回模式是否为非空（非空则不匹配）；模式为空指针时返回 1。SQL 层的 likeFunc 则是：两个参数取到的字符串指针若为空，就不调 patternCompare（NULL 参与 LIKE 的结果是 NULL，而不是 1 或 0）。
 
 ## 机制是什么
 
