@@ -2,7 +2,7 @@
 project: sqlite
 feature: global-initialization
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/main.c
     symbols: [sqlite3_initialize, sqlite3_shutdown]
@@ -10,9 +10,98 @@ refs:
 
 # 全局初始化与关闭
 
+<figure class="wiki-viz" data-viz="sqlite-a03-global-initialization" data-kind="flow-chart" data-title="SQLite 全局初始化：initialize 与 shutdown 的四段标志位"></figure>
+
 ## 一句话职责
 
 `sqlite3_initialize()` 在进程首次使用 SQLite 时把互斥量子系统、内存子系统、页缓存子系统与 VFS 一次性拉起来，`sqlite3_shutdown()` 在进程退出时把这套全局状态整体拆掉。
+
+## 先讲个场景
+
+一个进程第一次调用任何 SQLite 接口时，库里要先把几样东西拉起来：互斥量的实现、内存分配器、页缓存实现、VFS（虚拟文件系统）注册表、内置函数哈希表。这些是「库级全局状态」，整个进程只有一份 —— 和某个连接对象里的状态完全是两回事。负责把它们从无到有建起来的，是 sqlite3_initialize()；负责在进程退出时整体拆掉的，是 sqlite3_shutdown()。
+
+这两个函数不是普通的开关：它们要能被反复调用（热路径上的 malloc、open、mprintf 每次都会先调一次 initialize），要能在多线程下安全（initialize 是线程安全的，shutdown 不是），还要在初始化中途失败后允许「只拆已建的部分、下次补齐没建的部分」。这一页讲的就是这些语义怎么落在源码里。
+
+为什么这件事非得有个「进程级」函数？因为内存分配器、互斥量、VFS 这些实现是整个进程共享的：一旦某个连接把默认分配器换掉，所有连接都会看到新的。SQLite 因此把它们放在 `sqlite3GlobalConfig` 里，由 `sqlite3_initialize()` 统一「装上默认实现」或「采用用户通过 `sqlite3_config()` 预装的实现」。连接级的 `sqlite3` 句柄、lookaside 池、语句对象则是另一类状态，归 A01/A02 管。
+
+## 数据结构长什么样
+
+这本书里这一对接口带四个状态位、一个递归互斥量、一个引用计数，都是 sqlite3GlobalConfig 的字段：
+
+- **isInit**：初始化是否已完成（「True after initialization has finished」）。所有「已初始化就 no-op」的判断都看它；sqlite3_config 也看它。
+- **inProgress**：初始化进行中。递归进入时 isInit==0 但 inProgress==1，直接跳过整个初始化体。
+- **isMutexInit / isMallocInit / isPCacheInit**：三个子系统的独立记账位，shutdown 据此决定拆哪几段。
+- **pInitMutex / nRefInitMutex**：第三段用的递归互斥量及其引用计数；初始化完成、计数减到 0 就释放。
+
+此外 sqlite3GlobalConfig 里还有互斥量方法表 mutex、内存方法表 m、页缓存方法表 pcache2、VFS 指针 pVfs，以及静态页缓存缓冲区的 pPage/szPage/nPage（默认页数 SQLITE_DEFAULT_PCACHE_INITSZ 取 20）。所谓「初始化」多数时候就是给这些方法表填上默认实现并调用它们的 xInit。
+
+### 方法表的形态
+
+`sqlite3GlobalConfig.mutex`（`sqlite3_mutex_methods`）里是一组函数指针：`xMutexInit`、`xMutexEnd`、`xMutexAlloc`、`xMutexFree`、`xMutexEnter`、`xMutexTry`、`xMutexLeave`、`xMutexHeld`、`xMutexNotheld`。`sqlite3MutexInit` 的判断是「若 `xMutexAlloc == 0` 就说明用户没装自己的实现」，于是拷入默认或 no-op 方法表。`sqlite3GlobalConfig.m` 与 `pcache2` 是同样的形态：结构体里一组函数指针加一个 `pAppData` 指针。
+
+### 静态页缓存缓冲区
+
+`pPage`/`szPage`/`nPage` 三个字段给 `sqlite3PCacheBufferSetup` 用：页数默认取 `SQLITE_DEFAULT_PCACHE_INITSZ`（20），`sz` 用 `ROUNDDOWN8` 向下取整到 8 的倍数。`sqlite3MallocInit` 里还有一条校验：若 `pPage==0 || szPage<512 || nPage<=0` 就把这三个值清零 —— 页面大小下限 512 写在这条判断里。
+
+### 内存里的那几块全局表
+
+除配置结构 B 外还有几处：`sqlite3BuiltinFunctions` 是内置函数哈希表（启动时 `memset` 后由 `sqlite3RegisterBuiltinFunctions` 填充，`aBuiltinFunc[]` 不能是 const，因为要改写 `FuncDef.pHash`）；`sqlite3_data_directory`/`sqlite3_temp_directory` 两个全局路径字符串在 shutdown 时被置 0（不定义 `SQLITE_OMIT_SHUTDOWN_DIRECTORIES` 时）；自动扩展名数组在 `wsdAutoext` 里。
+
+### 互斥量的静态槽位
+
+初始化过程中反复出现的几个常量是「静态互斥量」的编号：`SQLITE_MUTEX_STATIC_MAIN`（值 2）保护第二段与引用计数，`SQLITE_MUTEX_STATIC_MEM`（值 3）由 `sqlite3MallocInit` 分配，`SQLITE_MUTEX_RECURSIVE` 用来分配第三段那把 `pInitMutex`。这些槽位没有对应的内存对象由调用方保管，而是由互斥量子系统自己按编号维护 —— 所以初始化代码才拿得到「全局的那把锁」。
+
+### 配置结构之外的两块存储
+
+`sqlite3BuiltinFunctions` 是一个 `Hash` 哈希表，初始化时先 `memset` 清空再注册；`wsdAutoext` 是进程本地存储里的自动扩展名数组，由 `sqlite3_reset_auto_extension` 在关闭时释放并把 `nExt` 清零。这两块都是「进程一份、由初始化写、由关闭清」的典型代表，与每个连接各有一份的 lookaside 池形成对照。
+
+### 哪些是「进程一份」
+
+把上面这些汇总成对照：`sqlite3GlobalConfig`（四个标志位 + 三张方法表 + VFS 指针 + 静态页缓存参数）、`sqlite3BuiltinFunctions` 哈希表、`wsdAutoext` 自动扩展数组、两个全局目录指针 `sqlite3_data_directory` 与 `sqlite3_temp_directory` —— 这五样都是进程一份，由 initialize 写、由 shutdown 清；而 `sqlite3` 句柄、lookaside 池、语句对象是每个连接各有一份，它们不在本页范围内。
+
+## 一次操作里数据怎么变
+
+以一次冷启动为例，sqlite3_initialize 的调用链在 sqlite3GlobalConfig 上的状态变化是：
+
+① 薄壳先调 sqlite3MutexInit()：if(xMutexAlloc==0) 拷入默认或 no-op 方法，屏障后写入 xMutexAlloc，再调 mutex.xMutexInit()；② 进 SQLITE_MUTEX_STATIC_MAIN 互斥量：isMutexInit=1、调用 sqlite3MallocInit()（装默认分配器、分配 STATIC_MEM 互斥量、校验 szPage<512 等），成功后 isMallocInit=1，若 pInitMutex 为空就分配一个递归互斥量并 nRefInitMutex++；③ 进 pInitMutex：判 isInit==0 && inProgress==0，置 inProgress=1，清零内置函数表并注册，pcache2.xInit（设 isPCacheInit=1），sqlite3OsInit()（先 malloc(10)/free 一次制造可注入失败），memdb VFS 注册，PCacheBufferSetup，最后屏障后 isInit=1；④ 置 inProgress=0、离开 pInitMutex；⑤ 回 STATIC_MAIN 锁下 nRefInitMutex--，到 0 就 free pInitMutex 并置空。
+
+### 关闭路径的逆序拆解
+
+`sqlite3_shutdown()` 按四段逆序拆，每段一个标志位守卫：若 `isInit` 调 `SQLITE_EXTRA_SHUTDOWN()`、`sqlite3_os_end()`、`sqlite3_reset_auto_extension()` 然后清 `isInit`；若 `isPCacheInit` 调 `sqlite3PcacheShutdown()`（仅当 `xShutdown` 非空）并清标志；若 `isMallocInit` 调 `sqlite3MallocEnd()` 并把两个目录指针置 0；若 `isMutexInit` 调 `sqlite3MutexEnd()`。函数末尾无条件返回 `SQLITE_OK` —— 关闭失败没有可报告的错误码。
+
+### 递归进入时看到什么
+
+`sqlite3OsInit()` 内部调用平台相关的 `sqlite3_os_init()` 去注册 VFS，而 `sqlite3_vfs_register()` 会再调一次 `sqlite3_initialize()`。这一次进入时 `isInit` 还是 0（要到第三段末尾才置 1），但 `inProgress` 已是 1，于是 `isInit==0 && inProgress==0` 不成立，第三段整个被跳过，`nRefInitMutex` 增减一趟后返回 —— 递归不会重复初始化，也不会死锁。
+
+### `sqlite3MallocInit` 里的几个细节
+
+它做的事是：若 `sqlite3GlobalConfig.m.xMalloc == 0` 就调 `sqlite3MemSetDefault()` 装默认分配器；分配 `SQLITE_MUTEX_STATIC_MEM` 互斥量；若 `pPage==0 || szPage<512 || nPage<=0` 三者任一成立就把 `pPage` 与 `szPage` 清零；最后调 `m.xInit(m.pAppData)`，返回非 `SQLITE_OK` 时把 `mem0` 整个 `memset` 清零。注意这一步发生在 `isMallocInit=1` 之前，失败则第二段直接返回错误码。
+
+### 第一段的配对屏障
+
+`sqlite3MutexInit` 里写 `xMutexAlloc` 前后各有一次 `sqlite3MemoryBarrier()`。注释写明这是配对的屏障，防止弱内存序处理器上读到未初始化的 `xMutexInit` —— 也就是说，方法表的「装上去」与「被别的线程看见」之间需要显式的顺序保证。
+
+### `sqlite3OsInit` 的那次分配
+
+`sqlite3OsInit()` 先 `sqlite3_malloc(10)` 再 `sqlite3_free(p)`：这是一次可注入的分配失败测试（`sqlite3FaultSim` 之类的注入点），分配失败就返回 `SQLITE_NOMEM_BKPT`，否则才转调平台相关的 `sqlite3_os_init()`。它被放在第三段、`isPCacheInit=1` 之后，所以页缓存子系统已经就绪，而 `isInit` 还没置位。
+
+### 三层嵌套锁的次序
+
+进入顺序是「先 STATIC_MAIN、再 pInitMutex、再各子系统自己的锁」，退出按相反次序释放。因为 `pInitMutex` 是递归锁，同一线程在 `sqlite3_os_init` 里回环进入 `sqlite3_initialize()` 时还能拿到它 —— 若不是递归锁，这次「自己等自己」就会立刻死锁。
+
+
+## 边界与常见误解
+
+- **以为 initialize 可以随便调而不用配对 shutdown**：有效调用只认「第一次」与「shutdown 之后第一次」，其余是无害 no-op；但 shutdown 不是线程安全的，文档要求先关掉所有连接、释放所有资源，且只在单线程里调。
+- **以为初始化是原子的**：它分明在互斥量、内存、页缓存、VFS 四段里各自记账（四个标志位），中途失败时已建的部分保留，后续 shutdown 只拆已建的、再次 initialize 只补没建的。
+- **以为 sqlite3_config 随时能改全局行为**：sqlite3_config 开头就查 isInit，一旦已初始化，除 LOG 与 PCACHE_HDRSZ 两个白名单选项外一律返回 SQLITE_MISUSE_BKPT。
+- **以为初始化互斥量用普通锁就够**：它必须是递归互斥量（SQLITE_MUTEX_RECURSIVE），因为 sqlite3_os_init 内部会经 sqlite3_vfs_register 递归回 sqlite3_initialize；同一线程递归进入必须立刻返回，靠的正是 inProgress 这个标志。
+- **以为 shutdown 不会反过来调 initialize**：它末尾调 sqlite3_reset_auto_extension，而后者内部（未定义 SQLITE_OMIT_AUTOINIT 时）会先调一次 sqlite3_initialize —— 这是源码里真实存在的回环。
+
+- **以为 `isInit` 置位后 `sqlite3_config` 只拒绝一部分选项是 bug**：那是白名单，`SQLITE_CONFIG_LOG` 与 `SQLITE_CONFIG_PCACHE_HDRSZ` 两个选项允许在初始化之后改；其余一律 `SQLITE_MISUSE_BKPT`。
+- **以为 `pInitMutex` 会一直留在全局**：它只在初始化期间需要，`nRefInitMutex` 减到 0 就 `sqlite3_mutex_free` 并置空，避免长生命周期资源泄漏。
+- **以为 `sqlite3_initialize` 失败后再调会从头开始**：四个标志位各自记账，已成功的子系统不会重建，只有没建成的会被补上。
+- **以为 `sqlite3_shutdown` 会报错**：末尾无条件返回 `SQLITE_OK`；它不保证线程安全，调用方必须先关掉所有连接。
 
 ## 机制是什么
 
