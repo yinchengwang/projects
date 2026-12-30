@@ -2,7 +2,7 @@
 project: sqlite
 feature: sorter
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/vdbesort.c
     symbols: [sqlite3VdbeSorterInit, sqlite3VdbeSorterWrite, sqlite3VdbeSorterNext, sqlite3VdbeSorterClose]
@@ -10,9 +10,161 @@ refs:
 
 # 外排排序器
 
+<figure class="wiki-viz" data-viz="sqlite-f11-sorter" data-kind="flow-chart" data-title="SQLite 外排排序器：VdbeSorter、PMA 与归并"></figure>
+
 ## 一句话职责
 
+ORDER BY 走不了索引，或 CREATE INDEX 要给大表排序时，SQLite 用外排排序器 VdbeSorter：把要排的记录先攒在内存里（内存超阈值就落盘成 PMA 块），再按需归并读回有序结果。接口是四个函数：Init、Write、Next、Close。
+
+场景一：小表排序。记录全进内存，Rewind 时内存里排好 —— 一个临时文件都不建。
+
+场景二：大表排序。内存攒到阈值就写成一块 PMA（packed memory array）；最后多个块多路归并。
+
+场景三：CREATE INDEX。需要对全表的键排序再插索引 —— 同样是这个排序器。
+
+这一页讲三件事：接口与调用的硬约束（机制）、PMA 与归并（实现）、以及「要不要排序」的判定归谁（边界）。
+
 `sqlite3VdbeSorterInit` / `sqlite3VdbeSorterWrite` / `sqlite3VdbeSorterNext` / `sqlite3VdbeSorterClose` 这组接口构成 SQLite 的 `VdbeSorter` 对象：在 ORDER BY 走不了索引、或 CREATE INDEX 需要对大表排序时，把待排序的记录先攒在内存里（内存超阈值则落盘成 PMA 块），再按需归并读回有序结果。
+
+## 先讲个场景
+
+### 为什么排序器要「外排」
+
+不能假设所有要排的记录都装得进内存 —— CREATE INDEX 一个几百万行的大表，内存放不下就必须落盘。外排排序器把数据切成块（每个块在内存里能排好），每块写成临时文件里的一个 run，最后多路归并 —— 这是教科书上的 external merge sort。
+
+### 接口顺序为什么要写死
+
+排序器有两种阶段：写阶段（攒记录）和读阶段（归并）。这两个阶段用的数据（内存链表 vs 归并器）是两套状态；一边写一边读会破坏状态机。所以文件头明确写下「Write 只在 Init 与 Rewind 之间、读的操作只在 Rewind 与 Close 之间」—— 违反它是未定义行为。
+
+### 场景四：ORDER BY 走不了索引
+
+SELECT ... ORDER BY x，x 上没有索引：查询规划器建一个排序器（SortCtx），扫表时每行 Write，最后 Rewind 取有序结果。EXPLAIN 里会看到 USE TEMP B-TREE FOR ORDER BY 一类的步骤。
+
+### 场景五：CREATE INDEX 的大表排序
+
+建索引先对全表的键排序 —— 同一排序器；它把若干块归并成一个有序流，再按序插索引 B-tree。
+
+## 数据结构长什么样
+
+VdbeSorter 是 VDBE 层的排序器对象。它里面的关键数据：PMA（packed memory array）—— 一块装若干记录的内存，未排序时放主内存，满阈值后变成临时文件里的一个 sort run；multi块归并的迭代器；临时文件 pFile 与 VFS 的句柄。
+
+SortCtx 是它的上层包装：iECursor（排序器的 ephemeral 游标）、regRowid、regKey、pOrderBy（排序键表达式列表）、nOBSat 等 —— 代码生成层从这里给排序器下发指令。
+
+记录格式：键与数据排在一起（记录本身就是一条 SQLite 记录）；比较用 sqlite3VdbeRecordCompare 与排序规则。
+
+边界：不负责「要不要排序」的判定（D06），不负责索引扫描（F 组）。
+
+### VdbeSorter 对象的字段
+
+VdbeSorter（vdbesort.c）：pTask、pReader（读归并器）、pRecord（当前记录）、aMemory、aNext（每个 PMA 块的指针/大小）、pFile（临时文件）、nInMemory（内存下记录数）、iList、pOrderBy（排序键）、pKeyInfo（键的描述）、nKeyField。
+
+### PmaReader 与 MergeEngine
+
+PmaReader 是一个块的读取器：iKey（当前键）、iKeyOff、iKeyPtr 等 —— 知道在块里读到哪。多块时每个块一个 PMA reader，MergeEngine（pm merge）负责比较并选出最小的下一个。
+
+### SortSubtask：排序任务
+
+现代的实现把排序切成「子任务」（SortSubtask）：每个子任务在 VDBE 的 worker 上跑（可并行）。SorterCompare 是键的比较函数。
+
+### 记录与键的描述（KeyInfo）
+
+KeyInfo 描述排序键有几列、各自的排序规则；排序比较函数从它派生。PMA 里的记录按行存：记录头（列的段）与外接的数据；比较时根据 Table 的 coll。
+
+### Sorter 的两种存储：内存与文件
+
+小的排序全在内存里：aMemory 数组里放记录，记录以偏移串起来。大的排序写临时文件：每个 PMA（packed memory array）是文件里一段，块头记录数量与键范围。Sorting 的一切都在 vdbesort.c 里，另有 vdbesort.h 的声明。
+
+### sqlite3VdbeRecordCompare 与键
+
+比较一条记录与另一条记录用 sqlite3VdbeRecordCompare（由 KeyInfo 决定逐字段比较）。排序器的 MergeEngine 选最小者时就用它 —— 面覆盖页数、排序规则与 NULL 的处理。
+
+### sqlite3VdbeSorterInit 的参数
+
+sqlite3VdbeSorterInit(db, nField, pKeyInfo, ...)：告诉排序器键有几列（nField）、KeyInfo（排序规则）。返回 SorterCursor 的指针 —— VDBE 的游标就是排序器。
+
+### 临时文件的打开方式
+
+sqlite3OsOpen 打开了临时文件之后，排序器在其中写 run；文件大小可以超过内存。临时文件的删除由 OS 或 VFS 的临时文件机制处理（或 Close 时删）。
+
+### 排序器的内存布局
+
+内存中的块是一个连续数组：每条记录前有 4 字节的类型/长度信息；记录的偏移被记录在指针数组里。PMA 的结构与「SQLite record」同构，比较直接读 aKey 的字段。
+
+### 内存中每块的元数据
+
+每块还要记住「最早/最新的键」以便块间快速判断与裁剪 —— 这让「归并时选最小」不必每次都从头读块。
+
+## 一次操作里数据怎么变
+
+一次使用的顺序（文件头的硬约束）：Init() 建排序器 → 对每条记录 Write()（追加进内存）→ Rewind()（开始读）→ Rowkey()/Compare() → Next() 取下一个 → Close() 释放。Write 只能在 Init/Reset 与 Rewind 之间；Next/Rowkey/Compare 只能在 Rewind 与 Close/Reset 之间 —— 交错调用是未定义的。
+
+一次落盘：内存累积到阈值（pSorter->mxPmaSize 之类），就把其内容写成一个 PMA 到临时文件。记录按原样写进去，不排序（内存顺序）。
+
+一次归并：若只有 0 或 1 个 PMA，不需要真归并（读内存已排好）。多块时按 key 比较，从各块取最小者 —— 多路归并输出有序流。
+
+一次读记录：Rowkey 返回当前行的 rowid；Compare 与 pKey 比较。记录内容可「回读」（通过块内偏移读回原内容）。
+
+### 一次 PmaWrite 的流程
+
+Write 把一条记录（键加数据）追加到内存缓冲区：若当前 PMA 已超阈值 → 写盘成块、清空缓冲区；否则先把记录拷贝到内存。这一路径里还要考虑「记录太大只能到磁盘」的个例。
+
+### 一次归并的开始（Rewind）
+
+若没有产生过 PMA（内存够）：把内存里的记录用内存归并排好并建立迭代器。若有 PMA：读出每个块的头部（在临时文件里的偏移），建立 MergeEngine 的多路归并 —— 每个 reader 都是独立一块。
+
+### 一次 Next 的推进
+
+Next 拿当前最小者对应的 reader，把它向前推一条；再重新比较选出新的最小者。若某 reader 已耗尽，将它从归并里摘掉。
+
+### 一次 Close 的清理
+
+Close 关掉临时文件、释放所有 reader/merge 结构、释放 sorter。临时文件在排序结束（Close）时弃去 —— 文件存在期间可能有多个 run。
+
+### 一次「内存归并」的做法
+
+没有 PMA 时，把内存里的记录列表按比较器变成有序 —— 用一个指针数组（每个指针指向一条记录），qsort 它。排序结果读出来就是迭代器。
+
+### 一次大记录的边界
+
+一条记录大到装不进单个内存块：记录可能直接落盘（不能进内存），它成为一个独立 run —— 归并时同样以 reader 参与。
+
+## 边界与常见误解
+
+不负责「要不要排序」的判定（D06）、不负责索引扫描。
+
+边界：内存耗尽或磁盘写满 → SQLITE_NOMEM / SQLITE_FULL。排序器依赖临时文件，VFS 的 xOpen 要能开临时文件（MEMORY 临时存储时就没戏）。
+
+- 本页不管什么
+
+「要不要排序」的判定（D06）不在本页；索引扫描（F 组）不在本页。
+
+- 排序器的结果是临时流
+
+它是按 key 排好的临时数据，不是索引 —— 只活在这条语句期间。语句结束 Close 就没了。
+
+- 内存不够会出错
+
+若 VFS 的临时目录不可写（或设成 MEMORY 存储），排序器可能返回 SQLITE_FULL 或退化为浪费更多内存。
+
+- 排序不保证稳定性
+
+SQLite 的排序器对键相等的记录不保证保持原来的顺序 —— 要稳定排序得把额外的键加进 ORDER BY。
+
+### 并行的排序任务
+
+SortSubtask 的存在是为了在 VDBE 的 worker 线程上并行（SQLITE_MAX_WORKER_THREADS）—— 但排序的结果与单线程版本一致。
+
+### 排序器与索引的顺序
+
+排序器只输出有序流；要不要把它变成索引/结果行，是上层（select.c 或 build.c）的事。
+
+### 与内存 PRAGMA 的关系
+
+PRAGMA cache_size / temp_store：temp_store=MEMORY 会让临时文件也在内存 —— 排序器仍按同样逻辑；只是没有磁盘 I/O。
+
+### 排序块数量与归并深度
+
+块越多，归并的宽度越大（更多 reader 开销）。实现里对块数量有上限，超过时会先做一轮「合并若干块成一个块」（merge sort 的中间层）。
 
 ## 机制是什么
 

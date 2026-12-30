@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SQLite 外排排序器：VdbeSorter、PMA 与归并</title>
+<!-- viz: project=sqlite feature: sorter
+ source: src/vdbesort.c#sqlite3VdbeSorterInit
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">SQLITE / VDBE / SORTER</div>
+<h1>外排排序器：内存攒不下就落盘成 PMA 块，再归并</h1>
+<p class="sub">Init → 每行 Write → Rewind → Rowkey/Compare → Next → Close：接口调用顺序是硬约束。内存够就内存归并；否则落盘成若干 PMA 块，归并读出。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {t:'1. 它解决什么问题，接口怎么用',c:['两类场景：CREATE INDEX 要对大量键排序；带 ORDER BY 且索引不能满足、又没有 LIMIT 的 SELECT','调用顺序是硬约束：Init() → 每行 Write() → Rewind() → Rowkey()/Compare() → Next() → Close()','Write 只能在 Init/Reset 与 Rewind 之间；Next/Rowkey/Compare 只能在 Rewind 与 Close/Reset 之间'],mid:'sqlite3VdbeSorterInit / Write / Next / Close 是 VDBE 层的四个接口',foot:'源码全部在 vdbesort.c',n:'注释原文把这几种场景写死在文件头 —— 不是随便哪个排序都能用'},
+ {t:'2. PMA：Packed Memory Array',c:['记录先以未排序状态放在主内存里','内存占用不超过阈值：Rewind 时内存归并排序完成 —— 不产生临时文件','超出阈值：把这段内存写成临时文件里的一个 sort run（PMA 块）'],mid:'PMA 是「打包的内存数组」—— 一块装载若干记录的内存',foot:'随后 Rowkey/Next/Compare 直接从内存链表读取',n:'PMA 是 sorter 的核心数据单位'},
+ {t:'3. 归并：多个 PMA 块合成有序流',c:['若只产生 0/1 个 PMA，不需要真正归并（单个块内已排好）','多个块：按 key 比较取最小的 —— 多路归并（优先队列/逐块比较）','跨块的比较要能「翻回」记录内容：块内偏移等元数据'],mid:'归并输出的是有序的记录流，喂给 Rowkey/Next 给上层的 ORDER BY',foot:'写盘与归并都通过 VFS 的临时文件（pFile）',n:'「归并」在 vdbesort.c 里是 merge/iterator 的结构'},
+ {t:'4. 边界：排序器的内存与文件',c:['内存开销由 sortLen/PMA 大小控制','临时文件在 temp 或 VFS 的临时目录里','边界：不负责「要不要排序」的判定（D06）；不负责索引扫描'],mid:'Threat to correctness：记录可能被内存改写 —— 要「回读」记录内容',foot:'SortCtx 里抛给它几个字段：iECursor、regRowid、regKey、pOrderBy',n:'Sorter 通过 VDBE 的游标类型（SorterCursor）与指令交互'}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
