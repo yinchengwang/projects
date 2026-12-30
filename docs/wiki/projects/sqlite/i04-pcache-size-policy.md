@@ -2,7 +2,7 @@
 project: sqlite
 feature: pcache-size-policy
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/pcache.c
     symbols: [sqlite3PcacheSetCachesize, sqlite3PcacheGetCachesize, sqlite3PcacheSetSpillsize, sqlite3PcacheSize]
@@ -10,9 +10,141 @@ refs:
 
 # 页缓存容量策略
 
+<figure class="wiki-viz" data-viz="sqlite-i04-pcache-size-policy" data-kind="flow-chart" data-title="SQLite 页缓存容量策略：szCache、szSpill 与 PRAGMA cache_size"></figure>
+
 ## 一句话职责
 
 把"用户想要多大的缓存"这一个外部设定，换算成页缓存内部实际使用的两个页数阈值——缓存上限 `szCache` 与 spill 阈值 `szSpill`——并把换算结果推给底层可插拔缓存模块。
+
+## 先讲个场景
+
+应用执行 PRAGMA cache_size=-2000 想给 SQLite 2MB 缓存。这个整数要在 pcache.c 里变成两样东西：szCache（多少页）与 szSpill（超过多少页就开始换出）。正数按页数算，负数按 KiB 算 —— 换算集中在 numberOfCachePages 这一个函数里。
+
+场景一：内存受限的嵌入式设备。cache_size 给负数（比如 -2000），100 次页大小换算之后得到页数，再推给底层的 xCachesize。默认 4096 页大小、每页额外 100 字节左右，2MB 大约是 470 页。
+
+场景二：大 DELETE 事务不想中途换出。PRAGMA cache_spill=OFF 关掉 spill；或者 cache_spill 给一个比 pagecount 大的数，让 FetchStress 的 pagecount > szSpill 不成立。
+
+这一页讲三件事：两层口径（机制）、换算函数的细节（实现）、以及「传 0 表示查询」这种约定（取舍）。
+
+### 缓存大小是「页数」，不是「字节数」
+
+SQLite 的页缓存管理以页为最小单位：缓存里每一页是一个 PgHdr 加一块页大小的数据。所以「能放多少页」才是它真正需要的数 —— 用户给的页数或 KiB 要先折算成页数。这也解释了为什么负值换算的分母是 szPage+szExtra 而不是 szPage：每页占用的内存除了页数据还有 MemPage 等附加结构，算进来才接近真实占用。
+
+### spill 阈值与缓存上限的关系
+
+szCache 是「最多放多少页」，szSpill 是「超过多少页就开始换出脏页」。两者独立：缓存可以放 2000 页，但从第 1000 页起就开始写回旧页。不设 spill（或设得很大）会让内存一直涨到缓存上限；设得太小会让写事务中途频繁写盘。默认 szCache=100、szSpill=1 是给小库用的保守值。
+
+## 数据结构长什么样
+
+相关的结构、接口与常量：
+
+- **PCache 的两个字段**：int szCache（配置的容量，带符号）、int szSpill（换出阈值）；另有 pCache（底层对象指针）与 szPage、szExtra 两个换算依据。
+- **可插拔缓存接口 pcache2**：xFetch / xUnpin / xRekey / xTruncate / xDestroy / xCachesize / xShrink / xPagecount 等；默认实现是 pcache1。
+- **pcache1 侧字段**：pCache->nMax（页数上限）、n90pct = nMax*9/10（提前回收的阈值）、共享组 pGroup->nMaxPage、bPurgeable。
+- **换算常量**：上限 1000000000 页；nMax 的截断条件 0x7fff0000 - nMaxPage + nMax；初始 szCache=100、szSpill=1。
+- **调用链上的符号**：PRAGMA 层 → sqlite3BtreeSetCacheSize → sqlite3PcacheSetCachesize → pcache2.xCachesize → pcache1Cachesize。
+- **szSpill 的消费点**：sqlite3PcacheFetchStress 里的 pagecount > szSpill 判断。
+
+### 两个阈值各存一份
+
+szCache 与 szSpill 都是 int：正数表示页数，szCache 还可以是负数（表示 KiB）。换算后的页数没有单独字段，而是每次都现算 —— numberOfCachePages 是静态函数，靠 szCache、szPage、szExtra 三个字段计算。缓存实现对页数的回应存在 pcache1 的 nMax 与 n90pct 里；这两个字段只对 bPurgeable 的缓存有意义。
+
+### pcache2 接口的方法表
+
+可插拔缓存接口 sqlite3_pcache_methods2 决定上层调用哪个缓存实现。与容量有关的是 xCachesize(pCache, nPage) 与 xPagecount(pCache) —— 一个设上限、一个报当前页数。其余方法（xFetch/xUnpin/xRekey/xTruncate/xDestroy/xShrink）处理页的生命周期。sqlite3GlobalConfig.pcache2 是全局安装的这份方法表，默认指向 pcache1 的实现。
+
+### 每页的额外空间 szExtra
+
+szExtra 由 sqlite3PcacheOpen 的参数传入，是 pager 为每个页放的 MemPage 结构大小。它出现在换算公式的分母里，也出现在页缓存每次分配的字节开销里。也就是说：负值口径的换算看起来是 1024*|szCache|/(szPage+szExtra) 这样一行算术，但它实际表达的是「这个容量的缓存会占多少真的字节」。
+
+### nMax 与 n90pct
+
+pcache1Cachesize 把 n 写进 pCache->nMax（只有 bPurgeable 为真时），并维护 n90pct = nMax*9/10 —— 这是内部「开始回收」的提前量：缓存用到 90% 时就开始找可回收的页，而不是等到 100%。共享页组上的 nMaxPage 相加后超过 0x7fff0000 时会被截断，避免 int 溢出。
+
+### 溢出的截断与共享组
+
+pcache1 把页分配按组（PGroup）共享：同一个数据库的所有 pcache1 实例共用一个 PGroup，页可以从一组里互相借。nMaxPage 是整组的页数上限，由每个 pCache 的 nMax 加起来；pcache1Cachesize 里写明新 nMax 不能超过 0x7fff0000 - nMaxPage + nMax —— 这个上界让「所有组合计」的页数仍可安全加总。
+
+### 一次换算要读的三个数
+
+numberOfCachePages 每次调用都读 szCache、szPage、szExtra 三个字段。它把负值按字节换算成页数，超过 10 亿就钳住。这行代码被多个调用点复用：SetCachesize、SetSpillsize（返回值里取大者）、PercentDirty（分母）、GetCachesize。同一个换算只有一份实现，所以四处口径自动一致。
+
+### 空缓存时的取值
+
+numberOfCachePages 在 nCache 为 0 时直接返回 0（PercentDirty 的分母判空）。这个判断不只在除零时有用：pcache1 的页面数在一开始是 0，SetCachesize 下发后立刻查一次 numberOfCachePages 能拿到真实上限，而不是拿 0 去算百分比。另外 szCache>=0 的分支直接返回，不做上限钳位 —— 正数口径交给上层（PRAGMA 与 SetCachesize 的调用者）自己约束。
+
+### 溢出的截断与共享组
+
+pcache1 把页分配按组（PGroup）共享：同一个数据库的所有 pcache1 实例共用一个 PGroup，页可以从一组里互相借。nMaxPage 是整组的页数上限，由每个 pCache 的 nMax 加起来；pcache1Cachesize 里写明新 nMax 不能超过 0x7fff0000 - nMaxPage + nMax —— 这个上界让「所有组合计」的页数仍可安全加总。
+
+### 一次换算要读的三个数
+
+numberOfCachePages 每次调用都读 szCache、szPage、szExtra 三个字段。它把负值按字节换算成页数，超过 10 亿就钳住。这行代码被多个调用点复用：SetCachesize、SetSpillsize（返回值里取大者）、PercentDirty（分母）、GetCachesize。同一个换算只有一份实现，所以四处口径自动一致。
+
+## 一次操作里数据怎么变
+
+**一次设 cache_size**：① PRAGMA 层解析整数（正数页、负数 KiB）后调 sqlite3BtreeSetCacheSize；② sqlite3PcacheSetCachesize(pCache, mxPage) 原样存 szCache = mxPage；③ 调 numberOfCachePages(pCache)：szCache>=0 取它本身，否则 n = (-1024*(i64)szCache)/(szPage+szExtra)，超过 10^9 截断；④ 调 sqlite3GlobalConfig.pcache2.xCachesize(pCache->pCache, n)；⑤ pcache1Cachesize 在 bPurgeable 为真时把 n 写进 pCache->nMax，算 n90pct，更新 pGroup->nMaxPage，超过 0x7fff0000 截断。
+
+**一次设 spill 阈值**：sqlite3PcacheSetSpillsize(p, mxPage)：mxPage==0 完全不改；负值走同一换算公式；存 szSpill；返回 max(numberOfCachePages(p), szSpill)。
+
+**一次 FetchStress 的判断**：pagecount > szSpill 才进入 spill 分支 —— 等于阈值时不换出。
+
+**一次查询**：sqlite3PcacheGetCachesize 返回 numberOfCachePages(pCache)（换算后的页数），只在 SQLITE_TEST 构建里存在。
+
+### 一次 PRAGMA cache_size 的完整路径
+
+PRAGMA 解析出整数后，sqlite3BtreeSetCacheSize 把它交给 pager 的 sqlite3PcacheSetCachesize：szCache 存原始值（符号保留），numberOfCachePages 做换算，调 pcache2.xCachesize 通知底层。底层 pcache1Cachesize 在可回收缓存上设 nMax 与 n90pct，再累加到 pGroup->nMaxPage。如果此时缓存里已经有超过新上限的页，之后在 Fetch 时就会开始换出。
+
+### 一次 page count 的变化
+
+底层缓存每增加或丢弃一页，都会调 pCache->xPagecount 报告当前页数；pcache.c 把结果记进 pCache->nPage，pcache1 自己维护 nPage 计数。FetchStress 用这个页数跟 szSpill 比：大于它才 spill。所以同一个缓存里，pagecount 随分配上升，nMax 是它的天花板，n90pct 是提前回收的触发点。
+
+### 一次页大小变更的容量传递
+
+改变页大小时缓存要释放并用新页大小重开：原页数换算成近似字节容量再重算成新页数的过程由上层完成。src/main.c 的 sqlite3PageSize 与 sqlite3PagerSetPagesize 调用链里会把 cache_size 重新换算传给 pager，因为页越大每页越多字节，按字节口径的容量在新页大小下对应更少的页。
+
+### 一次 spill 边界的判断
+
+FetchStress 进入时先调 sqlite3PcachePagecount(pCache)，若 pagecount > pCache->szSpill 就进入换出分支：从脏链表里挑一个不带 NEED_SYNC 的页调 pager 写回。恰好等于阈值时不触发 —— 所以「szSpill 设为 0」不会「关闭 spill」（纯查询语义），再等于 szSpill 那一刻也不 spill。
+
+### 一次负值到页数的换算例子
+
+设页大小 4096、每页额外空间 100，cache_size = -2000（即约 2MB）：n = (-1024*(-2000)) / (4096+100) = 2048000/4196 ≈ 488 页。这就是为什么给负数时页大小变了容量也跟着变 —— 同一条 PRAGMA 在 8192 页大小上只会得到约 250 页。这一点也是「缓存上限是页数」这个设计带来的最直观后果。
+
+### 一次容量下发之后的连锁反应
+
+pcache1Cachesize 改了 nMax 与 n90pct 之后，下一次 Fetch 时：若已用页数超过 nMax，pcache1Fetch 会挤掉一个页（调 xUnpin 或直接复用）；若页数达到 n90pct，还会更早开始找可回收的页。也就是说一次 SetCachesize 调用并不立即释放任何页，它只是改了以后每个 Fetch 的判断依据。
+
+### 一次负值到页数的换算例子
+
+设页大小 4096、每页额外空间 100，cache_size = -2000（即约 2MB）：n = (-1024*(-2000)) / (4096+100) = 2048000/4196 ≈ 488 页。这就是为什么给负数时页大小变了容量也跟着变 —— 同一条 PRAGMA 在 8192 页大小上只会得到约 250 页。这一点也是「缓存上限是页数」这个设计带来的最直观后果。
+
+### 一次容量下发之后的连锁反应
+
+pcache1Cachesize 改了 nMax 与 n90pct 之后，下一次 Fetch 时：若已用页数超过 nMax，pcache1Fetch 会挤掉一个页（调 xUnpin 或直接复用）；若页数达到 n90pct，还会更早开始找可回收的页。也就是说一次 SetCachesize 调用并不立即释放任何页，它只是改了以后每个 Fetch 的判断依据。
+
+## 边界与常见误解
+
+- **以为 cache_size 传的就是页数**：负数表示 KiB，要先乘 1024 再除 (szPage+szExtra)；换算只在 numberOfCachePages 里发生。
+- **以为 szCache 读出的是原始值**：sqlite3PcacheGetCachesize 返回的是换算后的页数。
+- **以为 spill 阈值 0 等同于「一页都不换」**：传 0 表示「不修改」—— 注释明确写给查询用。
+- **以为 szSpill 就是上限**：判据是 pagecount > szSpill，等于阈值时不 spill —— 它是「上界：超过它才开始」。
+- **以为两条换算的入口会互相影响**：szSpill 的负值换算在 SetSpillsize 里自己做，不经过 numberOfCachePages 的 szCache 字段。
+- **以为返回值就是 szSpill**：SetSpillsize 返回的是 max(缓存页数, szSpill)，即有效 spill 大小。
+- **以为 pcache1 的 nMax 干嘛用都行**：只有 bPurgeable 为真的缓存才真正设置大小（内存库不设）。
+- **以为 n90pct 是用户参数**：它是内部回收判断用的 90% 阈值，由 nMax 推出，不是可配置项。
+
+### 测试构建里的查询接口
+
+sqlite3PcacheGetCachesize 被 #ifdef SQLITE_TEST 包住，只在测试构建里存在；它的调用方是 sqlite3PagerStats（把返回值放到 a[2]）。生产构建里没有这个查询：应用想知道当前缓存页数，只能走 PRAGMA cache_size（不传参数时返回）—— 由 PRAGMA 层自己经 numberOfCachePages 换算后返回页数，而不是返回原始的 szCache。
+
+### 换算公式里的除法取整
+
+负值的换算是整数除法，向下取整：2000*1024/4196 = 488.18 得 488。这个向下取整与 PRAGMA 文档说的「大约」是一致的。上限 10 亿页同样是一个硬钳位 —— 防止用户给一个巨大负数时 (i64) 的乘积把 n 撑到 int 溢出。同理 SetSpillsize 的负值换算也是整数除法且没有钳位 —— 这在不常见的大值下可能溢出，调用方应给合理范围。
+
+### 换算公式里的除法取整
+
+负值的换算是整数除法，向下取整：2000*1024/4196 = 488.18 得 488。这个向下取整与 PRAGMA 文档说的「大约」是一致的。上限 10 亿页同样是一个硬钳位 —— 防止用户给一个巨大负数时 (i64) 的乘积把 n 撑到 int 溢出。同理 SetSpillsize 的负值换算也是整数除法且没有钳位 —— 这在不常见的大值下可能溢出，调用方应给合理范围。
 
 ## 机制是什么
 

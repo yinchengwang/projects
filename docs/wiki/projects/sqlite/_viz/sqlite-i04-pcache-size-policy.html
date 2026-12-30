@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SQLite 页缓存容量策略：szCache、szSpill 与 PRAGMA cache_size</title>
+<!-- viz: project=sqlite feature: pcache-size-policy
+ source: src/pcache.c#sqlite3PcacheSetCachesize
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">SQLITE / PCACHE / SIZE</div>
+<h1>页缓存容量：一个数换算成两个门槛</h1>
+<p class="sub">PRAGMA cache_size 的正数按页数、负数按 KiB；pcache.c 把 szCache 交给 numberOfCachePages 换算，再把页数推给底层 xCachesize。spill 阈值另有自己的口径，传 0 表示只查询不改。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {t:'1. 两层口径：用户给一个数，内部存两个字节',c:['PRAGMA cache_size 的正数是页数，负数是 KiB；冷库里 szCache 与 szSpill 都是 int','换算集中在静态函数 numberOfCachePages：>=0 直接用；<0 用 -1024*|szCache|/(szPage+szExtra)','结果钳到 1000000000 页上限；分母是 szPage+szExtra，算进每页附加空间'],mid:'szExtra 是每页额外空间（pager 的 MemPage），负值口径因此对应真实内存成本',foot:'sqlite3PcacheOpen 里初值 szCache=100、szSpill=1。',n:'spill 阈值也有独立的负值换算：mxPage = (int)(-1024*mxPage/(szPage+szExtra))。'},
+ {t:'2. 设置上限：sqlite3PcacheSetCachesize 两步',c:['原样存 szCache = mxPage（保留符号）','再调 sqlite3GlobalConfig.pcache2.xCachesize(pCache, numberOfCachePages(pCache))','传给底层的是页数不是字节数 —— 字节口径在管理层折算掉了'],mid:'默认实现 pcache1Cachesize：仅 bPurgeable 为真时生效，写入 nMax 并维护 n90pct = nMax*9/10',foot:'同时更新共享组 pGroup->nMaxPage；超过 0x7fff0000 的部分要截断。',n:'sqlite3PcacheGetCachesize 返回换算后的页数（不是原始 szCache），只在 SQLITE_TEST 构建里存在。'},
+ {t:'3. spill 阈值：传 0 只查询，返回值取大者',c:['sqlite3PcacheSetSpillsize(p, mxPage)：mxPage 为 0 不动任何设置，等于查询','负值走字节口径；之后 szSpill = mxPage','返回 max(numberOfCachePages(p), szSpill) —— 有效 spill 大小'],mid:'FetchStress 里的判据是 pagecount > szSpill 才 spill：等于 szSpill 时不触发',foot:'sqlite3BtreeSetSpillSize 的注释也写明「传 0 是查询当前阈值的方式」。',n:'sqlite3PcacheSize 返回 sizeof(PCache)，供 pager 的 sqlite3PagerOpen 算额外空间。'},
+ {t:'4. 调用链与参数传递',c:['PRAGMA 层把 cache_size 的整数转成页数或 KiB 后调 sqlite3BtreeSetCacheSize','pager 层再调 sqlite3PcacheSetCachesize；页大小变更时容量要重新传递','xFetch/xUnpin 之外，xCachesize 是 pcache2 可插拔接口的又一个方法'],mid:'可插拔缓存接口：pcache1 是默认实现，nMax 是它的页数上限',foot:'pcache1 的 n90pct 用于内部回收判断：缓存用到 90% 时提前开始回收。',n:'szSpill 的消费点只有一个：sqlite3PcacheFetchStress 的判断。'}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
