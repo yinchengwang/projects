@@ -2,7 +2,7 @@
 project: sqlite
 feature: tokenizer
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/tokenize.c
     symbols: [sqlite3GetToken, sqlite3RunParser, sqlite3IsIdChar]
@@ -10,13 +10,83 @@ refs:
 
 # 词法分析器
 
+<figure class="wiki-viz" data-viz="sqlite-b01-tokenizer" data-kind="flow-chart" data-title="SQLite 词法分析器：类别查表、记号扫描与驱动循环"></figure>
+
 ## 一句话职责
 
 词法分析器把一段 SQL 文本切成一串记号（token），逐个喂给 Lemon 生成的语法分析器；同时负责判定一个词是关键字还是普通标识符。
 
+## 先讲个场景
+
+假设你刚在 sqlite3 里敲了一句 `SELECT count(*) FROM t WHERE name = 'bob';`。数据库拿到的只是一串字节，它要在动手执行之前先弄明白：哪几个字节构成 `SELECT`、哪一个构成 `count`、括号和星号各是什么、`'bob'` 是一个值而不是五个符号。干这件活的只有 `src/tokenize.c` 里的一个函数 `sqlite3GetToken()` —— 给它一个字节指针，它告诉你「这个记号有多长」并把类型写进输出参数。
+
+词法分析器的问题是每天都有的：注释里的引号不能被当成字符串开始，数字后面紧跟字母得判成非法记号，`WINDOW` 在某些位置是关键字、在另一些位置只是个列别名。这一页就讲：字节怎么被分类、扫描器怎么把字节切成记号、驱动循环怎么把记号推进 Lemon 生成的自动机，以及那些上下文相关的关键字怎么消歧。
+
+这条路径上还有一个容易被忽略的细节：输入是逐字节读的，所以扫描器必须自己决定「已经看过的」、「正在看的」、「还要前瞻的」各占几个字节。引号字符串要看下一个字节是不是同一个定界符以判断转义；`<` 要看后一个字节是 `=`、`>` 还是 `<` 才能定出比较、不等于、左移三种运算符；`x` 要看后一个字节是不是单引号才能知道这是 BLOB 字面量还是标识符。所有这些判断都只靠指针 `z` 与固定的偏移，不分配内存、不建节点 —— 这也是它能把每条 `sqlite3_prepare` 的固定开销压得很低的原因。
+
+## 数据结构长什么样
+
+词法层没有复杂的数据结构，只有一张表、两个函数和几个记号常量：
+
+- **`aiClass[]`**：256 字节的数组，把每个字节值映射为一个 `CC_*` 类别。ASCII 与 EBCDIC 各有一份初始化式；类别值从 0 到 30，`CC_NUL` 为 29、`CC_BOM` 为 30。`sqlite3CtypeMap[]`（`src/global.c`）是另一张 256 字节属性表，`IdChar` 宏用它判定「能否出现在标识符里」，掩码 `0x46` 是字母数字位与 `0x40`（非字母数字但可作标识符字符，如 `$`）的组合。
+- **`TK_*` 常量**：记号类型，取值由 `src/parse.y` 的 `%token` 声明顺序决定。文法末尾明确要求 `TK_SPACE`、`TK_COMMENT`、`TK_ILLEGAL` 是最后三个记号 —— 驱动循环正是靠这个数值顺序判断「这个记号要不要走空白/注释/非法分支」。
+
+### 记号在栈上
+
+一次词法调用产生的记号由调用方持有：`sqlite3RunParser()` 里有一个 `Token sLastToken` 结构，只含「文本指针 `z` + 字节数 `n`」两个字段。每个被推给解析器的记号都先把 `zSql` 与长度写进它，再把它传下去 —— 解析器拿到的不是拷贝出来的字符串，而是指向原始 SQL 文本的一段视图。这意味着 SQL 文本在整条解析期间必须保持存活，这也是 `sqlite3Prepare` 在输入没有 NUL 结尾时要先 `sqlite3DbStrNDup` 复制一份的原因。
+
+### 一节 256 项的类别表
+
+`aiClass[]` 的每一项只有一个字节，取值就是 `CC_*` 之一。ASCII 下表里写死的只是少数特殊字符，其余都是通用类别；EBCDIC 的 `CC_X`、`CC_KYWD0` 等取值与 ASCII 一一对应，但给的初始化式完全不同。表头注释还留下一条实现约束：为了让编译器连查表都省不掉，各 `CC_*` 值必须是小整数、且都在同一个 `switch` 里出现过 —— 否则编译器可能把 `switch` 编成二分查找。
+
+### 解析引擎不是结构体，是一块不透明内存
+
+`sqlite3Parser(pEngine, tokenType, token)` 里的 `pEngine` 是 Lemon 生成的解析器句柄：栈上版本由 `sqlite3ParserAlloc` 用 `sqlite3Malloc` 分配、析构走 `sqlite3ParserFree`；栈内版本直接用 `sqlite3ParserInit` / `sqlite3ParserFinalize`，不碰堆。词法层从不读它的内部字段，只把记号按顺序喂进去，所有状态转换都在自动机内部完成 —— 这正是「记号流」这个接口的全部含义。
+
+### 记号常量的排布
+
+`TK_*` 的数值不是任意的：`%token` 的声明顺序决定它，而 `TK_SPACE`、`TK_COMMENT`、`TK_ILLEGAL` 必须排在最后（`src/parse.y` 末尾的注释明说「parser depends on this」）。`sqlite3RunParser()` 的快速分流就建立在这个顺序上：`tokenType>=TK_SPACE`（窗口函数未裁剪时是 `>=TK_WINDOW`）才进空白/注释/非法分支。所以一旦有人重排了 `%token`，这个比较就会悄悄失效 —— 词法层与文法之间的这份隐式契约，只靠那行注释维系。
+
+## 一次操作里数据怎么变
+
+以解析 `SELECT a FROM t` 的第一轮为例：`zSql` 指向字符串开头，`tokenType` 是指向局部变量的指针。
+
+① `n = sqlite3GetToken(zSql, &tokenType)` 进入函数，读 `aiClass[zSql[0]]`，首字母 `S` 应落到关键字首字母一类；② 它沿关键字分支收集字母，若后面没有混入非关键字字符，就调 `keywordCode()` 查哈希表，把 `tokenType` 写成 `TK_SELECT`、返回长度 6；③ 回到 `sqlite3RunParser()`：`mxSqlLen -= 6`，`tokenType` 不在尾部区间，于是把 `zSql` 和 6 存进 `pParse->sLastToken`，调 `sqlite3Parser(pEngine, TK_SELECT, sLastToken)` 推自动机；④ 成功后 `zSql += 6`、`lastTokenParsed = TK_SELECT`，循环进入下一轮，读到空格时走「跳过」分支不推自动机，再读到 `a` 时返回 `TK_ID`。
+
+每轮都会变的只有两个指针：`zSql` 前进，`pEngine` 内部的自动机状态被推进一步。`n` 若为 0 而类型不是空格，说明落到了 NUL 或非法记号 —— `TK_ILLEGAL` 会被 `sqlite3ErrorMsg` 转成 `unrecognized token` 报错退出，`TK_QNUMBER` 例外，被放行。
+
+### 读到一个注释时循环做了什么
+
+设 `zSql` 指向 `--`：`aiClass[0x2d]` 是 `CC_MINUS`，扫描器看第二个字节也是 `-`，于是循环到换行或字符串结尾，返回长度与 `TK_COMMENT`。回到驱动循环：`mxSqlLen -= n`，记号类型落在尾部区间，进入那四类处理 —— 若 `db->init.busy` 为真或 `SQLITE_Comments` 置位则跳过这段，否则按非法记号报错。注意这一步不是在扫描器里做的：扫描器不管「这个注释要不要保留」，它只负责把注释这一段切出来。
+
+### 遇到被降级的关键字时
+
+设输入是 `SELECT x OVER FROM t` 里的 `OVER`：`sqlite3GetToken` 先把它当关键字扫出，但 `sqlite3RunParser` 在尾部处理阶段把 `TK_OVER` 交给 `analyzeOverKeyword()`；它检查前一个记号 `lastTokenParsed` 是不是 `TK_RP`，不是，于是返回 `TK_ID`。记号类型在送去 `sqlite3Parser` 之前被改写，解析器看到的已经是一个普通标识符，因此不会把它当成窗口函数的 `OVER` 子句。整个过程没有额外分配，只是改了局部变量 `tokenType` 的取值。
+
+### 从一个数字记号看长度如何累加
+
+设 `zSql` 指向 `123.45e6`：`aiClass['1']` 是 `CC_DIGIT`，进数字分支后扫描器先把记号类型定为 `TK_INTEGER`，然后逐字符往后看 —— 看到小数点就把类型升级为 `TK_FLOAT`，看到 `e` 且后面是数字（或带正负号的数字）再把类型确认为 `TK_FLOAT`，继续扫完指数部分。函数返回的是整段 8 个字节的长度；如果扫完后下一个字节仍是 `IdChar`（比如 `123abc`），类型被改写为 `TK_ILLEGAL` 并继续前进，把整个词一起切出来报错。
+
+## 边界与常见误解
+
+- **以为词法分析会构造语法树**：`sqlite3GetToken()` 只返回记号长度与类型，树由 Lemon 生成的 `sqlite3Parser()` 通过归约动作构造（`src/parse.y` 里的动作代码），词法层不建树，也不做名字解析。
+- **以为关键字是固定的**：`WINDOW`、`OVER`、`FILTER` 三个词要先看上下文 —— `WINDOW` 后面得跟标识符且有 `AS`，`OVER` 前一记号得是右括号，否则降级为 `TK_ID`；`%fallback` 做不到这种条件判定，所以另写了三个静态函数。
+- **以为未闭合的 C 注释会报错**：扫描器在字符串结尾停下，仍返回 `TK_COMMENT` 且长度止于结尾，不会被当作 `unrecognized token`。
+- **以为非法字符会被跳过**：`sqlite3RunParser` 直接报错终止整条语句的解析，跳过会让后面的记号错位。
+- **以为超长 SQL 会被词法层截断**：`mxSqlLen` 扣减为负时报 `SQLITE_TOOBIG` 并退出，词法层只负责发现超限，不负责截断。
+- **以为数字后面跟字母还能是一个记号**：数字分支结束后若紧跟 `IdChar`，记号类型被改写为 `TK_ILLEGAL`。
+
+- **以为 BOM 会被当成非法字符**：`CC_BOM` 分支在 `z[1]==0xbb && z[2]==0xbf` 时直接返回长度 3、类型 `TK_SPACE`，然后被驱动循环当空白跳过。
+- **以为 `sqlite3GetToken` 返回的就是记号类型**：类型通过输出参数 `*tokenType` 给出，返回值是消耗的字节数。NUL 的情况返回 0，调用方必须结合 0 判断是否到达输入结尾。
+- **以为 `--` 只导向注释**：同一个 `CC_MINUS` 分支里，第二个字节是 `>` 时返回 `TK_PTR`（`->` 或 `->>`）。
+
 ## 机制是什么
 
+### 边界：只管切词与关键字
+
 边界（依据条目 `boundary`）：负责把 SQL 文本切分成记号流（标识符、字面量、运算符、注释），以及关键字与标识符的区分；不负责语法树的构造（B02），不负责名称到对象的解析（B03）。
+
+### 一个文件、三个函数
 
 整个机制由 `src/tokenize.c` 一个文件承载，核心是两个对外函数加一个字符分类辅助函数：
 
@@ -24,7 +94,11 @@ refs:
 - `sqlite3RunParser()`：驱动循环。它反复调用 `sqlite3GetToken()` 取下一个记号，做完空白/注释/长度/中断等预处理后调用 `sqlite3Parser()` 把记号推进 LALR(1) 自动机。
 - `sqlite3IsIdChar()`：把文件内的 `IdChar` 宏对外暴露，供 `src/alter.c`、`src/main.c` 与本文件内的归一化代码使用。
 
+### 记号类型的数值顺序有意义
+
 记号类型最终都落到 Lemon 文法定义的 `TK_*` 常量上。`src/parse.y` 的 `%token` 声明顺序决定了这些常量的数值大小关系，文法末尾有一条明确约束：
+
+### 关键字与标识符的两级区分
 
 > The TK_SPACE, TK_COMMENT, and TK_ILLEGAL tokens must be the last three tokens. The parser depends on this.
 
