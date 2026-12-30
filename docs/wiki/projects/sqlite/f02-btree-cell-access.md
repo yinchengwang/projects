@@ -2,7 +2,7 @@
 project: sqlite
 feature: btree-cell-access
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/btree.c
     symbols: [sqlite3BtreePayload, sqlite3BtreePayloadChecked, sqlite3BtreePayloadSize, accessPayload]
@@ -10,9 +10,130 @@ refs:
 
 # B-tree 单元与记录访问
 
+<figure class="wiki-viz" data-viz="sqlite-f02-btree-cell-access" data-kind="flow-chart" data-title="SQLite B-tree 单元访问：CellInfo、本地段与溢出链"></figure>
+
 ## 一句话职责
 
 把「游标当前指向的某个 B-tree 单元」翻译成「一段可以直接交给上层的字节」：先在页内定位并解析单元头（得到 payload 总长与本地留存长度），再按需把散落在溢出页上的字节拼接回连续缓冲区。
+
+## 先讲个场景
+
+你在 SQL 里读一列，读到的值来自「游标当前指向的那个 B-tree 单元（cell）」：一段在磁盘上变长的字节。单元有单元头（payload 长度 varint；表 B-tree 还有 rowid varint）加 payload 本身。但 payload 不一定全落在这一页：太长的记录会把尾部切到一串溢出页上，页内只留前一段，单元头末尾再追加 4 字节的溢出页号。
+
+所以「读一个单元的 payload」是两件事叠加：先在页内定位并解析单元头得到 nPayload、nLocal、pPayload、nSize；再由 accessPayload 按 offset/amt 从「本地段 + 溢出链」取字节。这一页讲的就是这两步，以及它上面的记录格式怎么接。
+
+记录（record）格式建在单元之上：表单元 payload 本身是「记录头长度 varint + 一串 serial type + 各字段值」。OP_Column 读单列时走 sqlite3BtreePayloadFetch 的本地零拷贝路径，只有记录大到溢出才回退到 sqlite3BtreePayload 读进缓冲区。
+
+内页（internal page）的单元同样有 cell index 数组：每个单元头以 4 字节子页指针开头，后面是键（键本身不计入 key）。这一层是 B-tree 结构（F 组）与记录格式（f10）之间的桥：单元层只管把字节读出来，解释成「第几列」是记录层的事。
+
+## 数据结构长什么样
+
+访问一个单元的状态集中在两处：
+
+- **CellInfo**（每个单元的解析结果）：nPayload（payload 总字节数）、nLocal（本地留存字节数）、pPayload（payload 首字节指针）、nSize（单元总长）。
+- **BtCursor**：ix（当前单元在页内的下标）、info（CellInfo 缓存）、aOverflow[]（溢出页号缓存，给随机偏移读取省去重走链表）、pPage、pBtree。
+
+几个由页大小决定的常量：maxLocal = (usableSize-12)*64/255 - 23、minLocal = (usableSize-12)*32/255 - 23、maxLeaf = usableSize - 35、minLeaf 同 minLocal；BT_MAX_LOCAL = 65501、MX_CELL_SIZE(pBt) 是 pageSize - 8。usableSize = pageSize - 每页预留字节，打开时若 usableSize < 480 直接判为损坏页。
+
+### 页类型决定用哪套常量
+
+btreeParseCellPtr（表叶单元）、btreeParseCellPtrNoPayload、btreeParseCellPtrIndex 三者在 zeroPage 时挂到 MemPage.xParseCell 上；叶表页用 minLeaf/maxLeaf，其余用 minLocal/maxLocal。页头有 cell index 数组，每项是 2 字节偏移，findCellPastPtr 宏按 aDataOfst + (maskPage & get2byteAligned(&aCellIdx[2*I])) 取址。
+
+### 溢出链的形态
+
+一串溢出页，每页前 4 字节是下一页页号，其余 usableSize-4 字节是数据；链表尾用 0 结束。首个溢出页号写在单元头末尾（get4byte(&aPayload[nLocal])）。
+
+### 游标上的缓存
+
+BtCursor.aOverflow[] 缓存最近走过的溢出页号（pCur->aOverflow 与 pCur->nOverflow），让「按偏移随机读」不必每次从头重走链表。
+
+### maxLocal 与 minLocal 是怎么来的
+
+公式是 (usableSize-12)*64/255-23 与 (usableSize-12)*32/255-23：前者是「页最多能装多少本地字节」，后者是「至少留多少」。对 4096 页、无预留可用字节的库，算出 1002 与 476 左右——溢出时按「尽量少浪费溢出页空间、本地量落在两者之间」的策略取 nLocal。
+
+### 样式模板扩展
+
+读取时 SQLite 先取到 aPayload[0]，解析 varint 串出 serial type 列表并累加到第一个值偏移。这些都在记录层（f10），单元层只保证 pPayload 与 nPayload 是准的。
+
+### 单元头三个形态
+
+btreeParseCellPtr（表叶单元）：先读 payload 长度 varint，再读 rowid varint（存进 pInfo->nKey）。btreeParseCellPtrIndex（索引单元）：只读 payload 长度，nKey = nPayload。btreeParseCellPtrNoPayload（无 payload 的形式，用于 overflow-only 页的扫描）：只读长度。三者共用同一个 CellInfo 结果结构。
+
+### MemPage 上的几个字段
+
+MemPage 带 nCell（单元个数）、nFree、cell offset 区（aCellIdx）、leaf、intKey、maxLocal/minLocal 等；xParseCell 是函数指针，zeroPage 时按页类型设置。
+
+### BtShared 的常量
+
+BtShared 上 minLocal、maxLocal、minLeaf、maxLeaf 四个页容量常量在 sqlite3BtreeOpen 里按 usableSize 算出；usableSize = pageSize - 保留字节数，小于 480 直接判损坏。cell 大小上限 MX_CELL_SIZE(pBt) = pageSize - 8。
+
+### 一个具体例子
+
+页大小 4096、无预留时，usableSize = 4096，maxLocal = (4096-12)*64/255-23 = 1001，minLocal = (4096-12)*32/255-23 = 489。若 nPayload 是 1500，超出 maxLocal，于是按「尽量少浪费溢出页」的规则取一个落在 [minLocal, maxLocal] 的 nLocal（本页只留 start 这一段），剩余部分走溢出页。溢出页容量 ovflSize = usableSize-4 = 4092。
+
+### 两种游标与名为 info 的缓存
+
+BtCursor 分表游标与索引游标（intKey 字段区分），都带 info 这个 CellInfo 缓存。getCellInfo 的判据是 info.nSize==0：零表示尚未解析，非零表示可以直接复用。cur->ix 是当前单元在页内 cell index 数组里的下标（0 起）。
+
+### 页头里的单元索引
+
+页头之后是 nCell 个 2 字节的偏移（aCellIdx），按单元在页内的逻辑顺序排列；查找第 i 个单元时用 findCellPastPtr 取偏移，再 btreeParseCell 解析。
+
+## 一次操作里数据怎么变
+
+一次读命令的路径是：① sqlite3BtreePayload(pCur, offset, amt, pBuf)：断言游标 CURSOR_VALID，必要时调 getCellInfo（info.nSize==0 才重新 btreeParseCell 解析）；② accessPayload(pCur, offset, amt, pBuf, 0)：先查 pCur->ix >= pPage->nCell 判损坏，再查本地段不越过 aData[usableSize]；③ 若 offset < nLocal 则从 aPayload[offset] 拷 min(amt, nLocal-offset) 字节，剩下的 amt 减去 nLocal 进入溢出链；④ 溢出链每页有效字节 ovflSize = usableSize-4，下一页号取自前 4 字节；nextPage > nPage 报 SQLITE_CORRUPT_BKPT；offset >= ovflSize 时只取页号、优先查 aOverflow 缓存；⑤ 返回拼接好的字节。
+
+### 列读取的两条路
+
+OP_Column 先试 sqlite3BtreePayloadFetch：若整条记录都在本地（nPayload == nLocal），直接拿指针零拷贝；否则调 sqlite3BtreePayload 把整条读进缓冲区，再按 serial type 逐字段定位。
+
+### 写的时候
+
+sqlite3BtreePutData 走 accessPayload 的 eOp 非 0 分支；写入同样先过本地段再进溢出链，还要先把页面置为可写（pager 的 Write）。
+
+### 溢出链遍历的一个片段
+
+accessPayload 的循环里：nextPage 取自当前溢出页前 4 字节（第一页取自单元头末尾）；offset >= ovflSize 时只跳过整页取下一页号，不读内容——这正是 aOverflow 缓存有价值的地方；offset < ovflSize 时拷贝 min(amt, ovflSize-offset) 到 pBuf，推进 offset 与 pBuf，amt 减掉拷贝量；下一次再按页号取下一页。
+
+### 读到 nLocal 之外的偏移时
+
+offset 先用 nLocal 减掉，剩余偏移落到溢出链上；ovflSize = usableSize - 4。循环里每次都先看 offset >= ovflSize：是则只跳过整页取下一页号（查 aOverflow 缓存或 getOverflowPage），否则拷 min(amt, ovflSize-offset) 字节并推进指针与 amt。链表走到尾（页号 0）时若 amt 还剩就说明记录被截断，报损坏。
+
+### 读长记录时的两段拷贝
+
+sqlite3BtreePayload 先按 amt 分配缓冲区（由调用方给 pBuf），再分本地段与溢出段两截拷入；SQLite 内部为 OP_Column 准备缓冲区用的就是 sqlite3VdbeMemGrow 之类的辅助。
+
+### 从 OP_Column 看一次读
+
+OP_Column 拿到游标与列号后，先 sqlite3BtreePayloadFetch(cur, &n) 询问整条记录是否在本地：pCell = aPayload 当 n 等于 nPayload 时直接给指针。若记录溢出则 sqlite3BtreePayload 读进 Mem 缓冲区，再按 serial type 表算出该列在记录中的偏移与长度。
+
+### 读整条 payload 的入口
+
+sqlite3BtreePayload(pCur, offset, amt, pBuf) 先断言游标处于 CURSOR_VALID，再 getCellInfo；随后调 accessPayload(pCur, offset, amt, pBuf, 0)（0 是读）。它的检查版本 sqlite3BtreePayloadChecked 在调用前还验证游标是否有效、是否需要自动定位，供 sqlite3VdbeMemFromBtree 之类的调用方使用。
+
+### 读取一个字段的终点
+
+accessPayload 返回后，OP_Column 从 buf 里按记录层给出的偏移取出该列字节并构造 Mem。
+
+## 边界与常见误解
+
+- **以为 payload 一定全在那一页**：> maxLocal 时会切到溢出页，单元头末尾还带着 4 字节溢出页号。
+- **以为单元位置是顺序扫描出来的**：页头有 cell index 数组，每个单元用 2 字节偏移定位（findCellPastPtr 宏）。
+- **以为 getCellInfo 每次都重新解析**：info.nSize==0 才重新解析，否则复用缓存。
+- **以为溢出页整页都是有效字节**：每页前 4 字节是下一页号，有效内容只有 usableSize-4。
+- **以为索引与表的单元头相同**：索引单元头只有 payload 长度，内部节点还前置 4 字节子页指针。
+- **以为小页无害**：usableSize < 480 直接判为损坏页。
+
+- 以为 nKey 与 nPayload 不同：索引单元的 nKey 就等于 nPayload（无 rowid）。
+- 以为 payload 大小超过页大小就没法存：溢出链把它串到别的页上。
+- 以为 btreeParseCell 每次都被调：getCellInfo 用 info.nSize==0 当缓存门闩。
+- 以为页内单元是紧挨着的：实际可能留空隙，靠 cell index 数组的偏移定位。
+
+- 以为 accessPayload 的报错是通用 IO 错误：它返回 SQLITE_CORRUPT_PAGE / SQLITE_CORRUPT_BKPT，表示页布局不符合 getCellInfo 的预期。
+- 以为两种取 payload 的入口等价：PayloadFetch 只在整条记录本地时才可用，否则必须 Payload 进缓冲。
+
+- 以为 CellInfo 的字段可以在调用间随便改：它是由 btreeParseCell 解析写出的缓存，下游只读它。
+- 以为索引单元的 rowid 也在 payload 里：索引单元头并不带 rowid；nKey = nPayload。
 
 ## 机制是什么
 
