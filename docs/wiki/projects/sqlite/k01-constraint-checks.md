@@ -2,7 +2,7 @@
 project: sqlite
 feature: constraint-checks
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/insert.c
     symbols: [sqlite3GenerateConstraintChecks]
@@ -12,9 +12,159 @@ refs:
 
 # 约束检查
 
+<figure class="wiki-viz" data-viz="sqlite-k01-constraint-checks" data-kind="flow-chart" data-title="SQLite 约束检查：DDL 登记与写入期的四类约束"></figure>
+
 ## 一句话职责
 
+约束检查分两半：DDL 阶段（CREATE TABLE 解析时）把约束登记进 Table/Column/Index 对象；写入阶段（INSERT/UPDATE 编译时）由 sqlite3GenerateConstraintChecks 为这些约束生成 VDBE 指令。四类约束是主键、唯一、NOT NULL、CHECK。
+
+## 先讲个场景
+
+场景一：CREATE TABLE t(a NOT NULL, b UNIQUE) —— 登记 NOT NULL 到列上、UNIQUE 变成一个索引。
+
+场景二：INSERT INTO t VALUES(NULL, 1) —— 写入期检查 a 为 NULL，冲突策略触发报错或跳过。
+
+场景三：INTEGER PRIMARY KEY 的表 —— 主键就是 rowid，不建索引也不查它。
+
+这一页讲三件事：两阶段与常量（机制）、按约束类型生成的指令（实现）、以及索引存储与索引外键归别组（取舍）。
+
+### 约束检查为什么分两半
+
+CREATE TABLE 时只做「登记」：NOT NULL 记到列、CHECK 记到表上的表达式列表、主键记成 iPKey 或一个索引。真正「检查」发生在写入期（INSERT/UPDATE 编译时）—— 因为约束要比较的值那时才在寄存器里。登记一次，每次写入都生成一次指令。
+
+### 五类冲突策略的分工
+
+OE_Abort 回滚当前语句（默认）；OE_Fail 停在该行、保留前文已做的；OE_Ignore 跳过冲突行；OE_Replace 删掉冲突行再插；OE_Rollback 整事务回滚。它们不是不同的检查，而是「检查发现冲突后跳去哪里」的差别。
+
 本页负责 SQLite 在写入路径上「生成并执行约束检查」的代码：主键（rowid / INTEGER PRIMARY KEY / WITHOUT ROWID 表的主键索引）、唯一约束、NOT NULL、CHECK 四类约束的检查代码在哪里生成、约束冲突时按哪种冲突解决策略处置、以及这些检查在 DDL 阶段是如何被登记进模式对象的。索引键的实际存储（B-Tree 与索引页）、外键约束检查、触发器分别由别的小组负责，不在本页范围内。
+
+## 数据结构长什么样
+
+冲突解决常量（sqliteInt.h）：OE_None（未指定）、OE_Rollback（整事务回滚）、OE_Abort（回滚当前语句）、OE_Fail（停在该行不撤销前文）、OE_Ignore（跳过冲突行）、OE_Replace（删冲突行再插）。
+
+Table 的约束登记：pCheck（CHECK 表达式列表）、iPKey（INTEGER PRIMARY KEY 列号，-1 没有）、aCol（列：notNull、pDflt、zCnName）。Column 的 notNull 决定 NOT NULL 检查。
+
+注册入口：sqlite3AddNotNull、sqlite3AddCheckConstraint、sqlite3AddPrimaryKey（build.c）。解析规则：parse.y 的 ccons/tcons。
+
+### Table 上的约束字段
+
+Table：pCheck（CHECK 表达式列表，ExprList）、iPKey（INTEGER PRIMARY KEY 的列号，-1 表示没有）、aCol（列数组）、pIndex（索引链）、nCol。Table 的结构决定了所有约束检查的出发点。
+
+### Column 的字段
+
+Column：zCnName（列名）、eType（类型）、notNull（NOT NULL 标记）、pDflt（默认值 Expr）、colFlags（列标志位）。NOT NULL 检查就是读这一位。
+
+### Index 的字段
+
+Index：zName、aiColumn（列号数组）、aiRowLogEst、onError（冲突策略）、aSortIdx（排序）、azColl（排序规则）、nColumn。唯一约束变成一个 Index，冲突检查走索引。
+
+### 主键索引与 WITHOUT ROWID
+
+INTEGER PRIMARY KEY 时主键就是 rowid（iPKey >= 0），不建索引。其他主键（包括 WITHOUT ROWID 表的）建一个 SQLITE_IDXTYPE_PRIMARYKEY 索引，检查时查它。
+
+### pCheck 是 ExprList
+
+Table.pCheck 是个 ExprList（多个 CHECK 表达式串在一条链上）。每一条对应 CREATE TABLE 里一个 CHECK 子句；它的 tok 指向表达式在 SQL 文本里的位置。
+
+### onconf 与语句级 ON CONFLICT
+
+每个约束在定义时带一个 onconf（来自该约束的 ON CONFLICT 子句）；语句级有 INSERT OR REPLACE 这类指定。生成检查代码时取「约束的 > 语句的 > OE_Abort」。这个优先级就是冲突策略的继承链。
+
+### 唯一索引与主键索引的标签
+
+Index 的 indexFlags：唯一约束生成的索引（自动名 sqlite_autoindex_表_N）、主键索引（SQLITE_IDXTYPE_PRIMARYKEY）、UNIQUE 索引。类型标签决定「冲突时能不能被 OR REPLACE 处理」。
+
+### Expr 与约束的绑定
+
+CHECK 表达式（Expr）引用的是列号 —— 所以表名/列名改过之后要重新绑定。同一列在 CHECK 里用 OLD/NEW 的语义要看方向：INSERT 时 NEW 有值，UPDATE 时两者都有。
+
+### 约束检查的寄存器区
+
+检查代码用的是 VDBE 的一小段寄存器：新行各列的寄存器（regData 起）、临时寄存器（探测的键）、以及「错误信息字符串」的寄存器。寄存器编号在代码生成时分配。
+
+### WITHOUT ROWID 的主键索引
+
+WITHOUT ROWID 表没有隐式 rowid —— 主键是一个普通唯一索引（sqlite_autoindex_..._1）。检查主键冲突就是查这个索引：OP_Found 找到即冲突。
+
+### 约束名字与错误码
+
+每个约束在报错时带上错误码（SQLITE_CONSTRAINT 家族：NOTNULL/UNIQUE/CHECK 各自一位）。这些错误码由检查失败的分支设置 —— 客户端据此区分是哪类约束坏了。
+
+### 表达式列表与求值顺序
+
+CHECK 表达式列表按声明顺序求值（短路适不适用由 If/IfNot 的跳转决定）；多条约束按表上 pCheck 的链顺序逐个检查。
+
+## 一次操作里数据怎么变
+
+NOT NULL：读列寄存器，为 NULL 且不允许 → 冲突分支。CHECK：对表达式求值，结果为假 → 冲突分支。
+
+唯一/主键：OP_Found / OP_NotFound 在唯一索引上探测是否冲突；找到时按 onconf 跳去报错/忽略/替换。
+
+冲突跳转的目标由 onconf 决定：Abort 去程序尾部，Ignore 去下一行，Replace 去删冲突行再插。约束检查指令插在写入指令之前 —— 先验后写。
+
+### 一次 INSERT 的检查顺序
+
+装好新行的寄存器（regData）→ 逐个检查 NOT NULL → CHECK → 唯一/主键探测 → 都通过才发 OP_Insert 写入。任何一项失败就按 onconf 跳转。
+
+### 一次唯一约束的探测
+
+对 UNIQUE 索引发 OP_Found（P1 游标、P2 寄存器指向索引键）—— 找到了（=1）就冲突。跳转到 onconf 对应的分支：报错、跳过或替换。
+
+### 一次 CHECK 的求值
+
+CHECK 表达式的每个 Expr 求值到寄存器（OP_Integer/OP_Column/OP_Affinity 等），然后 OP_If / OP_IfNot 判断结果是否为 0（假）→ 冲突。表达式里引用 NULL 时三值逻辑照常。
+
+### 一次 UPDATE 的检查
+
+UPDATE 改行后同样要检查：新行的 NOT NULL / CHECK，以及「改后的唯一键」是否与别的行冲突。由于行更新可能改变索引键，UPDATE 生成的检查与 INSERT 共用 sqlite3GenerateConstraintChecks 的同一批指令。
+
+### 一次冲突后的语句收尾
+
+OE_Abort：回滚本次语句做的改动，语句报错返回；OE_Ignore：跳过该行继续下一个；OE_Replace：先删掉冲突行，再插入当前行。三种处理对应生成的跳转结构完全不同。
+
+### 一次 INSERT OR REPLACE 的替换过程
+
+OR REPLACE 冲突时：先 OP_Delete 掉冲突行（连带它的索引项），再 OP_Insert 新行。两行的 rowid 不同时替换只影响新行；rowid 相同时是原地替换。
+
+### 一次 CHECK 失败后的错误位置
+
+CHECK 失败报错时会指明表达式（SQL 文本里的那一行）。表达式节点带 tok（在 SQL 文本里的位置），错误消息用它给出列号/位置。
+
+### 一次 NOT NULL 冲突的两种策略差别
+
+NOT NULL 的默认策略是 abort（整句回滚）；写成 ON CONFLICT IGNORE 时这一行被跳过而不报错。所以同一列上 NOT NULL 也可以「悄悄跳过」而不总是失败。
+
+## 边界与常见误解
+
+主键等于 rowid 时（INTEGER PRIMARY KEY）不建索引也不查它 —— rowid 的唯一性由 B-tree 本身保证。WITHOUT ROWID 表的主键才是真正的唯一索引，冲突检查要查它。
+
+外键是独立一套（fk.c），不在本页；索引键怎么存在 F 组（B-tree 与索引页）。
+
+冲突策略的继承：语句级 ON CONFLICT 或缺省 OE_Abort；约束自己的 onconf 覆盖语句级。
+
+- 外键不属于这一页
+
+外键约束检查是独立的一套（src/fk.c），有它自己的「延迟检查」语义。本页的 SQLite 约束只讨论四类表内约束。
+
+- 索引的实际存储在 F 组
+
+约束检查只是「生成探测指令」；B-tree 索引页怎么组织、怎么插入（OP_IdxInsert）、冲突探测的物理行为归 F 组。
+
+- NOT NULL 与 CHECK 可以同时出现
+
+同一列既有 NOT NULL 又有 CHECK：先查 NOT NULL（列值为空即失败），再求 CHECK 表达式 —— 两者互不替代。
+
+- 冲突策略是逐约束的
+
+NOT NULL 的 onconf 可以与 UNIQUE 的不同（在一条 CREATE TABLE 里各写各的）。检查代码为每个约束单独生成跳转分支，而不是一个全局开关。
+
+- 主键检查的微妙之处
+
+INTEGER PRIMARY KEY 的主键冲突检测其实是「插 rowid 时撞到已有行」—— 生成 OP_IdxInsert 之类后按 onconf 处理；它不是走单独的主键索引探测。
+
+- DDL 期错误与写入期错误
+
+CREATE TABLE 时可以立刻报错的（比如主键列类型不匹配、CHECK 引用不存在列）属于 DDL 阶段；而值层面的违反只能在写入时发现。
 
 ## 机制是什么
 
