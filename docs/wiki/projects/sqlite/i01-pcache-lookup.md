@@ -2,7 +2,7 @@
 project: sqlite
 feature: pcache-lookup
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/pcache.c
     symbols: [sqlite3PcacheFetch, sqlite3PcacheRef, sqlite3PcacheRelease, sqlite3PcachePageRefcount]
@@ -10,9 +10,174 @@ refs:
 
 # 页缓存查找与固定
 
+<figure class="wiki-viz" data-viz="sqlite-i01-pcache-lookup" data-kind="flow-chart" data-title="SQLite 页缓存查找：eCreate、Hash 桶与引用计数"></figure>
+
 ## 一句话职责
 
 `src/pcache.c` 里的 `sqlite3PcacheFetch` 按页号向页缓存要一页，`sqlite3PcacheRef` / `sqlite3PcacheRelease` 维护这页的引用计数（pin），`sqlite3PcachePageRefcount` 把单页引用数读出来给上层判断。
+
+## 先讲个场景
+
+按页号从页缓存里取一页，听起来是个哈希查找；在 SQLite 里它被拆成四段：pcache.c 先把 createFlag 翻成 eCreate 再交给底层的 xFetch，pcache1.c 在哈希桶链上找页，取不到时 FetchStress 挤掉一个脏页再试，最后 FetchFinish 负责把 PgHdr 初始化并把引用计数加一。
+
+这一页讲这条链路里「谁算什么」：哪个函数碰 Hash、哪个函数碰 nRef、哪个函数会写盘。
+
+### 一条读取路径上的四个动作
+
+用户 SELECT 一行，B-tree 先调 sqlite3PagerGet(pgno) → getPageNormal → sqlite3PcacheFetch(pCache, pgno, 3)；缓存没命中就读盘填页，页面拿到后由 sqlite3PcacheFetchFinish 转成 PgHdr 并加引用。释放时调 sqlite3PcacheRelease 减引用。
+
+### 谁需要「只查不读盘」
+
+sqlite3PagerLookup 以 createFlag=0 调 Fetch：只查缓存，找不到就返回 NULL，不做磁盘 I/O。它与 sqlite3PagerGet 的区别写在 pager.c 的注释里。
+
+### 为什么分两层：pcache.c 与 pcache1.c
+
+pcache.c 是「中间层」：它维护 PCache 结构、负责把 createFlag 翻成 eCreate、并管理引用计数与脏页链表；pcache1.c 是默认实现，持有真正的页内存与哈希表。官方文档明确说底层缓存不做引用计数，只接受 pin/unpin——所以 nRef 在 pcache.c 这一侧。
+
+### 一次读取里页数据从哪来
+
+getPageNormal 先取缓存，取不到再读盘（xRead）、判断文件头、填页缓存。缓存命中时页面已经在 via 走到 PgHdr，不需要 I/O。
+
+## 数据结构长什么样
+
+状态字段与常量：
+
+- **PCache**：nRefSum（所有页引用之和）、pDirty / pDirtyTail（脏页链表头尾）、pSynced（优化指针）、eCreate（当前创建档位，1 或 2）、szCache（容量）、szSpill（spill 阈值）、pStress / xStress（挤页回调）、bPurgeable。
+- **PgHdr**：nRef（i64，页级引用计数）、pPage（指向 sqlite3_pcache_page）、pData（数据区）、pExtra、pCache、pgno、flags（PGHDR_CLEAN / DIRTY / NEED_SYNC 位）。
+- **PCache1**：apHash（桶头数组，nHash 恒为 2 的幂，所以下标用按位与）、pCache->nHash、pPage->iKey 与 pNext（桶链）、pGroup（页组）。
+- **createFlag**：只有 0 与 3 两种合法值；eCreate 三态 0/1/2 表示不新建 / 便宜时新建 / 不惜代价新建。
+
+PCache 结构在 src/pcache.c 顶部定义；PCache1（默认实现）在 src/pcache1.c。
+
+### PCache 的其他字段
+
+pCache 还带 xFetch、xUnpin、xRekey、xTruncate、xDestroy 等函数指针（由底层实现填入）、pCache 指针（指向下层的 sqlite3_pcache 对象）、pageSize、szPage 等；这些字段决定 pcache.c 调谁。
+
+### PgHdr 的布局
+
+PgHdr 头部之后紧跟 pExtra 指向的额外空间（pExtra = &pPgHdr[1]，前 8 字节清零）；pData 指向页数据区（= pPage->pBuf）。首次使用某缓存项时 pcacheFetchFinishWithInit 会 memset 头部字段并设 flags 为 PGHDR_CLEAN。
+
+### PCache1 的桶链
+
+apHash 是桶头数组（元素是 PgHdr*）；每页带 iKey（页号）与 pNext。nHash 是桶数，恒为 2 的幂，所以 `iKey & (nHash-1)` 就是取模。PGroup 维护共享页组的 LRU 链与 nMaxPage。
+
+### 引用计数的语义
+
+PgHdr.nRef 是 i64，每加一同步加到 PCache.nRefSum；pcache.h 的注释是 One release per successful fetch。Page is pinned until released。nRef 归零后净页可被 unpin，脏页仍留在脏链表。
+
+### 哈希桶数组与 iKey
+
+apHash 的每个槽是一个桶头（PgHdr*）；同一桶内的页用 pNext 串成链，按 iKey（页号）比较。nHash 的幂次由 pcache1ResizeHash 维持，下标计算因此能用按位与代替取模。
+
+### PgHdr 上的几个标志位
+
+PGHDR_CLEAN 表示页不在脏链表上；PGHDR_DIRTY 表示在脏链表上；PGHDR_NEED_SYNC 表示写回数据库前必须先 fsync 回滚日志。另有 PGHDR_WRITEABLE 一类调试断言用的位。
+
+### 函数表与回调
+
+PCache 里还有 xFetch（底层取页）、xUnpin（交还页）、xRekey（改页号）、xTruncate（丢弃页号以上的页）、xDestroy（销毁缓存）、xStress（上层写回一页的回调）；这些函数指针在 sqlite3PcacheOpen 里由调用方提供，指向默认实现或应用自定义实现。
+
+### nRef 与 nRefSum 的关系
+
+每个页有自己的 nRef（i64）；nRefSum 是所有页 nRef 之和，用来判断「缓存里是否还有任何被引用的页」（truncate 时 pgno=0 就用 nRefSum 非零决定保留第 1 页对象）。
+
+### PgHdr 里的 pPage 与 pData
+
+pPage 指向底层 sqlite3_pcache_page 对象（提供 pBuf 数据区），pData = pPage->pBuf。两者分开是为了让上层（pager）与下层（pcache1）各自持有自己的对象：上层只见 PgHdr，底层只见缓存页。
+
+### PChache1 的 pGroup 页面组
+
+PCache1 的页共享在一个 PGroup 里：同尺寸页共用哈希表与 LRU 链，nMaxPage 是页组上限，bPurgeable 表示这部分页可回收。
+
+### szCache 与 szSpill 两个容量口径
+
+szCache 是缓存页数上限（正数表示页数，负数表示按 KiB 计），szSpill 是 spill 阈值（初值 1）；PCache 上的 number of cache pages 换算由 numberOfCachePages 完成。
+
+## 一次操作里数据怎么变
+
+### 一次 sqlite3PcacheFetch 的三步
+
+1. eCreate = createFlag 与 pCache->eCreate 按位与（createFlag 为 0 时结果恒 0）。
+2. pRes = sqlite3GlobalConfig.pcache2.xFetch(pCache->pCache, pgno, eCreate)。
+3. 返回 pRes，可能是 NULL。
+
+### 底层哈希查找
+
+pcache1FetchNoMutex 里 pPage = apHash[iKey 与 (nHash-1) 的按位与]，沿 pNext 比较 iKey；命中且该页已被 unpin（PAGE_IS_UNPINNED，即 pLruNext 非零）则调 pcache1PinPage 把它从 LRU 链摘下重新 pin。createFlag 非 0 且没命中走 pcache1FetchStage2 建页。
+
+### 一次 FetchStress
+
+pager.c 的 getPageNormal 在 sqlite3PcacheFetch 返回 NULL 之后调 sqlite3PcacheFetchStress：eCreate==2 直接返回 0；否则若页数大于 szSpill 就按两级筛选挑一页脏页调 xStress，最后无条件 xFetch(pCache->pCache, pgno, 2)，结果为空返回 SQLITE_NOMEM_BKPT。
+
+### 一次引用加一
+
+sqlite3PcacheFetchFinish 在 pPage 为 0 时走 pcacheFetchFinishWithInit 初始化（memset 头部字段、pData= pPage->pBuf、flags 置 PGHDR_CLEAN）；否则 nRefSum 加一、nRef 加一。引用加一发生在 Finish，不是 Fetch。
+
+### 一次 eCreate 的来路
+
+pCache->eCreate 由 pcacheManageDirtyList 维护：缓存是 purgeable 且当前有脏页时置 1，没有脏页或不是 purgeable 时置 2；sqlite3PcacheOpen 初始设为 2。Fetch 里 createFlag=3 时结果就是 1 或 2（按位与不变或少一位）。
+
+### 一次 xFetch 返回后
+
+Fetch 返回的是 sqlite3_pcache_page*，不是 PgHdr*；要再调 sqlite3PcacheFetchFinish 才拿到 PgHdr。拆分的原因源码注释说：两者各自通常都不必把值压栈再弹出，省了 push/pop 开销。
+
+### 一次 FetchStress 的选页
+
+第一轮从 pSynced 沿 pDirtyPrev 找 nRef 为 0 且不带 PGHDR_NEED_SYNC 的页；找不到再从 pDirtyTail 找第一个 nRef==0 的脏页；找到就调 pCache->xStress(pCache->pStress, pPg) 让上层写回。
+
+### 一次 sqlite3PcacheRef 与 Release
+
+Ref：p->nRef++ 与 p->pCache->nRefSum++。Release：nRefSum--；若 (--nRef)==0 则净页调 pcacheUnpin(p)，脏页调 pcacheManageDirtyList(p, PCACHE_DIRTYLIST_FRONT)。nRef 还大于 0 时只减计数。
+
+### 一次 pcache1ResizeHash 的扩容
+
+哈希桶数组的容量是 nHash，扩容由 pcache1ResizeHash 完成（只在新增页、桶太挤时调用）；容量按 2 的幂增长，查找时使用 iKey 与 (nHash-1) 按位与作下标，所以没有取模指令。
+
+### 一次 pin 与 unpin 的配对
+
+每次成功的 fetch 对应一次 pin（FetchFinish 加引用），使用结束调 sqlite3PcacheRelease 释放。引用数降到 0 的页才可以被回收：净页交给底层 unpin，脏页被挪到脏链表头。
+
+### 一次 sqlite3PagerPageRefcount
+
+pager.c 的 sqlite3PagerPageRefcount 转发到 sqlite3PcachePageRefcount；pagerUndoCallback 用它判断某页是否只有自己一个引用（等于 1），是就 Drop，否则重新读盘后 Unref。
+
+### 一次 pagerUnlockIfUnused
+
+sqlite3PagerUnrefPageOne 在调用 sqlite3PcacheRelease 之后还调 pagerUnlockIfUnused：page 1 的最后一个引用消失要把数据库文件锁放掉。
+
+### 一次 sqlite3PcacheOpen 的初始化
+
+sqlite3PcacheOpen 把 eCreate 设为 2、szSpill 设为 1，并填好 szPage、xFetch/xUnpin/xRekey/xTruncate/xDestroy/xStress 等函数表与 pCache 指针。
+
+### 一次 Fetch 命中但页已被 unpin
+
+当桶链上找到的页处于 unpin 状态（pLruNext 非零）时，pcache1PinPage 会把它从 LRU 链上摘下并置引用；如果本来就被 pin 着，则直接返回该页。
+
+### 一次 PgHdr 的初始化
+
+pcacheFetchFinishWithInit 把 PgHdr 中 pDirty 之后的字段 memset 清空，填 pPage、pData、pExtra、pCache、pgno，把 flags 置为 PGHDR_CLEAN；nRef 初始为 0，随后统一加一。
+
+## 边界与常见误解
+
+边界与常见误解：
+
+- 以为 Fetch 会做哈希查找：pcache.c 的 Fetch 不做哈希，它只翻 createFlag 再转发；哈希在 pcache1.c。
+- 以为 createFlag 可以是任意值：断言要求 3 或 0；createFlag=3 与 eCreate 按位与后才得 0/1/2。
+- 以为 repin 靠引用计数：命中时若该页已被 unpin 则从 LRU 链摘下（pcache1PinPage）重新 pin。
+- 以为 FetchStress 一定会写盘：xStress 的返回值不是 OK 也不是 SQLITE_BUSY 才会传播错误，pagerStress 在 doNotSpill 时直接返回 OK。
+- 以为 Release 对脏页也调用 unpin：脏页引用归零后是挪到脏链表头部（PCACHE_DIRTYLIST_FRONT），不是 unpin。
+- 以为 page 1 的引用归零与普通页相同：sqlite3PagerUnrefPageOne 会额外调 pagerUnlockIfUnused 放文件锁。
+- 以为 Lookup 会读盘：sqlite3PagerLookup 用 createFlag=0，只在缓存里找，找不到返回 NULL。
+
+- 以为 sqlite3PcachePageRefcount 等于 nRefSum：它返回单页的 p->nRef；nRefSum 是所有页之和。
+- 以为 pcacheUnpin 一定生效：p->pCache->bPurgeable 为假时它是空操作（内存库）。
+- 以为 sqlite3PcacheRelease 标了 NOINLINE 是多余的：注释说把它从热路径里拆出来，减少调用方的栈帧开销。
+
+- 以为 FetchFinish 只在新建页时加引用：已初始化的页也走 `nRefSum++; nRef++;` 那一支。
+- 以为 pcache1PinPage 只是加计数：它把页从 LRU 链摘下（改 pLruNext/pLruPrev 链指针），让它不再可被回收。
+
+- 以为 sqlite3PcacheFetch 返回的就是 PgHdr：它返回 sqlite3_pcache_page*，要再 FetchFinish。
+- 以为 nRefSum 只算发出去的引用：它是所有页 nRef 之和，包括正在被用的与已 unpin 的。
 
 ## 机制是什么
 

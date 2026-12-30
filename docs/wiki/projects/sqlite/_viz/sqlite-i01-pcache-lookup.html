@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SQLite 页缓存查找：eCreate、Hash 桶与引用计数</title>
+<!-- viz: project=sqlite feature: pcache-lookup
+ source: src/pcache.c#sqlite3PcacheFetch
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">SQLITE / PCACHE / LOOKUP</div>
+<h1>页缓存查找：eCreate、Hash 桶与引用计数</h1>
+<p class="sub">sqlite3PcacheFetch 按页号要一页，pcache.c 把 createFlag 翻成 eCreate 再交给底层 xFetch；引用计数与 PgHdr 初始化在 FetchFinish 里。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {t:'1. 中间件：createFlag 翻成 eCreate 再转发',c:['sqlite3PcacheFetch 做三件事：算 eCreate、调 xFetch、返回 pRes','eCreate 等于 createFlag 与 pCache 的 eCreate 按位与；createFlag 只有 0 与 3 两种合法取值','pCache 的 eCreate 由 pcacheManageDirtyList 维护：可回收且脏链表非空时是 1，否则 2'],mid:'eCreate 三态：0 不新建、1 便宜时新建、2 不惜代价也要新建',foot:'sqlite3PcacheOpen 初始 eCreate 为 2；最后一个脏页移出脏链表时置 2，脏页加到链表尾且 bPurgeable 为真时置 1。',n:'pcache.c 自身不做哈希查找、也不碰引用计数：它只是把 createFlag 翻成 eCreate 再转发给全局配置里的 pcache2.xFetch。'},
+ {t:'2. 底层查找：apHash 桶链与 LRU 重新 pin',c:['pcache1FetchNoMutex 取桶头：apHash 下标是 iKey 与 nHash 减 1 的按位与','沿 pNext 走桶链，找到 iKey 相同的页','命中且已被 unpin（PAGE_IS_UNPINNED，即 pLruNext 非零）则调 pcache1PinPage 摘出 LRU 重新 pin'],mid:'nHash 恒为 2 的幂（pcache1ResizeHash 维持），所以取模退化成按位与',foot:'createFlag 非 0 且没命中时走 pcache1FetchStage2：从 LRU 回收一页或新分配缓冲。',n:'哈希查找只发生在 pcache1.c 的默认实现里；换成别的缓存实现就由它自己做。'},
+ {t:'3. 取不到就挤一页：FetchStress 的两级筛选',c:['实际调用方是 pager.c 的 getPageNormal：Fetch 返回空之后调 sqlite3PcacheFetchStress','eCreate 为 2 直接返回 0 不做；否则若页数大于 szSpill 才尝试挤一页','第一轮从 pSynced 沿 pDirtyPrev 找 nRef 为 0 且不带 NEED_SYNC 的；找不到再从 pDirtyTail 找 nRef 为 0 的'],mid:'xStress 返回值既不是 OK 也不是 SQLITE_BUSY 就原样返回该错误码',foot:'最后无条件再调一次 xFetch(pCache, pgno, 2)；结果为 NULL 就返回 SQLITE_NOMEM_BKPT。',n:'PGHDR_NEED_SYNC 的含义：把这页写回数据库之前必须先 fsync 回滚日志。'},
+ {t:'4. 固定：FetchFinish 里加引用，Release 里按净脏分叉',c:['sqlite3PcacheFetchFinish：pPage 为 0 走 pcacheFetchFinishWithInit 初始化 PgHdr 并置 PGHDR_CLEAN','否则 nRefSum 加一、nRef 加一——引用加一发生在 Finish 而不是 Fetch','sqlite3PcacheRef 同时加 nRef 与 nRefSum'],mid:'Release 把 nRefSum 减一；nRef 归零时净页走 pcacheUnpin，脏页走 pcacheManageDirtyList(FRONT)',foot:'pcacheUnpin 调 xUnpin(..., 0) 交还底层（discard 为 0）；bPurgeable 为假时是空操作。nRef 还大于 0 时只减计数，不动链表。',n:'sqlite3PcachePageRefcount 返回 nRef；pagerUndoCallback 用它判计数等于 1 才直接 Drop，否则 readDbPage 后 UnrefNotNull。'}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
