@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SQLite 脏页跟踪：PgHdr 标志位、脏链表与 percent dirty</title>
+<!-- viz: project=sqlite feature: pcache-dirty-tracking
+ source: src/pcache.c#sqlite3PcacheMakeDirty
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">SQLITE / PCACHE / DIRTY</div>
+<h1>脏页跟踪：一个位翻转，一条 LRU 链表</h1>
+<p class="sub">净 = 与磁盘一致，脏 = 已改待写。置脏翻转两个互斥位并挂进链表；置净摘链并连带清掉 NEED_SYNC 与 WRITEABLE；脏页占比只给 TEMP 库的提交路径用。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {t:'1. 置脏：MakeDirty 的一次翻转',c:['入口条件 p->flags & (PGHDR_CLEAN|PGHDR_DONT_WRITE)；两者都不带就直接返回','无条件清掉 PGHDR_DONT_WRITE：大 DELETE 跳过落盘的页一旦再改就必须重写','是净页就 p->flags ^= PGHDR_DIRTY|PGHDR_CLEAN，一次异或完成互换，再调 pcacheManageDirtyList ADD'],mid:'前置断言：p->nRef > 0 且 sqlite3PcachePageSanity(p)',foot:'调用方：pager_write（先开日志再置脏）、sqlite3PagerMovepage、pager_playback_one_page。',n:'外层条件标了 OPTIMIZATION-IF-FALSE：绝大多数调用其实是重复置脏，什么都不用做。'},
+ {t:'2. 置净：MakeClean 摘链并连清三个位',c:['断言进入时一定是脏的（这条不是幂等函数，重复调用直接断言失败）','pcacheManageDirtyList(REMOVE)，再清 DIRTY、NEED_SYNC、WRITEABLE，置上 CLEAN','nRef==0 时调 pcacheUnpin：bPurgeable 为假（内存库）时是空操作'],mid:'pagerStress 里只有在 rc==SQLITE_OK 之后才置净，写失败就保持脏',foot:'另两个调用方：sqlite3PcacheTruncate 清页号超界的脏页，sqlite3PcacheCleanAll 回滚后全清。',n:'PGHDR_DONT_WRITE 由 sqlite3PagerDontWrite 置位，条件是非 TEMP、页已脏、nSavepoint==0。'},
+ {t:'3. 脏链表维护：pcacheManageDirtyList',c:['三种操作码：REMOVE=1、ADD=2、FRONT=3（就是 REMOVE|ADD）','移除时先修 pSynced（若指向本页就改成它的 pDirtyPrev），再摘 pDirtyNext/pDirtyPrev','摘成空链表时 p->eCreate 置 2（尽力新建），加入时若 bPurgeable 且 eCreate 为 2 改回 1'],mid:'p->pDirty 是最新（最脏）的一端，p->pDirtyTail 是最旧的一端：LRU 序',foot:'加入时若 !p->pSynced 且新页不带 PGHDR_NEED_SYNC，就把 pSynced 指过去。',n:'sqlite3PcacheMove 改页号时若页同时带 DIRTY 与 NEED_SYNC，会调 FRONT 提到最前。'},
+ {t:'4. 脏页占比：PercentDirty 与 IsDirty',c:['sqlite3PCachePercentDirty 沿 pDirty 链表数页数，除 numberOfCachePages 得百分比','nCache 为 0 返回 0；整数除法向下取整（24.99% 变成 24）','sqlite3PCacheIsDirty 只有一行：pCache->pDirty != 0（且被 SQLITE_DIRECT_OVERFLOW_READ 包住）'],mid:'唯一的使用点：pagerFlushOnCommit 里 percentDirty >= 25，且只对 TEMP 库生效',foot:'numberOfCachePages：szCache>=0 直接当页数；否则按 (-1024*szCache)/(szPage+szExtra) 换算并钳到 10 亿。',n:'IsDirty 的调用方是 sqlite3PagerDirectReadOk 的直读条件之一。'}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>

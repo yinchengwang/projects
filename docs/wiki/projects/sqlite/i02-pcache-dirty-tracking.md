@@ -2,7 +2,7 @@
 project: sqlite
 feature: pcache-dirty-tracking
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/pcache.c
     symbols: [sqlite3PcacheMakeDirty, sqlite3PcacheMakeClean, sqlite3PCacheIsDirty, sqlite3PCachePercentDirty]
@@ -10,9 +10,114 @@ refs:
 
 # 脏页跟踪
 
+<figure class="wiki-viz" data-viz="sqlite-i02-pcache-dirty-tracking" data-kind="flow-chart" data-title="SQLite 脏页跟踪：PgHdr 标志位、脏链表与 percent dirty"></figure>
+
 ## 一句话职责
 
 在页缓存里给单个页打上「已修改」的脏标记并把它挂进脏页链表、写回成功后把标记摘掉，同时对外提供脏页占缓存容量的百分比，用于决定 TEMP 库是否需要在提交时落盘。
+
+## 先讲个场景
+
+在一条 UPDATE 执行期间，被修改的页仍留在内存里。缓存怎么知道哪些页还要写回？答案是一个位：PgHdr.flags 里 PGHDR_DIRTY 与 PGHDR_CLEAN 这对互斥位。改页时调 sqlite3PcacheMakeDirty 把它翻成脏并挂进一条按 LRU 排序的双向链表；写回成功后 pagerStress 调 sqlite3PcacheMakeClean 把它翻回净并摘出链表。
+
+场景一：事务提交前缓存满了。pager 要挤掉一页——它沿脏链表从最旧的一端找候选，把干净页直接丢、脏页先写回再丢。链表的顺序就是「谁最久没被改」的答案。
+
+场景二：TEMP 库没有日志文件，提交时是否要先落盘？pagerFlushOnCommit 调 sqlite3PCachePercentDirty 算脏页占比，超过 25% 就先写回。这个函数是整仓唯一用占比做决策的地方。
+
+这一页讲三件事：PGHDR 那几个标志位的含义（机制）、置脏/置净/链表维护/占比统计四组原语（实现）、以及为什么只有 TEMP 库看占比（取舍）。
+
+### 脏页与回滚日志的先后顺序
+
+pager_write 的顺序是先 pager_open_journal 开回滚日志，再 sqlite3PcacheMakeDirty 置脏，最后在需要时把页的原像补进日志。这个顺序是必须的：如果先置脏再开日志，开日志失败就会留下「状态还在 WRITER_LOCKED、缓存里却已有脏页」的矛盾组合。页是不是脏回答的是「要不要写回」，是不是在日志里回答的是「崩溃后能不能还原」——两个问题分开问，靠的是分开的位与位图。
+
+### 大 DELETE 与 DONT_WRITE
+
+做一个大 DELETE 时，很多页被清空，页面内容直接可以丢弃不必写回。sqlite3PagerDontWrite 给这些页打上 PGHDR_DONT_WRITE。如果之后这些页又被修改，置脏路径会无条件清掉这个标志 —— 于是「可以丢弃」立刻变回「必须写回」。标志的生命周期就这么短：设置它的只有那个函数，清除它的只有置脏。
+
+## 数据结构长什么样
+
+相关的标志位、结构与常量：
+
+- **PgHdr.flags 的位**：PGHDR_CLEAN(0x001)、PGHDR_DIRTY(0x002)、PGHDR_WRITEABLE(0x004)、PGHDR_NEED_SYNC(0x008)、PGHDR_DONT_WRITE(0x010)。
+- **脏链表**：PCache.pDirty（最新、最脏的一端）、pDirtyTail（最旧的一端）、pSynced（指向较旧且 NEED_SYNC 已清的页）；节点用 PgHdr.pDirtyNext / pDirtyPrev。
+- **操作码**：PCACHE_DIRTYLIST_REMOVE=1、ADD=2、FRONT=3（等于 REMOVE|ADD）。
+- **PCache.eCreate**：脏链表摘空后置 2（不惜代价新建），加入时若 bPurgeable 为真且 eCreate 为 2 就改回 1。
+- **容量口径**：numberOfCachePages 对 szCache>=0 直接取页数，负数按 (-1024*szCache)/(szPage+szExtra) 换算并钳到 1000000000；sqlite3PcacheOpen 里 szCache 初值 100、szSpill 1、eCreate 2。
+- **bPurgeable**：内存库为假，脏页置净后不调 xUnpin；磁盘库为真。
+
+### 位定义与互斥不变式
+
+五个位都在 PgHdr.flags 这一个 int 里：CLEAN 与 DIRTY 互斥，二者必有其一；WRITEABLE 表示页已进日志可以安全修改；NEED_SYNC 表示写回之前必须先 fsync 回滚日志；DONT_WRITE 表示这页不需要写回。源码在 MakeDirty 里用断言保证 (flags & (DIRTY|CLEAN)) == DIRTY。因为互斥，翻转状态可以一次异或完成。
+
+### 链表的两个端点与 pSynced
+
+pDirty 指向最近加入的页（最脏），pDirtyTail 指向最旧的页。pSynced 是一个优化指针：它指向链表上某个较旧且 NEED_SYNC 已清的页，FetchStress 从它开始找可淘汰的脏页，省得从链表尾一路扫过去。因为它是链表上的一个位置，任何摘链操作都必须先修正它 —— 这就是 REMOVE 分支第一件事是检查 p->pSynced==pPage 的原因。
+
+### PCache 里与脏页有关的三个量
+
+szCache 是缓存的容量（正数页数、负数表示 KiB 的绝对值），szPage 与 szExtra 是页大小与每页额外字节 —— 后两个一起构成 numberOfCachePages 换算的分母。eCreate 是给底层 xFetch 的创建档位：脏链表摘空时置 2，加入时在可回收缓存上改回 1。三个量都只在 pcacheManageDirtyList 里被改。
+
+### 容量换算的两种口径
+
+PRAGMA cache_size 的正数直接就是页数。负数表示千字节：numberOfCachePages 计算 n = (-1024*szCache)/(szPage+szExtra) 得页数，并钳到 10 亿页的上限 —— 没有钳制的话一个很大的负值会溢出页图的大小。这个换算只在 PercentDirty 的分母里用到，不影响缓存的真实容量。
+
+### pInJournal 位图与脏页的配合
+
+PCache 之外，Pager 还有一张「哪些页已进回滚日志」的位图 pInJournal。页置脏时若 pInJournal 非空且该页不在位图里，就走 pagerAddPageToRollbackJournal 把页的原像写进日志并置位。所以「脏」并不等于「已保护」：页可能已被改，但它的原像还没写进日志；只有位图也置位了，回滚才回得到旧内容。两张表在页号上是对齐的。
+
+### 每个页的两个链表指针
+
+PgHdr 里除了 pDirtyNext/pDirtyPrev 这对脏链表指针，还有 pLruNext/pLruPrev —— 那是底层 pcache1 的 LRU 链表，专用于未钉住的页。两套链表互不干涉：上层看脏链表决定写回顺序，底层看 LRU 决定淘汰哪一页。同一个页可能同时在两条链上，也可能只在其中一条上（净页不在脏链上）。
+
+### flags 里剩下的位
+
+除上述五位，PgHdr.flags 还有 PGHDR_WRITEABLE（已进日志可修改）与 PGHDR_NEED_SYNC（写前要同步）。这两位的清除都发生在置净时：页干净之后「可修改」的授权与「写前同步」的要求都失效。还有 PGHDR_IN_JOURNAL 一类调试/统计用的位，它们在发布构建里不参与逻辑。所有这些位挤在一个 int 里，用按位与/或判断状态，不需要乘加。
+
+## 一次操作里数据怎么变
+
+**一次置脏（sqlite3PcacheMakeDirty）**：① 断言 nRef>0 且页状态自洽；② 外层看 flags 是否带 CLEAN 或 DONT_WRITE —— 都不带就返回；③ 清掉 DONT_WRITE；④ 若是净页，flags ^= (DIRTY|CLEAN) 翻转，调 pcacheManageDirtyList(ADD)；⑤ 再次断言自洽。
+
+**一次置净（sqlite3PcacheMakeClean）**：① 断言页是脏的；② pcacheManageDirtyList(REMOVE) 摘链；③ flags &= ~(DIRTY|NEED_SYNC|WRITEABLE)，再置 CLEAN；④ nRef==0 时 pcacheUnpin。
+
+**一次摘链**：如果 p->pSynced 指向本页就改成 pDirtyPrev；后继的 pDirtyPrev 改指前驱，前驱的 pDirtyNext 改指后继，头尾相应更新；链表空了 eCreate 置 2。
+
+**一次算占比**：沿 pDirty 走一遍数出 nDirty，再 numberOfCachePages 得 nCache，返回 nCache ? (nDirty*100)/nCache : 0。
+
+### 一次加入链表
+
+pcacheManageDirtyList(p, ADD)：新页插到链表头 —— 它的 pDirtyPrev 为 0，pDirtyNext 指向原头，原头（若存在）的 pDirtyPrev 指向它；若链表原本为空则 pDirtyTail 也指向它；最后 pDirty 指向它。接着若 bPurgeable 为真且 eCreate 原来是 2，就把它改回 1；若 pSynced 为空且新页不带 NEED_SYNC，就让 pSynced 指向新页。
+
+### 一次移除链表
+
+pcacheManageDirtyList(p, REMOVE)：如果 pSynced 正指向本页，把它改成 pDirtyPrev（更旧的一页）；若有后继就把后继的 pDirtyPrev 指向本页的前驱，否则 pDirtyTail 更新；若有前驱就把前驱的 pDirtyNext 指向后继，否则 pDirty 更新；摘完若 pDirty 为空，则 eCreate 置 2。这一段没有引用计数改动 —— 链表只管顺序，不管谁在用页。
+
+### 一次回滚后的全量清脏
+
+sqlite3PcacheCleanAll 遍历 pDirty 链表，对每一页调 sqlite3PcacheMakeClean：它自己会在遍历中把节点摘掉，所以调用方要小心地保存 pDirtyNext。回滚后整个缓存都被清干净 —— 页内容恢复成了日志里的旧版本，与磁盘一致，不再需要写回。这也是为什么回滚之后不需要额外重置脏链表：链表空了，所有页都带 CLEAN。
+
+### 一次 sqlite3PcacheMove 的链表动作
+
+sqlite3PagerMovepage 把一页搬到一个新页号：先 sqlite3PcacheMove(pPg, pgno) 改键，再置脏。sqlite3PcacheMove 内部检查：若该页既是脏的又带 NEED_SYNC，就调 pcacheManageDirtyList(p, PCACHE_DIRTYLIST_FRONT) 把它提到链表最前 —— 因为改了页号的同步页在回滚时顺序很关键。之后 MakeDirty 才做「若已净则翻位入链」的常规动作。
+
+### 一次截断里的清脏
+
+sqlite3PcacheTruncate 在截掉某个页号之后的缓存项时，对页号大于目标的脏页逐个 sqlite3PcacheMakeClean，给它们打上 CLEAN 并摘链。这些页的内容已经不再重要（超出了文件新的大小），留着脏只会让将来白白写回；截断把它们直接标干净，等于说「这部分内容不要了」。
+
+## 边界与常见误解
+
+- **以为置净可以重复调用**：sqlite3PcacheMakeClean 的断言要求进入时页是脏的，重复调用会断言失败。
+- **以为置脏是廉价操作**：外层条件带 OPTIMIZATION-IF-FALSE，绝大多数时候是重复置脏，直接返回。
+- **以为脏链表的顺序是插入顺序**：它是 LRU 序 —— 最近被改的页在 pDirty 端。
+- **以为百分比四舍五入**：整数除法向下取整，24.99% 会算成 24。
+- **以为每个库提交时都看脏页占比**：pagerFlushOnCommit 对非 TEMP 库一律返回 1，占比只对 TEMP 库有意义。
+- **以为 PGHDR_DONT_WRITE 会一直留在页上**：置脏路径无条件清掉它。
+- **以为脏页写失败就会置净**：pagerStress 只在 rc==SQLITE_OK 之后调 MakeClean。
+- **以为 NEED_SYNC 是另一个独立状态**：它和 DIRTY 一起加在 flags 上，置净时一并清掉。
+- **以为 sqlite3PCacheIsDirty 永远存在**：它被 SQLITE_DIRECT_OVERFLOW_READ 包住，该选项关闭时函数不存在。
+
+### 写回与置净的失败分支
+
+pagerStress 写完一页（回滚模式走 pager_write_pagelist，WAL 模式走 pagerWalFrames）之后才在 rc==SQLITE_OK 分支里置净。写失败时页保持脏 —— 下一次挤页或提交还会再试。置净同时清掉 WRITEABLE 与 NEED_SYNC：WRITEABLE 原本表示「已进日志可以随意改」，页变干净之后可以重新被读进来修改；NEED_SYNC 表示「写前要 fsync」，写成功后自然不需要了。
 
 ## 机制是什么
 
