@@ -111,13 +111,16 @@ refs:
 
 **本节三张表**：本类的成员、`VersionAppliedListener` 的四个覆写、`NodeRequest` 的流式形状。
 
-**第一张表十行**。
+**第一张表十一行（含两个静态内部类各占一行）**。
 
 **第二张表五行**。
 
 **第三张表三行**。
 
-**于是这三张表就把这整个 219 行的文件说完了**。
+**第一张表统计的是成员清单：字段、构造器、方法、内部类各占一行，其中 
+ewNodeRequest、
+ewNodeResponse、
+odeOperation 三个覆写合在同一格，读表时别把它当成三行；第二张表按「条件/动作」成对列出 VersionAppliedListener 的五个分支（postAdded 两条、clusterChanged、onClose、onTimeout），方法签名本身只有四个；第三张表只有三行，对应 NodeRequest 的两个构造器与 writeTo，读侧与写侧的字段顺序完全一致**。
 
 
 **看「第一张表里 `TYPE` 与 `logger` 都是 `static`」**：两个。
@@ -128,7 +131,6 @@ refs:
 
 **看「于是 `VersionAppliedListener` 不上继承别的」**。
 
-**看「本节到此为止」**。
 
 
 **看「第二张表第二行 `postAdded` 的条件」**：`>=`。
@@ -137,7 +139,6 @@ refs:
 
 **看「于是两处用的都是「大于等于」而不是严格大于」**。
 
-**看「本节到此为止」**。
 
 
 **看「第二张表第三行 `onClose`」**：调 `listener.onFailure(new NodeClosedException(clusterService.localNode()))`。
@@ -146,21 +147,18 @@ refs:
 
 **看「于是第三行带异常对象、第四行什么都没传」**。
 
-**看「本节到此为止」**。
 
 
 **看「第一张表第八行 `nodeOperationAsync`」**：`@Override protected`。
 
 **看「于是它也是覆写父类」**。
 
-**看「本节到此为止」**。
 
 
 **看「第一张表第九行 `VersionAppliedListener`」**：`private class`。
 
 **看「于是它只在类内部可见」**。
 
-**看「本节到此为止」**。
 
 
 **看「第一张表第十三行 `NodeRequest`」**：`public static class`。
@@ -169,7 +167,6 @@ refs:
 
 **看「于是两个内部类都是 `public static`」**。
 
-**看「本节到此为止」**。
 
 
 **看「第三张表第一行 `NodeRequest(StreamInput in)`」**：包级构造器。
@@ -178,49 +175,42 @@ refs:
 
 **看「于是读侧与写侧一一对应」**。
 
-**看「本节到此为止」**。
 
 
 **看「第三张表第三行「包级构造器」`NodeRequest(long clusterStateVersion, TimeValue timeout)`」**：二参。
 
 **看「于是它也不收 `NodeId`——节点选择在父类那层」**。
 
-**看「本节到此为止」**。
 
 
 **看「第二张表里有一行 `onTimeout`」**：只打日志。
 
 **看「于是它跟 `onClose` 的行为完全不同」**。
 
-**看「本节到此为止」**。
 
 
 **看「第一张表第四行构造器四个形参」**：`ClusterService`、`TransportService`、`ActionFilters`、`ThreadPool`。
 
 **看「于是没有 `NodeClient`、也没有 `NodeService`」**。
 
-**看「本节到此为止」**。
 
 
 **看「第二张表里 `postAdded` 有两个分支」**：够与不够。
 
 **看「于是只有它带 `else`」**。
 
-**看「本节到此为止」**。
 
 
 **看「第一张表里 `NodeRequest` 与 `NodeResponse` 都是 `public static class`」**：两个。
 
 **看「于是它们都是嵌套类」**。
 
-**看「本节到此为止」**。
 
 
 **看「第一张表里 `newNodeRequest`、`newNodeResponse`、`nodeOperation` 三个并在一行」**：三个。
 
 **看「于是表里把三个覆写合在一格」**。
 
-**看「本节到此为止」**。
 
 ## 怎么实现的
 
@@ -274,56 +264,48 @@ refs:
 
 **看「于是构造器里用 `TYPE.name()` 传给 `super`」**。
 
-**看「本节到此为止」**。
 
 
 **看「`TransportAwaitClusterStateVersionAppliedAction` 的构造器里 `NodeRequest::new` 是方法引用」**：一个。
 
 **看「于是父类用它来读传入的请求」**。
 
-**看「本节到此为止」**。
 
 
 **看「`TransportAwaitClusterStateVersionAppliedAction` 的 `newNodeResponse` 返回 `new NodeResponse(in, node)`」**：二参。
 
 **看「于是它把流与节点一起交给内部类」**。
 
-**看「本节到此为止」**。
 
 
 **看「`TransportAwaitClusterStateVersionAppliedAction` 的 `newNodeRequest` 返回 `new NodeRequest(request.clusterStateVersion(), request.nodeTimeout())`」**：二值。
 
 **看「于是它把外层请求的两个值塞进内部类」**。
 
-**看「本节到此为止」**。
 
 
 **看「`TransportAwaitClusterStateVersionAppliedAction` 的 `nodeOperationAsync` 里 `(CancellableTask) task` 是强制类型转换」**：一处。
 
 **看「于是它就调了 `cancellableTask.addListener(...)`」**。
 
-**看「本节到此为止」**。
 
 
 **看「`TransportAwaitClusterStateVersionAppliedAction` 的 `nodeOperationAsync` 里 `SubscribableListener<Void>` 出现两次」**：`new` 与泛型声明各一。
 
 **看「于是 `Void` 作为空类型实参」**。
 
-**看「本节到此为止」**。
 
 
 **看「`TransportAwaitClusterStateVersionAppliedAction` 的 `NodeRequest.createTask` 里 `Strings.format(...)` 带一个实参 `clusterStateVersion`」**：一处。
 
 **看「于是描述里 `%s` 就是那个版本号」**。
 
-**看「本节到此为止」**。
 
 
 **看「`TransportAwaitClusterStateVersionAppliedAction` 的 `VersionAppliedListener` 里 `listener.onResponse(null)` 出现两次」**：`postAdded` 与 `clusterChanged` 各一。
 
 **看「于是成功通知都带 `null` 实参」**。
 
-**看「本节到此为止」**。
 
 
 **看「`TransportAwaitClusterStateVersionAppliedAction` 里 `@Override` 出现十二次」**：本类六处、`VersionAppliedListener` 四处、`NodeRequest` 两处。
@@ -382,112 +364,96 @@ refs:
 
 **看「于是以后任务被取消时能把它从监听器表里摘掉」**。
 
-**看「本节到此为止」**。
 
 
 **看「`removeListener()` 在类里出现五次」**：`postAdded` 两处、`onClose`、`clusterChanged` 与声明。
 
 **看「于是每次移除都调 `removeTimeoutListener(VersionAppliedListener.this)`」**。
 
-**看「本节到此为止」**。
 
 
 **看「`listener.onResponse(null)` 在 `postAdded` 与 `clusterChanged` 里各出现一次」**：两次。
 
 **看「于是成功信号都是 `null`」**。
 
-**看「本节到此为止」**。
 
 
 **看「`onceListener.addTimeout(request.timeout, threadPool, EsExecutors.DIRECT_EXECUTOR_SERVICE)`」**：三参。
 
-**看「于是超时到点后 `onceListener` 会 `onFailure`」**。
+**看「于是超时到点后 `onceListener` 会 `onFailure`」**。注意送进 `addTimeout` 的第三个实参是 `EsExecutors.DIRECT_EXECUTOR_SERVICE`，也就是超时回调直接在计时线程上跑，不再绕回 `GENERIC` 线程池，因为它只做一次状态切换，不做阻塞工作。
 
-**看「本节到此为止」**。
 
 
 **看「`final var onceListener = new SubscribableListener<Void>()`」**：`var` 接。
 
-**看「于是后面 `onceListener` 这个局部变量被反复用」**。
+**看「于是后面 `onceListener` 这个局部变量被反复用」**。它一共被四个地方引用：映射监听器、超时条目、取消分支的失败回调，以及交给 `VersionAppliedListener` 的第三个构造参数；其中最后一个引用同时把同一个对象当成 `ActionListener<Void>` 来读，这就是先前说「一个 `onceListener` 被同时当 `ActionListener<Void>`」的来源。
 
-**看「本节到此为止」**。
 
 
 **看「`onceListener.addListener(listener.map(ignored -> new NodeResponse(clusterService.localNode())))`」**：`map` 映射。
 
 **看「于是 `Void` 的结果被忽略、改造成节点响应」**。
 
-**看「本节到此为止」**。
 
 
 **看「`onceListener.addListener(ActionListener.running(r))`」**：包装。
 
 **看「于是 `cancelSubscriber` 传进来的 `r` 被按「正在运行」的方式挂上」**。
 
-**看「本节到此为止」**。
 
 
 **看「`VersionAppliedListener` 的构造器第三个实参是 `onceListener`」**：一个 `SubscribableListener<Void>` 被同时当 `ActionListener<Void>`。
 
 **看「于是它在版本到达时调 `listener.onResponse(null)`」**。
 
-**看「本节到此为止」**。
 
 
 **看「`clusterService.getClusterApplierService().addTimeoutListener(null, new VersionAppliedListener(...))`」**：注册监听器。
 
 **看「于是真正等状态的是 `ClusterApplierService`」**。
 
-**看「本节到此为止」**。
 
 
 **看「`cancellableTask.addListener(() -> onceListener.onFailure(new TaskCancelledException(cancellableTask.getReasonCancelled())))`」**：取消时失败。
 
 **看「于是取消不是 `onResponse`、而是 `onFailure`」**。
 
-**看「本节到此为止」**。
 
 
 **看「`VersionAppliedListener` 的 `postAdded` 与 `clusterChanged` 都在比较版本后才收尾」**：先判后动。
 
 **看「于是版本不够时只是把 `cancelSubscriber` 挂上、然后继续等」**。
 
-**看「本节到此为止」**。
 
 
 **看「`new NodeRequest(request.clusterStateVersion(), request.nodeTimeout())`」**：二值。
 
 **看「于是版本与超时一起发到节点」**。
 
-**看「本节到此为止」**。
 
 
 **看「`VersionAppliedListener.onTimeout` 里 `logger.error("no timeout configured")`」**：一条 error。
 
 **看「于是说明这条路径上不该出现超时」**。
 
-**看「本节到此为止」**。
 
 
 **看「`nodeOperationAsync` 里 `clusterService.getClusterApplierService()` 出现一次」**：一次。
 
 **看「于是 `getClusterApplierService()` 只在注册监听器那一处被调」**。
 
-**看「本节到此为止」**。
 
 
 **看「`nodeOperationAsync` 里 `threadPool` 出现一次」**：一次调用。
 
 **看「于是它是传给 `addTimeout` 的那个 `threadPool` 实例」**。
 
-**看「本节到此为止」**。
 
 
 **看「`nodeOperationAsync` 里 `listener` 被 `map` 之前先传进 `onceListener.addListener(...)`」**：一次。
 
 **看「于是外层 `ActionListener<NodeResponse>` 与 `onceListener` 通过 `map` 接上」**。
 
-**看「本节到此为止」**。
 
 ## 关键取舍
 
@@ -546,10 +512,10 @@ refs:
 - **`postAdded` 与 `clusterChanged` 都用 `>=` 比较版本。**
 - **`NodeRequest` 的字段是 `long clusterStateVersion` 与 `TimeValue timeout`，读用 `readLong` + `readTimeValue`。**
 - **`NodeResponse` 没有字段、只有两个包级构造器。**
-- **`addTimeoutListener` 的第一个实参是 `null`。**
+- **`addTimeoutListener` 的第一个实参是 `null`。** 这个参数在 `ClusterApplierService` 里是「初始状态」；传 `null` 表示这个监听器不靠加入那一刻的快照做判定，而是靠随后的 `postAdded` 回调与每一次 `clusterChanged` 事件来推进，因此不会因为「加入时已经过了版本」而被漏判。
 - **本类的 `newResponse` 是三参、`newResponseAsync` 没覆写。**
 
-- **第一张表十行、第二张表五行、第三张表三行。**
+- **第一张表十一行、第二张表五行、第三张表三行。**
 - **`postAdded` 与 `clusterChanged` 都比较 `version() >= clusterStateVersion`、都用 `removeListener()` 加 `listener.onResponse(null)`。**
 - **`removeListener()` 调的是 `clusterService.getClusterApplierService().removeTimeoutListener(VersionAppliedListener.this)`。**
 - **`TYPE` 与 `logger` 是 `static`、`threadPool` 是实例字段。**

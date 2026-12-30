@@ -143,7 +143,6 @@ refs:
 
 **表里前几行都是统计块。**
 
-**到此为止。**
 
 
 **看「第二张表第一行 `timestamp`」**：`out.writeVLong(timestamp)` / `timestamp = in.readVLong()`。
@@ -152,14 +151,12 @@ refs:
 
 **看「于是前两行都不走 `writeOptionalWriteable`」**。
 
-**到此为止。**
 
 
 **看「第二张表第三行起」**：`out.writeOptionalWriteable(os)` 等。
 
 **看「于是这些块在流里都带一个「在不在」的标记」**。
 
-**到此为止。**
 
 
 **看「第三张表第一行 `name`」**：`getNode().getName()`。
@@ -168,7 +165,6 @@ refs:
 
 **看「于是前两行都从 `getNode()` 取」**。
 
-**到此为止。**
 
 
 **看「第三张表第三行 `host`」**：`getNode().getHostName()`。
@@ -177,7 +173,6 @@ refs:
 
 **看「于是第三行是字符串、第四行是地址对象」**。
 
-**到此为止。**
 
 
 **看「第三张表第五行 `roles`」**：数组、`role.roleName()` 逐个。
@@ -186,7 +181,6 @@ refs:
 
 **五行总是写、六行是可选的。**
 
-**到此为止。**
 
 
 **看「第一张表第六行 `fs`」**：`FsInfo`。
@@ -195,7 +189,6 @@ refs:
 
 **看「于是第六行在 `withNodeAllocationStats` 里被替换」**。
 
-**到此为止。**
 
 
 **看「第一张表第八行 `http`」**：`HttpStats`。
@@ -204,7 +197,6 @@ refs:
 
 **看「于是第九行对应的 getter 是 `getBreaker()`」**。
 
-**到此为止。**
 
 
 **看「第一张表第十行 `scriptStats`」**：`ScriptStats`。
@@ -213,7 +205,6 @@ refs:
 
 **看「于是第十行是源、第十一行是它派生的」**。
 
-**到此为止。**
 
 
 **看「第一张表第十二行 `discoveryStats`」**：`DiscoveryStats`。
@@ -222,7 +213,6 @@ refs:
 
 **看「于是这两行在 `toXContentChunked` 里一个走 `singleChunkIfPresent`、一个走 `ifPresent(...).toXContentChunked`」**。
 
-**到此为止。**
 
 
 **看「第一张表第十四行 `adaptiveSelectionStats`」**：`AdaptiveSelectionStats`。
@@ -231,7 +221,6 @@ refs:
 
 **看「于是第十四行走 `singleChunkIfPresent`、第十五行进最后一个 `chunk`」**。
 
-**到此为止。**
 
 
 **看「第一张表第十六行 `repositoriesStats`」**：`RepositoriesStats`。
@@ -240,28 +229,24 @@ refs:
 
 **看「于是最后两行都进最后一个 `chunk`」**。
 
-**到此为止。**
 
 
 **看「第二张表第三行「3–10」」**：`writeOptionalWriteable` 与 `readOptionalWriteable`。
 
 **看「于是表里只写了 `os` 到 `breaker` 这一段作示例」**。
 
-**到此为止。**
 
 
 **看「第三张表最后一行 `attributes`」**：可选对象。
 
 **看「于是它在 `isEmpty() == false` 时才出现」**。
 
-**到此为止。**
 
 
 **看「第三张表第五行 `roles`」**：每一项是 `role.roleName()`。
 
 **数组里是字符串、不是对象。**
 
-**到此为止。**
 
 
 **第三张表第一行到第四行都由 `getNode()` 取值，第五行遍历角色、第六行遍历属性，所以首块只依赖节点对象本身。**
@@ -340,14 +325,12 @@ refs:
 
 **看「于是 `indices == null` 就走 `false` 那条」**。
 
-**到此为止。**
 
 
 **看「`NodeStats` 的 `getTimestamp()` 写成 `return this.timestamp;`」**：带 `this.`。
 
 **看「于是 `getHostname()` 是 `return getNode().getHostName();`」**。
 
-**到此为止。**
 
 
 **看「`NodeStats` 的 `toXContentChunked` 里 `singleChunkIfPresent` 出现六次」**：`fs`、`breaker`、`discoveryStats`、`adaptiveSelectionStats`、`scriptCacheStats` 五处调用，加上它自己的声明共六处。
@@ -366,128 +349,104 @@ refs:
 
 **`toXContentChunked(outerParams)`**：首块写身份 → `getIndices()` 的 chunk → `os`/`process`/`jvm` 一块 → `threadPool` → `fs` → `transport` → `http` → `breaker` → `scriptStats` → `discoveryStats` → `ingestStats` → `adaptiveSelectionStats` → `scriptCacheStats` → 最后一块三个。
 
+**读一遍流之后，对象里会有三样东西确定下来**：`timestamp` 一定是刚读出来的那个 `long`；`scriptCacheStats` 一定是由 `scriptStats` 推出来的，两者要么同时为 `null`、要么同时非 `null`；其余十六个块字段则完全由那十五个 `readOptionalWriteable` 的「在不在」标记决定，标记为假的那个字段就是 `null`。写回时 `writeTo` 按同样的顺序再走一遍，`indices` 走布尔分支、其余十四个块走 `writeOptionalWriteable`，`scriptCacheStats` 不出现在写侧——它在对端会由同一个 `scriptStats` 重新派生，所以流里不会出现两份互为镜像的数据。
 
-**看「`new NodeStats(in)`」**：`super(in)` → `readVLong` → 读 `boolean` 决定读不读 `indices` → 十四个 `readOptionalWriteable` → `scriptCacheStats` 由 `scriptStats` 派生。
+**到了合并那边，`withNodeAllocationStats` 并不改原对象**：它拿原对象的 `getNode()` 与 `timestamp` 起一个新 `NodeStats`，把十四个块原样接过去，只有 `fs` 被 `FsInfo.setEffectiveWatermarks(fs, masterThresholdSettings, getNode().isDedicatedFrozenNode())` 换掉、`nodeAllocationStats` 换成新传进来的那份。所以调用方拿到的是一份新对象，原来的 `NodeStats` 仍然指向旧 `fs` 与旧的 `null` 分配统计，两边可以共存。
 
-**看「`new NodeStats(node, timestamp, 十七个)`」**：`super(node)` → 字段赋值。
+**输出那边**，`toXContentChunked` 返回的是 `Iterators.concat` 拼出来的一串 chunk，真正的序列化工作被推迟到有人从头到尾遍历这个迭代器时；`singleChunkIfPresent` 对 `null` 直接给 `Collections.emptyIterator()`，`ifPresent(...).toXContentChunked(...)` 对 `null` 给的是 `EMPTY` 的空迭代器，两条路最后都不会往 JSON 里写任何键，区别只在于前者多了一次方法调用。
 
-**看「`withNodeAllocationStats(nodeAllocationStats, masterThresholdSettings)`」**：`new NodeStats(getNode(), timestamp, indices, os, process, jvm, threadPool, FsInfo.setEffectiveWatermarks(fs, masterThresholdSettings, getNode().isDedicatedFrozenNode()), transport, http, breaker, scriptStats, discoveryStats, ingestStats, adaptiveSelectionStats, scriptCacheStats, indexingPressureStats, repositoriesStats, nodeAllocationStats)`。
 
-**看「`writeTo(out)`」**：`super.writeTo(out)` → `writeVLong(timestamp)` → `indices` 有无的 `boolean`（有则 `indices.writeTo(out)`）→ 十四个 `writeOptionalWriteable`。
 
-**看「`toXContentChunked(outerParams)`」**：首块写身份 → `getIndices()` 的 chunk → `os`/`process`/`jvm` 一块 → `threadPool` → `fs` → `transport` → `http` → `breaker` → `scriptStats` → `discoveryStats` → `ingestStats` → `adaptiveSelectionStats` → `scriptCacheStats` → 最后一块三个。
+
+
+
 
 
 **看「`new NodeStats(in)` 里 `super(in)` 排第一」**：父类先。
 
 **看「于是 `timestamp = in.readVLong()` 紧跟其后」**。
 
-**到此为止。**
 
 
 **看「`new NodeStats(in)` 里 `if (in.readBoolean()) indices = new NodeIndicesStats(in)`」**：分支。
 
 **看「于是 `indices` 读不读看那一位布尔」**。
 
-**到此为止。**
 
 
 **看「`scriptCacheStats = scriptStats != null ? scriptStats.toScriptCacheStats() : null`」**：派生。
 
 **看「于是它不来自流、来自 `scriptStats`」**。
 
-**到此为止。**
 
 
-**看「`withNodeAllocationStats` 第一个实参 `getNode()`」**：从父类取。
 
 **看「于是新对象与原对象共享同一个节点」**。
 
-**到此为止。**
 
 
-**看「`withNodeAllocationStats` 第二个实参 `timestamp`」**：原值。
 
 **看「于是新对象保留原时间戳」**。
 
-**到此为止。**
 
 
-**看「`withNodeAllocationStats` 的 `fs` 实参 `FsInfo.setEffectiveWatermarks(fs, masterThresholdSettings, getNode().isDedicatedFrozenNode())`」**：三参。
 
 **看「于是它顺带改了 `fs`」**。
 
-**到此为止。**
 
 
-**看「`withNodeAllocationStats` 的返回是个 `new NodeStats(...)`」**：新对象。
 
 **看「于是它只读原对象的字段、不修改」**。
 
-**到此为止。**
 
 
-**看「`withNodeAllocationStats` 第一个实参 `nodeAllocationStats`」**：原样传给新对象。
 
 **看「于是它不需要改变别的块」**。
 
-**到此为止。**
 
 
-**看「`withNodeAllocationStats` 的第三个实参起一路照抄」**：`transport`、`http`、`breaker` 等。
 
 **看「于是只有 `fs` 与 `nodeAllocationStats` 两个实参不是原值」**。
 
-**到此为止。**
 
 
 **看「`toXContentChunked` 里 `getIndices()` 那一段走 `ifPresent(getIndices()).toXContentChunked(outerParams)`」**：一段。
 
 **看「于是 `indices` 为 `null` 时给的是 `EMPTY` 的 `toXContentChunked`」**。
 
-**到此为止。**
 
 
 **看「`ifPresent(getTransport()).toXContentChunked(outerParams)`」**：一段。
 
 **看「于是 `transport` 的块交给它自己去分块」**。
 
-**到此为止。**
 
 
-**看「`withNodeAllocationStats` 里 `FsInfo.setEffectiveWatermarks(fs, masterThresholdSettings, getNode().isDedicatedFrozenNode())` 用的 `fs` 是原字段值」**：原值。
 
 **看「于是它不先改原对象的 `fs`」**。
 
-**到此为止。**
 
 
-**看「`withNodeAllocationStats` 传进 `new NodeStats(...)` 的第一个实参是 `getNode()`」**：父类。
 
 **看「于是节点对象由 `getNode()` 给出」**。
 
-**到此为止。**
 
 
-**看「`withNodeAllocationStats` 用的是原 `timestamp` 而非 `System.currentTimeMillis()`」**：原值。
 
 **看「于是新对象与原对象的时间戳相同」**。
 
-**到此为止。**
 
 
 **看「`new NodeStats(in)` 里 `os = in.readOptionalWriteable(OsStats::new)` 这类调用一共十四处」**：十四。
 
 **看「于是 `scriptCacheStats` 不在其中」**。
 
-**到此为止。**
 
 
 **看「`readOptionalWriteable` 传的构造器引用有两类：`OsStats::new` 这类与 `ScriptStats::read` 这类」**：副产品。
 
 **看「于是读侧对每个块都用同一把钥匙」**。
 
-**到此为止。**
 
 
 **`nodeOperation` 那边用十六个布尔拼出这些块，所以同一个请求里有的块是 `null`、有的不是，`toXContentChunked` 对 `null` 块一律用 `EMPTY` 顶替。**
