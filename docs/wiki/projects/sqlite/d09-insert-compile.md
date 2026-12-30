@@ -2,7 +2,7 @@
 project: sqlite
 feature: insert-compile
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/insert.c
     symbols: [sqlite3Insert, sqlite3CompleteInsertion, sqlite3AutoincrementBegin]
@@ -10,9 +10,173 @@ refs:
 
 # INSERT 编译
 
+<figure class="wiki-viz" data-viz="sqlite-d09-insert-compile" data-kind="flow-chart" data-title="SQLite INSERT 编译：四种数据来源、rowid 分配与约束检查"></figure>
+
 ## 一句话职责
 
+一条 INSERT 要编成 VDBE 程序：定位目标表、解析列清单与 VALUES、决定 rowid 怎么来（显式给、OP_NewRowid 自动分配、还是 AUTOINCREMENT 序列）、把新行装进寄存器，最后发 OP_IdxInsert/OP_Insert 写入。入口是 insert.c 的 sqlite3Insert。
+
+场景一：INSERT INTO t(a,b) VALUES(1,2) —— 单行 VALUES（模板 1），pList 直接求值。
+
+场景二：INSERT INTO t SELECT ... —— 数据源是子查询，逐行产出（模板 2）。
+
+场景三：INTEGER PRIMARY KEY AUTOINCREMENT 的表，rowid 由 sqlite_sequence 给（sqlite3AutoincrementBegin）。
+
+这一页讲三件事：寄存器组与四种模板（机制）、rowid 分配与落地序列（实现）、以及 B-tree 写入与约束语义归别组（边界）。
+
 本页负责把一条 `INSERT` 语句编译成 VDBE 程序：定位目标表、解析列清单与 VALUES 列表、决定 rowid 怎么来（显式给值、用 `OP_NewRowid` 自动分配、还是走 AUTOINCREMENT 序列）、把新行装配进寄存器数组，最后发出 `OP_IdxInsert` / `OP_Insert` 完成写入。本页不负责 B-Tree 的实际写入，也不负责唯一/外键约束的检查语义。
+
+## 先讲个场景
+
+### 为什么 INSERT 要分四种模板
+
+数据来源的形式完全不同：单行 VALUES 是常量/表达式列表、SELECT 是子查询输出、多行 VALUES 是「同一条语句里 N 行」、DEFAULT VALUES 没有来源。若统统套一个循环可能多了代价（如单行也建循环），所以 SQLite 为每种情况分别生成最合适的代码。
+
+### rowid 的分配是编译期还是运行期
+
+rowid 的值是运行期才定的（表在变）。但「怎么算」是编译期定的：显式给的值直接进寄存器；否则发 OP_NewRowid 指令；AUTOINCREMENT 则要查 sqlite_sequence 表。三条路的指令序列不同 —— 这是编译期要决定的事。
+
+### 场景四：插入时唯一约束冲突
+
+INSERT INTO t VALUES(1) 而 id=1 已存在 —— sqlite3GenerateConstraintChecks 生成「查唯一索引，找到冲突后按冲突策略处理（ABORT/IGNORE/REPLACE）」的分支。这就是 OR REPLACE 的落脚点。
+
+### 场景五：在视图上插入
+
+在视图上直接 INSERT 是不允许的（除非有 INSTEAD OF 触发器）—— sqlite3LocateTable 的流程里视图会被拦下。这就是「INSERT 要定位目标表」这一步的作用。
+
+## 数据结构长什么样
+
+寄存器组：regRowid（新行 rowid）、regData（新行第一个数据列，regRowid+1）、regIns（OP_Insert 行记录块基址，虚拟表要前移）、aRegIdx[i]（第 i 个索引的键寄存器，0 = 不写）。这组编号是「行」在 VDBE 里的物理表示。
+
+四种模板：VALUES 单行（pList 直接求值）、INSERT...SELECT（子查询逐行）、多行 VALUES 的单行处理循环、DEFAULT VALUES（数据源为 0）。
+
+sqlite3Insert 的六个参数（pParse、表名 X、数据源 S、列清单 F、约束解决办法 R、upsert U）由两条语法规则传入。
+
+边界（条目 boundary）：负责 INSERT 的编译：拼装新行、分配 rowid、维护自增序列；不负责 B-tree 的写入（F 组）、不负责唯一/外键约束的检查（K 组）。
+
+### Table 与 Index 上插入相关的字段
+
+Table：iPKey（INTEGER PRIMARY KEY 列号，-1 没有）、pIndex（索引链）、aCol（列数组：zCnName、eType、notNull、pDflt 默认值、colFlags）、tnum（根页号）、pTrigger、pFKey（外键链）。
+
+### 列的默认值（pDflt）
+
+列定义里的 DEFAULT 是一个 Expr 节点 —— INSERT 没有给值时要对它求值。生成的代码里「缺列的默认值」就是从 pDflt 出来的（除我在插入时用 NULL）。
+
+### aRegIdx：每索引要写就分配寄存器
+
+aRegIdx[i] 0 表示该索引无需插入（例如它是表达式索引但值没变），非 0 则是「这一索引键的寄存器号」。这与 aXRef 在 UPDATE 里的用法同构。
+
+### upsert 的 U 参数
+
+第六个参数 upsert 指向 Upsert结构的节点（ON CONFLICT ... DO UPDATE）；当它为 NULL 时是普通 INSERT。冲突时的分支在约束检查段生成（也可能是 DO NOTHING）。
+
+### sqlite_sequence 表
+
+有 AUTOINCREMENT 列的表在创建时自动建 sqlite_sequence(name, seq)：记录每张表最后分配的 rowid。插入时读它、更新它。这个表的存在由 Table.tabFlags 的 TF_Autoincrement 标志。
+
+### IdList 与列清单
+
+F 参数是是 IdList（列名列表）：空表示「所有列按声明顺序」。解析时把列名映射到列号（sqlite3ExprIdToTrueName / ColumnIndex）。这一映射决定了哪些列有值、哪些要默认。
+
+### Select 结构作为数据源
+
+S 参数是 Select（子查询）或 NULL（DEFAULT VALUES）。当 INSERT ... SELECT 时，SelectDest 的目的地是目标表（SRT_Table），Select 的列数要匹配。
+
+### 约束与 onError
+
+Insert 的 R 参数是冲突处理的 Expr（ON CONFLICT ...）：缺省时取 0（ABORT? 取决于表定义）。它决定 sqlite3GenerateConstraintChecks 分支里出错的行为（ABORT/FAIL/IGNORE/REPLACE/ROLLBACK）。
+
+### TableClear 与生成列数组 aGenCols
+
+Table 上还有 aGenCols（生成列的表达式数组）—— 插入时这些列要由表达式算出来（插入后）。生成列的插入/更新语义用 sqlite3ComputeGeneratedColumns。
+
+### 寄存器数组的分配方式
+
+sqlite3GetTempRange 分配连续寄存器区（例如 regData 起 nCol 个）、sqlite3ReleaseTempRange 释放。插入的新行列数组（OP_MakeRecord 用）也是这样一段连续的寄存器。
+
+### OP_Insert 的参数布局
+
+OP_Insert：P1 = 游标号，P2 = 寄存器号（指向一串数值），P3 = rowid 寄存器。P4 = keyinfo（索引用）。这些参数在代码生成时被拼出来。
+
+## 一次操作里数据怎么变
+
+一次 sqlite3Insert：① 定位目标表（sqlite3LocateTable），打开表游标；② 解析列清单（哪些列被赋值）；③ 分配寄存器区（regRowid、regData、regIns、aRegIdx）；④ 按数据来源选模板，生成「逐行产出」的代码；⑤ 每产出一行就装配新行：求值列表 → regData 起 → 设 rowid（显式/NewRowid/AUTOINCREMENT）→ 加默认值与生成列；⑥ 约束检查 → 插索引（OP_IdxInsert，输入的 aRegIdx[i]）→ OP_Insert 插行本身；⑦ 若表有 AUTOINCREMENT，最后更新 sqlite_sequence。
+
+一次多行 VALUES：(VALUES (...)),(...) 每一行走一遍「装配 → 检查 → 插入」的循环体，循环次数编译期可知。
+
+一次 DEFAULT VALUES：没有数据来源，寄存器里各列用默认值（列定义里的 DEFAULT 表达式）或 NULL，然后走同一套落地序列。
+
+一次冲突处理：OR REPLACE / OR IGNORE / OR ABORT 等由 sqlite3GenerateConstraintChecks 按 pTab->aCol 与 onError 生成相应分支。
+
+### 一次 INSERT ... VALUES 的代码生成
+
+模板 1：对 pList（值列表的表达式）逐个求值到寄存器；缺的列从 pDflt 或 NULL 补；rowid（若显式）/NewRowid；然后约束检查、插索引（aRegIdx）、OP_Insert。
+
+### 一次 INSERT ... SELECT 的数据流
+
+模板 2：调 sqlite3Select 并把 SelectDest 设为 SRT_Table（目标表游标）—— 子查询每产一行就插一行。这说明 INSERT 的插入代码与「SELECT 产出行」的代码是同一段循环。
+
+### 一次多行 VALUES 的循环
+
+模板 3：每行 VALUES 是循环体的一次；循环变量计数。约束检查与插入在循环体里 —— 只要有一行失败就整体中止（ABORT）。
+
+### 一次 AUTOINCREMENT 的序列更新
+
+AUTOINCREMENT 表：插入后把新 rowid 与 sqlite_sequence 表里的 max 比较，若更大就更新（sqlite3AutoincrementBegin/End 生成这段）。这也解释了「AUTOINCREMENT 计数器会保存下来」。
+
+### 一次「ROP 归属」的编译（表名定位）
+
+编译一开始要解析「目标表名」：sqlite3LocateTable(pParse, ...) 在 Schema 里查；找不到就报 no such table（INSERT 不像 UPDATE 那样允许视图 —— 视图上用 INSTEAD OF 触发器）。
+
+### 一次列清单解析的细节
+
+INSERT INTO t(a, c) VALUES(1, 3)：a 列与 c 列被赋值，其余列补默认值。列号映射后，每个寄存器（regData+i）对应第 i 列都有值。生成代码的求值顺序按列表顺序。
+
+### 一次 sqlite3CodeVerifySchema
+
+INSERT 之前要 verify schema（确认模式没变）—— 代码生成里对每个库调 sqlite3CodeVerifySchema；若模式变则表达式用了旧 cookie。
+
+### 一次「自增序列不存在」
+
+在 AUTOINCREMENT 表上：sqlite3AutoincrementBegin 会在需要时（没有 sqlite_sequence 表）创建它 —— 所以第一行插入会建表。这也意味着 AUTOINCREMENT 表第一次插入多一条 DDL。
+
+## 边界与常见误解
+
+不负责 B-tree 的写入（F 组），不负责唯一/外键约束的检查（K 组）。
+
+边界：本页只讲「编译成指令」；OP_Insert / OP_IdxInsert 怎么作用于页，是 B-tree 与 pager 的事（F 组、G 组）。
+
+- 本页不管什么
+
+B-tree 的写入（F 组）、唯一/外键的约束检查（K 组）不在本页。
+
+- 没有 AUTOINCREMENT 的 rowid 会复用
+
+普通 rowid 表：删了最大 rowid 的行后，下一个插入可能复用那个值。行为由 B-tree 的 OP_NewRowid 决定。
+
+- 显式插入 NULL 与省略列不同
+
+INSERT INTO t(a) VALUES(NULL) 与 INSERT INTO t DEFAULT VALUES：前者给 a 塞 NULL（若 NOT NULL 则失败），后者 a 用列的 DEFAULT。
+
+- 虚拟表的插入多一步
+
+虚拟表的 regIns 前移一位（与普通表的布局不同）—— 因为虚拟表的 xInsert 接口需要额外的寄存器。
+
+### INSERT 与 REPLACE
+
+INSERT OR REPLACE INTO ... 碰到唯一冲突时删旧行再插新行（ON CONFLICT REPLACE）。这是冲突处理的一部分，而约束检查的语义是 K 组的事。
+
+### 虚拟表的 INSERT
+
+虚拟表（CREATE VIRTUAL TABLE）的插入不是 OP_Insert，而是调用模块的 xUpdate 接口 —— 编译时要做不同的处理（regIns 前移）。
+
+### 约束检查在写入之前?
+
+约束检查（NOT NULL/CHECK/唯一）生成的指令在插入之前（ConstraintChecks 段），失败时跳去回滚。外键在插入后做，可延迟（deferred）。
+
+### INSERT 的列数检查
+
+列数与值的数量不匹配（INSERT INTO t(a,b) VALUES(1)）在编译期就报「table t has x columns but y values were supplied」—— 这一条属于编译期检查。
 
 ## 机制是什么
 
