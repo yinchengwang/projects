@@ -2,7 +2,7 @@
 project: sqlite
 feature: date-time-functions
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/date.c
     symbols: [sqlite3RegisterDateTimeFunctions]
@@ -10,9 +10,153 @@ refs:
 
 # 日期时间函数
 
+<figure class="wiki-viz" data-viz="sqlite-l03-date-time-functions" data-kind="flow-chart" data-title="SQLite 日期时间函数：DateTime、修饰符与格式化"></figure>
+
 ## 一句话职责
 
 `src/date.c` 用一个内部结构 `DateTime` 把「文本时间戳 / 儒略日数 / Unix 时间戳」三种外部表示统一换算成同一个内部刻度（儒略日 × 86400000 毫秒），再据此注册 `date`、`time`、`datetime`、`julianday`、`unixepoch`、`strftime`、`timediff` 与 `current_*` 这批 SQL 函数。
+
+## 先讲个场景
+
+SELECT date('now')、SELECT strftime('%Y-%m', ts)、SELECT unixepoch(ts) 这些调用最后都落到 src/date.c 里一个不导出的结构体 DateTime 上：它用「儒略日乘 86400000」这一个毫秒刻度表示时刻，又把年月日时分秒作为带标志的派生视图挂在上面。
+
+外部世界给的是各种文本：YYYY-MM-DD、HH:MM:SS、纯数字、now、'+1 day' 这样的修饰符。这一页讲这些输入怎么被解析进 DateTime、修饰符怎么叠加、结果怎么被格式化回文本，以及哪些函数因为依赖当前时间而被禁止出现在索引里。
+
+### 一个函数族共享同一套解析
+
+date、time、datetime、julianday、unixepoch、strftime、timediff 全走同一条入口 isDate：先解析首个参数，再逐个施加修饰符，然后各自在自己的 xSFunc 里把 DateTime 格式化成需要的样子。函数之间只差「怎么输出」。
+
+### 常见的修饰符长什么样
+
+'+1 day'、'start of month'、'weekday 1'、'localtime'、'utc'、'unixepoch'、'subsec' 都是修饰符字符串；数量型修饰符由 aXformType 表驱动，其余关键字在 parseModifier 的 switch 里逐个匹配。
+
+### 为什么内部刻度选儒略日
+
+儒略日从公元前 4713 年开始连续计日，「纯日期」就是整数日、带时刻就是小数日，不需要像 Unix 时间戳那样区分整日与小数日编码。代价是纪元偏移常量 21086676*(i64)10000 必须反复出现在换算里。
+
+### 谁在用这些函数
+
+日期时间函数注册在全局内置表里，练习里最常见的用法是 strftime('%Y-%m-%d', ts) 与 unixepoch()。它们在 SQL 里与普通函数无异，但 useSubsec、rawS 这些状态只存在 DateTime 结构体内部。
+
+## 数据结构长什么样
+
+DateTime 的字段与标志：
+
+- **核心**：iJD（儒略日乘 86400000，可能为浮点以保留小数秒）、s（原始数值）、tz（时区偏移分钟）。
+- **派生**：Y、M、D（年月日）、h、m（这里的 min，源码里是 mn 字段）、s（秒，字段名不同）。
+- **可信标记**：validJD、validYMD、validHMS（三个 valid 标志）、rawS、isError、useSubsec、isUtc、isLocal。
+- **其他**：iYear 一类字段与若干内部工作量；datedebugFunc 在 SQLITE_DEBUG 下把整个 DateTime 以 JSON 输出。
+
+几个上限/偏移常量：INT_464269060799999 是 iJD 上界；5373484.5 是纯数字被当儒略日的上界；210866760000000 是 Unix 纪元到儒略日毫秒刻度的偏移。
+
+### DateTime 的字段与惰性视图
+
+DateTime 里有 iJD（核心刻度）、`s` 原始数值字符串或数值（s 字段在 parse 时写）、tz、Y/M/D、h/mn/s、validJD/validYMD/validHMS、isError、rawS、useSubsec、isUtc、isLocal。任何时刻至多有一类字段被显式填充，其余靠 computeJD/computeYMD/computeHMS 惰性推导。
+
+### 派生视图是谁来算的
+
+computeJD 把年月日换算成 iJD，computeYMD 反向拆，computeHMS 从 iJD 算时分秒；valid* 标志告诉转换函数「这一组字段已就绪」。computeFloor 与 daysOfMonth 负责按每月天数算日溢出（2 月按闰年取 29 或 28）。
+
+### 两个表示法之间的偏移量
+
+iJD = Unix 秒 x 1000 + 210866760000000（Unix 纪元 1970-01-01 对应的儒略日起点）。内部刻度选毫秒级是为了让「纯日期」与「带时刻」共用一条刻度不见区分整日与小数日。
+
+### 修饰符表的条目结构
+
+aXformType 每项给出：名字长度（如 3）、名字（"day"）、量程上限 rLimit（5373485.0）、换算系数 rXform（86400.0）。判定条件是单位名长度与名字匹配且 r 落在负 rLimit 与 rLimit 之间。
+
+### iJD 的取值范围
+
+iJD 上界 INT_464269060799999（宏写成 (((i64)0x1a640)<<32)|0x1072fdff，注释说是绕开老编译器处理大整数字面量的问题）；validJulianDay 用它判越界；iJD 为负的日期在格式化时前置减号。
+
+### 时区字段与标志
+
+tz 是分钟偏移（正负皆可），isUtc 表示输入带 Z 或偏移为 0，isLocal 表示经过了 localtime 修饰符。rawS=1 表示 s 字段里存的是「还没解释的原始数值」，auto 与 unixepoch 两种修饰符会消费这个状态。
+
+### 其他内部量
+
+validYMD / validHMS / validJD 是「哪一组字段可信」的账本；isError 是解析失败标志；useSubsec 控制输出是否带小数秒。datedebugFunc 在 SQLITE_DEBUG 下把这些字段打成 JSON 方便调试。
+
+### 函数表的两个宏
+
+aDateTimeFuncs 表里的条目由 PURE_DATE 宏生成：带 SLOCHNG 与 CONSTANT 两个标志，且 user-data 指向 &sqlite3Config；DFUNCTION 宏登记 current_time/current_timestamp/current_date，只带 SLOCHNG——因为它们随连接状态（当前时间）变化。
+
+### 注册表 aDateTimeFuncs 的样子
+
+aDateTimeFuncs 是一张静态 FuncDef 数组，条目由 PURE_DATE(date, 0, 0, 0, dateFunc) 这样的宏生成；宏展开后函数带 SLOCHNG 与 CONSTANT、user-data 指向 &sqlite3Config。current_* 三项另行用 DFUNCTION 登记。
+
+### 小数秒字段
+
+useSubsec 为真时，秒字段与 iJD 都保留毫秒精度（parseHhMmSs 把小数秒截到 0.999）；不带小数秒的路径整数值保留在 iJD 里按毫秒存储。
+
+## 一次操作里数据怎么变
+
+### 一次 isDate 的全过程
+
+isDate(pParse, p, pp): 解析首个参数（parseDateOrTime），逐个解析并施加修饰符（parseModifier），最后做 p->isError || !validJulianDay(p->iJD) 复查；argc==0 时先过 sqlite3NotPureFunc，通过后 setDateTimeToCurrent。
+
+### 一次修饰符的应用
+
+parseModifier 以首字符查 sqlite3UpperToLower 后 switch；数量型修饰符 aXformType 表驱动：每项有名字长度、名字、量程上限 rLimit 与换算系数 rXform，例如 day 项是 {3, "day", 5373485.0, 86400.0}；month 和 year 两项另有专门处理（先落到年月日再 computeFloor 处理日溢出）。
+
+### 一次 ComputeJD 的时区扣减
+
+computeJD 在 p->tz 非零时把毫秒数减去 p->tz*60000，随即作废 validYMD 与 validHMS 并清空 tz。
+
+### 一次输出
+
+datetimeFunc 用 char zBuf[32] 逐位填 '0'+数字；useSubsec 为真输出到下标 24，否则 20；年份为负时前置减号并输出 11 字节。unixepochFunc 按 useSubsec 决定输出浮点或整数秒。
+
+### 一次修饰符的叠加
+
+isDate 的循环：for(i=1; i<argc; i++) if(parseModifier(pParse, p, argv[i])) return 1; 修饰符按参数顺序逐个施加；auto 触发 autoAdjustDate，localtime 触发 toLocaltime，utc 触发反向迭代，ceiling/floor 用 computeFloor 调整到整日。
+
+### 一次 parseTimezone 的写入
+
+parseTimezone 认 (+/-)HH:MM 与 Z/z 两种后缀，把偏移分钟写进 p->tz；偏移为 0 时同样标记 isUtc=1、isLocal=0，tz 保持为 0。
+
+### 一次 setRawDateNumber 的判定
+
+setRawDateNumber(p, r) 把数值记进 p->s 并置 rawS=1；只有当 r 在 0.0 与 5373484.5 之间时才把 p->iJD 装成 r，否则保留 rawS 等待 auto 或 unixepoch 修饰符处理。
+
+### 一次 computeJD 的 Meeus 公式
+
+computeJD 先处理 M<=2 的月份（Y--; M+=12），再 A=(Y+4800)/100、B=38-A+A/4、X1=36525*(Y+4716)/100、X2=306001*(M+1)/10000，iJD=(X1+X2+D+B-1524.5)*86400000；最后把时区偏移减去并清 tz。
+
+### 一次 autoAdjustDate 的范围检查
+
+autoAdjustDate 判断 p->s 是否落在 -21086676*10000 到 25340230*10000+799 之间：落在区间里就按 Unix 时间戳换算成 iJD；超出范围则 rawS 清零、值原样保留为 p->s。
+
+### 一次 utc 修饰符的反向迭代
+
+utc 修饰符用最多 cnt++<3 次迭代收敛本地时间与 UTC 的偏移量：先把 iJD 当作本地时间算一遍，再根据时区偏移反推，直到不再变化。
+
+### 一次 weekend 与 start of 的推进
+
+修饰符 start of month/day/year 走 computeFloor 把时间对齐到边界；weekday N 按目标星期与当前星期的差推进 (n-Z) 乘 86400000 毫秒，带负号的写法还要再减 7 天的毫秒数。
+
+### 一次 timediff 的逐月对齐
+
+timediffFunc 先按年、再按月对齐两个 DateTime，用 while 循环逐月推进或回退直到 d1.iJD 与 d2.iJD 的先后关系翻转，然后把差值加上 1486995408*100000 的纪元对齐偏移，再格式化成正负 YYYY-MM-DD HH:MM:SS.SSS。
+
+## 边界与常见误解
+
+边界与常见误解：
+
+- 以为现在时间会被重复求值：同一条 prepared statement 的多次调用返回同一时刻（sqlite3StmtCurrentTime）。
+- 以为 now 能用在索引里：OP_PureFunc 语境下 sqlite3NotPureFunc 报错，date(now) 被拒绝出现在 CHECK 约束、生成列或索引表达式。
+- 以为纯数字一定是儒略日：setRawDateNumber 只在前者小于 5373484.5 时当儒略日，否则 rawS 保留等待 auto 或 unixepoch 修饰符解释。
+- 以为 strftime 遇到未知转换符会原样输出：会释放缓冲并返回，整个函数不产出结果。
+- 以为时区 Z 与 +00:00 不同：两者都标 isUtc 并置 tz 为 0。
+- 以为 SQLITE_OMIT_DATETIME_FUNCS 只删几个函数：整批 date/time/datetime 都消失，只剩三个用 gmtime/strftime 的 current_*。
+- 以为本地时间换算对任意年份都按真实时区表：toLocaltime 对跨 1970–2037 的年份先映射到等价年份算再映射回来，夏令时规则可能不同。
+
+- 以为 timediff 是两个时间戳相减：它按年、月对齐后再算，结果形如正负 YYYY-MM-DD HH:MM:SS.SSS，保证 datetime(A) 等于 datetime(B, timediff(A,B))。
+- 以为 h==24 会被拒绝：parseYyyyMmDd 把 h==24 的进位处理掉。
+- 以为小数秒精度无限：parseHhMmSs 把小数秒上限截到 0.999。
+
+- 以为日期函数是确定性的：date/time 走 PURE_DATE 带 CONSTANT，但 now 这类调用在 OP_PureFunc 语境下会被 sqlite3NotPureFunc 拦下。
+- 以为 strftime 的 %G 只是 %Y：它先把日期挪到同一周的星期四再重算年份，%g/%V 同理。
 
 ## 机制是什么
 
