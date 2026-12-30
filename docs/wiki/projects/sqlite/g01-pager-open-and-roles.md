@@ -2,7 +2,7 @@
 project: sqlite
 feature: pager-open-and-roles
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/pager.c
     symbols: [sqlite3PagerOpen, sqlite3PagerGetJournalMode, sqlite3PagerSetJournalMode, sqlite3PagerOkToChangeJournalMode]
@@ -10,9 +10,109 @@ refs:
 
 # 分页器与回滚模式切换
 
+<figure class="wiki-viz" data-viz="sqlite-g01-pager-open-and-roles" data-kind="flow-chart" data-title="SQLite 分页器：打开时定角色，切换时改标志位"></figure>
+
 ## 一句话职责
 
 分页器打开时把一个数据库文件（或一个内存/临时库）包装成 `Pager` 对象并一次性分配其附属内存，同时决定这个 pager 初始处于哪种 journal 模式；此后 `sqlite3PagerSetJournalMode` 负责在回滚模式之间切换，`sqlite3PagerGetJournalMode` 负责读取当前模式，`sqlite3PagerOkToChangeJournalMode` 负责判定当前状态是否允许切换。
+
+## 先讲个场景
+
+B-tree 每打开一个数据库文件就调用一次 sqlite3PagerOpen：主库、attach 进来的附加库、临时库各有一个 Pager。打开时 Pager 一次分配好自己、页缓存对象、文件句柄与全部文件名的内存；同时也决定这个库的 journal 模式 —— 回滚日志、内存日志、关日志还是 WAL。
+
+场景一：应用执行 PRAGMA journal_mode=WAL。OP_JournalMode 先把模式字符串翻译成整数常量（WAL 是 5），问门禁「现在能不能改」，能改才写进 pPager->journalMode。场景二：应用执行 PRAGMA journal_mode=DELETE 想关掉 WAL —— 门禁放行后，SetJournalMode 会走「删旧日志」分支，真正的 WAL 关闭由上层调 sqlite3PagerCloseWal 完成。
+
+场景三：内存库。一条 URI 带 mode=memory 的连接打开后，journal 模式是 PAGER_JOURNALMODE_MEMORY（4），它只允许 OFF 与 MEMORY 两种值 —— SetJournalMode 会把其它请求改回旧值。
+
+这一页讲三件事：内存块怎么切（机制）、打开与切换两段流程（实现）、以及模式门禁与位运算分组（取舍）。
+
+### 分页器是谁的邻居
+
+Pager 夹在两样东西中间：上面是 B-tree（它用 Pager 拿页、标记脏页、提交事务），下面是 VFS（文件读写、加锁、删除）。Pager 自己不装页内容 —— 页缓存是单独的 PCache 对象。它装的是元数据：文件句柄、日志句柄、日志模式、页大小、锁状态。这解释了为什么 Pager 的成员有二十多个但每个都不大：它们大多是标志与句柄。
+
+### 为什么「角色」要在打开时定
+
+一个 pager 一旦打开，它是主库、附加库还是临时库就定了 —— 主库与附加库共享一套事务协议，临时库不走日志，内存库永不落盘。把这些「角色」在打开时定死，后面的事务代码就不必每一步都回头看「这个库是什么」；唯一会变的只是 journal 模式这一个字节，而它的变化要经过专门的入口与门禁。
+
+## 数据结构长什么样
+
+相关结构、常量与标志：
+
+- **Pager 结构**：journalMode（u8）、eState（PAGER_OPEN 0 到 PAGER_ERROR 6）、eLock（EXCLUSIVE_LOCK、RESERVED_LOCK、SHARED_LOCK 等）、journalOff（日志写入偏移）、fd 与 jfd（主文件与日志句柄）、pPCache、zFilename / zJournal / zWal 等。
+- **journal 模式整数**：PAGER_JOURNALMODE_DELETE(0)、PERSIST(1)、OFF(2)、TRUNCATE(3)、MEMORY(4)、WAL(5)，QUERY(-1) 只查询。
+- **PAGER 标志**：PAGER_OMIT_JOURNAL(0x0001)、PAGER_MEMORY(0x0002)、PAGER_CACHESPILL 等。
+- **页大小常量**：SQLITE_DEFAULT_PAGE_SIZE = 4096，SQLITE_MAX_DEFAULT_PAGE_SIZE = 8192；页大小不小于扇区大小，临时文件扇区大小固定 512。
+- **状态序列**：PAGER_OPEN(0)、PAGER_READER(1)、PAGER_WRITER_LOCKED(2)、PAGER_WRITER_CACHEMOD(3)、…、PAGER_ERROR(6)。eState 达到 PAGER_WRITER_CACHEMOD 就说明数据库已被修改过。
+- **一块分配里的成员**：Pager、PCache、主文件对象、两个 journal 文件对象（主日志 + 子日志）、回指指针、4 字节前缀、文件名区、journal 名区、WAL 名区、3 字节收尾。
+
+### 文件句柄与文件名在内存里的位置
+
+整块内存里三个句柄依次是主文件、主日志（jfd）、子日志（sjfd），每个的大小是 VFS 的 szOsFile 或 sqlite3JournalSize 的较大者。文件名区之后是 4 字节的数据库前缀与 3 字节的结尾符 —— 这些是给 URI 与 8.3 文件名用的。固定的切分顺序让文件名指针可以直接算出来，不用额外的数组。
+
+### 两个日志句柄与 journalFileSize
+
+Pager 需要两个日志文件对象：主日志（写页的旧内容）与子日志（写日志自身溢出时的备份，两个文件一层套一层）。sqlite3JournalSize(pVfs) 返回 MAX(pVfs->szOsFile, sizeof(MemJournal)) —— 内存日志实现比文件对象大，所以按两者较大者分配，并用 ROUND8 对齐。
+
+### eState 与 eLock 的关系
+
+eState 描述事务阶段：PAGER_OPEN（什么都没做）、PAGER_READER（拿了读锁）、PAGER_WRITER_LOCKED（拿了写锁）、PAGER_WRITER_CACHEMOD（缓存被改过）、PAGER_ERROR（出错）。eLock 描述文件层持有的锁级别：SHARED、RESERVED、PENDING、EXCLUSIVE。eState 由事务推进，eLock 由 pagerLockDb/pagerUnlockDb 改 —— 两个状态字一起决定「这个库能不能关闭、能不能改模式、能不能写」。
+
+### journalOff 与 mxPgno
+
+journalOff 是当前日志写入位置，0 表示还没写过任何内容；门禁的第二条判断 journalOff>0 表示日志里已有内容，这时切模式不安全。mxPgno 是数据库允许的最大页号（初始 SQLITE_MAX_PAGE_COUNT = 0xfffffffe），由 B-tree 在修改时写入文件头。journalSizeLimit 限制日志文件大小，默认 -1 表示不限制。
+
+### 页大小是怎么定下来的
+
+默认 4096（SQLITE_DEFAULT_PAGE_SIZE）。可写库先调 setSectorSize 取设备扇区大小；若默认页大小比扇区小，就提到扇区大小，但不超过 SQLITE_MAX_DEFAULT_PAGE_SIZE（8192）。定义了 SQLITE_ENABLE_ATOMIC_WRITE 时，还会从默认值起按 2 的幂上探到 8192，检查设备是否支持对应档位的原子写位。这一段说明「页大小」是设备能力与默认值的折中，不是写死的常量。
+
+### 完整名字的内存区
+
+nPathname 是路径长度，zPathname 是分配出来给完整路径的缓冲区（2*(mxPathname+1) 字节）。之后单独留出 zJournal 与 zWal 两段：前者长 nPathname+8+1（-journal），后者 nPathname+4+1（-wal）。因为文件名的拼装只是拿原路径结尾换后缀，所以 zFilename、zJournal、zWal 三个指针共享同一个字符串的尾部，省掉了重复拷贝。
+
+### 读写模式相关的几个布尔
+
+memVfs 标记底层文件对象是不是内存 VFS；readOnly 标记库是不是只读（来自 VFS 回传的 flags）；tempFile 标记临时文件分支（同时也是内存库的分支）；exclusiveMode 标记独占锁模式；changeCountDone 标记文件头的 change counter 是否已更新；memDb 标记内存库。这些布尔在关闭时要一起参与判定，比如 readOnly 与 WAL 的关系。
+
+## 一次操作里数据怎么变
+
+**一次 sqlite3PagerOpen**：① journalFileSize = ROUND8(sqlite3JournalSize(pVfs))；② 处理 PAGER_MEMORY（memDb=1，有文件名则复制到 zPathname）；③ sqlite3OsFullPathname 求全路径，路径放不下 -journal 后缀就 SQLITE_CANTOPEN；④ sqlite3MallocZero 整块内存并按固定顺序切出各部件；⑤ 拼 journal 与 WAL 文件名；⑥ sqlite3OsOpen 打开主文件，按回传 flags 定 memVfs 与 readOnly；⑦ 选默认页大小（4096，受扇区大小与原子写能力影响）；⑧ 若不可写或带 IMMUTABLE 特性，跳临时文件分支（noLock=1、eLock=EXCLUSIVE）；⑨ sqlite3PagerSetPagesize 与 sqlite3PcacheOpen；⑩ 填 useJournal、mxPgno 等字段，最后定 journalMode。
+
+**一次 PRAGMA journal_mode 切换**：OP_JournalMode 调 sqlite3PagerGetJournalMode 拿旧值；用 sqlite3PagerOkToChangeJournalMode 判断是否允许（不允许就退回旧值）；对临时文件或 WAL 不支持的情况拒绝切换；进出的两方向调 sqlite3PagerCloseWal 与 sqlite3BtreeSetVersion；最后 sqlite3PagerSetJournalMode 落地并返回。
+
+### 一次页大小与页缓存的初始化
+
+sqlite3PagerSetPagesize(pPager, &szPageDflt, -1) 真正设定页大小并分配每页额外空间；紧接着 sqlite3PcacheOpen(szPageDflt, nExtra, !memDb, !memDb ? pagerStress : 0, pPager, pPager->pPCache)。其中 pagerStress 是页缓存需要回收脏页时的回调 —— 这直接把 G 系列的页缓存与分页器连起来：pcache 满了要让 pager 写回一页，写回时 pager 才去调文件层。
+
+### 一次 SetJournalMode 的失败与回退
+
+SetJournalMode 记下 eOld 后按顺序处理：内存库降级（非 MEMORY/OFF 改回 eOld）、eMode==eOld 直接返回、写 journalMode、处理删旧日志、若是 OFF/MEMORY 关闭 jfd、返回 pPager->journalMode。上层 OP_JournalMode 在 rc 非零时把 eNew 置回 eOld —— 两层都做了「失败就回退」的处理，因为结果字符串要反映实际模式而不是请求模式。
+
+### 一次进 WAL 的额外动作
+
+OP_JournalMode 认为要从非 WAL 进 WAL 时，先确认 pPager->tempFile==0 且 sqlite3PagerWalSupported 为真，然后调 sqlite3PagerOpenWal 打开日志并建立 Wal 对象、调 sqlite3BtreeSetVersion 把文件格式改成 WAL 版并作废缓存。从 WAL 出去时则调 sqlite3PagerCloseWal 做检查点与清理。也就是说：真正的 WAL 合入与退出不在 Pager 的这一层，Pager 只负责模式的标志位。
+
+### 一次临时文件的打开
+
+临时文件分支的入口是源码标签 act_like_temp_file：把 tempFile 置 1，eState 设成 PAGER_READER，eLock 设成 EXCLUSIVE（假装已持锁），noLock 置 1 表示不加锁，再按 vfsFlags 决定 readOnly。真正的文件打开（sqlite3OsOpen）延迟到第一次写，因为临时库很可能只被读一次就删掉。内存库走的是同一条分支 —— 只是永远不落盘。
+
+### 一次同步级别与标志的设置
+
+打开末尾调用 sqlite3PagerSetFlags(pPager, (SQLITE_DEFAULT_SYNCHRONOUS+1)|PAGER_CACHESPILL)。SQLITE_DEFAULT_SYNCHRONOUS 默认是 2（NORMAL）；内部的 PAGER_SYNCHRONOUS_* 是一基编号，所以 +1 之后对应 FULL 级别。PAGER_CACHESPILL 打开，允许在缓存满时回写一页。之后 journalSizeLimit 设为 SQLITE_DEFAULT_JOURNAL_SIZE_LIMIT（-1，不限制），最后才定 journalMode。
+
+## 边界与常见误解
+
+- **以为模式切换失败会报错**：SetJournalMode 大多走「改回旧模式再返回」的路子（内存库降级、PRAGMA 层限制），PRAGMA 的语义是尽力切换并返回结果。
+- **以为删日志是必须成功的**：删旧日志只是优化（源码注释原文），拿不到 RESERVED 锁就不删，不报错。
+- **以为 eState 只是内部计数**：门禁 sqlite3PagerOkToChangeJournalMode 用 eState>=PAGER_WRITER_CACHEMOD 与 journalOff>0 两条判定，第二条被 NEVER() 包着 —— 理论上不该发生，但损坏的库会触发。
+- **以为临时文件会有 WAL**：断言 pPager->tempFile==0 || eMode!=PAGER_JOURNALMODE_WAL，临时文件不能进 WAL。
+- **以为 journal 模式是任意值**：setJournalMode 断言入参只能是六个模式常量之一。
+- **以为内存库什么模式都能用**：内存库只接受 MEMORY 与 OFF，其它值一律改回旧模式。
+- **以为文件名区大小是随手估的**：journal 名预留 nPathname+8+1、WAL 名预留 nPathname+4+1，路径长度直接决定内存开销。
+- **以为打开过程中失败能部分保留**：任何一步非 OK 就关 fd、释放出错的缓冲区并 sqlite3_free(pPager) 后返回错误码。
+
+### 内存库与只读库的不同对待
+
+内存库（memDb）—— 包括 VFS 回传 SQLITE_OPEN_MEMORY 的情况 —— 只能保持 MEMORY 或 OFF 两种模式；只读库（readOnly 取自文件打开 flags）不能进 WAL，因为它需要写 -wal 文件。immutable 查询参数或设备特性带 SQLITE_IOCAP_IMMUTABLE 时，库被强制只读并走临时文件分支：不加锁、不写日志。
 
 ## 机制是什么
 

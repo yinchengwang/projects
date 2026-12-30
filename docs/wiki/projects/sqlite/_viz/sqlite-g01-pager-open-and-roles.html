@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SQLite 分页器：打开时定角色，切换时改标志位</title>
+<!-- viz: project=sqlite feature: pager-open-and-roles
+ source: src/pager.c#sqlite3PagerOpen
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">SQLITE / PAGER / JOURNAL</div>
+<h1>分页器：一次 malloc 切出所有部件，角色在打开时定死</h1>
+<p class="sub">sqlite3PagerOpen 把 Pager、PCache、三个文件句柄和全部文件名切在同一块内存里；journal 模式由 flags 与文件属性决定，之后的切换只走 SetJournalMode 一个门。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {t:'1. 打开入口：sqlite3BtreeOpen 传什么',c:['每打开一个数据库文件（主库、附加库、临时库）就有一个独立 Pager','参数依次是 VFS、输出 Pager、文件名、nExtra（每页额外字节）、flags、vfsFlags、xReinit','nExtra 经 ROUND8 取整，断言 nExtra>=8 且 <1000；nExtra 是 Btree 传的 sizeof(MemPage)'],mid:'journalFileSize = ROUND8(sqlite3JournalSize(pVfs))，每个 pager 要两个日志句柄',foot:'路径检查：nPathname+8 超 mxPathname 直接 SQLITE_CANTOPEN，因为 -journal 后缀有 8 字节。',n:'immutable 查询参数或 SQLITE_IOCAP_IMMUTABLE 设备特性会把库改成只读并跳到临时文件分支。'},
+ {t:'2. 一次 malloc 切出全部部件',c:['sqlite3MallocZero 一块连续内存，按固定顺序切：Pager → PCache → 主文件句柄 → 两个 journal 句柄 → 指回 Pager 的指针','然后 4 字节数据库前缀、文件名、URI 查询串、journal 名（路径+8）、WAL 名（路径+4）、3 字节结尾','顺序与分隔符不能改：有第三方依赖从 WAL 文件名反查数据库文件名'],mid:'回滚日志名 = 路径 + -journal；WAL 名 = 路径 + -wal（受 ENABLE_8_3_NAMES 影响）',foot:'失败清理：sqlite3OsClose(fd)、sqlite3PageFree(pTmpSpace)、sqlite3_free(pPager) 后返回错误码。',n:'临时文件/内存库分支把 eState 设 PAGER_READER、eLock 设 EXCLUSIVE、noLock=1，文件到第一次写才打开。'},
+ {t:'3. 角色在打开阶段定：journalMode 的三个来源',c:['flags 带 PAGER_OMIT_JOURNAL(0x0001) → PAGER_JOURNALMODE_OFF','PAGER_MEMORY(0x0002) 或 VFS 回传 SQLITE_OPEN_MEMORY → PAGER_JOURNALMODE_MEMORY','其余保持 malloc 清零后的零值 = PAGER_JOURNALMODE_DELETE'],mid:'六个整数值对外暴露不能改：DELETE 0 / PERSIST 1 / OFF 2 / TRUNCATE 3 / MEMORY 4 / WAL 5',foot:'页大小默认 SQLITE_DEFAULT_PAGE_SIZE（4096），小于扇区大小就取扇区大小，上限 8192。',n:'sqlite3PagerSetPagesize 每页多分配 pageSize+8 字节，末尾 8 字节清零，防 cell 头解析越界。'},
+ {t:'4. 切换与门禁：只有两个函数值得记',c:['sqlite3PagerGetJournalMode 只有一句 return (int)pPager->journalMode','sqlite3PagerOkToChangeJournalMode：eState >= PAGER_WRITER_CACHEMOD 返回 0；journalOff>0 也返回 0','sqlite3PagerSetJournalMode：内存库只接受 MEMORY 与 OFF，其余改回旧模式；新值是 OFF 或 MEMORY 时关 jfd'],mid:'eState 序列：PAGER_OPEN 0、READER 1、WRITER_LOCKED 2、WRITER_CACHEMOD 3、ERROR 6',foot:'删旧日志只是优化：先按 eLock 决定是否要拿 RESERVED 锁，拿不到就不删，返回切换后的模式。',n:'OP_JournalMode 编排：先 Get 取旧模式，再 OkToChange 准入，进 WAL 时调 CloseWal 与 BtreeSetVersion。'}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
