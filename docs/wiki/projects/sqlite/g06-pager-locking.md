@@ -2,7 +2,7 @@
 project: sqlite
 feature: pager-locking
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/pager.c
     symbols: [sqlite3PagerSharedLock, sqlite3PagerExclusiveLock, sqlite3PagerLockingMode]
@@ -10,9 +10,153 @@ refs:
 
 # 分页器文件锁
 
+<figure class="wiki-viz" data-viz="sqlite-g06-pager-locking" data-kind="flow-chart" data-title="SQLite 分页器文件锁：五级锁、eLock 与升级路径"></figure>
+
 ## 一句话职责
 
+多个进程同时对同一个数据库文件读写时，靠的是一把「文件级」的协作式锁。锁分五级：NO_LOCK(0) 无锁、SHARED(1) 读锁（多进程可同时持有）、RESERVED(2) 预写锁（一个）、PENDING(3) 等待独占（一个，且不许新的 SHARED）、EXCLUSIVE(4) 独占。SQLite 的 pager 用这些锁把「同时只能一个写者」这件事落到文件上。
+
+场景一：两个连接同时读 —— 都拿 SHARED，互相不打架。
+
+场景二：一个要写 —— 升到 RESERVED，别人还能继续读；到提交前才升到 EXCLUSIVE（把读的人都逼走）。
+
+场景三：升级失败 —— PENDING 这个中间态挡住新读者，使升级有机会成功。
+
+这一页讲三件事：五级锁与升级路径（机制）、eLock 的保守记录与 UNKNOWN_LOCK（实现）、以及不负责的边界（取舍）。
+
 `sqlite3PagerSharedLock` 负责在数据库文件上取得 `SHARED_LOCK`（读锁），并在拿锁后完成热日志检测与回放，把分页器从 `PAGER_OPEN` 推进到 `PAGER_READER`；`sqlite3PagerExclusiveLock` 负责在回滚日志模式的事务中把已持有的 `RESERVED_LOCK` 升级为 `EXCLUSIVE_LOCK`（写锁），是并发写入的互斥点；`sqlite3PagerLockingMode` 负责在 `normal` 与 `exclusive` 两种锁定模式之间切换，决定分页器是否长期独占数据库文件。
+
+## 先讲个场景
+
+### 为什么锁是文件级而不是页级
+
+SQLite 的并发模型是「多个读者 + 一个写者」：读写锁整个文件。这比页级锁简单得多，也不需要锁管理器 —— 锁信息全在文件锁的字节区间里。代价是写者会挡住读者（提交阶段），所以有 WAL 模式。
+
+### PENDING 是公平性的一道闸
+
+没有 PENDING 时，一个写者想升 EXCLUSIVE 却总被读者挡住（读者源源不断的来）就会饿死。PENDING 的作用是「挡住新来的读者、让老读者走完」，于是升级能完成 —— 这是写者优先。
+
+### 场景四：unlock 之后 eLock 与实际不一致
+
+假想一次解锁失败：底层可能还锁着，但 eLock 已被清成 NO_LOCK。这是保守记录的后果 —— 之后如果进程退出，锁自然释放；但若还在这进程内继续用，就要靠「宁可多拿一次锁」来保安全。
+
+### 场景五：另一个进程拿着 EXCLUSIVE
+
+你调 sqlite3PagerSharedLock 想拿 SHARED，VFS 返回 BUSY —— 你把重试交给忙回调，或直接报 SQLITE_BUSY。锁的语义是「协作」，SQLite 只能通知，不能强制。
+
+## 数据结构长什么样
+
+锁级别的常量在 os.h：NO_LOCK=0、SHARED_LOCK=1、RESERVED_LOCK=2、PENDING_LOCK=3、EXCLUSIVE_LOCK=4 —— 数值大小表示强弱。注释写明 PENDING_LOCK 不能直接传给 sqlite3OsLock()：它只在「申请 EXCLUSIVE 但暂时拿不到」时作为中间态出现。
+
+Pager 上有 eLock 记录当前锁级别；UNKNOWN_LOCK = EXCLUSIVE_LOCK + 1 是特殊值（表示不知道锁状态）。
+
+锁的状态迁移机器：PAGER_OPEN → PAGER_READER（读了 SHARED）→ 写时升 RESERVED → 提交时升 EXCLUSIVE。eState 与 eLock 两个字段共同说明「现在处于什么状态、持有什么级别的锁」。
+
+边界：忙等待回调（A05）与页缓存（I 组）不在本页；本页只讲文件锁的取得与释放。
+
+### eLock 与 eState
+
+Pager.eLock 记录当前文件锁级别；Pager.eState 记录打开/读/写/锁/错误状态（PAGER_OPEN、PAGER_READER、PAGER_WRITER_LOCKED、PAGER_WRITER_CACHEMOD、PAGER_WRITER_DBMOD、PAGER_ERROR）。两个字段一起说「现在是什么状态、持有什么锁」。
+
+### UNKNOWN_LOCK 这个特殊值
+
+#define UNKNOWN_LOCK (EXCLUSIVE_LOCK+1) —— 定义在 pager.c。它的语义是「不知道锁状态」。它不是正常状态之一；只在 ERROR→OPEN 状态迁移解锁失败时被设置。读到它时要去掉「eLock 可信」的假设。
+
+### 读者计数与标记
+
+WAL 模式下（不在本页范围）有 aReadMark；回滚日志模式下，读的人靠 SHARED 锁计数 —— 在文件头部的锁字节（PENDING_BYTE、RESERVED_BYTE 等几个字节偏移）上由 VFS 实现。
+
+### 锁字节与 VFS 接口
+
+sqlite3OsLock 是 VFS 层的锁接口（xLock），在文件上锁一段字节：PENDING_BYTE、RESERVED_BYTE、SHARED_FIRST..SHARED_SECOND 等。SQLite 只是把「拿哪个字节、拿多少」告诉 VFS —— 真正的系统调用由平台实现。
+
+### 锁字节的布局
+
+文件里几个固定的锁字节：PENDING_BYTE 是 0x40000000（1GiB 偏移），RESERVED_BYTE 是 PENDING+1；SHARED_FIRST 到 SHARED_SECOND 是一段共享锁字节区间。VFS 的 xLock 在这些区间上做字节范围锁 —— 这就是五个锁级别的物理落点。
+
+### pagerLockDb / pagerUnlockDb
+
+两个内部函数：pagerLockDb(pPager, eLock) 调 sqlite3OsLock 并仅在成功时把 eLock 记入 Pager.eLock；pagerUnlockDb(pPager, eLock) 调 sqlite3OsUnlock 并总是更新 eLock —— 宁可低估也不高估。
+
+### 锁在 pager 里对应的状态迁移点
+
+PAGER_READER 之后、提升到 RESERVED 是在 sqlite3PagerBegin；升 EXCLUSIVE 在提交阶段。每个迁移点都检查 eLock 的当前值 —— 这保证不会乱序升级（例如从 NO_LOCK 直接要 EXCLUSIVE）。
+
+### 锁与页的引用
+
+pager 卡着 RESERVED 时，页缓存里已改的页还不能写回（要等 EXCLUSIVE）—— 于是「锁级别」卡住了「能不能落盘」。这让锁状态与脏页状态互相限制：pager 不但要看锁，也要看不免写回的脏页。
+
+### 共享锁与文件头的读事务
+
+拿到 SHARED 之后 pager 能读文件头（库头 100 字节），知道页大小、编码、schema 版本号等 —— 读事务的这些信息来自文件头，而不是每页。所以「拿到锁才能读」的第一件事就是读头。
+
+## 一次操作里数据怎么变
+
+一次 sqlite3PagerSharedLock：先看 eLock 是否已 SHARED；不是就 sqlite3OsLock(SHARED_LOCK)；拿到锁后检查热日志（有就回放），把状态推进到 PAGER_READER。所以「读锁」与「热日志回放」在同一个函数里。
+
+一次 sqlite3PagerExclusiveLock：回滚日志模式下，事务把 RESERVED 升级成 EXCLUSIVE —— 这是「并发写入的互斥点」。WAL 模式下则不需要 EXCLUSIVE（并发靠 WAL）。
+
+一次锁的升级：RESERVED 需要先拿 PENDING（阻止新读者），再拿 EXCLUSIVE（等旧读者退出）。此时读的人还在读、其他人想读的新 SHARED 会被挡住 —— 这就是「写者优先」的实现。
+
+一次解锁：降级到 SHARED 还是 NO_LOCK 取决于当前状态：读了就要放锁（pager 在结束读事务时降级）。
+
+### 一次从 RESERVED 升 EXCLUSIVE 的步骤
+
+① 先在 PENDING_BYTE 上拿 PENDING 锁（阻止新读者）。② 等所有 SHARED 读者退出（期间可能调 busy 回调）。③ 在 EXCLUSIVE 字节上拿锁。④ 成功后 eLock 从 RESERVED 变 EXCLUSIVE。任何一步失败则回退：解锁 PENDING、保持 RESERVED 等，交给调用方重试。
+
+### 一次 SHARED 读锁的回放热日志
+
+拿到 SHARED 之后，pager 检查有没有热日志（有效日志头、可回滚）；有就回放它 —— 回放需要 EXCLUSIVE（或至少 RESERVED+升级）。回放完成后才真正开始读。所以「读」可能隐含一次恢复。
+
+### 一次读事务结束的解锁
+
+sqlite3PagerSharedLock 在读到末尾、语句收尾或连接重置时会解锁：由 SHARED 降 NO_LOCK（除非还在事务里）。这一步是 pagerUnlockDb —— 它总是更新 eLock（不管底层成功与否），因为宁可认为已释放也不愿（错误地）认为自己还持有。
+
+### 一次 ERROR→OPEN 的锁逻辑
+
+状态从 PAGER_ERROR 回到 OPEN 的迁移里，如果解锁失败（底层锁状态不明），不能把 eLock 当 NO_LOCK 或 SHARED 用 —— 于是置 UNKNOWN_LOCK。这样接下来走 OPEN→SHARED 时会跳过「热日志是否存在」的检查，直接假定有热日志、先拿 EXCLUSIVE 回滚再说。
+
+### 一次 ExclusiveLock 失败后再试
+
+升级失败时（还有别的 SHARED 读者），不能一直卡着：把 PENDING 锁放掉、保持 RESERVED，返回 SQLITE_BUSY 给调用方。调用方（VDBE）通过忙等待回调重试 sqlite3_step。本页不涉及忙回调本身。
+
+### 一次「读锁被写者挡住」
+
+写者已持 PENDING（想升 EXCLUSIVE）时中途有新的读者想拿 SHARED —— 被挡住（xLock 返回 BUSY）。读者可能要等：这是「写者优先」的代价。WAL 模式下标移了对读者的大范围阻塞。
+
+## 边界与常见误解
+
+不负责忙等待回调（A05）、不负责页缓存（I 组）。
+
+边界：eLock 的语义有保守性 —— pagerLockDb 只在 VFS 调用成功时更新；pagerUnlockDb 总是更新。所以 eLock 记录的值可能低于实际持有的锁（正常），但永不高出。唯一的例外是 ERROR→OPEN 时解锁失败，这时把 eLock 置为 UNKNOWN_LOCK。
+
+- 本页的边界
+
+忙等待回调（A05）、页缓存（I 组）不在本页；本页只讲文件锁的取得与释放以及状态记录。
+
+- eLock 偏低不是 bug
+
+eLock 数值低于实际锁是 `设计允许` 的（保守记录）；只有高于实际才意味着错误。怀疑锁状态时，代码里要按保守侧处理。
+
+- PENDING 不是持久的锁状态
+
+它只在「升级 EXCLUSIVE」期间短暂存在；不是四种需要长期持有的锁状态之一。sqlite3OsLock 的调用约定也禁止把 PENDING_LOCK 直接传给它。
+
+- 文件锁与互斥量不是一回事
+
+文件锁是跨进程的（VFS 层的锁字节），事务间协调；互斥量（J07）是同一进程内多线程协调。两者层次不同。
+
+### WAL 模式下不要 EXCLUSIVE
+
+WAL 的并发靠读标记与检查点，不需要文件 EXCLUSIVE 锁。所以这个页面的大部分细节只在「回滚日志模式」的事务里有意义。
+
+### 并发写入是协作的
+
+SQLite 依赖一张约定（文件锁的字节位置），别的程序绕过去直接写文件的话 SQLite 不知道。文件锁不是安全的强制机制。
+
+### PENDING 的公平性与写者优先
+
+一个写者拿着 PENDING 等读者离开 —— 这保证了它最终能拿到 EXCLUSIVE。没有这一步，读者可以不断拿新 SHARED，写者永远升不上。
 
 ## 机制是什么
 
