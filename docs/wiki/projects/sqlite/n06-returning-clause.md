@@ -2,7 +2,7 @@
 project: sqlite
 feature: returning-clause
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/build.c
     symbols: [sqlite3AddReturning]
@@ -12,9 +12,161 @@ refs:
 
 # RETURNING 子句
 
+<figure class="wiki-viz" data-viz="sqlite-n06-returning-clause" data-kind="flow-chart" data-title="SQLite RETURNING：伪装成 TEMP 触发器的结果集管线"></figure>
+
 ## 一句话职责
 
-负责 DML 的 RETURNING 子句在编译期被识别并生成返回结果列；不负责 DML 本身的编译（D07/D08/D09）、不负责结果列的读取（E03）。
+RETURNING 让 DELETE / INSERT / UPDATE 在改行的同时把结果集吐出来（比如 DELETE FROM t RETURNING * 返回被删掉的每一行）。实现方式不是给 DML 加新的结果集管线，而是把 RETURNING 伪装成一个 TEMP 触发器。
+
+场景一：DELETE FROM t WHERE id=1 RETURNING * —— 被删的那一行作为结果返回。
+
+场景二：INSERT INTO t VALUES(1,2) RETURNING id —— 返回新行的主键（AUTOINCREMENT 时是刚分配的）。
+
+场景三：UPDATE t SET a=a+1 RETURNING a —— 返回更新后的值（NEW）。
+
+这一页讲三件事：四个构件（机制）、每行触发写临时表（实现）、以及后续回读与边界（取舍）。
+
+## 先讲个场景
+
+### 为什么 RETURNING 要伪装成触发器
+
+RETURNING 的语义是「对每一行生效」：被修改的每一行都要算出返回列。这跟触发器的 AFTER 步骤一模一样（按行触发、可以求值 NEW/OLD）。SQLite 复用了触发器的机制，而不是另造一套「逐行回调」管线 —— 于是每行的求值、跳转、寄存器复用全部免费。
+
+### 结果列什么时候算出
+
+返回列不在 DML 的编译期直接进结果集，而是每行算一次、写进临时表；等 DML 全部执行完再统一回读输出。所以 RETURNING 是「先攒后用」，不是流式输出。
+
+### 场景四：RETURNING 与并发修改
+
+UPDATE 的 RETURNING 返回的每一行都是那一行被处理时的值 —— 不是事务结束时的快照。别的会话在事务中间改的行不影响这次的返回列。
+
+### 场景五：RETURNING 给出「新值」的语义
+
+UPDATE t SET a = a + 1 RETURNING a —— 返回的是 a+1 之后的值。表达式在取 NEW 列的寄存器上求值，所以「新旧同名」时按 NEW 解释。
+
+## 数据结构长什么样
+
+四个构件：一个 TEMP 触发器（retTrig 挂进 db->aDb[1] 的 trigHash）、一个 TK_RETURNING opcode（retTrig.op 与 retTStep.op 都设为它）、一个 TRIGGER_AFTER 时机（值为 2）、一个解析期清理钩子（sqlite3ParserAddCleanup 注册 sqlite3DeleteReturning）。名字由 sqlite_returning_百分号p 格式化成 zName[40]。
+
+Trigger 结构上的 bReturning 标志：代码生成器据此特殊处理。TriggerStep 的 pExprList 存 RETURNING 关键字之后的表达式列表。
+
+Returning 结构：zName[40]、retTrig、retTStep、iRetCur（临时表游标）、iRetReg（返回寄存器）。
+
+### Returning 结构的字段
+
+Returning：zName[40]（临时触发器名，由 pParse 指针格式化）、retTrig（那张 TEMP 触发器）、retTStep（它的触发步骤）、iRetCur（ephemeral 临时表游标号）、iRetReg（返回数据行的寄存器区基址）。它在 Parse 期被分配并在语句结束时回收。
+
+### Trigger 的 bReturning 标志
+
+Trigger 结构上有个 bReturning 位：真时，代码生成器知道这是个「RETURNING 专用的伪触发器」—— 它不按普通触发器的规则生成（内层 SQL 不需要查触发器字典）。
+
+### TriggerStep 与 pExprList
+
+TriggerStep 结构：op（这里 = TK_RETURNING）、pExprList（RETURNING 关键字之后的表达式列表 —— 「返回哪些列」就写在这）、pSubProgram、pNext。TK_RETURNING 时 pExprList 非法则报错。
+
+### 返回列与结果列名的来源
+
+RETURNING 的列名来自表达式列表里每个表达式的列名/别名 —— 与 SELECT 结果列的命名规则同源（sqlite3ExprListSetName / ExprList 的 zEName）。没有别名时用列名，或表达式文本。
+
+### RetTrig 的挂接点：db->aDb[1]
+
+`db->aDb[1]` 是 TEMP 库的 Db 结构。retTrig.pSchema 与 retTrig.pTabSchema 都指向 db->aDb[1].pSchema；sqlite3HashInsert 把这个触发器塞进 trigHash。于是它「看起来」就是一张 TEMP 触发器 —— 但只有解析期存在。
+
+### 解析结束时自动删除
+
+sqlite3ParserAddCleanup(pParse, sqlite3DeleteReturning, pRet) 注册了清理钩子：解析一结束（成功或失败），这个伪触发器就从 trigHash 里摘掉并释放 Returning。它在磁盘上从不落盘，也不会被别的语句看到。
+
+### zName[40] 的上限
+
+名字 sqlite_returning_百分号p 把 Parse 指针格式化进 40 字节的缓冲 —— 所以「同一解析里唯一」靠的是指针地址。超过 40 字节的格式化会被截断（实际上指针表示较短，不会超）。
+
+### 伪触发器的墓碑文字
+
+伪触发器的 sql 文本只是占位 —— 它不参与任何「按名字解析」的查询；真实靠的是 bReturning 标志。所以触发器哈希表里它只是个临时占位，清理钩子一跑就没了。
+
+### 两个 schema 指针为什么要均指向 TEMP
+
+retTrig.pSchema 与 pTabSchema 都设成 db->aDb[1].pSchema —— 因为伪触发器属于 TEMP 库（不持久），而它监视的表可以是任意库的表。所以「触发器所在库」与「被监视表所在库」分开记：一个在 TEMP，一个随表。
+
+### 一个语句里 RETURNING 只能出现一次
+
+语法上 RETURNING 位于 DML 最后（在 WHERE/ORDER 之后），一条语句只有一个返回列表 —— 所以只有一张伪触发器、一个 iRetCur。
+
+## 一次操作里数据怎么变
+
+每行触发：codeReturningTrigger 对每个受影响行求值返回列（pExprList），拼成一条 record，指令 OP_Insert 进 ephemeral 游标 iRetCur（pReturning->iRetCur）。
+
+执行器角度看：RETURNING 与普通触发器的差别只在 op —— TK_RETURNING 走「返回列」这条路。TK_RETURNING 在源码里只出现两处：build.c 里设置，trigger.c 里消费。
+
+回读：DML 全部执行完之后，build.c 的代码生成阶段对 ephemeral 表 OP_Rewind，逐列 OP_Column、逐行 OP_ResultRow —— 输出给客户端。所以「先攒后用」：结果集要等 DML 做完才输出。
+
+### 一次「每行触发」的完整路径
+
+DML 每改一行 → 虚拟于触发器的触发代码被插入 → codeReturningTrigger 求值 pExprList 的每列 → 寄存器数组装成一条 record → OP_Insert 进 iRetCur 的 ephemeral 表。行越多，临时表越大。
+
+### 回读阶段的指令
+
+DML 全部执行完 → build.c 里收尾代码发 OP_Rewind（回到临时表第一行）→ 循环 OP_Column（取每列的寄存器）→ OP_ResultRow → OP_Next（下一行）→ 最后 OP_Close 关临时表游标。
+
+### 临时表的 rowid
+
+ephemeral 表的 rowid 由插入顺序递增分配（OP_Insert 的 rowid 寄存器）—— 所以回读的顺序就是行被触发的顺序（插入顺序），不是表的 rowid 顺序。
+
+### 一次「返回列里有表达式」
+
+RETURNING a+1 AS x：pExprList 里那个表达式在每行触发时求值一次，结果进 record 的第 x 列。表达式可以引用 OLD/NEW 列 —— 它们在寄存器的「旧行/新行」区里。
+
+### 一次 DELETE 之前的 RETURNING
+
+DELETE 的行在 B-tree 里已经被删掉（游标指向的是将要删的行）—— 所以返回列取的是「删之前」的值，存在触发器求值时的寄存器里。这就是 OLD 语义。
+
+### 一次 UPDATE 的前后值
+
+UPDATE t SET a=5 RETURNING a, id：返回列里的 a 取的是「改之后」的值（NEW），id 是行标识。表达式求值时该行的新记录已在寄存器里。
+
+### 一次 INSERT 的返回列取值时点
+
+INSERT 的行先装进寄存器（regData 那段），再发 OP_Insert 写入 B-tree。RETURNING 的表达式在写入之前或之后求值取决于语义：它取的是「将写入的值」—— 也就是寄存器的内容，与表里最终存的相同（除类型亲和性转换上略有差异）。
+
+### 一次「无行被改」时
+
+DELETE ... WHERE 条件不匹配任何行 → 伪触发器一次都不触发 → 临时表为空 → 回读阶段直接结束，客户端收到零行。这是完全正常的。
+
+## 边界与常见误解
+
+为什么要伪造触发器？ RETURNING 的语义是「对每一行生效」—— 这跟触发器的 AFTER 步骤一样（按行触发，可以求值 NEW/OLD）。复用触发器的机制省去了一整套新的「逐行回调」系统。
+
+它不是什么：不负责 DML 本身的编译（D07/D08/D09）、不负责结果列的读取（E03）。真正的改动由 INSERT/UPDATE/DELETE 的 VDBE 指令负责。
+
+结果列的语义：RETURNING 的列名与别名规则照搬 SELECT 的结果列；表达式可以引用 NEW/OLD。
+
+- RETURNING 与 TRIGGER 同命不同路
+
+TK_RETURNING 与 TK_SELECT 都能出现在触发器步骤里，但 opcode 不同：TK_RETURNING 时触发器代码生成器把 pExprList 当「返回列」处理，TK_SELECT 时是「执行一个子查询」—— 两者不走同一条代码生成分支。
+
+- 不能给 RETURNING 起表名或 JOIN
+
+RETURNING 的表达式只能引用被修改表的列（NEW/OLD），不能是任意 SELECT 结果。它没有 FROM 子句 —— 这是个有意的限制。
+
+- 结果集大小
+
+RETURNING 会临时占用 iRetCur 这张 ephemeral 表 —— 被修改行很多时这张表会落盘。这是「先把每行攒下来再输出」的代价，不是缺陷。
+
+- RETURNING 只能用于 DML
+
+RETURNING 子句只允许出现在 DELETE / INSERT / UPDATE 上 —— 一个 SELECT 不能挂 RETURNING。它在语法层就被限制（parse.y 的 returning 非终结符只接在这三个语句上）。
+
+- RETURNING 不改变 DML 的结果行数语义
+
+客户端看到的行数仍然是 RETURNING 的行数（每影响一行一条记录）；sqlite3_changes() 给的「改动行数」是 DML 层面的，两者分开统计。
+
+- 与触发器的交互
+
+RETURNING 的伪触发器与用户定义的 REAL 触发器是两套东西：用户触发器在磁盘上、按事件挂；RETURNING 只在解析期存在、只消费被修改行。
+
+- ephem 表里行的顺序就是触发顺序：不是按主键序排列的，想要排序就得自己 ORDER BY（RETURNING 没有 ORDER BY）。
+
+- RETURNING 与 ORDER BY/LIMIT 的关系：RETURNING 不能带它们；想排序要自己包装成 SELECT 再排。
 
 ## 机制是什么
 
