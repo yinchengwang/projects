@@ -2,7 +2,7 @@
 project: sqlite
 feature: column-access
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/vdbeapi.c
     symbols: [sqlite3_column_int, sqlite3_column_text, sqlite3_column_type, sqlite3_column_blob]
@@ -10,9 +10,117 @@ refs:
 
 # 结果列读取
 
+<figure class="wiki-viz" data-viz="sqlite-e03-column-access" data-kind="flow-chart" data-title="SQLite 结果列读取：columnMem、类型转换与 column_bytes"></figure>
+
 ## 一句话职责
 
 把结果行里已经算好的寄存器值，按调用方给的列号取出来，并按调用方要的格式（整数 / 文本 / 浮点 / Blob）做就地类型转换——`src/vdbeapi.c` 的 `sqlite3_column_int`、`sqlite3_column_text`、`sqlite3_column_type`、`sqlite3_column_blob` 是这条窄门上的四个入口。
+
+## 先讲个场景
+
+sqlite3_step 返回 SQLITE_ROW 之后，应用用 sqlite3_column_int、sqlite3_column_text 等把这一行的列值取出来。这是一个两段式协议：虚拟机在 OP_ResultRow 处把结果行寄存器区的首地址记到 pResultRow 并返回 ROW；然后调用方按列号调 column_* 系列，把寄存器槽里的 Mem 按需求转换成整数、文本或 Blob。
+
+场景一：SELECT 3.14 AS x，sqlite3_column_text(st,0) 得到 "3.14"，紧接着 sqlite3_column_int(st,0) 得到 3 —— 同一个 Mem 被就地转换，第二次读看到的就是转换后的类型。
+
+场景二：取一个 NULL 列。column_text 返回 NULL，column_int 返回 0，column_bytes 返回 0，column_type 返回 SQLITE_NULL —— 全部不报错，因为类型转换并不失败。
+
+这一页讲三件事：两段式协议怎么约定（机制）、columnMem 与类型转换（实现）、以及返回指针的生命周期（取舍）。
+
+### 为什么列读取要分两步
+
+因为虚拟机的一次 step 可能返回很多行：每次 OP_ResultRow 停下来把控制权交回调用方，调用方读完列后再 step 继续。虚拟机内部并不保存一个「当前行」的独立副本 —— 结果行就是寄存器区里的一段 Mem，column_* 直接读它们。MM 这种「寄存器即结果」的设计省掉了拷贝，但也决定了返回指针的生命周期只在当前行有效。
+
+### 类型是懒转换的
+
+SQLite 的值只带一个存储类型：INTEGER、REAL、TEXT、BLOB 或 NULL。column_* 不做类型校验，只是按请求转换：文本 "3.14" 当 int 读就是 3，整数 42 当 text 读就是 "42"。转换结果会写回 Mem 的类型 —— 所以反复用不同方式读同一列，看到的是同一份数据在不同类型下的样子。
+
+## 数据结构长什么样
+
+相关的结构、字段与常量：
+
+- **Vdbe 上的字段**：pResultRow（结果行寄存器区首址）、nResColumn（结果列数）、azColName（列名数组）、pResultSet 等；apVal 是寄存器槽的 Mem 数组。
+- **Mem 类型标志**：MEM_Null、MEM_Int、MEM_Real、MEM_Str、MEM_Blob、MEM_IntReal 等，sqlite3_column_type 只映射出五个对外的列类型。
+- **返回码**：SQLITE_ROW=100、SQLITE_DONE=101；只有 ROW 状态才能用 column_*。
+- **列名相关**：sqlite3_column_name / decltype / table_name / origin_name / database_name，读的都是 prepare 时生成的数组；origin_name 在 TABLE_HAS_COLNAME 未置位时返回 NULL。
+- **nullMem**：静态的全零 Mem 槽，columnMem 在 pStmt 无效或状态不对时返回它（安全读，不崩溃）。
+- **编码**：sqlite3_column_text 返回 UTF-8；column_text16 返回 UTF-16（主机字节序）。
+
+### Mem 的类型标志与联合值
+
+Mem 是 VDBE 的通用值槽：flags 记录类型（MEM_Int/MEM_Real/MEM_Str/MEM_Blob/MEM_Null 等），u 联合里放 int64、double 或字符串指针与长度（n、z、zMalloc）。列读取的转换就是对标志与联合值的改写入：value_int 把 TEXT 当数字解析并把结果写回整数，value_text 把整数转成字符串并写入缓冲区。
+
+### 结果行寄存器与列数
+
+Vdbe 的 apVal 是寄存器槽数组；结果行的第 i 列是 p->apVal[p->iResult + i …]（具体偏移由 OP_ResultRow 记下的 pResultRow 起算）。nResColumn 是列数；azColName 是每个列名的字符串，由 prepare 阶段生成 —— 在 SELECT 表达式与源表列的映射中确定。
+
+### 列名类接口的四个数组
+
+sqlite3_column_name 读 azColName；sqlite3_column_table_name 读 zTableName 一类数组；sqlite3_column_origin_name 读原始的列名数组；sqlite3_column_database_name 读库名数组。这些数组只在 prepare 完成之后才完成填写 —— 用它们前语句必须已 prepare 成功。
+
+### 返回码与状态
+
+sqlite3_column_* 只在语句处于「有一行可取」的状态（sqlite3_step 刚返回 SQLITE_ROW）时才有意义；sqlite3_data_count 报告某列是否有值。若语句被 reset 或 finalize 后还读列，columnMem 的检查会返回 nullMem，读到的是 0 而不是崩溃。
+
+### 一个结果行在寄存器区里的样子
+
+OP_ResultRow 的参数是结果行里第一个寄存器的编号与列数；它把 pResultRow 指向 apVal 中那一段的起点，然后按列依次把值摆好。列 i 的 Mem 就是 apVal[p->iResultSet + i] 这样的下标。这意味着列读取读取的是虚拟机寄存器区的活内存 —— 不是拷贝，也没有独立的「行」对象。
+
+### nullMem 与状态检查
+
+nullMem 是 static Mem 结构，flags 为 MEM_Null，值全零。columnMem 的检查有三道：pStmt 非空、pStmt->pVm 非空（语句还活着）、i 在 [0, nResColumn) 内；任一不过就返回 nullMem。因此 sqlite3_column_int(NULL, 5) 也返回 0 而不是崩溃 —— 这是 C API 的容错约定。
+
+### 为什么要区分 column_text 与 column_text16
+
+列读取提供两套文本接口：sqlite3_column_text 返回 UTF-8，sqlite3_column_text16 返回 UTF-16（主机本机序）。两者读的是同一个 Mem，调用哪个会决定 Mem 被转成哪种编码 —— 之后 column_bytes 统计的也是该编码下的长度。所以文本编码不仅是输出格式，还会改变「状态」。
+
+## 一次操作里数据怎么变
+
+**一次 sqlite3_column_int(pStmt, i)**：① pStmt 为 NULL 或状态不对时，columnMem 返回静态 nullMem；② columnMem(pStmt, i) 取第 i 个 Mem 槽（越界同样得 NULL 槽）；③ sqlite3_value_int(mem) 把槽值转成 int（文本按前缀截断，浮点截断取整）；④ columnMallocFailure(pStmt)：若 pStmt->mallocFailed 置位，调 sqlite3Error 设为 SQLITE_NOMEM；⑤ 返回 int。
+
+**一次 sqlite3_column_text**：同上，只是第 ③ 步换成 sqlite3_value_text(mem)，返回指向 Mem 内缓冲区的指针。
+
+**一次 sqlite3_column_bytes**：sqlite3_value_bytes(mem)，按当前编码统计字节数（TEXT 时是 UTF-8 长度）。
+
+**一次 sqlite3_column_blob**：sqlite3_value_blob(mem)，文本参数时回退到 value_text 的字节。
+
+### 一次 columnMem 的边界检查
+
+columnMem(pStmt, i)：如果 pStmt 为 NULL 或 pStmt->pVm==NULL（语句已 finalize），返回内部静态 nullMem；如果 i 越界（<0 或 >= nResColumn），同样返回 nullMem。因此 column_* 系列可以安全地在错误状态下调用。这种「失败返回空槽」的设计是 C API 一贯的容错风格 —— 不抛错、只给零值。
+
+### 一次 value_text 的转换细节
+
+sqlite3_column_text(st, i) = sqlite3_value_text(columnMem(st,i))：value_text 会把 Mem 转成 UTF-8 TEXT。转换流程是：若已是 TEXT 直接返回；是 INTEGER/REAL 先格式化（走 sqlite3VdbeMemIntegerize 之类）；是 BLOB 或带编码的文本先换编码。转换后的字符串缓冲区由 Mem 自己的 zMalloc 持有 —— 下一次转换或行结束时被释放。
+
+### 一次 column_bytes 的编码相关性
+
+sqlite3_column_bytes 返回当前编码下的字节数（不转换成 UTF-8，除非之前调过 text）。column_bytes16 返回 UTF-16 下的字节数。调用这两个的顺序影响结果 —— 这正是文档提醒「先取 text 再取 bytes」的原因：先 text 会把 Mem 转成 UTF-8，之后 bytes 才是 UTF-8 的长度；反过来的话取的是转换前的编码。
+
+### 一次 column_table_name 的数组来源
+
+sqlite3_column_table_name 返回的是 prepare 阶段给每列生成的「表名」数组（zTableName 一类）；sqlite3_column_origin_name 返回的是原始列名数组（若该列是表达式，则为 NULL）；sqlite3_column_database_name 是库名。这些名字在 SELECT 编译时就被确定，存在 Vdbe 的若干 char** 成员上 —— 数据读取时只做数组下标。
+
+### 一次 step 之后的列数变化
+
+sqlite3_column_count 报告 RESULT 列的个数，这个数在 prepare 时定死；sqlite3_data_count 在 ROW 状态下与它相同，其他状态下返回 0。列数不变的保证来自「一条语句的投影是不变的」：UNION 的列数、CTE 的列数都在编译期算出。
+
+### 一次 column_value 的用途
+
+sqlite3_column_value 返回 Mem 指针本身，而不是转换后的值。它的约定是：返回的指针只能交给 sqlite3_value_* 接口读，不能假设其他用法；调用方若需并发读，要先持有互斥量。列读取的其他接口都要求单线程内使用，column_value 则是为「把值带出锁外」设计的。
+
+## 边界与常见误解
+
+- **以为 column_* 得到的指针可以一直用**：返回的指针在下次 step、reset 或 finalize 前有效，类型转换还可能改变它指向的缓冲，调用方应先拷走。
+- **以为越界列号会报错**：columnMem 返回 NULL 槽，value_int 给出 0，不报错。
+- **以为 column_type 是 SQL 层类型**：它给出 SQLITE_INTEGER/FLOAT/TEXT/BLOB/NULL 五类之一。
+- **以为 NULL 列会让 column_text 报错**：返回 NULL 指针，不报错。
+- **以为 column_bytes 与 column_text 的顺序无关紧要**：先 text 后 bytes 统计 utf8 长度；反过来可能触发编码转换改变结果。
+- **以为 column_* 可以在多线程里安全并发读**：它们不加锁；要并发读须先用 sqlite3_column_value 取 Mem 指针并持有互斥后再读。
+- **以为 column_value 返回的 Mem 是拷贝**：它返回的是内部指针 —— 别在释放语句后继续用。
+- **以为 column_int 会吞掉 malloc 失败**：columnMallocFailure 会把 pStmt 的错误码设成 SQLITE_NOMEM。
+
+### 指针失效的两个时刻
+
+一次 sqlite3_column_text 返回的指针有两种失效情形：下一行（再次 step/reset）时寄存器槽被复用；同一行内再调一次会转换的 column_* 时，Mem 的缓冲区可能被重新分配。所以文档要求调用方立刻复制。另外 sqlite3_column_value 返回的 Mem* 在多线程下要用 sqlite3_mutex 保护住再读（不能解锁后再解引用它）。
 
 ## 机制是什么
 
