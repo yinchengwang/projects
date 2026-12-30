@@ -2,7 +2,7 @@
 project: sqlite
 feature: generated-columns
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/insert.c
     symbols: [sqlite3ComputeGeneratedColumns]
@@ -12,9 +12,126 @@ refs:
 
 # 生成列
 
+<figure class="wiki-viz" data-viz="sqlite-k04-generated-columns" data-kind="flow-chart" data-title="SQLite 生成列：标记位、多趟重试与求值时机"></figure>
+
 ## 一句话职责
 
 生成列负责在写入路径上按其 AS 表达式求出该列的值，并把求值时机与普通列、rowid、触发器的先后关系固定下来。
+
+## 先讲个场景
+
+表里声明了 GENERATED ALWAYS AS (a+b) 这样的列之后，INSERT 一行时你到底算了什么？生成列的值不是从 SQL 文本里读来的，而是在写入路径上由它的 AS 表达式求出来；同一个值，VIRTUAL 列每读一次重算一次，STORED 列只算一次、存进记录。
+
+这里最麻烦的不是求值，是求值的时机：一个生成列可能引用另一个生成列，可能引用 ROWID，可能被 BEFORE UPDATE 触发器间接改掉依赖的列，还可能因为 REPLACE 冲突重来。SQLite 用几个列标志位和「多趟重试」把顺序问题解决掉。
+
+### 从一条 SQL 看两条路
+
+CREATE TABLE t(a INT, b INT GENERATED ALWAYS AS (a*2) VIRTUAL) 之后，INSERT INTO t(a) VALUES (3) 要算出 b；而 SELECT b FROM t 只读 a 再乘 2。同一个表达式，写入路径叫 sqlite3ComputeGeneratedColumns 去求值，读取路径叫 sqlite3ExprCodeGetColumnOfTable 现算。
+
+### 为什么时机比求值更难
+
+表达式求值只是「按列引用来取寄存器」；难的是每个生成列何时就绪：它依赖的列可能也是生成列、可能是 ROWID、可能被 REPLACE 或触发器改掉。SQLite 没有把依赖排成拓扑序，而是反复重试到没有进展为止。
+
+## 数据结构长什么样
+
+生成列相关的状态都在 Table 与 Column 上：
+
+- **列级位**：COLFLAG_VIRTUAL（0x0020）、COLFLAG_STORED（0x0040）、COLFLAG_GENERATED（0x0060，组合掩码）、COLFLAG_NOTAVAIL（0x0080，STORED 尚未算出）、COLFLAG_BUSY（0x0100，阻断递归）。
+- **表级位**：TF_HasVirtual（0x20）、TF_HasStored（0x40）、TF_HasGenerated（0x60），与列级一一对应；TF_Strict 表示 STRICT 表。
+- **表达式来源**：生成列的 AS 表达式与 DEFAULT 子句共用表默认表达式列表 pTab->u.tab.pDfltList，由 Column.iDflt 下标经 sqlite3ColumnExpr 取出。
+- **存储位置**：sqlite3TableColumnToStorage 把列序号映射成记录里的存储位置，VIRTUAL 列排到所有非虚拟列之后。
+- **Parse.iSelfTab**：负数表示「行值在寄存器里」（写入路径），正值表示「从游标读列」（读路径），0 表示不在生成列求值中。
+
+口诀：写入路径上用 NOTAVAIL 标「还没算」，BUSY 标「正在算」；读路径上只有 BUSY 一项照样用。
+
+### Column 结构与生成列相关的字段
+
+Column 里有 zCnName（列名）、affinity（亲和性）、colFlags（列标志位）。生成列的 AS 表达式不直接存在 Column 上，而是用 iDflt 下标到 pTab->u.tab.pDfltList 里取，所以生成列与 DEFAULT 共用同一套表达式存储与代码生成入口。
+
+### Table 上的表级标志与过期判断
+
+Table.tabFlags 里有 TF_HasVirtual / TF_HasStored / TF_HasGenerated 三个位（与列级值相同），nNVCol 是非虚拟列个数，u.tab.pDfltList 是默认表达式列表。sqlite3ComputeGeneratedColumns 的入口断言就是表带 TF_HasGenerated。
+
+### SQLITE_AFF_NONE 的意义
+
+OP_Affinity 的 P4 是一个字符序列，每个字符是一个列的亲和性；把 STORED 列对应字符改写成 SQLITE_AFF_NONE（源码注释说是 no-op affinity）表示这一步先不做转换。VIRTUAL 列在这一步直接从序列里跳过，因此字符计数和列序号计数是两个变量。
+
+### 存储位置映射的两个公式
+
+sqlite3TableColumnToStorage(pTab, i)：VIRTUAL 列的位置是 pTab->nNVCol + i - n，非虚拟列的位置就是它前面非虚拟列的个数 n（两者在表结构里是同样一串非虚拟列，VIRTUAL 列排在它们之后）。于是「记录里第几列」与「表里第几列」之间要经过一次换算。
+
+### 表级位与列级位之间的对照
+
+TF_HasVirtual=0x20 对应 COLFLAG_VIRTUAL=0x20，TF_HasStored=0x40 对应 COLFLAG_STORED=0x40，TF_HasGenerated=0x60 是二者之或，与 COLFLAG_GENERATED 相同。这样「表有没有生成列」的检查与「列是不是生成列」的检查可以用同一个掩码判断。
+
+### 生成列与默认值的共享结构
+
+u.tab.pDfltList 是 ExprList，其中每项是 DEFAULT 或 GENERATED AS 的表达式；Column.iDflt 是它的下标（-1 表示没有 DEFAULT）。因此 sqlite3ColumnExpr(pTab, pCol) 是一个统一入口，生成列求值与普通 DEFAULT 求值都经过它。
+
+### 生成列的类型与亲和性字段
+
+Column.affinity 是列声明的亲和性；expr affinity 的计算另有一路（sqlite3ExprAffinity）。STRICT 表用 OP_TypeCheck 而非 OP_Affinity 做类型检查，这决定了生成列在 STRICT 表里的处理要走不同分支。
+
+## 一次操作里数据怎么变
+
+### 一次 INSERT 里的两次调用
+
+1. 把新行数据拷到 regCols+1 之后立刻 sqlite3ComputeGeneratedColumns(pParse, regCols+1, pTab)：让「生成列引用 ROWID」有值可用。
+2. 算出 rowid（OP_NewRowid 一类的逻辑）之后再次调用 sqlite3ComputeGeneratedColumns(pParse, regRowid+1, pTab)：从 INTEGER PRIMARY KEY 派生的生成列要到这时才算。
+
+### 一次冲突里的重算
+
+sqlite3GenerateConstraintChecks 在 NOT NULL 约束的两遍处理里，若 nSeenReplace>0 且表带 TF_HasGenerated，就再调一次 sqlite3ComputeGeneratedColumns(pParse, regNewData+1, pTab)：被 REPLACE 顶掉的行影响了生成列依赖的列，必须重算。注释写 Never need more than 2 passes。
+
+### 一次 UPDATE 的两次调用
+
+sqlite3Update 在组装好新行寄存器后调一次；若存在 BEFORE UPDATE 触发器，触发器跑完、重新读回被它改动的普通列之后再调一次。
+
+### 一次生成列求值到寄存器
+
+流程：第一遍把所有生成列加上 COLFLAG_NOTAVAIL；第二遍设 iSelfTab = -iRegStore，对每个 NOTAVAIL 列先打 COLFLAG_BUSY，用 walker exprColumnFlagUnion 并集它引用到的列的 colFlags；w.eCode 里没有 NOTAVAIL 才算得动，于是算目标寄存器 x = sqlite3TableColumnToStorage(pTab, i) + iRegStore 并调 sqlite3ExprCodeGeneratedColumn，清掉 NOTAVAIL；有依赖未就绪的把列记进 pRedo 等下一轮。
+
+### 一次环依赖报错
+
+循环条件 while(pRedo && eProgress)：只要本轮有进展就继续；一整轮下来 eProgress 为 0 说明剩下的生成列互相依赖形成环，此时 pRedo 非空，报 generated column loop on 列名。环的判定结果是「无进展」，而不是图算法。
+
+### 读路径上的现算
+
+sqlite3ExprCodeGetColumnOfTable 遇到 VIRTUAL 列：若已带 COLFLAG_BUSY 报 generated column loop；否则打上 BUSY、把 iSelfTab 设为 iTabCur+1（正值表示从游标读）、调 sqlite3ExprCodeGeneratedColumn、再恢复 iSelfTab 并清 BUSY。
+
+### 写入路径里的引用补算
+
+在写入路径上表达式引用同表列时，sqlite3ExprCodeTarget 的 TK_COLUMN 分支算源寄存器 iSrc；若被引用的列本身是生成列且带 COLFLAG_NOTAVAIL，就当场调 sqlite3ExprCodeGeneratedColumn 把它算出来再返回 iSrc。这是「依赖在引用处现场补算」而不是「按扫描顺序算」。
+
+### 一次 sqlite3Insert 的时序
+
+sqlite3Insert 在把新行拷到 regCols+1 之后立即调 sqlite3ComputeGeneratedColumns(pParse, regCols+1, pTab)（让生成列引用 ROWID 时有值可用）；OP_NewRowid 与 autoIncStep 之后再次调用（从 INTEGER PRIMARY KEY 派生的生成列要等 rowid 算出）。两次之间隔着 rowid 的计算逻辑。
+
+### 一次 sqlite3Update 的时序
+
+sqlite3Update 组装好新行寄存器后调 sqlite3ComputeGeneratedColumns(pParse, regNew, pTab)。若有 BEFORE UPDATE 触发器，触发器跑完并重新读回被它改动的普通列之后再调一次：被改的只是「本次 UPDATE 未改的列」（aXRef[i]<0 的列），生成列依赖这些列，所以要重算。
+
+### 一次求值里 OP_TypeCheck 的两个形态
+
+写入路径上 OP_TypeCheck 的 P3 被置 1（生成列不参与类型检查）；读路径上 VIRTUAL 列在 STRICT 表里单独发一条 OP_TypeCheck，P3 取 2 + 列号，P4 是 pTab。
+
+## 边界与常见误解
+
+边界与常见误解：
+
+- 以为生成列在读取时都现算：VIRTUAL 列才现算，STORED 列写入时算好随行存进记录。
+- 以为生成列依赖靠拓扑排序解决：靠多趟重试（while(pRedo && eProgress)），一整轮没有进展就报 generated column loop。
+- 以为环检测在建表时做：延迟到编码期，报错出现在编译写入语句时。
+- 以为递归防护用栈计数：用列上的 COLFLAG_BUSY 位，同一列不能被两个地方同时展开。
+- 以为 STORED 列的 affinity 一开始就做：OP_Affinity 里对应字符被改写成 SQLITE_AFF_NONE，等算完再单独处理。
+- 以为 STRICT 表的类型检查覆盖生成列：OP_TypeCheck 的 P3 被置为 1，表示生成列不参与；读路径 VIRTUAL 列则单独发一条带 P4_TABLE 的 OP_TypeCheck。
+- 以为生成列只算一次：INSERT 两次、UPDATE 两次、REPLACE 冲突后最多两遍。
+
+- 以为 DEFAULT 与生成列是两套机制：不存在两套，pDfltList 里既有默认值表达式也有生成列表达式，按 iDflt 下标区分。
+- 以为 WITHOUT ROWID 表里的生成列会额外处理：表级标志 TF_WithoutRowid（WITHOUT ROWID 是唯一可被自动创建的索引）与生成列无关。
+
+- 以为生成列的值存在存储里就一定占用：只有 STORED 占空间；VIRTUAL 只在读时计算，存储位置上也被排除在记录之外。
+- 以为 VIRTUAL 生成列能被索引：可以建索引，但索引里存的是算出来的值，查询时用它就不会再重算。
 
 ## 机制是什么
 
