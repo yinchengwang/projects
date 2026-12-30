@@ -68,7 +68,8 @@ pub enum Member {
 
 ### 成员里存的是什么
 
-Field(String) 里的字符串就是它被解析出来时的原样文本。因为 AscDesc::from_str 传给它的是 split_once(':') 左侧的切片，字段名里的空格、括号、冒号都会被保留下来。测试里 	ruc(12, 13):desc 被接受为 Field("truc(12, 13)")，说明「带括号」本身不是什么特殊语法，只有以 _geoPoint( 开头的文本才会被当作坐标候选。
+Field(String) 里的字符串就是它被解析出来时的原样文本。因为 AscDesc::from_str 传给它的是 
+split_once(':') 左侧的切片，字段名里的空格、括号、冒号都会被保留下来。测试里 `truc(12, 13):desc 被接受为 Field("truc(12, 13)")，说明「带括号」本身不是什么特殊语法，只有以 _geoPoint( 开头的文本才会被当作坐标候选。
 
 Geo([f64; 2]) 里两个数的顺序与语义不能混：第一个是纬度（范围更窄），第二个是经度。解析时 split_once(',') 的是第一次出现的位置，因此 _geoPoint(35, 85, 75) 会被拆成「35」与「85, 75」两段，后者解析失败，结果不是「三个数」这样的专门错误，而是 ReservedKeyword。这一点比看起来重要：错误档位取决于**第一个逗号**后面能不能解析出单个浮点数，而不是取决于「一共给了几个数」。
 
@@ -146,14 +147,15 @@ ReservedKeyword，以 _geoBoundingBox 开头   -> ReservedNameForFilter { name: 
 
 换成 `truc:deesc`：`rsplit_once(':')` 右侧是 `deesc`，不是 `asc` 或 `desc`，直接得到 `InvalidSyntax { name: "truc:deesc" }`。进入两条通道后分别成为 `CriterionError::InvalidName` 与 `SortError::InvalidName`，`name` 都是整串原文。
 
-再走一条「语法错」的变化：解析 	ruc:machin。split_once(':') 得到左侧 	ruc 与右侧 machin，右侧既不是 sc 也不是 desc，因此立即返回 InvalidSyntax { name: "truc:machin" }，Member::from_str 根本没被调用。这解释了为什么 	ruc:asc:deesc 报的是语法错而不是「字段名非法」：方向段不合法，还轮不到去检查左侧。
+再走一条「语法错」的变化：解析 `truc:machin。
+split_once(':') 得到左侧 `truc 与右侧 machin，右侧既不是 `asc` 也不是 desc，因此立即返回 InvalidSyntax { name: "truc:machin" }，Member::from_str 根本没被调用。这解释了为什么 `truc:asc:deesc 报的是语法错而不是「字段名非法」：方向段不合法，还轮不到去检查左侧。
 
 还有一条值得单独看的序列：_geoPoint(42.12 , 59.598):deesc，它同样在方向这一步就被否掉；把它改成 :desc 才进入目标解析，而带空格的 42.12  因为 	rim() 之后仍能 parse 成浮点数，结果是合法的 Desc(Geo([42.12, 59.598]))。也就是说**方向错与坐标错发生在两个不同的阶段**，坐标里的空格与小数点都不是问题。
 
-最后看整串 _geoPoint(200, 200):asc。方向拆出 sc，目标解析走到纬度范围判断时失败，得到 GeoError(BadGeoError::Lat(200.0))。这条错误若进入设置通道，SortError::ParseGeoError 带着的仍是 BadGeoError 本身；在测试里它被写成 GeoError(BadGeoError::Lat(200.))，因为断言比较的是枚举值而不是格式化文本。
+最后看整串 _geoPoint(200, 200):asc。方向拆出 `asc`，目标解析走到纬度范围判断时失败，得到 GeoError(BadGeoError::Lat(200.0))。这条错误若进入设置通道，SortError::ParseGeoError 带着的仍是 BadGeoError 本身；在测试里它被写成 GeoError(BadGeoError::Lat(200.))，因为断言比较的是枚举值而不是格式化文本。
 
 
-再补充一个正常路径上的细节：AscDesc::field() 只是把 member().field() 转一手，对坐标返回 None，对字段返回 Some(&str)。调用方若想把排序规则序列化回文本，可以直接用 Display 格式化 Member，再接上方向——无论是 sc 还是 desc 都由枚举本身决定。需要留意的是 AscDesc 没有直接的 Display，只有 Member 有；方向那一半要怎么拼回字符串是调用侧的事。
+再补充一个正常路径上的细节：AscDesc::field() 只是把 member().field() 转一手，对坐标返回 None，对字段返回 Some(&str)。调用方若想把排序规则序列化回文本，可以直接用 Display 格式化 Member，再接上方向——无论是 `asc` 还是 desc 都由枚举本身决定。需要留意的是 AscDesc 没有直接的 Display，只有 Member 有；方向那一半要怎么拼回字符串是调用侧的事。
 
 失败路径的末尾也要交代清楚：into_search_error 与 into_document_error 都返回 Error，而不是直接抛。区别只有构造 UserError::SortError 时那个 search 字段是真还是假。因此同一份 SortError 值在不同调用点会变成不同的错误对象，上游若按错误类别分支，要按这个顺序去匹配。
 
@@ -178,7 +180,7 @@ ReservedKeyword，以 _geoBoundingBox 开头   -> ReservedNameForFilter { name: 
 ame 都不一样，例如 ReservedNameForFilter 在搜索侧固定放前缀、在设置侧同样截断，而 ReservedName 两边都保留。
 - **以为 AscDesc 能直接格式化成文本：** 只有 Member 实现了 Display，方向部分要调用方自己接。
 - **以为 _geoPoint(...) 坐标解析是「尽量解释」：** 剥壳成功后只有两条路：能解析成数并落在范围内，或者报错；不存在退回去当字段名的分支。
-- **以为错误里的 200. 是笔误：** 它是 Rust 对 64 整数值的默认显示（200.0 打印成 200，测试字面量里的 200. 则是可疑的写法），读测试时按数值语义理解即可。
+- **以为错误里的 `200.` 是笔误：** 它是测试源码里 `200.` 这个字面量的写法，解析出来的数值是 `200.0`；`Display` 对整数值的浮点默认打印成 `200`，读测试时按数值语义理解即可。
 - **以为 is_reserved_keyword 与四个前缀检查分开执行会有次序问题：** 二者在同一个 if 条件里用 || 连接，任一命中即返回保留词；前缀检查只决定「结果是不是保留词」，不改变档位。
 
 ## 源码落点
