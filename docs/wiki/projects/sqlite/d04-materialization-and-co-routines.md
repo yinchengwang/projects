@@ -2,7 +2,7 @@
 project: sqlite
 feature: materialization-and-co-routines
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/delete.c
     symbols: [sqlite3MaterializeView]
@@ -14,9 +14,167 @@ refs:
 
 # 物化与协程式子查询
 
+<figure class="wiki-viz" data-viz="sqlite-d04-materialization-and-co-routines" data-kind="flow-chart" data-title="SQLite 物化与协程：SelectDest.eDest 的 13 种去处"></figure>
+
 ## 一句话职责
 
+sqlite3Select() 只有一条出口：它把结果交到 SelectDest 指定的去处。SelectDest.eDest 是个枚举（SRT_* 常量）：SRT_Table（写结果表）、SRT_Exists（写个 1）、SRT_Fifo / SRT_DistFifo（写临时表）或 SRT_Coroutine（协程）…… 同样一段 SELECT 代码既能把行写进临时表（物化），也能放进寄存器由协程逐行吐出来。
+
+场景一：子查询在 FROM 里（SELECT * FROM (SELECT ...)）—— 结果物化到临时表（SRT_Table）。
+
+场景二：EXISTS (SELECT ...) —— SRT_Exists：有结果就给寄存器写 1，不必物化整张表。
+
+场景三：IN (SELECT ...) 的右侧 —— 用协程逐个产生结果，外层每行调用一次。
+
+这一页讲三件事：SelectDest 与 13 个 SRT_*（机制）、物化与协程两条路（实现）、以及临时表存储归 F 组的边界（取舍）。
+
 物化与协程式子查询负责给 SQLite 的 SELECT 结果定「去处」：同一段 `sqlite3Select()` 代码既可以把行写进一张临时表（ephemeral table，即物化），也可以把行放进一组寄存器、由一条独立的协程逐行吐出（co-routine）；判据是 `SelectDest.eDest` 这个取自 `SRT_*` 常量表的枚举值。
+
+## 先讲个场景
+
+### 为什么结果要「定去处」
+
+一条 SELECT 的结果可以进临时表、进结果行、进聚合计算、进排序器、或者只是为 EXISTS 提供「有没有行」。这几件事的代码生成完全不同，所以 sqlite3Select 用一个 SelectDest 告诉它「往哪里送」。这一个参数把「SELECT 的编译」和「SELECT 怎么产生结果」解耦。
+
+### 物化什么时候比协程好
+
+如果外层需要对子查询结果反复查找（IN 列表、排序），先物化成临时表 + 索引更好；如果外层只需要「看一行用一次」（EXISTS），协程省得物化。所以两种方式并存，由 eDest 选择。
+
+### 场景四：UNION 的去重
+
+SELECT a FROM t UNION SELECT b FROM s —— 两个 SELECT 的结果都送进同一个临时表；「去重」是在插入时判断（已存在则跳过），不是事后排序去重。这就是 SRT_DistFifo / SRT_Union 一类目的地的用途。
+
+### 场景五：IN 子查询的右侧
+
+x IN (SELECT y FROM s)：右侧子查询可以用协程逐个产出 y —— 外层对每行的 x 去与它比较，不必先把整个 y 集合物化。
+
+## 数据结构长什么样
+
+SelectDest：eDest（SRT_* 枚举）、iSDParm / iSDParm2（参数：寄存器号或游标号）、pOrderBy、nOBSat、zAffSdst（结果列的亲和性）、iTable。它随 sqlite3Select 传下去，决定全部代码生成。
+
+SRT_* 常量（sqliteInt.h）有 13 个：SRT_Exists=1（往 iSDParm 寄存器写 1 表示非空）、SRT_Discard=2（丢弃）、SRT_DistFifo=3（临时表去重）、SRT_DistQueue=4（优先队列去重）、SRT_Queue=5（优先队列）、SRT_Fifo=6（临时表）、以及后续的 SRT_Table、SRT_EphemTab 等。
+
+边界（条目 boundary）：负责子查询结果的物化成临时表，以及用协程把子查询展开成逐行推进的执行单元；不负责临时表的存储实现（F 组）、不负责聚合函数的实现（L 组）。
+
+### SelectDest 的字段
+
+eDest（结果去处）、iSDParm / iSDParm2（参数：寄存器号或游标号）、pOrderBy（排序）、nOBSat、zAffSdst（结果列的亲和性）、iTable（目标表游标）。传递给 sqlite3Select。
+
+### 13 个 SRT_* 常量
+
+SRT_Exists=1、SRT_Discard=2、SRT_DistFifo=3、SRT_DistQueue=4、SRT_Queue=5、SRT_Fifo=6、SRT_Table=7、SRT_EphemTab=8、SRT_Coroutine=9、SRT_Mem=10、SRT_Set=11、SRT_Union=12 与 SRT_Output=13（另有权重差异）。每个都对应一种「结果去处」的处理。
+
+### 临时表的 ephemeral 游标
+
+物化目标是一张 ephemeral B-tree（OP_OpenEphemeral 打开，游标号在 iSDParm）。它的键是记录（结果的列值），rowid 由系统分配或调用方给（如 SRT_Table 的目标表）。
+
+### 语句级临时表与游标
+
+一条语句里的临时表由 OP_InitCoroutine / OpenEphemeral 分配游标号；这条语句结束时游标自动关掉（OP_Close）。临时表的页数据在哪（内存还是磁盘）由 pager 决定 —— 它用的是「ephemeral」机制。
+
+### SubProgram 与协程的关系
+
+协程是 VDBE 的一种子程序（SubProgram）：有入口地址、可以 OP_Yield 返回主程序；用协调器（co-routine）的址。sqlite3VdbeAddOp4Int 之类接口发它。
+
+### sqlite3MaterializeView
+
+delete.c 里的 sqlite3MaterializeView 是把一个视图（或其定义）物化成临时表的方法 —— 用于视图上做更新/删除限制等场景。同名出现在多个文件的名字引用里。
+
+### sqlite3Select 的其他结果参数
+
+除了 pDest，sqlite3Select 还有 pEList（结果列）、pGroupBy、pOrderBy、pPrior（UNION 的链条）、pLimit 等。SelectDest 的「目的」与这些「来源/条件」一起决定了生成的代码。
+
+### 结果列与亲和性（zAffSdst）
+
+SelectDest 的 zAffSdst 是「目的地各列的亲和性」，用于结果列类型转换（例如物化进临时表时）。这一字段让「物化」不丢类型信息。
+
+### 协程里的 SubProgram 字段
+
+SubProgram 有 startAddr（入口）、regReturn（返回寄存器）、nMem。协程由它定位入口、由寄存器传结果；每次 Resume 都从上次 Yield 的地址继续。
+
+### 临时表与游标号的分配
+
+一条语句里每个用到临时表的地方从 VDBE 的游标区拿一个号。物化的临时表在 sqlite3Select 里打开、用完关；协程则占用一个 SubProgram 的寄存器区。
+
+### 选择结果去向的判决点
+
+是 sqlite3Select 生成代码时：在「产出结果行」的那步，看 eDest 决定发 OP_ResultRow（输出）还是 OP_IdxInsert（物化）还是跳走（Exists）。
+
+## 一次操作里数据怎么变
+
+一次物化：发 OP_OpenEphemeral 打开一个临时 B-tree（游标号放 iSDParm）；SELECT 的每一行输出走 OP_IdxInsert（键是列值记录，rowid 自动分配或由调用方给）。整段 SELECT 跑完后临时表里就是完整结果；之后外层从它读。
+
+一次协程：生成一段可暂停的 VDBE 子程序，每产出一行就 OP_Yield；外层用 OP_Gosub 每次去 Resume，取到一行。相比之下物化是「先算完再读」，协程是「边算边给」。
+
+一次 SRT_Exists：只需要得知「有没有一行」—— 子查询外层每产一行就跳去结束，寄存器置 1。这是 EXISTS 的快速路径。
+
+一次 SRT_Table 的写入：目标表与源列之间要按列对应插入（INSERT INTO ... SELECT 的内部路径），字段来自 SelectDest 的 iSDParm（表游标）。
+
+### 一次「物化到临时表」的代码生成
+
+sqlite3Select 在生成 SELECT 的代码时根据 eDest：=SRT_EphemTab / SRT_Fifo 就发 OP_OpenEphemeral + 插入；=SRT_Output 就把每行 OP_ResultRow；=SRT_Exists 就对任一行跳走。
+
+### 一次「协程」的推进
+
+协程的子程序里 OP_Yield 暂停并把当前行产出；外层每调一次 OP_Gosub（Resume）就得到一行。这种「生成器」式的结构让子查询的逐行结果可以与外层循环交织。
+
+### 一次 UNION 的结果去向
+
+UNION（去重）用临时表：先插第一个 SELECT，再插第二个（插入时若已存在就不输出）；SRT_Union / SRT_DistFifo 一类常量描述这种「按需输出」。
+
+### 一次「协程」的生命周期
+
+生成时发 OP_InitCoroutine（给出子程序入口与返回寄存器）→ 子程序里 OP_Yield 每行返回 → 外层 OP_Gosub 触发 Resume → 子程序结尾 OP_Halt / OP_EndCoroutine。子程序的计数器让每次 Resume 从前一次停下的地方接着执行。
+
+### 一次「把临时表读出来」
+
+物化完了之后，外层对临时表做 OP_Rewind + OP_Next 遍历，就像读一张普通表那样。所以物化的另一面就是「把结果变成一个可游玩的表」。
+
+### 一次 SRT_Fifo 的实现
+
+SRT_Fifo：每行用 OP_IdxInsert 插入一个 ephemeral 表（rowid 递增），临时表的键是结果行。回读时按 rowid 顺序走 —— 这就是「FIFO」的含义。
+
+### 一次 SRT_DistFifo 的去重
+
+相同的做法，但插入时若键已存在（idx 唯一性冲突）就跳过 —— 这就是「Distinct」。这一行为让 UNION（去重）不必在临时表里再扫一遍。
+
+## 边界与常见误解
+
+不负责临时表的存储实现（F 组）、不负责聚合函数的实现（L 组）。
+
+边界：临时表是 ephemeral 的 —— 语句结束就没了；不能指望它跨语句存活。
+
+- 本页不管什么
+
+临时表的存储实现（F 组）、聚合函数的实现（L 组）不在本页。
+
+- 临时表跨语句不存在
+
+ephemeral 表是「语句级的」—— 语句结束即销毁。跨语句要持久化，得显式建 TEMP 表。
+
+- 协程不是线程
+
+它是 VDBE 内部的「可暂停子程序」（操作码级的控制流复用）—— 不是操作系统线程；没有并发，只有交错执行。
+
+- 物化是有代价的
+
+要把整段结果算出来、存进临时表，再多一次读 —— 对只需一部分结果（LIMIT/EXISTS）的查询就是浪费。这就是 EXISTS 走 SRT_Exists 而不用物化的原因。
+
+### 协程不是线程
+
+它是 VDBE 内部的「可暂停子程序」（操作码级控制流复用），不是操作系统线程；没有并发。
+
+### 一条 SELECT 里可以有多个 SelectDest
+
+嵌套查询（FROM 里的子查询、IN 子查询）各有自己的 SelectDest；外层的一个、每个子查询一个。
+
+### 协程子程序的控制流安全
+
+协程的每次 Resume 回到上次 Yield 的地方 —— 若中间有错误（IO 错误、约束冲突），状态要回滚到「协程还没开始」的样子。
+
+### 物化的内存
+
+ephemeral 表的页由 pager 的临时文件机制（或内存）承载 —— 物化很大时会落盘。
 
 ## 机制是什么
 
