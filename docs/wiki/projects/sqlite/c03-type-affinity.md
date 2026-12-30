@@ -2,7 +2,7 @@
 project: sqlite
 feature: type-affinity
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/expr.c
     symbols: [sqlite3AffinityType, sqlite3CompareAffinity]
@@ -12,9 +12,80 @@ refs:
 
 # 类型亲和性
 
+<figure class="wiki-viz" data-viz="sqlite-c03-type-affinity" data-kind="flow-chart" data-title="SQLite 类型亲和性：声明类型到比较亲和性的三条判定链"></figure>
+
 ## 一句话职责
 
 类型亲和性决定「一个值该以什么存储类参与比较和落盘」：SQLite 不做静态类型约束，而是给每列和每个表达式打一个亲和性标签（TEXT / NUMERIC / INTEGER / REAL / BLOB），在比较和插入这两个节点上按标签把值转换成合适的表示。
+
+## 先讲个场景
+
+你在 CREATE TABLE 里写了 name VARCHAR(255)、price REAL，SQLite 并不按这两个声明去做强类型校验。它只把声明类型名当成一段字符串，扫一遍得到一个小小的亲和性标签（TEXT、REAL……），之后所有「插入时转不转、比较时按谁比」的判断都看这个标签。这就是类型亲和性（type affinity）：不是约束，而是「优先的存储类」。
+
+这一页讲三件事：声明类型名怎么被扫成亲和性、表达式（列引用、CAST、子查询）的亲和性怎么取、两个操作数比较时依据什么规则施加转换，以及插入时字节码怎么落到每个寄存器上。
+
+为什么 SQLite 不直接照声明类型做约束？这是它的设计立场：值可以先后属于不同的存储类，类型随值而变；列声明只是给「类型不确定的值」一个推荐的归属。亲和性就是承载这份「推荐」的一个字节，在 CREATE TABLE 解析、CAST 表达式、视图列类型推断三条路径上共用同一个 `sqlite3AffinityType()`。
+
+## 数据结构长什么样
+
+这一页出现三类「标签型」的数据：
+
+- **亲和性字节**（也许叫字符更贴切）：SQLITE_AFF_NONE(0x40 "@"), AFF_BLOB(0x41 "A"), AFF_TEXT(0x42 "B"), AFF_NUMERIC(0x43 "C"), AFF_INTEGER(0x44 "D"), AFF_REAL(0x45 "E"), AFF_FLEXNUM(0x46 "F"), AFF_DEFER(0x58 "X")。数值型（NUMERIC..FLEXNUM）排成连续区间，于是「是否数值」一次比较即可：sqlite3IsNumericAffinity。
+- **Column 结构里的 affinity 字段**（每列一个字节，建表时由 sqlite3AffinityType 写入）；**Expr 结构里的 affExpr**（表达式自带的亲和性）。
+- **操作码 P5 中的亲和性位**：比较操作码（OP_Eq 等）的 P5 低 7 位由 SQLITE_AFF_MASK=0x47 掩出亲和性，其余位是 SQLITE_NULLEQ / SQLITE_JUMPIFNULL 这类标志。
+
+这三处是同一个字节的不同载体：列上算出的亲和性经表达式传递、被比较规则裁决，最后被编码进操作码，运行时再从这个字节还原出转换动作。
+
+### Column 与 Expr 上的那个字节
+
+`Column.affinity` 在建表时写入：类型名非空时调 `sqlite3AffinityType(zType, pCol)` 并置 `COLFLAG_HASTYPE`；类型名空时取传入的默认亲和性（BLOB）。`Expr.affExpr` 是表达式自带的亲和性，`sqlite3ExprAffinity()` 一路推导后的兜底返回值就是它；它同时承载 CAST/RAISE 等特殊语义。`sqlite3AffinityType` 里还有一条反向断言：由亲和性按 `azType[]` 取出的类型名再正算回来必须等于原亲和性（`azType` 依次是 BLOB/TEXT/NUM/INT/REAL）。
+
+### 类型名扫描里的四个窗口状态
+
+扫描是一段逐字节的循环：`u32 h` 维护「最近四个字节（已转小写）左移进一个 32 位整数」的窗口，每个字节做 `h = (h<<8) + sqlite3UpperToLower[x]`，然后逐个比较 `h` 是否等于某个 4 字节子串的字面组合（如 `'c','h','a','r'`）。这种「滑窗哈希代替字符串比较」的做法省掉了 strstr 的依赖，也让 `INT` 这种 3 字节子串能用 `h & 0x00FFFFFF` 来比对（因为它可能落在 4 字节窗口的低 24 位）。
+
+### 那个字节的位布局
+
+亲和性值低 6 位就是比较用的字符码（`0x40` 起），最高位（`0x80`）与 `0x20` 位在某些场合被当作附加标志，所以头文件给出 `SQLITE_AFF_MASK=0x47` 来从 P5 中掩出亲和性本身。`| SQLITE_AFF_NONE`（0x40）是在不改变亲和性前提下设置「这侧是列」的标记位 —— `sqlite3CompareAffinity` 的「只有一侧有亲和性」分支正是这么写的。
+
+### 三条链共用一个字节
+
+声明类型名 → `sqlite3AffinityType()` → `Column.affinity`；表达式 → `sqlite3ExprAffinity()`（内部也会对 `TK_CAST` 调 `sqlite3AffinityType`）→ 表达式亲和性；两个操作数 → `sqlite3CompareAffinity()` → 比较亲和性，最后编码进操作码 P5。三条链只在字节的取值上对齐，计算逻辑各不相同。
+
+### 亲和性字符串
+
+`zColAff` 是每列亲和性字节拼成的一串（`sqlite3TableAffinityStr`），只含非虚拟列；它被当字符串放进操作码的 P4。索引侧的对应是 `computeIndexAffStr`，它把每列夹到 BLOB..NUMERIC 之间，行号列固定 INTEGER。两串都是「列顺序 → 亲和性」的直接映射，读代码时看到的一长串字符就是它们。
+
+## 一次操作里数据怎么变
+
+以一条插入为例：INSERT INTO t(name) VALUES (?) 里 name 列是 VARCHAR(255)。① 建表时 sqlite3AffinityType("VARCHAR(255)", pCol)：逐字符用 h=(h<<8)+lower[c] 维护 4 字符窗口，扫到 CHAR 命中 → TEXT，并记下 zChar 供估算长度（k/4+1）；② 编译 INSERT 时 sqlite3TableAffinity 取 pTab->zColAff（未算过就调 sqlite3TableAffinityStr 现算），向 VDBE 发一条 OP_Affinity 或在 OP_MakeRecord 的 P4 上挂亲和性串；③ 运行到 OP_Affinity 时对每个寄存器调 applyAffinity：TEXT 亲和性下，若值是整数/浮点而没有字符串表示就 sqlite3VdbeMemStringify 转文本并清数值标记；BLOB/NONE 不动；NUMERIC/INTEGER/REAL 下先尝试 applyNumericAffinity 解析字符串，不像数字就原样保留；④ REAL 且值是 MEM_Int 时做 double 转换（内部优化，落盘可仍存整数）。
+
+### 比较时亲和性怎么施加
+
+`sqlite3CompareAffinity` 的返回值被 `binaryCompareP5` 编码进比较操作码的 P5 低 7 位；运行时比较操作码从 `pOp->p5 & SQLITE_AFF_MASK` 取回亲和性：数值类且至少一侧是字符串时对纯字符串那侧调 `applyNumericAffinity(pIn, 0)`；TEXT 类时对已经是字符串的一侧清掉数值标记、对是数值的一侧 `sqlite3VdbeMemStringify`。操作码注释明说转换结果写回输入寄存器 P1 与 P3 —— 比较会留下副作用。
+
+### `applyAffinity` 的三个分支
+
+`applyAffinity(Mem *pRec, char affinity, u8 enc)`：INTEGER/REAL/NUMERIC 分支——若值还不是整数表示、且不是 REAL 类，则对字符串调 `applyNumericAffinity(pRec,1)`；若值已是 REAL 类且 `affinity<=SQLITE_AFF_REAL` 则调 `sqlite3VdbeIntegerAffinity(pRec,0)`。TEXT 分支——仅当值有整数或浮点表示而无字符串表示时调 `sqlite3VdbeMemStringify`，再清数值标记；BLOB/NONE 分支直接返回。
+
+### REAL 亲和性下的整数转换
+
+`OP_Affinity` 遇到 `SQLITE_AFF_REAL` 且寄存器带 `MEM_Int` 时，会把 `u.r = (double)u.i`、置 `MEM_Real`、清 `MEM_Int|MEM_Str`。而在 `applyAffinity` 一侧、REAL/INTEGER/NUMERIC 下若值已是 REAL 类则调 `sqlite3VdbeIntegerAffinity(pRec,0)` 尝试压回整数表示 —— 两处一放一收，对应的是文档里那句「小浮点数以整数形式落盘以省空间」的内部优化。
+
+### 复合查询时列类型怎么被降级
+
+`sqlite3SubqueryColumnTypes` 为视图或子查询的临时 Table 算每列亲和性时，如果某分支得出 TEXT 而 `sqlite3ExprDataType()` 表明还存在数值分支（`m&0x01`），就把亲和性降级为 BLOB；反过来说值分支得 NUMERIC 以上而存在文本分支（`m&0x02`）也降为 BLOB。如果亲和性是 NUMERIC 以上且原表达式是 CAST，则改设为 FLEXNUM。这三条都是「不确定就别替用户选」的保守做法。
+
+## 边界与常见误解
+
+- **以为声明类型是约束**：SQLite 不做静态类型检查，任何列可存任何类型；亲和性只是比较与存储时的「偏好」。STRICT 表才做类型检查（OP_TypeCheck）而不做亲和性转换。
+- **以为 VARCHAR(255) 会限制长度**：长度信息只被用于优化器估算（szEst），不进语义；唯一相关的是全局的 SQLITE_MAX_LENGTH。
+- **以为亲和性转换与 CAST 一样**：applyNumericAffinity 在字符串不像数字时直接返回（无损才转），而 CAST 是强制的，sqlite3VdbeMemCast 即使丢信息也转。
+- **以为类型名的字序无关**：规则顺序敏感 —— CHARINT 得 INTEGER（INT 命中即 break）、TEXTBLOB 仍是 TEXT、FLOATING POINT 因结尾 INT 落到 INTEGER。
+- **以为比较时两边各转各的**：sqlite3CompareAffinity 只产生一个统一亲和性：两侧都有时任一数值优先取 NUMERIC、否则 BLOB；只有一侧有时取那一侧。
+- **以为复合 SELECT 的列亲和性会沿用第一支**：TEXT 亲和性遇数值分支、数值亲和性遇文本分支都会降级为 BLOB，SQLite 文档明确建议不要在复合查询里混用亲和性。
+
+- **以为 `applyAffinity` 会无条件把值转成亲和性类型**：NUMERIC/INTEGER/REAL 分支对字符串先调 `applyNumericAffinity`，不是良构数字就原样保持；REAL 亲和性下整数还优先保留为整数表示（磁盘更省空间）。
 
 ## 机制是什么
 
