@@ -2,7 +2,7 @@
 project: sqlite
 feature: delete-compile
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/delete.c
     symbols: [sqlite3DeleteFrom, sqlite3GenerateRowDelete, sqlite3CodeChangeCount]
@@ -10,9 +10,87 @@ refs:
 
 # DELETE 编译
 
+<figure class="wiki-viz" data-viz="sqlite-d07-delete-compile" data-kind="flow-chart" data-title="SQLite DELETE 编译：三条路径、key 收集与单行删除动作"></figure>
+
 ## 一句话职责
 
 本页负责把一条 `DELETE FROM ... WHERE ...` 语句编译成 VDBE 程序：定位表、决定用「一次性清表」还是「逐行删」两种落地方式、生成待删行的 key 收集循环、生成每一行的删除动作（索引条目删除 + 表条目删除 + 触发器 + 外键动作），并在需要时把「已删除行数」作为语句结果返回。实际的 B-tree 物理删除由 `OP_Delete` / `OP_IdxDelete` 在 VDBE 执行期完成，不在本页范围。
+
+## 先讲个场景
+
+`DELETE FROM orders WHERE status = 'cancelled'` 这条语句到 VDBE 手里不是一句「删掉匹配的行」，而是一段程序：先用 WHERE 扫描出要删的行、把它们的 rowid 收起来或直接留寄存器里，然后对每一行做一整套动作 —— 删掉它在表的每个索引里的条目、删掉表里那条记录、跑一遍外键检查与级联、再跑 BEFORE/AFTER 触发器。这批指令由 `src/delete.c` 的 `sqlite3DeleteFrom` 一次性生成，运行时再由 `OP_Delete` / `OP_IdxDelete` 真正落盘。
+
+这一页讲的就是「编译这条 DELETE」：它怎么在「一次性清表」与「逐行删除」之间选路、key 怎么收集、单行删除的动作顺序为什么是固定的，以及「删了几行」这个结果是怎么被统计并返回的。
+
+为什么同一条 DELETE 会有两条路径？因为「清空一张表」和「删掉满足条件的几行」的代价结构完全不同：清表可以一个索引一条 `OP_Clear` 直接丢页，不需要知道行在哪；逐行删则必须先扫描、再定位、再逐条删索引项。把两者分开，全表删除就成了一次性动作，不必为每一行付触发器与外键检查的代价（前提是本来就没有这些）。
+
+## 数据结构长什么样
+
+编译 DELETE 期间要盯住几样东西：
+
+- **`Parse` 上下文**：`pParse->nMem` 是寄存器分配游标，每要一个寄存器就 `++pParse->nMem`；`pParse->nested` 区分嵌套（触发器内部）与顶层；`pParse->pTriggerTab`、`bReturning`、`pParse->hasCompound` 等标志决定计数与结果行是否生成。
+- **`Table` 与索引链表**：`pTab->pIndex` 串起表上所有索引，每项带 `nKeyCol`（主键索引上就是主键列数）；`HasRowid(pTab)` 决定 key 是单个 rowid 还是主键记录；`IsVirtual(pTab)` 决定是否走虚表删除。
+- **Key 容器**：两趟删除时，rowid 表的 key 存进 **RowSet**（一个寄存器里的位图结构，`OP_RowSetAdd` 写入），WITHOUT ROWID 表的 key 存进**临时表**（`OP_OpenEphemeral` 打开，`OP_IdxInsert` 写入主键记录）。
+- **寄存器区间**：key 寄存器 `iKey`（rowid 表单个、WITHOUT ROWID 表从 `iPk` 起 `nPk` 个连续槽）、`iOld`（`1 + pTab->nCol` 个槽，存 OLD.* 伪表）、`memCnt`（变更计数）。这些编号都是编译期算出来的，程序跑起来就是按编号读写。
+
+### 游标与 aToOpen
+
+编译期间 `sqlite3DeleteFrom` 分配两个游标：`iTabCur`（表游标）、`iIdxCur`（索引游标的起点，`nIdx` 个索引各占一个）。`aToOpen` 数组长度为 `nIdx+2`，初值 `memset(aToOpen, 1, nIdx+1)` 表示默认全开，再把 `aToOpen[nIdx+1]` 置 0、把 `aiCurOnePass[0]`/`aiCurOnePass[1]` 对应项清 0 —— 一趟方式已经定位到的那两个游标不必重复打开。`sqlite3OpenTableAndIndices` 就按这张表发 `OP_OpenWrite`。
+
+### 标签与跳转
+
+WHERE 循环、一趟方式的绕行点、单行删除的落点都由标签表示：`addrBypass = sqlite3VdbeMakeLabel(pParse)` 是 ONEPASS 的入口跳板，循环末尾 `sqlite3VdbeResolveLabel(v, addrBypass)` 落到它；`ONEPASS_MULTI` 还额外发一条 `OP_Once`，在 `sqlite3OpenTableAndIndices` 之后用 `sqlite3VdbeJumpHereOrPopInst` 改成一次性守卫。
+
+### RowSet 与临时表的分工
+
+两趟删除要先把「要删哪些行」记住，但记法因表而异：rowid 表只有一个整数键，用 RowSet（一个寄存器里存的位图/有序集合结构，`OP_RowSetAdd` 加入、`OP_RowSetRead` 取出）足够紧凑；WITHOUT ROWID 表的主键是多列记录，只能把 `OP_MakeRecord` 打出来的记录塞进临时表（`OP_OpenEphemeral` 开、`OP_IdxInsert` 写）。
+
+### 列号与存储列的换算
+
+填 OLD.* 时用的是 `kk = sqlite3TableColumnToStorage(pTab, iCol)` —— 结果列号未必等于存储位置（生成的虚拟列、族里被裁掉的列都不占存储），所以寄存器号 `iOld+kk+1` 必须经过这一换算。掩码判定是 `mask==0xffffffff || (iCol<=31 && (mask & MASKBIT32(iCol))!=0)`：列数超过 32 时 mask 退化成全量 0xffffffff 兜底。
+
+### 外键动作的位掩码约定
+
+`onconf`（冲突处理）与 mask 一起贯穿整个单行动作：BEFORE 触发器、外键检查、级联动作都要看它。`nCol` 决定 OLD.* 区间长度（`1 + pTab->nCol`），而 `iPk` 起的 `nPk` 个槽与它相邻分配，两者互不重叠 —— 这些区间在编译期一次性划好，运行期不再调整。
+
+### 视图路径上的几个对象
+
+视图删除时要把视图物化成临时表：`sqlite3MaterializeView` 在 `pParse` 上生成一个临时表（`Table` 对象）并把视图的 SELECT 填进去，此时 `isView` 为真，后面的删除只触发 INSTEAD OF 触发器而不碰真实表。物化后的临时表与普通表一样参与 `sqlite3DeleteFrom` 的后续流程，区别只在于 `IsView(pTab)` 让「实际删除」这一步被跳过。
+
+## 一次操作里数据怎么变
+
+以逐行删除路径为例，数据在 VDBE 程序里这样走：
+
+① `sqlite3DeleteFrom` 先做前置检查（`rcauth`、`isView`、`IsVirtual`），若 `pWhere` 为空且无触发器无外键引用就直接走清表路径：对表游标发一条 `OP_Clear`、对每个索引游标也各发一条，结束；② 否则先建好「收集容器」：rowid 表 `iRowSet = ++pParse->nMem` 用 `OP_Null` 清零，WITHOUT ROWID 表用 `OP_OpenEphemeral` 开临时表并 `sqlite3VdbeSetP4KeyInfo`；③ WHERE 循环里每找到一行，`OP_RowSetAdd` 把 rowid 收进 RowSet，或 `OP_MakeRecord` + `OP_IdxInsert` 把主键记录写进临时表；④ 循环结束后按 key 一个个取出，对每个 key 调 `sqlite3GenerateRowDelete`：先 `OP_NotExists`/`OP_NotFound` 定位，若已不存在就跳过（触发器里可能已删过），否则填 OLD.*、跑 BEFORE 触发器、外键检查、删索引条目与表条目、级联动作、AFTER 触发器；⑤ `OP_AddImm(memCnt, 1)` 在循环体里递增计数；⑥ 结束时 `sqlite3CodeChangeCount` 发 `OP_FkCheck` + `OP_ResultRow`，把「rows deleted」作为一行结果返回（若需要）。
+
+### 清表路径上实际发的指令
+
+`pWhere==0 && !bComplex` 时程序很短：`OP_Clear(iDataCur, OPFLAG_CLEARCACHE, nTab)` 清表游标，然后对每个索引发 `OP_Clear(iIdxCur+i, OPFLAG_CLEARCACHE, nIdx)`。没有 WHERE 循环、没有 key 收集、没有逐行定位 —— 这也解释了为什么这条路径下 `bComplex` 必须为假：有触发器或外键引用时，删掉的每一行都可能牵出别的动作，一次性清页会漏掉它们。
+
+### 触发器里删过行之后
+
+若 BEFORE DELETE 触发器自己把这一行删了，回到 `sqlite3GenerateRowDelete` 继续执行时游标位置可能已经变了：因为 BEFORE 真生成了代码，它重发一次定位指令（`OP_NotExists`/`OP_NotFound`），并把 `iIdxNoSeek` 置 -1 关掉「免 seek」优化，保证后面的删索引、删表条目都从正确位置开始。若重发定位后发现行已不存在，就跳到 `iLabel` 结束这一行。
+
+### 计数在循环里的位置
+
+`OP_AddImm(memCnt, 1)` 发在 WHERE 循环体内、`sqlite3ExprCodeGetColumnOfTable` 取 key 之前 —— 也就是每扫到一行先加一，再决定怎么删。若这一行最终因定位失败被跳过（触发器已删过），计数仍然已经加过；这是编译期顺序决定的行为，不是运行期的补偿。
+
+### 两条路径的分岔点
+
+在 `sqlite3DeleteFrom` 里，真正决定路径的是一个布尔量 `bComplex = pTrigger || sqlite3FkRequired(pParse, pTab, 0, 0)`，再加上 `pWhere==0`、`rcauth==SQLITE_OK`、`!IsVirtual(pTab)`。四者任一不满足就落到逐行路径 —— 也就是说，「表上有没有触发器」「有没有外键引用它」「语句带不带 WHERE」「调用方有没有权限」这四件事共同决定走哪条路，而 WHERE 为空只是必要条件之一。
+
+## 边界与常见误解
+
+- **以为 `DELETE FROM t` 总会发 `OP_Clear`**：只有 `pWhere==0 && !bComplex && rcauth==SQLITE_OK && !IsVirtual(pTab)` 时才是清表路径；表上有 DELETE 触发器、被外键引用、需要权限检查时都会改走逐行删除。
+- **以为删一行只是一条 `OP_Delete`**：单行动作是一串指令 —— 定位、填 OLD.*、BEFORE 触发器、外键检查、删所有索引条目、删表条目、级联动作、AFTER 触发器，最后才落到 `iLabel`。
+- **以为 key 一定收进 RowSet**：只有两趟方式（`ONEPASS_OFF`）才收；`ONEPASS_SINGLE`/`ONEPASS_MULTI` 直接把 key 留在寄存器里，并关掉对应游标的重复打开。
+- **以为 WITHOUT ROWID 表用单个整数 key**：它用主键记录，`OP_MakeRecord` 打成一条记录写进临时表，`nKey=0` 是告诉 `OP_Found` 这是复合键。
+- **以为 BEFORE 触发器执行后还能继续用原游标位置**：若 BEFORE 触发器确实生成了代码，`sqlite3GenerateRowDelete` 会重发一次定位指令并把 `iIdxNoSeek` 置 -1，因为触发器可能移动了游标。
+- **以为行已不存在也会触发 DELETE 触发器**：第 1 步定位失败直接跳到 `iLabel`，既不删也不触发。
+
+- **以为 `DELETE` 的 WHERE 走的是普通查询计划**：它同样走 `sqlite3WhereBegin`，但 `ONEPASS` 优化把「找到」与「删除」合成一趟，key 可能根本不进容器。
+- **以为清表路径也会触发 `OP_Delete`**：它只发 `OP_Clear`，不会逐行触发触发器与外键动作，这正是 `bComplex` 要把它排除掉的原因。
+- **以为 `nKey=0` 是一条空键**：对 `OP_Found` 来说它表示「用复合键」—— WITHOUT ROWID 表的主键是一串值而非单个 rowid。
 
 ## 机制是什么
 
