@@ -2,7 +2,7 @@
 project: sqlite
 feature: pragma-processing
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/pragma.c
     symbols: [sqlite3Pragma, sqlite3GetBoolean]
@@ -10,9 +10,129 @@ refs:
 
 # PRAGMA 处理
 
+<figure class="wiki-viz" data-viz="sqlite-n05-pragma-processing" data-kind="flow-chart" data-title="SQLite PRAGMA 处理：aPragmaName 查表与 ePragTyp 分派"></figure>
+
 ## 一句话职责
 
 把一条 `PRAGMA [schema.]name(=value)` 语句解析成「查表 → 定位 → 分派」，并为每个具体 PRAGMA 生成对应的 VDBE 代码或直接改写连接/分页器状态；不负责这些参数的实际消费方（各层），也不负责模式变更本身（N01）。
+
+## 先讲个场景
+
+PRAGMA page_size 或 PRAGMA journal_mode=WAL 看起来像普通 SQL，但它既不是 SELECT 也不是 UPDATE —— 它是 SQLite 的扩展语法，把「读写库内部状态」这件事放进 SQL 层。它的实现是一张静态表加一个 switch：aPragmaName[] 按名字排好序，sqlite3Pragma 在它上面做二分查找定位，然后按 ePragTyp 跳到对应的处理分支。
+
+场景一：PRAGMA table_info(t)。它是查询型 PRAGMA，结果是若干行 —— pragma.c 生成一串 VDBE 指令来枚举表的列，结果用普通的结果行返回。
+
+场景二：PRAGMA journal_mode=WAL。它有副作用：编译出来的指令会在运行时切换日志模式、打开 WAL，这是「通过 VDBE 执行的」。
+
+场景三：PRAGMA integrity_check。它收集根页号发 OP_IntegrityCk，与 F08 那页是同一个机制的两端。
+
+这一页讲三件事：查表与标志位（机制）、分派与执行（实现）、以及 PRAGMA 的分类（取舍）。
+
+### 为什么 PRAGMA 要做成查表
+
+SQLite 有一百多个 PRAGMA，每个又有自己的参数语义与结果列。如果每一条都写一个 if 串判断名字，既慢又难维护。aPragmaName 把它变成数据：名字、类别、标志位、结果列、参数都存在表里，代码只留 switch 按类别分派。新增 PRAGMA 只要在 tool/mkpragmatab.tcl 里加一行记录 —— 生成器会把它拼进 pragma.h。
+
+### 自省类 PRAGMA 的执行方式
+
+PRAGMA table_info / index_list / foreign_key_list 这些「元数据查询」不是查系统表，而是 pragma.c 直接读内存里的 Table/Index 对象、生成一行行结果的 VDBE 指令。这比维护一套 information_schema 简单：模式对象就是内存里的结构。
+
+## 数据结构长什么样
+
+相关的结构、字段与常量：
+
+- **PragmaName**：zName、ePragTyp、mPragFlg、pCName 指针（指向 pragCName[] 的偏移）、nPragCName、iArg。
+- **标志位 PragFlg_***：NeedSchema、ReadOnly、Result0、Result1、SchemaReq、SchemaOpt、NoColumns、NoColumns1。
+- **ePragTyp 类别**：PragTyp_HEADER_VALUE、PragTyp_JOURNAL_MODE、PragTyp_MMAP_SIZE、PragTyp_INTEGRITY_CHECK、PragTyp_TABLE_INFO 等。
+- **结果列名**：pragCName[] 是列名表；每个 PragmaName 记录起点与个数，编译期据此为结果行命名。
+- **参数解析**：sqlite3GetBoolean(zRight, dflt) 把 on/off/yes/no 之类转成 0/1；sqlite3Atoi64 解析整数；标识符（如 TABLENAME）走 zRight。
+- **生成方式**：pragma.h 由 tool/mkpragmatab.tcl 从 pragmatab.tcl 的说明部分生成 —— 所有 PRAGMA 记录与其标志收在那份 tcl 里。
+
+### 每条记录的五个字段
+
+PragmaName 的 zName 是 PRAGMA 名（大小写不敏感）；ePragTyp 是处理类别（决定 switch 分支）；mPragFlg 是标志位（NeedSchema/ReadOnly/Result0…的或）；pCName 指向结果列名数组里的起点、nPragCName 是个数；iArg 是类别内的参数（例如 HEADER_VALUE 用它区分四个 cookie、JOURNAL_MODE 不需要）。
+
+### 标志位的组合用法
+
+PragFlg_NeedSchema 让 sqlite3Pragma 在执行前先 sqlite3ReadSchema —— schema 相关的 PRAGMA 必须确保模式已加载。PragFlg_ReadOnly 只对 HEADER_VALUE 有意义：带参数时不写 cookie（table_info 之类只读的 PRAGMA 用不上）。Result0 与 Result1 分别表示无参数与有参数时「作为查询」；SchemaReq/SchemaOpt 决定是否带 schema 隐藏列。NoColumns 让结果没有列名 —— PRAGMA 的结果行也可能没有列。
+
+### 参数的四类形态
+
+PRAGMA name(VALUE) 的 VALUE 可以是整数（page_size、cache_size）、字符串（journal_mode、temp_store_directory）、布尔（sqlite3GetBoolean 识别 on/off/yes/no 等）、或标识符（integrity_check 的表名）。sqlite3Pragma 通过 pRight 指针拿到文本，需要时再用 sqlite3Atoi64 或 GetBoolean 转。
+
+### 结果列名表
+
+pragCName[] 是所有 PRAGMA 结果列名的并集（例如 name、file、seq 等等），每条 PragmaName 用偏移与个数指向自己的那一段。编译结果行时按这段取列名 —— 所以 「PRAGMA integrity_check 输出第一列是 ok」并不是硬编码，而是表里给了列的说明。
+
+### ePragTyp 的类别划分
+
+HEADER_VALUE 覆盖 schema_version、user_version、application_id、data_version（用 iArg 选 meta 槽）；JOURNAL_MODE、MMAP_SIZE、CACHE_SIZE、SAFETY_LEVEL 各成一类；INTEGRITY_CHECK 管 integrity_check 与 quick_check；TABLE_INFO / INDEX_LIST / FOREIGN_KEY_LIST 等自省类各有自己的分支。任何一条 PRAGMA 都属于其中一个类别 —— 这是「一个 switch 覆盖全部 PRAGMA」的方式。
+
+### 表是按什么排的
+
+aPragmaName[] 按 zName 的字典序（用 sqlite3_stricmp 比较，即不区分大小写）排好。生成器 tool/mkpragmatab.tcl 在生成 pragma.h 时对条目排序；如果手工想加条目又没排序，二分查找就会失败。这也是为什么文档总强调「改 tcl 再重新生成」的原因。
+
+### PRAGMA 结果列的特殊类型
+
+有些 PRAGMA 的结果列是 TEXT，有些是 INTEGER —— 列的声明类型在 setColName 时可给。列数可能随参数变化：PRAGMA table_info 固定六列，PRAGMA index_info 固定三列。pragCName 与 nPragCName 在一张表里就固定下来 —— 不能按参数变列名的那一类 PRAGMA 就靠运行时 sqlite3VdbeSetColName 了。
+
+### 自省类 PRAGMA 依赖的三个内存结构
+
+PRAGMA table_info 读 Table 的 aCol（每列有 zCnName、eType、notNull、pDflt、colFlags、szEst 等）；PRAGMA index_list 读 Table.pIndex 链上的每个 Index（zName、nColumn、onError、azColl）；PRAGMA index_info / foreign_key_list 同理读 Index 的 aiColumn 与表的 pFKey 链。它们描述的「列与索引」全部是模式加载时建好的 C 结构 —— PRAGMA 自省不查任何系统表。
+
+## 一次操作里数据怎么变
+
+**一次 PRAGMA 的编译**：① parse.y 的 PRAGMA 规则把 sqlite3Pragma(pParse, ...) 当作语法动作调用；② sqlite3Pragma 先 pragmaLocate(zLeft) 在 aPragmaName 上二分查找，找不到就 SQLITE_ERROR；③ 若 mPragFlg 带 NeedSchema，调 sqlite3ReadSchema；④ switch(ePragTyp)：HEADER_VALUE 用 iArg 选 meta 槽写/读 cookie；JOURNAL_MODE 发 OP_JournalMode；INTEGRITY_CHECK 收集根页发 OP_IntegrityCk；TABLE_INFO 生成枚举列的 VDBE 代码；⑤ 需要结果列的按 pCName/nPragCName 设置列名（OP_ResultRow 路径）。
+
+**一次执行**：PRAGMA 的副作用由生成的指令在 step 时执行（如 OP_JournalMode 切换模式）；查询型 PRAGMA 就用普通的结果行产出数据。
+
+**一次标志判断**：Result0/Result1 决定无参数/有参数时是否当作查询；ReadOnly 防止 HEADER_VALUE 带参数写 cookie；NoColumns 表示结果无列名。
+
+### 一次 PRAGMA 语法动作
+
+parse.y 的 PRAGMA 规则在解析时调用 sqlite3Pragma(pParse, &yymsp[...].minor.yy0, &yymsp[...].minor.yy0, 0)。它只拿到了 Parse 与名字/名字后的文本，没有自己的结果集结构 —— 结果列名与列数由它在过程中调 sqlite3VdbeSetNumCols / sqlite3VdbeSetColName 设置。这解释了为什么 PRAGMA 的结果跟普通 SELECT 一样能 step 出一行行。
+
+### 一次二分查找匹配
+
+pragmaLocate 在 aPragmaName 上做二分：指针 mid 取中点，用 sqlite3_stricmp 比较用户给的名字与此项 zName，按字典序收缩区间。找不到返回 NULL → sqlite3Pragma 报「unknown pragma」。这个算法依赖表按字典序有序，而这个有序性是生成器保证的。
+
+### 一次带副作用的分支
+
+以 OP_JournalMode 为例：pragma.c 的 PragTyp_JOURNAL_MODE 分支把模式名（sqlite3JournalModename）翻成 PAGER_JOURNALMODE_* 常量，然后 sqlite3VdbeAddOp2(v, OP_JournalMode, iDb, eNew)，再按读/写决定返回什么。真正的切换（拿了锁、切模式、开 WAL）发生在 VDBE 执行这条指令的时候 —— 所以「PRAGMA 有副作用」就是「它生成的指令有副作用」。
+
+### 一次被禁用的 PRAGMA
+
+有些 PRAGMA 在特定状态下会被拒绝：例如 journal_mode=WAL 对只读库（sqlite3PagerWalSupported 为假）；defensive 模式下 PRAGMA writable_schema 不能打开（sqlite3_db_config 想到的 defensive 位）。拒绝发生在 pragma.c 的分支判断里，返回 SQLITE_ERROR 或 SQLITE_READONLY。
+
+### 一次 table_info 的结果行
+
+PRAGMA table_info(t) 的结果列是 cid、name、type、notnull、dflt_value、pk：pragma.c 在 Table 的 aCol 上循环，逐列发 OP_Integer / OP_String 之类往结果寄存器里塞值，再 OP_ResultRow。这是一个完整生成 VDBE 代码的例子 —— 每一行结果都由若干指令放进寄存器。
+
+### 一次 PRAGMA 的步进
+
+PRAGMA 的语句同样是 sqlite3_prepare + step：编译阶段 sqlite3Pragma 已经往 VDBE 里加了全部指令，步进时就是执行这些指令。因此 PRAGMA 也能被封装进 C API 的通常流程：prepare → step 到 SQLITE_ROW（有结果）或 SQLITE_DONE（无结果）→ finalize。
+
+## 边界与常见误解
+
+- **以为 PRAGMA 只是查询**：它既能读也能写（journal_mode 切换、page_size 修改等），还能有副作用。
+- **以为 PRAGMA 名字大小写敏感**：pragmaLocate 用 sqlite3_stricmp，大小写不敏感。
+- **以为可以直接手改 pragma.h**：它由 tool/mkpragmatab.tcl 生成，手改会被覆盖。
+- **以为每个 PRAGMA 一个 case**：同一 ePragTyp 的一批共用分支，用 iArg 区分（HEADER_VALUE 覆盖四个）。
+- **以为 PRAGMA 不注册表值函数**：Result0/Result1 的标志决定它与同名表值函数冲突时怎么处理。
+- **以为 integrity_check 的界面只由 VDBE 定义**：列名、标志全来自 pragma 表。
+- **以为错误与普通语句一样**：PRAGMA 的参数解析失败返回 SQLITE_ERROR，消息进 sqlite3_errmsg。
+- **以为 PRAGMA 不需要写事务**：能写的 PRAGMA（如 schema_version）生成的是写操作，要事务。
+
+### table_list 与人造的结果列
+
+有些 PRAGMA 的结果列不是来自 pragCName：PRAGMA table_list 一行行枚举库、表、类型 —— 它对每行调用 sqlite3VdbeSetColName。也就是说结果列名的机制有两套路径：静态 pCName 与运行时 set 名字。
+
+### schema 前缀与多个数据库
+
+PRAGMA schema.page_size 里的 schema 可以是 main、temp 或某个 attached 库名。iDb 由 sqlite3Pragma 从名字解析出来，然后传给生成代码的那一条指令（OP_JournalMode(iDb, ...) 等）。没有 schema 前缀时用缺省库。PRAGMA 的「库」选择因此也是一个查表出来的参数。
+
+### 参数不合法时的错误
+
+PRAGMA cache_size=abc 这类解析失败，sqlite3Atoi64 返回非 OK：pragma.c 的分支在这种情况下报错或忽略。有些 PRAGMA 对 0 值有特殊含义（如 cache_spill=0 表示关闭），有些对负值特殊（cache_size 是 KiB）。每个 PRAGMA 的参数语义全在该分支的代码里 —— 表只给了类别。
 
 ## 机制是什么
 
