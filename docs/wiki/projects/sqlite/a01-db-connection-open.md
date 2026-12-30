@@ -2,7 +2,7 @@
 project: sqlite
 feature: db-connection-open
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/main.c
     symbols: [sqlite3_open_v2, sqlite3ParseUri]
@@ -10,9 +10,134 @@ refs:
 
 # 数据库连接与打开
 
+<figure class="wiki-viz" data-viz="sqlite-a01-db-connection-open" data-kind="flow-chart" data-title="SQLite 数据库连接与打开：openDatabase 的四段链路"></figure>
+
 ## 一句话职责
 
 `sqlite3_open_v2` 把一次「打开数据库」的请求拆成 URL 解析（`sqlite3ParseUri`）、VFS 选择、连接对象分配与后端文件打开四段，并在打开失败时把连接置为 `SQLITE_STATE_SICK` 或直接销毁。
+
+## 先讲个场景
+
+一次 sqlite3_open("test.db", &db) 调用背后有四段职责：先把 filename/flags/zVfs 转给 openDatabase；再由 sqlite3ParseUri 判断这个「文件名」是普通路径还是 file: URI、并把 cache=/mode=/vfs= 参数翻译成标志位与 VFS 选择；然后 openDatabase 分配连接对象、写入一批默认值；最后 sqlite3BtreeOpen 用选定的 VFS 打开后端文件并读文件头。
+
+这四段各管一段，边界清楚：sqlite3ParseUri 只读字符串、不碰数据库内容；语句编译、事务状态机、页缓存与字节级 IO 都不在打开路径里。
+
+打开数据库时文件名不是裸字符串：file:data.db?mode=ro&cache=shared 这样的 URI 会在打开阶段就被拆成路径与参数。sqlite3ParseUri 用一个三态机区分「文件名」「参数名」「参数值」，因此 mode=、cache=、vfs= 这三类参数能在连接建立之前就落到 SQLITE_OPEN_* 标志位与 VFS 选择上，不必在更下层重复解析。
+
+连接的线程安全与否在打开时就定了：isThreadsafe 由三处条件收敛而来 —— 库是否编译为线程安全、全局默认是否 full mutex、本次调用显式要 NOMUTEX 还是 FULLMUTEX；据此决定是否为这个连接分配一把连接级递归互斥量。
+
+## 数据结构长什么样
+
+打开路径上会出现三类结构：
+
+- **sqlite3（连接体）**：openDatabase 用 sqlite3MallocZero(sizeof(sqlite3)) 分配，之后写默认值。关键字段有 nDb（=2，main 与 temp 两个槽）、eOpenState（BUSY → OPEN / SICK）、errMask（由 SQLITE_OPEN_EXRESCODE 决定 0xffffffff 或 0xff）、aLimit[]（从 aHardLimit 拷贝）、flags（编译期默认位）、autoCommit、mutex（按 isThreadsafe 决定是否分配递归互斥量）、pVfs。
+- **flags 位**：SQLITE_OPEN_READONLY(0x01)、SQLITE_OPEN_READWRITE(0x02)、SQLITE_OPEN_CREATE(0x04) 是低三位，合法性判据用 0x46 掩码（只覆盖 bit 1 与 bit 2）；另有 SHAREDCACHE / PRIVATECACHE / EXRESCODE / URI / MEMORY 等位。
+- **Db**：db->aDb[0] 是 main（zDbSName="main"，safety_level = SQLITE_DEFAULT_SYNCHRONOUS+1，默认 3）、db->aDb[1] 是 temp（safety_level = PAGER_SYNCHRONOUS_OFF）。
+
+文件名缓冲区由 sqlite3ParseUri 分配，必须用 sqlite3_free_filename() 释放，不是 sqlite3_free()。
+
+### 连接体的默认值从哪来
+
+openDatabase 把一批值写进 sqlite3：errMask 取 0xffffffff 或 0xff；nDb=2；eOpenState=SQLITE_STATE_BUSY；nFpDigit=17（15 位有效数字加 2 位额外位）；aLimit 从 aHardLimit 整体拷贝后再把 WORKER_THREADS 覆写成 SQLITE_DEFAULT_WORKER_THREADS（默认 0）；autoCommit=1；nextAutovac=-1；szMmap 取全局配置；db->flags 写一批编译期决定的默认位（如 EnableTrigger、EnableView、CacheSpill、Comments 恒开）。
+
+### 三种连接状态
+
+SQLITE_STATE_BUSY（建立中）→ SQLITE_STATE_OPEN（可用）或 SQLITE_STATE_SICK（打开失败但仍返回）。另有 SQLITE_STATE_ZOMBIE 表示 close_v2 调过但还有语句没收到尾。
+
+### flags 位与三个模式位
+
+低三位：READONLY=1、READWRITE=2、CREATE=4。合法性判据 ((1<<(flags&7)) & 0x46)==0 为真则报 SQLITE_MISUSE_BKPT —— 0x46 只覆盖 bit1 与 bit2（其 bit6 永远不可能命中），于是实质是「读写位与建库位至少一个为 1」。
+
+### 主库与临时库的两个槽
+
+Db aDb[0] 是 main、aDb[1] 是 temp；两者各有 zDbSName、safety_level，safety_level 用 PAGER_SYNCHRONOUS_* 内部宏（比外部零基编号大 1）。aDb[0].pBt 由 sqlite3BtreeOpen 填。
+
+### 文件名缓冲区与释放
+
+sqlite3ParseUri 分配的输出缓冲区用 sqlite3_free_filename() 释放，不是 sqlite3_free()；失败时它自己 sqlite3_free_filename 并把 *pzFile 置 0。
+
+### pVfs 与互斥量
+
+连接体上有 pVfs（选定后的 VFS 指针）与 mutex（isThreadsafe 为真时分配 SQLITE_MUTEX_RECURSIVE，否则为空）。nDb 初值 2，之后 ATTACH 才会增多；eOpenState 三态在打开过程中被反复写。
+
+### 排序规则三条
+
+openDatabase 注册 BINARY（UTF-8、UTF-16BE、UTF-16LE 三个版本）、NOCASE、RTRIM。排序规则名在 SQL 里经 COLLATE 引用，打开时就已经可用。
+
+### 自动检查点与同步级别
+
+SQLITE_DEFAULT_WAL_AUTOCHECKPOINT 默认 1000，打开后由 sqlite3_wal_autocheckpoint 设上；main 的 safety_level 默认 3（FULL），temp 为 OFF。
+
+### 其它默认值
+
+openDatabase 还写：db->autoCommit=1、db->nextAutovac=-1、db->szMmap 取全局配置、db->init.azInit = sqlite3StdType、db->flags 写一批编译期默认位（ShortColNames、EnableTrigger、EnableView、CacheSpill、AttachCreate、AttachWrite、Comments 恒开；TrustedSchema、DqsDML/DqsDDL、AutoIndex、CkptFullFSync、LegacyFileFmt 等依各自宏）。
+
+### aDb 两个槽的来历
+
+Db 结构里含 zDbSName（名字字符串）、pBt（Btree 指针）、pSchema（模式对象）、safety_level。打开时 nDb 设为 2，aDb[0]/aDb[1] 分别被命名为 main 与 temp，名字指针是静态常量。
+
+### 限额表 aLimit
+
+SQLITE_LIMIT_* 按顺序对应 aHardLimit 的常量：LENGTH、SQL_LENGTH、COLUMN(2000)、EXPR_DEPTH、COMPOUND_SELECT、VDBE_OP、FUNCTION_ARG、ATTACHED(10)、LIKE_PATTERN_LENGTH、VARIABLE_NUMBER、TRIGGER_DEPTH、WORKER_THREADS、PARSER_DEPTH、SCHEMA、TRIGGER_STEPS、CTES；打开时整张拷贝，再把 WORKER_THREADS 覆写为默认值 0（上限 8）。
+
+### 从 URI 到 VFS 的字符串
+
+sqlite3_vfs_find 在名字为 0 时返回 VFS 链表上的第一个（默认 VFS）；名字非 0 则按 strcmp(zVfs, pVfs->zName) 精确匹配，查不到报 no such vfs: %s 并返 SQLITE_ERROR。URI 里出现 vfs= 时 zVfs 被覆盖成它的值，否则用调用方传入的名字。
+
+### eOpenState 的三个取值
+
+SQLITE_STATE_BUSY 表示建立中（openDatabase 刚分配完连接体时置上）；SQLITE_STATE_OPEN 表示可用（Btree 打开成功后置上）；SQLITE_STATE_SICK 表示打开失败但仍把连接交回调用方。这三个状态让「对象还在、但不可用」有明确表示，而不是靠空指针。
+
+## 一次操作里数据怎么变
+
+以打开一个普通文件为例：① sqlite3_open_v2 把 (filename, ppDb, flags, zVfs) 转给 openDatabase；② openDatabase 先 sqlite3_initialize()（未定义 SQLITE_OMIT_AUTOINIT 时），按 NOMUTEX/FULLMUTEX 与全局 bFullMutex 算出 isThreadsafe；③ 净化 flags（清掉 DELETEONCLOSE、EXCLUSIVE、MAIN_DB、各类 JOURNAL、NOMUTEX/FULLMUTEX、WAL 等有害位），再只保留 READONLY/READWRITE/CREATE/SHAREDCACHE/PRIVATECACHE/EXRESCODE；④ 用 ((1<<(flags&7)) & 0x46)==0 判模式合法性；⑤ sqlite3ParseUri 解析路径（非 URI 分支原样拷贝并清掉 SQLITE_OPEN_URI），选 VFS（sqlite3_vfs_find）；⑥ openDatabase 分配连接体写默认值，调 sqlite3BtreeOpen 打开文件、读头（前 100 字节，页大小取自偏移 16/17，预留取自偏移 20）；⑦ 成功后置 eOpenState=OPEN、注册每连接内置函数与扩展、setupLookaside 启用内存池、设自动检查点阈值 1000；失败则进 opendb_out：NOMEM 直接 sqlite3_close 并置空，否则把 eOpenState 置 SQLITE_STATE_SICK 仍把连接交回调用方。
+
+### URI 参数怎么被翻译
+
+mode= 接受 ro/rw/rwc/memory，分别映射到 READONLY、READWRITE、READWRITE|CREATE、MEMORY；值不在表里报 no such %s mode: %s 并返 SQLITE_ERROR；越权报 %s mode not allowed: %s 并返 SQLITE_PERM。cache= 只接受 shared/private，映射到 SHAREDCACHE / PRIVATECACHE。其余选项（immutable、nolock）原样留在文件名里交给下层。
+
+### lookaside 的参数钳位
+
+setupLookaside 把槽大小向下取整到 8 的倍数；槽大小不超过指针大小时置 0（等于关闭），超过 65528 截到 65528；槽数小于 1 置 0，超过 0x7fff0000/sz 截到该值。
+
+### Btree 打开之后的那几件事
+
+设好 aDb[0]/aDb[1] 的名字与同步级别后，eOpenState 置 OPEN，调 sqlite3RegisterPerConnectionBuiltinFunctions 注册每连接内置函数，加载编译期内置扩展与自动扩展；然后 setupLookaside 启用 lookaside 内存池，sqlite3_wal_autocheckpoint 把自动检查点阈值设为 1000。
+
+### 标志位净化发生在什么时候
+
+openDatabase 一开始就先算命中的 12 个有害位并清掉（静默不报错），再只保留 READONLY/READWRITE/CREATE/SHAREDCACHE/PRIVATECACHE/EXRESCODE。放在 URI 解析之前，是为了让 mode= 改写后的组合也能被同一个检查拦住。
+
+### openDatabase 里的一次分配失败
+
+sqlite3MallocZero(sizeof(sqlite3)) 拿到 NULL 时，opendb_out 处主码为 SQLITE_NOMEM，于是 sqlite3_close(db) 并置 *ppDb=0 —— 这是唯一会令连接指针变成 NULL 的失败路径；其余失败都把 eOpenState 置 SICK 后照样返回。
+
+### Btree 打开时的两种改写
+
+sqlite3BtreeOpen 返回 SQLITE_IOERR_NOMEM 时被改写成 SQLITE_NOMEM_BKPT；当 SQLITE_OPEN_MAIN_DB 与「内存库或临时库」同时成立时，SQLITE_OPEN_MAIN_DB 会被降级替换成 SQLITE_OPEN_TEMP_DB。
+
+### URI 解析中授权的检查
+
+URI 分支进入前先无条件 flags |= SQLITE_OPEN_URI，告诉 VFS 的 xOpen「文件名后面可能跟着参数」；authority 段检查 zUri[5] 与 zUri[6] 都是斜杠时，其后第一个斜杠前必须是空串或 localhost（长度 12 的比较），否则报 invalid uri authority。定义了 SQLITE_ALLOW_URI_AUTHORITY 时改成允许 UNC 路径。
+
+## 边界与常见误解
+
+- **以为打开失败就不会给出连接**：除 SQLITE_NOMEM 外，openDatabase 在 rc!=SQLITE_OK 时只把 eOpenState 设为 SQLITE_STATE_SICK 并交回指针，调用方还能用 sqlite3_errmsg 取错误文本再 sqlite3_close。
+- **以为标志位拼错会报错**：12 个「harmful bits」被静默清零（清完再判模式），调用方拼错不会得到反馈。
+- **以为 URI 里的 mode= 能提权**：mode= 的允许集是 mask & flags，越权报 SQLITE_PERM。
+- **以为打开时就读模式**：注册每连接内置函数后的注释写明「do not attempt to read the database schema yet」，读取推迟到首次访问。
+- **以为 :memory: 总是内存库**：若编译了 SQLITE_OMIT_MEMORYDB，isMemdb 恒为 0，:memory: 退化成普通文件名。
+- **以为 sqlite3_open 可以指定 VFS**：它是固定 READWRITE|CREATE 且 zVfs 传 0（默认 VFS）的特例。
+
+- 以为 sqlite3BtreeOpen 之后才检查页大小：它读头后就校验，不合法时 pBt->pageSize 置 0（表示待定）。
+- 以为 URI 未启用时 file: 前缀会被去掉：不会，整个字符串当普通路径拷贝。
+
+- 以为 VFS 名字以调用方传入为准：URI 里的 vfs= 会覆盖调用方传入的名字。
+- 以为 sqlite3_initialize 失败会被忽略：未定义 SQLITE_OMIT_AUTOINIT 时 initialize 失败直接返回。
+- 以为打开过程的 IO 错误都会销毁连接：只有 NOMEM 会 close 并置空，其他错误置 SICK 后照样交回。
+
+- 以为打开时的 URI 解析会失败得静默：authority 不是空串也不是 localhost 会报 invalid uri authority 并返回 SQLITE_ERROR。
+- 以为 cache= 受调用方 flags 约束：cache= 的允许集是完整的 SHAREDCACHE|PRIVATECACHE 掩码，不受 flags 限制（与 mode= 不同）。
 
 ## 机制是什么
 
