@@ -2,7 +2,7 @@
 project: sqlite
 feature: btree-open-and-cursor
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/btree.c
     symbols: [sqlite3BtreeOpen, sqlite3BtreeCursor, sqlite3BtreeCloseCursor, sqlite3BtreeCursorZero]
@@ -10,9 +10,130 @@ refs:
 
 # B-tree 打开与游标
 
+<figure class="wiki-viz" data-viz="sqlite-f01-btree-open-and-cursor" data-kind="flow-chart" data-title="SQLite B-tree 打开与游标：BtShared、游标半初始化与关闭"></figure>
+
 ## 一句话职责
 
 `sqlite3BtreeOpen` 负责把一个数据库文件（或内存库）打开成可用的 B-tree 句柄并解析数据库头，`sqlite3BtreeCursor` 在指定根页上建立游标，`sqlite3BtreeCursorZero` 提供游标的零初始化，`sqlite3BtreeCloseCursor` 负责解链并释放游标。
+
+## 先讲个场景
+
+一次 sqlite3_open 打开文件之后，B-tree 层要交出一个「可用的 B-tree 句柄」：sqlite3BtreeOpen 读文件头、定页大小与保留区、接上 pager；随后每次要遍历或修改某张表，调用方用「根页号 + 键比较规则」向 sqlite3BtreeCursor 要一个游标。游标不是由 B-tree 分配的——它由调用方（VDBE）提供内存，B-tree 只往里填内容。
+
+关闭时反过来：sqlite3BtreeCloseCursor 把游标从 pBt->pCursor 链表摘掉、释放它持有的页引用，必要时把整个 B-tree 一并关掉。这一页讲这条「打开 → 建游标 → 关游标」的来回。
+
+为什么打开时会先读文件头而不是直接问调用方要页大小？因为同一个数据库文件可能被另一个进程或另一个连接打开过，文件头才是页大小的权威来源；调用方能给的只有「用哪个 VFS、带哪些打开标志」。
+
+为什么游标的半初始化是刻意的？因为 BtCursor 里有 apPage[20]、aiIdx[20] 这样的数组，体积大且建游标时必被赋值，memset 整个结构体纯属浪费；把 memset 截在 pBt 之前，同一份内存只要清掉少量状态字段。
+
+## 数据结构长什么样
+
+这一层只有两个长期存在对象与一个短期对象：
+
+- **Btree**：一个连接对某个文件的打开句柄，每次 sqlite3BtreeOpen 产生一个；字段有 pBt（指向共享体）、inTrans（事务状态，初值 TRANS_NONE）、sharable（是否共享缓存）、openFlags、db。
+- **BtShared**：文件级共享状态，持有 pPager、pageSize、usableSize、nPage、pPage1、nRef（共享引用计数）、pCursor（游标单链表）、pTmpSpace（写游标临时页）、db。共享缓存下同一文件只建一份，多个 Btree 通过 nRef 共享。
+- **BtCursor**：游标，内含 eState（CURSOR_VALID / CURSOR_INVALID / CURSOR_FAULT）、curFlags、pgnoRoot、iPage、apPage[]（页栈）、aiIdx[]（页内下标）、apOverflow[]（溢出页缓存）、pBtree / pBt、pKeyInfo、pKey。
+
+结构体 BtCursor 被切成两半：BTCURSOR_FIRST_UNINIT 之前的字段由 sqlite3BtreeCursorZero 清零，之后的 apPage[]、aiIdx[] 等大数组留给 btreeCursor 手工初始化。带头的是一个结构体常量 BTCURSOR_MAX_DEPTH=20，它决定页栈数组的长度。
+
+### BtShared 上的页数与大数组
+
+nPage 由 btreePagecount 返回，判断空库就用它是否为 0；pPage1 且 pPage1->aData 非空说明根页已加载。openFlags 里带 BTREE_SINGLE 表示「文件最多含 1 个 b-tree」，带 BTREE_READONLY 时读游标照常但写游标会被断言拦下。
+
+### 事务状态与锁
+
+inTrans 三种取值：TRANS_NONE、TRANS_READ、TRANS_WRITE；pBt->inTransaction 在共享缓存下被多个连接同时改，所以火车库入口要成对使用 sqlite3BtreeEnter / sqlite3BtreeLeave。lockMask 以位图记录当前语句持有哪些 btree 的锁。
+
+### 页面大小与保留区的两个常量
+
+sqliteLimit.h 给出 SQLITE_MAX_PAGE_SIZE 默认 65536；页大小合法判据是「不在 512..65536 之外，且是 2 的幂」。保留区 nReserve 存在 pBt 上，usableSize = pageSize - nReserve，它才是这一页真实可用的字节数。
+
+### BtCursor 上的几个标志位
+
+curFlags 是一个位集合：BTCF_ValidNKey 表示 nKey 已算好、BTCF_ValidOvfl 表示溢出缓存有效、BTCF_AtLast 表示当前是最后一个单元、BTCF_WriteFlag 正好相反表示可写、BTCF_Multiple 表示同表上有多个游标。
+
+### VDBE 侧的那份内存
+
+VDBE 用 allocateCursor 把 BtCursor 直接放进语句的内存块里（pCx->uc.pCursor = (BtCursor*)&pMem->z[SZ_VDBECURSOR(nField)]），随 VDBE 内存一起释放，sqlite3BtreeCloseCursor 由 vdbeaux.c 在游标清理处调用。
+
+### 根页与树高
+
+BtShared.pPage1 始终持有第 1 页（文件头页），它既是文件头也是表 b-tree 的根页候选之一。nPage 是文件当前页数，由它除以 2 向上取整可估出内部页数；游标 apPage[0] 是根层，越往下是更大的页号。
+
+### MemPage 与页引用
+
+每加载一层就有一个 MemPage，带 aData（页内数据指针）、nCell（单元数）、intKey（是否表 b-tree）、leaf（是否叶页）、maxLocal / minLocal 等。游标持有这些页的引用计数，所以关闭时必须逐页 releasePageNotNull，否则页面不会被换出。
+
+### 写游标临时页的前置
+
+allocateTempSpace 用 sqlite3PageMalloc(pBt->pageSize) 分配一整页，前 4 字节预留给左孩子指针，分配时把前 8 字节清零。pBt->pTmpSpace 一旦分配就由 BtShared 持有，直到 sqlite3BtreeClose 才释放。
+
+### 游标里的两份缓存
+
+apOverflow[] 缓存溢出页号，避免随机读偏移时重走溢出链；pKey 指向由上层填充的键缓冲。两者都在关闭游标时被 sqlite3_free 掉。
+
+## 一次操作里数据怎么变
+
+### 一次打开的三个落点
+
+1. 判定库类型：isTempDb（文件名为空）与 isMemdb（:memory:、TEMP 或带 SQLITE_OPEN_MEMORY）决定 flags 是否追加 BTREE_MEMORY；若同时带 SQLITE_OPEN_MAIN_DB，则把它换成 SQLITE_OPEN_TEMP_DB。
+2. 共享缓存查找：把文件名转成全路径，在全局 sqlite3SharedCacheList 里按「全路径相同且 pager 的 VFS 相同」找已有的 BtShared；命中就 nRef++ 并跳过后面的文件头解析，但同一个 sqlite3 连接里已有一个 Btree 指向它时返回 SQLITE_CONSTRAINT。
+3. 新建 BtShared：sqlite3PagerOpen 打开文件，sqlite3PagerReadFileheader 读前 100 字节到 zDbHeader；页大小由 zDbHeader[16] 与 [17] 拼出，保留区取 zDbHeader[20]，再 sqlite3PagerSetPagesize 后 usableSize = pageSize - nReserve。
+
+### 一次建游标的落点
+
+btreeCursor 先校验根页（iTable<1 报损坏；iTable==1 且空库时改成 0），再填 pCur->pgnoRoot、iPage=-1、eState=CURSOR_INVALID，然后遍历 pBt->pCursor 链表：若已有游标的 pgnoRoot 相同，双方置上 BTCF_Multiple；把新游标挂到链表头（pCur->pNext=pBt->pCursor; pBt->pCursor=pCur）。写游标置 BTCF_WriteFlag 并调 allocateTempSpace 分配 pBt->pTmpSpace 一页；读游标则用 PAGER_GET_READONLY 取页。
+
+### 一次游标创建的前置条件
+
+调用方必须已持有对应表的共享缓存锁（hasSharedCacheTableLock）、写游标不能有读冲突（hasReadConflicts）、必须已开启事务（p->inTrans > TRANS_NONE，写游标还要求 == TRANS_WRITE），并且根页 1 已加载。这些条件在源码里以断言形式出现，只在 SQLITE_DEBUG 下生效。
+
+### 页栈是怎么起来的
+
+游标刚建好时 iPage=-1、eState=CURSOR_INVALID；下一次移动才用 moveToRoot 把根页读进 apPage[0]，iPage 变 0；键查找时再逐层下钻，每进一层 iPage 加一。关闭时这些栈上的页引用一次性放掉。
+
+### 共享缓存下建立游标要加锁
+
+p->sharable 为真时，sqlite3BtreeCursor 走 btreeCursorWithLock：sqlite3BtreeEnter → btreeCursor → sqlite3BtreeLeave。加锁是必需的，因为同一个 BtShared 被多个连接共享，建游标要改 pBt->pCursor 链表。
+
+### 从摘链到页引用释放
+
+摘链时 pBt->pCursor 是链表头，新游标总是插在表头；关游标要把页栈上的每一页 releasePageNotNull 一次，再把 iPage 置 -1。页栈长度最多 BTCURSOR_MAX_DEPTH=20 层。
+
+### 一个建游标的序列
+
+调用 sqlite3BtreeCursorZero(pCur) 清零 → sqlite3BtreeCursor(p, iTable, wrFlag, pKeyInfo, pCur) → 若 p->sharable 则 btreeCursorWithLock → btreeCursor 校验根页（iTable<1 报 SQLITE_CORRUPT_BKPT；iTable==1 且空库改为 0）→ 填 pgnoRoot / iPage=-1 / eState=CURSOR_INVALID → 遍历 pBt->pCursor 置 BTCF_Multiple → 挂到链表头 → 写游标置 BTCF_WriteFlag 并 allocateTempSpace。
+
+### 为什么关游标要释放首页引用
+
+unlockBtreeIfUnused 在 pBt->inTransaction==TRANS_NONE 且 pBt->pPage1 非零时，把 pPage1 置 0 并调 releasePageOne —— 源码注释明确说这一步「unref 第一页，作用是释放读锁」。
+
+### 把两端连起来
+
+打开、建游标、取一行、关游标是一条直线：打开的产物是 BtShared，建游标的产物是挂在 pBt->pCursor 上的 BtCursor，关掉它时两端的引用计数同步回落。
+
+## 边界与常见误解
+
+关闭游标是一次摘链 + 归还：
+
+1. pCur->pBtree 为空直接返回 SQLITE_OK（重复关闭安全）。
+2. 摘链：若 pBt->pCursor==pCur 则改成 pCur->pNext；否则沿 pNext 找到前驱，令 pPrev->pNext=pCur->pNext。
+3. 释放页引用：btreeReleaseAllCursorPages 遍历 apPage[0..iPage-1] 调 releasePageNotNull，再释放 pPage，iPage 置 -1。
+4. 释放读锁：unlockBtreeIfUnused 在无活动事务时把 pBt->pPage1 置 0 并 releasePageOne。
+5. 释放内存：sqlite3_free(aOverflow)、sqlite3_free(pKey)。
+6. 若 openFlags 带 BTREE_SINGLE 且 pBt->pCursor==0，直接 sqlite3BtreeClose；否则 sqlite3BtreeLeave 放锁，最后把 pCur->pBtree 置 0。
+
+- 以为 sqlite3BtreeCloseCursor 关的是整个 B-tree：正常路径只摘链与释放页引用；只有 openFlags 带 BTREE_SINGLE 且这是最后一个游标时才顺带关闭。
+- 以为页大小非法会导致打开失败：页大小非 2 的幂、过小或过大都按「空库」处理，改用 pager 默认值，不报错。
+- 以为共享缓存命中就一定复用：同一连接里已有一个 Btree 指向同一 BtShared 时直接返回 SQLITE_CONSTRAINT。
+- 以为游标必须由 B-tree 分配：sqlite3BtreeCursor 接收调用方给的 BtCursor 指针，VDBE 把它嵌进语句内存块。
+
+- 以为 sqlite3BtreeCursorZero 会清空整个游标：它只 memset 到 BTCURSOR_FIRST_UNINIT，跳过了 apPage 与 aiIdx 两个数组。
+- 以为 pKey 由 B-tree 分配：关闭时才 sqlite3_free(pCur->pKey)，它由上层在需要时填入。
+- 以为打开一个损坏文件一定失败：页大小读不对就当空库，错误只由 pager 打开或读头失败返回。
+
+- 以为 BTCF_Multiple 只标自己：建游标时若发现同根页已有游标，旧的那个也要置位，因为双方的修改可能互相影响。
+- 以为 sqlite3BtreeOpen 一定读文件头：共享缓存命中已有 BtShared 时跳过整个文件头解析。
 
 ## 机制是什么
 
