@@ -2,7 +2,7 @@
 project: sqlite
 feature: where-loop-optimization
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/where.c
     symbols: [sqlite3WhereBegin, sqlite3WhereEnd, sqlite3WhereCodeOneLoopStart, sqlite3ShowWhereLoop]
@@ -10,9 +10,189 @@ refs:
 
 # WHERE 条件的索引选择
 
+<figure class="wiki-viz" data-viz="sqlite-d02-where-loop-optimization" data-kind="flow-chart" data-title="SQLite WHERE 循环优化：WhereTerm、WhereLoop、WherePath 三级对象"></figure>
+
 ## 一句话职责
 
+把一条查询的 WHERE 条件翻译成「每张表用哪个索引、按什么顺序扫」的嵌套循环计划：为每张表枚举候选索引并估代价，在满足依赖的候选组合里挑总代价最低的一条路径，最后把选中的路径翻译成 VDBE 扫描指令。
+
+场景一：SELECT * FROM t WHERE a = 1 —— 有索引就用索引定位，没有就全表扫描。
+
+场景二：两表连接 SELECT * FROM a, b WHERE a.id = b.aid —— 决定先扫哪张表（驱动表）。
+
+场景三：ORDER BY 与索引 —— 索引顺序恰好满足排序时省一次排序。
+
+这一页讲三件事：三个对象（机制）、候选与代价（实现）、以及条件求值/索引定位归别组（边界）。
+
 把一条查询的 WHERE 条件翻译成「每张表用哪个索引、按什么顺序扫」的嵌套循环计划：为每张表枚举候选索引并估代价，在所有满足依赖关系的候选组合中挑出总代价最低的那条路径，最后把选中的路径翻译成具体的 VDBE 扫描指令。
+
+## 先讲个场景
+
+### 嵌套循环模型与「路径选择」
+
+SQLite 的执行模型是嵌套循环：FROM 里的每张表一层循环，WHERE 的可索引项决定这一层走索引定位还是全表扫描。Where 子系统的职责只有一件 —— 在这些候选里挑一条最低代价的路径。
+
+### 为什么不直接产出计划表
+
+计划器不产出「计划对象」，而是直接产出 VDBE 代码（sqlite3WhereBegin 一边挑一边发指令）。省去中间表示；代价是「计划」只能在代码生成之后看（EXPLAIN QUERY PLAN）。
+
+### 场景四：索引覆盖
+
+SELECT id FROM t WHERE a = 1 —— 如果索引 (a, id) 包含了查询要的所有列，就不必回表（WHERE_IDX_ONLY）—— 直接读索引列即可。计划器把这种路径的代价算得更低。
+
+### 场景五：行数统计引发的计划切换
+
+一张小表（100 行）和一张大表（100 万行）连接：ANALYZE 之前计划器可能猜错「谁更小」；ANALYZE 后 sqlite_stat1 给出真实的行数估计，计划就切到更合理的那一侧。
+
+### 场景六：多表连接的顺序
+
+三张表连接时，计划器要把「哪张表当驱动表」定下来 —— 代价最小的那个顺序被选中，这就是 WHERE 循环优化最核心的输出。
+
+## 数据结构长什么样
+
+WhereTerm：eOperator（运算符位掩码）、prereqAll/prereqRight（依赖表的位掩码）、leftCursor / u.x.leftColumn（约束落在哪张表哪一列）。WhereLoop：prereq（必须先跑完哪些循环）、rSetup/rRun/nOut（建立代价、单行代价、输出行数）、wsFlags（WHERE_* 标志）、u.btree.pIndex（选中的索引）。WherePath：rCost（总代价）、nRow（输出行数）、isOrdered（已满足几个 ORDER BY 项）、maskLoop（已覆盖的表位掩码）。
+
+假主键索引 sPk（SQLITE_IDXTYPE_IPK）代表 rowid；自动索引带 WHERE_AUTO_INDEX 标志。
+
+### WhereTerm 的字段
+
+WhereTerm：eOperator（比较运算符位掩码）、prereqAll/prereqRight（依赖表的位掩码）、leftCursor（约束落在哪个游标/哪张表）、u.x.leftColumn（落在哪一列）、pExpr（条件表达式）、wtFlags、truthProb。WhereClause 是 WhereTerm 的数组。
+
+### WhereLoop 的字段
+
+WhereLoop：prereq（前置条件）、rSetup（建立代价）、rRun（单行代价）、nOut（输出行数）、wsFlags（WHERE_* 标志位：WHERE_COLUMN_EQ / WHERE_RANGE / WHERE_AUTO_INDEX …）、u.btree.pIndex（选中的索引）、iTab。
+
+### WherePath 的字段
+
+WherePath：rCost（总代价）、nRow（输出行数）、isOrdered（满足的 ORDER BY 项数）、maskLoop（已覆盖的表位掩码）、aLoop（这一路径上一个 WhereLoop）。
+
+### 假索引 sPk 与主键
+
+每张表先造一个假的主键索引对象 sPk（idxType = SQLITE_IDXTYPE_IPK）代表 rowid 主键 —— 这样「rowid 上的等值查找」也能作为一个 WhereLoop 与真实索引竞争。
+
+### wsFlags 的标志位
+
+WHERE_COLUMN_EQ（等值约束）、WHERE_COLUMN_RANGE（范围约束）、WHERE_SCANSCALAR、WHERE_AUTO_INDEX（自动索引）、WHERE_IDX_ONLY（只用索引即可，不需要回表）、WHERE_DISTINCT_ORDERED、WHERE_ORDERED。
+
+### WhereClause 的构造
+
+WhereClause：WhereTerm 数组 + nTerm。sqlite3WhereClauseInit 初始化；sqlite3WhereSplit 按 AND 切开；sqlite3WhereExprAnalyze 逐个分析（决定 eOperator 与落点）。
+
+### WhereMaskSet 与游标编号
+
+WhereMaskSet：位掩码到表的映射（iCursor 对应哪张表）。prereq 用的是这个掩码空间 —— 「必须先跑完哪些循环」就是「哪些位必须先置位」。
+
+### WhereInfo 与最终计划
+
+WhereInfo 是 Where 子系统对外的产物：pOrderBy（排序）、nOrderBy（排序项数）、nOBSat（满足的个数）、iCur（当前游标）、wsFlags、aWhereLoop 数组；也是 sqlite3WhereEnd 需要回填的那个对象。
+
+### 三个对象的层次关系
+
+WhereTerm（一个条件）→ WhereLoop（一张表的一种走法，引用若干 WhereTerm）→ WherePath（一套走法组合）。WhereLoop 有「前置掩码」prereq，约束「谁的循环先跑」。
+
+### 假主键索引与 rowid 的约束项
+
+rowid 上的等值（WHERE rowid = ?）产生一个落在假主键索引上的 WhereTerm —— eOperator 里有 WHERE_COLUMN_EQ，leftCursor 是表的游标。这比「扫表」便宜得多。
+
+### WhereTerm 的 truthProb
+
+WHERE 条件里「真实率」的估计（如 IN 列表的项数）影响代价 —— 计划器用它乘以表行数得到输出行的粗估。
+
+### WhereLoop 的「去重键」
+
+一个 WhereLoop 的「身份」由 (iTab, pIndex, wsFlags 的关键位) 组成 —— 同一个组合只保留代价最低的那个（whereLoopInsert 用比较函数比较）。这就是「候选走法去重」的数据结构依据。
+
+### WherePath 的两条路径比较
+
+WherePath 比较时用 rCost（总代价），且要看两者的 maskLoop 是否相同（比较的是同一批已覆盖的表）—— 所以只能在同一个「层」（同一表集合）里比较。
+
+### 计划估计的「不确定」
+
+代价是估计值，不是实测 —— 表行数来自统计或启发式，所以同一 SQL 在不同数据规模下表计划可能不同（ANALYZE 后尤其）。
+
+## 一次操作里数据怎么变
+
+候选：whereLoopAddBtree 枚举每张表的候选（sPk + 全部真实索引 + 自动索引）。代价：逐层做 N 选一 —— 每个 WherePath 接上每个 WhereLoop 算代价，只保留最好的若干条。最后 rCost 最小者胜出。
+
+产出：sqlite3WhereBegin 一边挑路径一边把「打开游标 / 定位 / 取下一行」翻成 VDBE 指令；sqlite3WhereEnd 补上循环收尾，并把「读表列」改写成「读索引列」（覆盖索引优化）。
+
+### 一次 WHERE 的候选枚举
+
+WHERE 子句按 AND 切成 WhereTerm 数组；为每张表枚举候选（sPk + 真实索引 + 自动索引），每个候选配上一组可满足的 WhereTerm → 得出一个 WhereLoop 列表。
+
+### 一次 N 选一的迭代
+
+从「最小路径」出发，逐层接上每个 WhereLoop 形成候选 WherePath，算代价后按「只留最好的若干条」截断 —— 这个截断让复杂度不爆炸。
+
+### 一次 sqlite3WhereEnd 的收尾
+
+循环体结束后，sqlite3WhereEnd 补上 OP_Next（取下一行）、循环退出跳转，并把覆盖索引的读表列（OP_Column）改写成读索引列（OP_IdxColumn）。
+
+### 一次 whereLoopInsert 的去重
+
+同一条路径被多次枚举出来（不同顺序的 WhereTerm 组合得到同样的索引走法）→ whereLoopInsert 用比较函数判重，只保留代价更低的那个。
+
+### 一次「ORDER BY 由索引满足」的折算
+
+索引顺序与 ORDER BY 一致时，不需要额外排序 —— 代价里省掉 ORDER BY 的开销，于是这条路径胜出。这就是 isOrdered 的作用。
+
+### 一次 EXPLAIN QUERY PLAN 的输出
+
+查询计划打印的就是选中的 WhereLoop 序列：SEARCH 表名 USING INDEX（或 COVERING INDEX）、SCAN 表名（全表扫描）。
+
+### 一次「驱动表交换」
+
+两表连接：WherePath 的两个顺序（a 先 b 先）都枚举出来，按代价挑 —— 选出前者的条件是「a 的过滤性好」（索引返回行少）。
+
+### 一次「全表扫描」的代价模型
+
+没有可用索引的表，WhereLoop 的代价用「表行数乘以每行扫描成本」来估 —— 这就是为什么大表上的无索引查询会明显更慢。
+
+### 一次「IN 列表的多次查找」
+
+WHERE a IN (1,2,3) —— 计划器把它展开成对索引的三次等值查找（每次一个循环），而不是一次扫描全表 —— 这正是「WHERE 条件翻译成循环」的一个实例。
+
+### 一次「LIKE 前缀」的索引
+
+WHERE a LIKE 'abc%' 且 a 有索引时，转换成范围约束（a >= 'abc' AND a < 'abd'）—— WhereTerm 的 eOperator 变成范围，仍可用索引。
+
+## 边界与常见误解
+
+不负责条件求值（expr.c 的职责），不负责 B-tree 的实际定位（btree.c）。
+
+INDEXED BY 指定索引时只探那一个；WITHOUT ROWID 表的主键索引由 sqlite3PrimaryKeyIndex 提供。
+
+代价模型基于 sqlite_stat1/4 的统计行数 —— 没有统计时用启发式估计。
+
+EXPLAIN QUERY PLAN 展示的就是这套计划。
+
+- 不负责条件求值
+
+WHERE 的条件表达式本身怎么求值（OP_Eq/OP_Lt 之类的代码生成）属于 expr.c；Where 只负责「这个条件能不能被索引满足」。
+
+- 不负责 B-tree 的实际定位
+
+索引定位的物理行为（游标移动、页读取）属于 btree.c —— Where 只是发出 OP_SeekGE/OP_NotFound 这类指令。
+
+- INDEXED BY 与自动索引
+
+INDEXED BY 指定的索引是唯一候选（锁死）；自动索引（WHERE_AUTO_INDEX）是 SQLite 在特定条件下自己选的临时索引，与真实索引一并竞争。
+
+- 条件求值不是它的事
+
+WHERE 的条件表达式本身怎么求值（OP_Eq/OP_Lt 之类的代码生成）属于 expr.c；Where 只负责「这个条件能不能被索引满足」。
+
+- 统计信息的影响
+
+ANALYZE 生成的 sqlite_stat1 给出每张表/索引的行数估计 —— 没有它时用「表默认行数」估算，可能选错路径。所以 ANALYZE 之后计划会变。
+
+- 自动索引的代价
+
+WHERE_AUTO_INDEX 建的临时索引每次执行都要重建 —— 只有在对同一列的查找次数高、表又小时才划算。
+
+- WHERE 里的 OR 条件默认不能单独走索引（需要把 OR 拆成多路 UNION ALL 才能各自索引）。
+
+- 子查询（IN (SELECT ...) 或 EXISTS）的物化/协程由 D 组另一条路径决定（eDest）。
 
 ## 机制是什么
 
