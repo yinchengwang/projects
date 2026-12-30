@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SQLite 连接与全局状态统计：两层指标、两套维护方式</title>
+<!-- viz: project=sqlite feature: connection-status-metrics
+ source: src/status.c#sqlite3_status
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">SQLITE / STATUS / METRICS</div>
+<h1>状态统计：进程级真维护两个数组，连接级当场计算</h1>
+<p class="sub">sqlite3_status 报告进程级指标（nowValue 与 mxValue 两个数组由 StatusUp 同步维护）；sqlite3_db_status 报告连接级指标 —— 数据不在 status.c，而是 switch 里逐 case 现算。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {t:'1. 两层指标，两个入口',c:['sqlite3_status / sqlite3_status64：进程级 —— 堆内存占用、单次分配上限、页缓存用量','sqlite3_db_status / sqlite3_db_status64：连接级 —— lookaside、页缓存内存、模式内存、语句内存、命中/未命中/写回','两者都返回当前值与高水位，resetFlag 非零则把高水位重置回当前值'],mid:'库级是真维护 nowValue[10] 与 mxValue[10]；连接级是当场计算',foot:'STATUS_* 常量在 sqlite.h.in：MEMORY_USED=0、PAGECACHE_USED=1、MALLOC_COUNT=9 等',n:'SCRATCH_USED / SCRATCH_OVERFLOW / SCRATCH_SIZE 三个在头文件里标成 NOT USED'},
+ {t:'2. statMutex[10]：按指标归属选锁',c:['每个元素标明该指标由哪把互斥量保护：0 = 内存分配器锁，1 = 页缓存锁','内存已用 0、页缓存已用页数 1、页缓存溢出 1、malloc 计数 0 …','StatusUp/Down/Highwater 在 assert 里断言「锁已持有」'],mid:'sqlite3_status64 自己选锁：statMutex[op] ? Pcache1Mutex : MallocMutex',foot:'末尾 (void)pMutex 防 SQLITE_THREADSAFE=0 的编译警告',n:'SQLITE_WSD 把状态放进可写静态数据；OMIT_WSD 时挪到运行期分配的进程本地存储'},
+ {t:'3. 连接级指标：switch 逐 case 现算',c:['lookaside 问 db->lookaside；页缓存问 Pager；模式内存问 db->aDb[i].pSchema','语句内存问 db->pVdbe 链表；未决外键问 db->nDeferredImmCons / nDeferredCons','高水位要么来自连接内计数器（lookaside 的 anStat[3]），要么直接写 0'],mid:'为什么现算：连接级数据各在各的子系统里，没有统一数组可读',foot:'DBSTATUS_* 常量：LOOKASIDE_USED=0、CACHE_USED=1、SCHEMA_USED=2、STMT_USED=3 … MAX=13',n:'CACHE_USED_SHARED / CACHE_SPILL / TEMPBUF_SPILL 是较新的几项'},
+ {t:'4. 计数宽度：随平台变化',c:['SQLITE_PTRSIZE>4 时 sqlite3StatValueType 取 sqlite3_int64，否则 u32','这个 typedef 直接决定 nowValue / mxValue 的元素宽度','计数值的读也有两套接口：sqlite3_status 用 int，sqlite3_status64 用 i64'],mid:'高水位（mxValue）记录「历史最高」，重置后才降回当前值',foot:'内存类指标由分配器在 malloc/free 时调 StatusUp/Down 更新',n:'页缓存类指标由 pcache 在分配/释放页时更新 —— 两者锁不同，见第 2 屏'}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>

@@ -2,7 +2,7 @@
 project: sqlite
 feature: connection-status-metrics
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/status.c
     symbols: [sqlite3_status, sqlite3_db_status, sqlite3StatusUp, sqlite3StatusDown]
@@ -10,9 +10,139 @@ refs:
 
 # 连接与全局状态统计
 
+<figure class="wiki-viz" data-viz="sqlite-a06-connection-status-metrics" data-kind="flow-chart" data-title="SQLite 连接与全局状态统计：两层指标、两套维护方式"></figure>
+
 ## 一句话职责
 
+想知道这个连接用了多少内存、页缓存命中了几次，调 sqlite3_db_status(db, SQLITE_DBSTATUS_CACHE_HIT, ...)；想知道整个进程的堆内存峰值，调 sqlite3_status(SQLITE_STATUS_MEMORY_USED, ...)。前者是连接级，后者是进程级 —— 两个函数、两套数据来源：库级维护两个数组（当前值 + 高水位），连接级是当场去问各个子系统。
+
+场景一：诊断「内存为什么涨」。用 MEMORY_USED 的当前值与高水位比，高水位大幅高于当前说明出现过峰值；resetFlag=1 重置后再观察。
+
+场景二：看缓存命中率。sqlite3_db_status 的 CACHE_HIT / CACHE_MISS 两个计数 —— 命中率低说明该加索引或调整 cache_size。
+
+场景三：未决外键约束。DEFERRED_FKS 报告此刻还欠着的外键违例数 —— 它来自 db->nDeferredCons / nDeferredImmCons 两个计数器。
+
+这一页讲三件事：两层指标与各自的存储（机制）、连接级怎么现算（实现）、以及并发与高水位的边界（取舍）。
+
 `src/status.c` 提供两套对外的运行指标接口：`sqlite3_status()` / `sqlite3_status64()` 报告**进程级**指标（堆内存占用、单次分配上限、页缓存用量），`sqlite3_db_status()` / `sqlite3_db_status64()` 报告**单个连接级**指标（lookaside 槽位占用与命中、页缓存内存、模式内存、语句内存、缓存命中/未命中/写回、临时溢出字节、未决外键约束），两者都同时返回当前值与高水位，并支持把高水位重置回当前值。
+
+## 先讲个场景
+
+### 为什么要有两层统计
+
+进程级的指标（堆内存总量、页缓存上限）由所有连接共享，只能有一份；连接级指标（lookaside 槽位、缓存命中数）属于某条连接，各记各的。两者混为一谈就没法回答「这条 SQL 花了多少」这类问题 —— db_status 的 STMT_USED 正是为此。
+
+### 高水位为什么可以重置
+
+高水位表示「历史最高的一次」，通常用来发现过的峰值。有了 resetFlag，观察者可以把它按回当前值，重新开始计峰 —— 这在监控循环里是标准做法：先读峰值，再重置，下一周期再读。
+
+### 场景四：多个连接的监控
+
+两个连接同时打开同一个数据库，各自调 sqlite3_db_status 读 CACHE_HIT —— 读到的是各自的命中数，互不干扰；但 sqlite3_status 读的 MEMORY_USED 是两个连接共享的进程级总量。互相对比、混用两种接口，就是这一页要讲清的两层结构。
+
+### 场景五：STMT_USED 与大量预编译语句
+
+一个连接里 prepare 了成千上万条语句，sqlite3_db_status 的 STMT_USED 会遍历 db->pVdbe 链表把每条语句的开销累加 —— 想要这条数字，就得付出一次遍历的代价。这也是「连接级指标当场计算」的直白体现。
+
+## 数据结构长什么样
+
+库级的存储是 status.c 里一个静态结构 sqlite3StatType：内含 nowValue[10] 与 mxValue[10] 两个数组，下标就是 SQLITE_STATUS_* 常量（0..9）。它用 SQLITE_WSD 修饰；定义 SQLITE_OMIT_WSD 时改由运行期分配的进程本地存储承载。元素的宽度随平台不同：SQLITE_PTRSIZE>4 时是 i64，否则 u32。
+
+连接级的数据根本不在 status.c：sqlite3_db_status64 的 switch 逐个 case 去问子系统。LOOKASIDE_USED 问 db->lookaside（Lookaside 结构的 anStat[3]），CACHE_USED 问 Pager，SCHEMA_USED 问 db->aDb[i].pSchema，STMT_USED 遍历 db->pVdbe 链表，DEFERRED_FKS 取 db->nDeferredCons。
+
+还有一张 statMutex[10] 表：标明每个指标由哪把互斥量保护，0 = 内存分配器锁、1 = 页缓存锁。
+
+边界：本页讲统计接口本身；指标背后的内存与缓存机制各归各组（I 组页缓存、E 组 VDBE、F 组 B-tree）。
+
+### sqlite3StatType 的布局
+
+sqlite3StatType 里两个数组：nowValue[10] 是当前值、mxValue[10] 是历史最高。下标由 SQLITE_STATUS_* 常量给出，因此新增指标必须追加到末尾并同步扩大数组大小（数组长度由 sqlite3StatType 定义决定）—— 一个隐含的耦合：接口常量与结构体尺寸必须一起改。
+
+### Lookaside 的 anStat[3]
+
+连接级的 lookaside 计数在 Lookaside 结构上：anStat[0] 是已用槽位数，另外两个是命中数与 miss 数。db_status 的 LOOKASIDE_USED 直接读它 —— 这就是「连接级也有高水位来源」的一种：它用的是连接内自己记的计数器，而不是统一的数组。
+
+### 输出参数的类型
+
+sqlite3_status(int op, int *piCur, int *piHighWater, int resetFlag) 的输出是 int；sqlite3_status64 的输出是 sqlite3_int64*。连接级同理有 db_status 与 db_status64。64 位版本是给大内存值准备的：>2GB 的计数用 int 会溢出。
+
+### 错误的 op 怎么办
+
+如果 op 超出范围，函数不报错也不写入垃圾：sqlite3_stat_get 只在范围内用数组下标。有些实现版本会返回 SQLITE_ERROR 于越界 op；调用方不应依赖越界 op 的行为。
+
+### 页缓存指标的两个大类
+
+SQLITE_STATUS_PAGECACHE_USED（页缓存里已分配的页数）与 PAGECACHE_OVERFLOW（页缓存无法容纳、退而由普通堆内存分配的字节数）由 statMutex 都归给页缓存锁；PAGECACHE_SIZE 是页缓存用的总字节数，也由页缓存锁保护。这三个与内存分配器那组的区别是「加的是哪把锁」。
+
+### 连接级指标的高水位从哪来
+
+只有 lookaside 的 anStat[3] 算是连接内记的高水位（命中数与 miss 数）；多数 case 直接把高水位参数置 0。读出时 sqlite3_db_status 会把「当前值」与「高水位」分别写进调用方给的两个指针 —— 读到一个 0 高水位是正常的。
+
+### 统计接口的签名约定
+
+sqlite3_status(op, piCur, piHighWater, resetFlag) —— 三个输出参数：当前值、高水位、是否重置。sqlite3_db_status(db, op, piCur, piHighWater, resetFlag) 多一个 db 参数。两者都返回 SQLITE_OK 或错误码（例如 db 为空时返回 SQLITE_ERROR）。
+
+## 一次操作里数据怎么变
+
+一次 sqlite3_status64(op, piCur, piHighwater, resetFlag)：① 选锁 —— statMutex[op] 为非零就用 sqlite3Pcache1Mutex()，否则用 sqlite3MallocMutex()；② sqlite3_mutex_enter(pMutex)；③ 把 nowValue[op] 写进 *piCur、mxValue[op] 写进 *piHighwater；④ 若 resetFlag 非零，mxValue[op] = nowValue[op]；⑤ 解锁返回。
+
+一次 sqlite3StatusUp(op, N)：在锁已持有的前提下，把 nowValue[op] 加 N，若超出 mxValue[op] 就把 mxValue[op] 设为新的 nowValue —— 高水位就是这样逐步「浮」上去的。sqlite3StatusDown 只减当前值。
+
+一次 sqlite3_db_status64：进入 switch (op)，按 op 走到对应 case 现算（比如遍历 db->pVdbe 链表求 STMT_USED 的字节数），把结果写进输出参数；写到的「高水位」多半直接写 0 —— 连接级没有统一的高水位存储。
+
+### 一次 StatusUp 与高水位的抬升
+
+StatusUp(op,N)：nowValue[op] += N；若 nowValue[op] > mxValue[op]，mxValue[op] = nowValue[op]。这就是高水位单调不减的来源。StatusDown 只动 nowValue —— 因此当前值降下来后高水位保持不变，直到被显式重置。
+
+### 一次 db_status 的 STMT_USED 计算
+
+case SQLITE_DBSTATUS_STMT_USED：遍历 db->pVdbe 链表，对每个 Vdbe 加上 sizeof(Vdbe) 与它占用的动态内存；再把 vdbe 缓存里的语句也算上。结果写进 *pOut —— 这是个 O(语句数) 的计算，所以频繁调用要注意。
+
+### 一次重置高水位的效果
+
+sqlite3_status64(..., resetFlag=1)：读到当前值与高水位后，把 mxValue[op] 设为 nowValue[op]。之后的下一次 StatusUp 若超过它，新高水位才会出现。连接级的高水位本来就没存 —— 重置对它没意义（它没有可重置的东西）。
+
+### 一次 MEMORY_USED 的记账
+
+内存分配器每次 malloc 成功就 StatusUp(SQLITE_STATUS_MEMORY_USED, size)；free 时 StatusDown 同样大小。MALLOC_SIZE 记录单次分配的最大值（高水位）；MALLOC_COUNT 是当前存活分配的计数（每 malloc 加一、free 减一）。三者共用内存分配器锁，所以在分配器自己的锁里更新。
+
+### 一次 db_status 的 SCHEMA_USED
+
+case SQLITE_DBSTATUS_SCHEMA_USED：对 db->aDb[i].pSchema 里的每张表、每个索引、每个触发器，大致累加 sizeof(Table) + 相关内存；再算上模式字符串 etc. 这是一次遍历所有模式对象的开销 —— 若要反复读，记住它不便宜。
+
+### 一次 PARSER_STACK 的记录
+
+SQLITE_STATUS_PARSER_STACK 记录解析器栈的深度（高水位）。解析器（lempar.c）在每次进入一个语法规则时检查栈深度，超过就重分配 —— 这个指标就是「解析深度到过多少」的记录，用来评估语法树嵌套的代价。
+
+### 一次 CACHE_WRITE 与 CACHE_SPILL
+
+SQLITE_DBSTATUS_CACHE_WRITE 记录把页写回数据库文件的次数；CACHE_SPILL 记录缓存满时把脏页提前刷出去（spill）的次数。它们由 pager 在写回路径上更新 —— 这两个计数能回答「缓存压力有多大」。
+
+## 边界与常见误解
+
+不负责指标背后的子系统本身：页缓存、内存分配器、语句链表的生命周期各有页面。
+
+边界：库级统计是进程全局的，多连接共享；连接级统计只统计一个连接。跨连接比较要同时调两层。
+
+- 库级与连接级的区别
+
+库级指标是进程全局的：两个连接同时看到同一个 MEMORY_USED。连接级只反映一条连接 —— 比如两个连接各自打开的语句，STMT_USED 各不相同。
+
+- 三个已废弃的 scratch 指标
+
+SQLITE_STATUS_SCRATCH_USED / SCRATCH_OVERFLOW / SCRATCH_SIZE 在头文件里标着 NOT USED —— 现代 SQLite 不再有 scratch 缓冲池（老版本为排序与临时结果保留的固定内存池已取消）。它们的下标还留着，但读数永远是 0。
+
+- 并发：读要拿锁
+
+库级统计的读也加锁（选 statMutex 指示的那把），所以 sqlite3_status 是线程安全的 —— 但返回的是加锁瞬间的快照，不是「稳定值」。
+
+- 统计不等于性能分析
+
+这些计数器是粗粒度的运行指标，不是 CPU profiler。想定位「哪儿慢」要用 TIMER 之类工具或 EXPLAIN。
+
+### 已弃用的 scratch 缓冲池
+
+SQLite 旧版有个固定大小的 scratch 缓冲池（给排序与临时结果用）；三个 SCRATCH_* 指标就是为它准备的。现在池没了，读数恒 0，但下标还占着位置。
 
 ## 机制是什么
 
