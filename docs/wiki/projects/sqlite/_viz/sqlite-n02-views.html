@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SQLite 视图：存文本的 SELECT 与查询时展开</title>
+<!-- viz: project=sqlite feature: views
+ source: src/build.c#sqlite3CreateView
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">SQLITE / VIEW / CREATE-VIEW</div>
+<h1>视图：存下来的 SELECT 文本与查询时展开</h1>
+<p class="sub">视图没有自己的页面。CREATE VIEW 把 SQL 原文写进 sqlite_schema，查询时把视图名换成它的 SELECT 当子查询展开。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {t:'1. CREATE VIEW：登记对象并深拷贝定义',c:['参数检查：pParse->nVar 大于 0 报 parameters are not allowed in views','sqlite3StartTable(isView=1)：解析库名、查重、授权、分配 Table','置 TF_NoVisibleRowid（或 sqlite3Config.mNoVisibleRowid），eTabType 取 TABTYP_VIEW'],mid:'Table.u.view.pSelect 指向 Select 副本；Table.pCheck 复用存列名列表',foot:'sqlite3FixInit 与 sqlite3FixSelect 把未限定库名的表引用绑到视图所在库，跨库引用报错。',n:'列名列表与 SELECT 都用 sqlite3SelectDup / sqlite3ExprListDup 深拷贝（EXPRDUP_REDUCE）。'},
+ {t:'2. 落盘：sqlite3EndTable 写一行 sqlite_schema',c:['IsOrdinaryTable 为假则 zType 取 view、zType2 取 VIEW','sqlite3StartTable 对 isView 发的是 OP_Integer 0 而不是 OP_CreateBtree，于是 rootpage 恒为 0','sql 文本 = CREATE VIEW 加原文，从 sNameToken 起算，末尾回退掉尾部空白'],mid:'UPDATE sqlite_schema SET type=view, name=..., rootpage=0, sql=... WHERE rowid=...',foot:'写完 sqlite3ChangeCookie 递增 schema cookie，sqlite3VdbeAddParseSchemaOp 让 VDBE 在语句末尾重解析 schema。',n:'类型标记 TABTYP_VIEW 取值为 2，IsView 宏即 eTabType==TABTYP_VIEW；SELECT 树被置 SF_View 标志位 0x0200000。'},
+ {t:'3. 列名懒计算与展开',c:['sqlite3ViewGetColumnNames 先看 nCol，大于 0 直接返回，否则进 viewGetColumnNames','复制 SELECT 到副本上跑 sqlite3ResultSetOfSelect，得到一个假表 pSelTab','带列名列表时取自 pCheck 并调 sqlite3ColumnsFromExprList，否则沿用结果集'],mid:'nCol 的符号编码：正数=已知，0=未算，负数=正在计算（循环定义检测）',foot:'算完置 schemaFlags 的 DB_UnresetViews；sqliteViewResetAll 遍历 tblHash 对所有视图清列名缓存。',n:'循环定义报 view %s is circularly defined；副本的原因：ResultSetOfSelect 会展开星号、给 FROM 项分配游标，这些副作用不能污染定义。'},
+ {t:'4. 查询展开、重新加载与删除',c:['selectExpander 里 sqlite3LocateTableItem 找到视图，先补列名再判 SQLITE_EnableView','sqlite3SrcItemAttachSubquery 把 pSelect 复制一份挂成 FROM 项的子查询（dupSelect=1）','读回时 sqlite3InitCallback 只接受以 cr 开头的 sql 文本，再 sqlite3Prepare 重放'],mid:'sqlite3FixSelect 的 DbFixer 检查：未限定名字的表引用绑到视图所在库',foot:'DROP VIEW 走 sqlite3DropTable(isView=1)：isView 与 IsView(pTab) 不一致时互报错；sqlite3CodeDropTable 里视图不调 destroyTable，因为没有 btree 页。',n:'展开期间把 pTab->nCol 临时置 -1、pWalker->eCode=1 让 Select.selId 重编号，展开完恢复。'}
+];
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>

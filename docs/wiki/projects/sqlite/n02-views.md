@@ -2,7 +2,7 @@
 project: sqlite
 feature: views
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/build.c
     symbols: [sqlite3CreateView]
@@ -10,9 +10,140 @@ refs:
 
 # 视图
 
+<figure class="wiki-viz" data-viz="sqlite-n02-views" data-kind="flow-chart" data-title="SQLite 视图：存文本的 SELECT 与查询时展开"></figure>
+
 ## 一句话职责
 
 视图（VIEW）是「存下来的 SELECT 文本」：SQLite 把 `CREATE VIEW` 语句原文写进 `sqlite_schema` 表，查询时再把视图名替换成它记录的 SELECT 定义，当作子查询展开执行。
+
+## 先讲个场景
+
+执行 CREATE VIEW v AS SELECT ... 时，SQLite 不会为视图分配任何页面，也不会算出它的列名——它只把这段 SQL 原文原样记进 sqlite_schema，再在内存里留一份 Select 语法树副本。等到有人 SELECT 这个视图，才现去把那份 SELECT 当子查询展开。
+
+这样做的直观后果：视图没有索引、没有行数统计、也不能被 INSERT/UPDATE，但它的 WHERE 能和外层查询的条件被同一个优化器重排。这一页讲它从创建、落盘、列名、展开到删除的整条路。
+
+### 视图和普通表的边界在哪
+
+普通表有 rootpage 指向一棵 B-tree，视图的 rootpage 恒为 0——这是 sqlite_schema 里最直观的区别。视图也不能接收 INSERT/UPDATE/DELETE，因为它没有可写的页面；它只能被 SELECT 当作「定义好的查询片段」复用。
+
+### 为什么视图能被优化器一起重排
+
+因为视图展开之后、交给优化器的就是一棵普通的 SELECT 树：外层的 WHERE、视图内部的过滤、连接顺序都在同一个 WHERE 层被规划。视图本身不提供统计信息，优化器对它的行数估计来自它内部表的统计。
+
+## 数据结构长什么样
+
+视图的全部状态是三样东西：
+
+- **名称**：在 schema 的 tblHash 里，与普通表共用一个哈希表，sqlite3FindTable 同时能找到表和视图。
+- **类型标记**：Table.eTabType 为 TABTYP_VIEW（值 2），IsView(X) 宏按它判断；同时置 TF_NoVisibleRowid，所以视图没有 rowid。
+- **定义**：Table.u.view.pSelect 指向 Select 树副本；Table.pCheck 指向可选列名列表（普通表上存 CHECK 约束，视图上被复用）。
+- **列名缓存**：Table.nCol 与 aCol，懒计算而来；nCol 的符号编码了「计算中」状态，负数表示正在算。
+- **落盘形态**：sqlite_schema 里 type='view'、rootpage=0、sql 字段是完整的 CREATE VIEW 文本；重新打开时读 schema、把 sql 重新交给 parser 解析来重建。
+
+标志位上还有 SELECT 树上的 SF_View（0x0200000）与深拷贝用的 EXPRDUP_REDUCE（0x0001），以及 schema 上的 DB_UnresetViews 失效标记。
+
+### Table 上视图相关的字段
+
+Table 里有 eTabType、tabFlags、nCol、aCol、pCheck、u.view.pSelect、pSchema。视图复用 pCheck 存列名列表，因此读视图列名之前要分清楚当前 Table 是不是视图，否则会把列名当成 CHECK 表达式去处理。
+
+### sqlite_schema 那一行的样子
+
+type 列是 view，name 是视图名，tbl_name 也是视图名，rootpage 是 0，sql 列是完整的 CREATE VIEW 文本（建库时的原文，含 CREATE VIEW 前缀）。没有 CREATE VIEW IF NOT EXISTS 之类的差异信息存在别处。
+
+### nCol 的三态编码
+
+nCol 大于 0 表示列名已算出，等于 0 表示还没算；小于 0 是「正在计算中」的哨兵。viewGetColumnNames 一进来就检查 nCol 小于 0，报「view %s is circularly defined」——用同一个整数字段的符号位编码三种状态。
+
+### 视图相关的几组常量
+
+TABTYP_VIEW 是 2，TABTYP_VTAB 是虚表类型，TABTYP_NORMAL 是普通表；IsView(x) 只认 TABTYP_VIEW。SF_View 标志位 0x0200000 标在 SELECT 树的 selFlags 上，告诉准备层这是一份视图定义而不是普通语句。EXPRDUP_REDUCE 是 0x0001，用于深拷贝时用精简版 Expr 节点省内存。
+
+### schema 上的失效标记
+
+Schema 结构上有一个 schemaFlags 位集，DB_UnresetViews 表示「有视图的列名缓存需要被清掉」。viewGetColumnNames 每次算完都置它；sqliteViewResetAll 遍历该 schema 的 tblHash，对所有 IsView 的表调 sqlite3DeleteColumnNames 并清标记。
+
+### 表的可见性与名空间
+
+sqlite3FindTable 在 tblHash 里按名字查，查到的 Table 可能是普通表或视图；同名冲突在 sqlite3StartTable 里由命名空间检查拦下（同库不能与已有表或视图同名）。视图与虚表都被认为是「非普通表」，展开时都要先 sqlite3ViewGetColumnNames。
+
+### pCheck 在两种表上的双重身份
+
+普通表的 pCheck 指向的是 CHECK 约束的表达式列表，视图的 pCheck 存的是 CREATE VIEW v(a,b) 后括号里的列名。读代码时要先 IsView 再决定怎么解释这个字段——同一个指针，两种语义。
+
+### COLFLAG_NOINSERT 与 COLFLAG_NOTAVAIL
+
+aCol 里每列是一个 Column 结构：zCnName 是名字、affinity 是亲和性、eCType 是表达式亲和性、colFlags 里放标志位。COLFLAG_NOINSERT 表示这列不能插入（视图驱动），从结果集 pSelTab 搬到视图上。
+
+### 不同库的视图
+
+视图对象归属某个数据库槽（main、temp、attach 的其它库）；temp 库的视图可以引用任意对象，其他库的视图被 DbFixer 约束在本库。视图的 pSchema 指回它所在的 Schema。
+
+## 一次操作里数据怎么变
+
+### 一次查询视图的展开
+
+1. selectExpander 遍历 FROM 项，sqlite3LocateTableItem 找到 Table。
+2. 若不是普通表，先 sqlite3ViewGetColumnNames 补齐列名（可能触发 viewGetColumnNames）。
+3. 若 IsView(pTab)：检查 SQLITE_EnableView（非 temp 库且开关关闭则报 access to view prohibited），再 sqlite3SrcItemAttachSubquery(pParse, pFrom, pTab->u.view.pSelect, 1) 把 SELECT 复制一份挂成子查询。
+4. 展开期间 pTab->nCol 临时置 -1、pWalker->eCode=1 让 Select.selId 重编号，展开完恢复。
+
+### 一次重新加载
+
+sqlite3InitCallback 从 sqlite_schema 读 sql 字段，要求头两个字符小写后是 cr，然后 sqlite3Prepare 重新解析；此时 db->init.busy 为 1，sqlite3StartTable 走「读 schema」分支，不生成也不执行 VDBE 代码，只重建内部数据结构。
+
+### 一次删除
+
+DROP VIEW 在 parse.y 里映射到 sqlite3DropTable(isView=1)；isView 与 IsView(pTab) 不一致时互报错（use DROP VIEW / use DROP TABLE）；sqlite3CodeDropTable 里视图不调 destroyTable，因为没页可放。
+
+### 一次 viewGetColumnNames 的计算
+
+它先 sqlite3SelectDup 复制一份 pTable->u.view.pSelect（深拷贝到副本上，避免副作用污染定义），再在副本上跑 sqlite3ResultSetOfSelect 得到假表 pSelTab；有显式列名列表时用 sqlite3ColumnsFromExprList 从 pTable->pCheck 算；无显式列名时直接沿用 pSelTab->nCol 与 aCol，并把 COLFLAG_NOINSERT 搬到视图上。
+
+### 创建时的两条硬约束
+
+sqlite3CreateView 第一步检查 pParse->nVar>0 报「parameters are not allowed in views」；sqlite3FixSelect 把视图定义里未限定库名的引用绑到视图所在库，跨库引用报错。这两个检查都在深拷贝 SELECT 之前，失败路径统一到 create_view_fail 释放 pSelect 与 pCNames。
+
+### 落盘时那条嵌套 UPDATE 的文字
+
+sqlite3EndTable 给视图生成的写盘语句是嵌套 SQL：UPDATE %Q.sqlite_schema SET type='view', name=%Q, tbl_name=%Q, rootpage=#%d, sql=%Q WHERE rowid=#%d，其中 %Q 会做转义，rootpage 与 rowid 来自当前分配的值。
+
+### 语句末尾的定位
+
+sEnd = pParse->sLastToken，再向前回退掉尾部空白，把 sEnd 定在语句最后一个字符上；sql 文本从 pParse->sNameToken 起算到 sEnd->z + sEnd->n 结束。这一步保证丢进 sqlite_schema 的文本不含前后多余空白。
+
+### 一次展开时列名没算过
+
+若 pTable->nCol 为 0，selectExpander 先用 sqlite3ViewGetColumnNames 触发懒计算。少这一步的后果是视图展开后 Select 的表达式列表里没有名字，星号展开与列引用都会错。
+
+### 一次删除视图
+
+sqlite3DropTable 生成的删除代码由 sqlite3CodeDropTable 负责：它删除 sqlite_schema 里那行记录，而 destroyTable 只对普通表且非虚表调用——视图没有 B-tree 页要回收。
+
+### 一次 temp 视图
+
+TEMP VIEW 会建在 temp schema 的 tblHash 里，配合 SQLITE_EnableView 检查绕过（临时视图不查开关）。
+
+### 一次 schema 变更之后
+
+表结构变了之后，schema cookie 被 sqlite3ChangeCookie 递增，VDBE 末尾安排 sqlite3VdbeAddParseSchemaOp 重新解析 schema，于是视图列的缓存标记 DB_UnresetViews 被置上，下一次引用视图时列名要重算。
+
+## 边界与常见误解
+
+边界与常见误解：
+
+- 以为视图有 rowid：默认没有，TF_NoVisibleRowid 直接置位；只有 SQLITE_ALLOW_ROWID_IN_VIEW 打开且 config 设了 ROWID_IN_VIEW 才恢复旧行为。
+- 以为定义里可以带参数：sqlite3CreateView 第一件事就是检查 pParse->nVar>0 并报错。
+- 以为视图列名在创建时算好：不在创建时算，第一次引用才懒算；schema 变更后由 sqliteViewResetAll 统一清缓存。
+- 以为视图定义可以引用别的库：sqlite3FixSelect 会把未限定库名的引用绑到视图所在库，显式引用别的库报错；TEMP 库里的视图例外。
+- 以为视图展开是复用一个对象：每次展开都要复制一份 SELECT（dupSelect=1），不接管所有权。
+- 以为视图也算普通表可以 DROP TABLE：DROP TABLE 删视图报错，反之亦然。
+
+- 以为视图定义被拷进临时表：展开时挂的是子查询（sqlite3SrcItemAttachSubquery），由 sqlite3Select 决定协程还是物化执行，视图本身不是表。
+- 以为 SQLITE_EnableView 关掉后 temp 视图也禁：检查只看非 temp schema 的视图。
+- 以为 CREATE VIEW 会检查 SELECT 里所有对象的库归属：sqlite3FixSelect 只做「未限定库名绑定到本库」这一件事。
+
+- 以为 CREATE VIEW 之后列名就固定了：aCol 只是缓存，schema 一变更就被 sqliteViewResetAll 清空，下次引用重新算。
+- 以为视图能像表一样被 DROP TABLE：类型不匹配时报错，两个入口：use DROP VIEW to delete view %s 与 use DROP TABLE to delete table %s。
 
 ## 机制是什么
 
