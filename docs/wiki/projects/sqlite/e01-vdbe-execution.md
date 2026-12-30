@@ -2,7 +2,7 @@
 project: sqlite
 feature: vdbe-execution
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/vdbe.c
     symbols: [sqlite3VdbeExec]
@@ -10,9 +10,135 @@ refs:
 
 # 虚拟机主循环
 
+<figure class="wiki-viz" data-viz="sqlite-e01-vdbe-execution" data-kind="flow-chart" data-title="SQLite VDBE 主循环：取指、跳转与寄存器"></figure>
+
 ## 一句话职责
 
 `sqlite3VdbeExec` 是 SQLite 虚拟机的执行引擎：它把一条已经封箱好的 VDBE 程序按操作码逐条取指执行，用一个 `switch( pOp->opcode )` 分派到每条指令的处理分支，负责取指、跳转、寄存器读写与异常中断，并在错误时统一收束到一条 abort 路径。
+
+## 先讲个场景
+
+代码生成器产出的是线性操作码数组 p->aOp，每条指令是一个 Op（opcode 加 P1–P5 五个操作数）。sqlite3VdbeExec 负责「运行这条数组」：从 pc 处开始，逐条取指、分派到对应的 case 分支执行，再决定下一条是 pc+1 还是一个跳转目标。
+
+它的循环写法是 for(pOp=&aOp[p->pc]; 1; pOp++) —— 没有退出条件：正常结束靠指令流走到 OP_Halt，异常靠 goto abort_due_to_error。退出时在 vdbe_return 标签累加步数计数、释放 btree 锁并返回 rc。
+
+同一份 aOp 数组可以被反复执行：每次 sqlite3_step 从上次的 pc 继续，取到一行时停在 OP_ResultRow 之后，下一次再从这个位置往下跑；跑完一行行结果，最后一条 OP_Halt 结束整个程序。
+
+这条链上「操作码语义」与「操作码生成」被严格切开：vdbe.c 的 case OP_ 行同时被工具扫成 opcode 编号表，指令集是源码即定义的。运行期还会读 SQLITE_LIMIT_LENGTH 之类的限额来判断 too_big。
+
+为什么 python 里一个 sqlite3_exec 会自动得到每行结果？因为循环体执行到 OP_ResultRow 就把控制权交回给 step 的调用方，等它取完列值再进来继续跑。虚拟机因此是一个「可被挂起、从上次位置续跑」的状态机，而不是一次性跑完的函数。
+
+## 数据结构长什么样
+
+执行期有三样共享状态：
+
+- **Op aOp[]**：指令数组，每项含 opcode 与 P1..P5；pOp 是指向当前指令的指针。
+- **Mem aMem[]**：寄存器数组（1 起始），编译期由 sqlite3VdbeMakeReady 按 nMem 定长；循环里复制到局部指针 aMem。
+- **Vdbe**：pc（当前指令下标）、nVmStep、aCounter[]（语句状态计数，其中有 SQLITE_STMTSTATUS_VM_STEP）、lockMask（要锁住的 btree 位图）、pFrame（子程序帧）。
+
+另有两张表：sqlite3OpcodeProperty[]（由 tool/mkopcodeh.tcl 扫描 vdbe.c 的 case 注释生成，记录每条指令的 in1/in2/in3/out2/out3 属性）与 opcode 编号表。
+
+### 两条「注水」的入口
+
+进入前 sqlite3VdbeExec 断言 p->eVdbeState 是 VDBE_RUN_STATE（这是 sqlite3_step 在 READY 态把 pc 置 0 之后设的）；若 p->lockMask 非零就 sqlite3VdbeEnter 锁住相关的 btree；若有进度回调则 nProgressLimit = db->nProgressOps - (iPrior % db->nProgressOps)，没有就取 LARGEST_UINT64。
+
+### 三个 goto 标签
+
+jump_to_p2_and_check_for_interrupt（OP_Goto/OP_Gosub 用）、check_for_interrupt（循环底部的统一检查点）、jump_to_p2（OP_InitCoroutine 用，不作检查）。opcode 的编号与属性表由 mkopcodeh.tcl 生成。
+
+### Mem 里有什么
+
+每个寄存器是一个 Mem：flags 位标（MEM_Int、MEM_Str、MEM_Null 等）加联合值；指令的输入输出角色由 sqlite3OpcodeProperty[] 描述（in1/in2/in3/out2/out3）。
+
+### break 值怎么用
+
+sqlite3Step 的调用方看返回的 rc：SQLITE_ROW 表示取到一行，SQLITE_DONE 表示跑完，SQLITE_ERROR 表示出错。
+
+### aOp 从哪来
+
+代码生成器（expr.c、select.c 等）逐条把操作码追加进 aOp，每条都有 opcode 与 P1..P5；P1 常是寄存器号、P2 是跳转目标或常量、P3 是另一寄存器或第二跳转、P4 是字符串或指针、P5 是标志位。sqlite3VdbeMakeReady 收尾时把这些数组封箱成可执行的程序。
+
+### 两套状态名
+
+Vdbe 的 eVdbeState 有 INIT/READY/RUN/HALT 四态，主循环只会在 RUN 态里被调用；语句级的步数与语句级计数（aCounter）不是一回事，前者是本轮 nVmStep。
+
+### 计数器与限额
+
+Vdbe 上有 p->nVmStep（本轮步数）与 p->aCounter[SQLITE_STMTSTATUS_VM_STEP]（累计），以及 p->rc、zErrMsg、pResultRow（结果行寄存器起点）、nChange（变更计数）。读长度时限用 db->aLimit[SQLITE_LIMIT_LENGTH]（首项 SQLITE_MAX_LENGTH），嵌套深度用 SQLITE_LIMIT_TRIGGER_DEPTH（硬上限默认 1000）。
+
+### 结果行寄存器的起点
+
+OP_ResultRow 会把 p->pResultRow 指向 aMem[p1]（结果行的第一个寄存器），之后上层 sqlite3_column_* 从那里按列号偏移取值；下一次 step 前它会被重置。
+
+### 每个 Op 有五个操作数
+
+P1..P5 的含义随 opcode 而变：P1 常是寄存器号（aMem 下标），P2 是跳转目标（存的是目标地址加一）或常量，P3 是另一寄存器或第二跳转目标，P4 是字符串或指针（如 OP_Program 的 SubProgram 指针、OP_String8 的文本），P5 是标志位。各指令的输入输出角色写在 case 行后的注释里，由 mkopcodeh.tcl 生成属性表。
+
+### dba 上的 lockMask 与 frame
+
+Vdbe.lockMask 是 64 位位图，标出这条语句执行期间要锁住的 btree（DbMaskTest 命中就 sqlite3BtreeEnter）；Vdbe.pFrame 指向当前触发器子程序的帧，nFrame 是嵌套层数。
+
+### 一个循环里的结构化变量
+
+循环体里还会用到 aMem（局部指针，指向 p->aMem）、pIn1/pIn2/pIn3/pOut（复用的临时 Mem 指针，省得重复声明）、pOp（当前指令）。这些局部变量都在函数栈上，不随 pc 变化而重建。
+
+## 一次操作里数据怎么变
+
+以一次循环迭代为例：① for 循环从 aOp[pc] 取到 pOp；② 循环体开头 nVmStep++，在 VDBE_PROFILE / SCANSTATUS 开关下统计 nExec，在 SQLITE_DEBUG 下按 sqlite3OpcodeProperty 检查操作数合法性；③ switch(pOp->opcode) 分派到 case：指令从 aMem[p1] 等读入寄存器、把结果写回 aMem[pout]；④ 若指令是 OP_Goto，则把 pOp = &aOp[p2 - 1]，循环末尾的 pOp++ 把它推进到目标指令（p2 存的是目标地址加一）；⑤ 若指令带循环语义（OP_Next 等）则跳到 check_for_interrupt，那里查中断标志与进度回调；⑥ 走到 OP_Halt 时算 p->rc 与 errorAction，调 sqlite3VdbeHalt 收尾，goto vdbe_return 累加步数并 return rc。
+
+### 一条 OP_ResultRow 发生了什么
+
+执行到 OP_ResultRow 时，p->pResultRow 指向 aMem[p1]，rc 设为 SQLITE_ROW，goto vdbe_return —— vdbe_return 处累加步数计数、必要时释放 btree 锁、return rc。此时 pc 已经指向该指令的下一条（pOp 指针加一后）。
+
+### 出错时 go where
+
+各指令发现错误就 goto abort_due_to_error：若 db->mallocFailed 置 SQLITE_NOMEM_BKPT；若 rc==SQLITE_IOERR_CORRUPTFS 改 SQLITE_CORRUPT_BKPT；再补错误消息、p->rc=rc，若仍处于 RUN 态则调 sqlite3VdbeHalt 收尾，最后把 rc 置为 SQLITE_ERROR。
+
+### 循环前的几个复位
+
+进入时把 p->rc 复位为 SQLITE_OK、db->busyHandler.nBusy 置 0、p->iCurrentTime 置 0；若 AtomicLoad(&db->u1.isInterrupted) 为真，先 goto abort_due_to_interrupt。
+
+### 步数是累加的
+
+nVmStep 每次循环加一，退出时累加到 p->aCounter[SQLITE_STMTSTATUS_VM_STEP]；进度回调的比较基线就是它。
+
+### OP_Program 的一次调用
+
+执行到 OP_Program 时，把父程序的 aOp、aMem、apCsr 等存进 VdbeFrame，把 pOp 切到子程序的操作码数组；子程序最后执行到 OP_Halt 且 pOp->p1==SQLITE_OK 时，pFrame=p->pFrame，p->pFrame 退到 pFrame->pParent，nFrame--，再 sqlite3VdbeFrameRestore 恢复父程序的各项，pOp 指回父程序继续跑。
+
+### 那 OP_Gosub 与 OP_Return 呢
+
+它们是协程风格的跳转：OP_Gosub 把当前地址写进寄存器 P1 后跳到 P2；OP_Return 从 P1 取回返回地址跳回去——与 VdbeFrame 的触发器子程序是两条不同的路。
+
+### 一次 turn 的边界在哪里
+
+跑到 OP_ResultRow 时，pc 已指向下一条指令，状态仍处于 RUN；sqlite3_step 返回 SQLITE_ROW 后调用方用 sqlite3_column_* 读 pResultRow 那一段寄存器。下次 step 进来，循环从 aOp[pc] 接着跑——中间的 nMem 寄存器值都还在。
+
+### OP_Halt 的两条出口
+
+p->pFrame 非空且 p1==SQLITE_OK 时是子程序返回：退帧、恢复父程序、pOp 指回父程序；否则是整条语句终止：p->rc=p1、errorAction=p2，调 sqlite3VdbeHalt 并 goto vdbe_return。
+
+### 进度回调的那条 while
+
+在 check_for_interrupt 处：while( nVmStep>=nProgressLimit && db->xProgress!=0 )，每次把 nProgressLimit += db->nProgressOps 并把当前进度交给回调；回调返回非零就设 rc = SQLITE_INTERRUPT 并 goto abort_due_to_error。因为阈值是累加的，回调只在跨过阈值的那一步被调用。
+
+## 边界与常见误解
+
+- **以为 pc 是普通自增的计数器**：跳转是改写 pOp 指针本身；pc 只在必要时被读，p2 存的是目标地址加一（取指时统一减一）。
+- **以为中断是每条指令都检查**：检查放在循环底部（check_for_interrupt 标签），只有带循环语义的指令跳到这里；单条长耗时指令内部的中断要等它返回才被感知。
+- **以为 vdbe 返回的是细分错误码**：abort_due_to_error 末尾把 rc 置为 SQLITE_ERROR，细分码在 p->rc 与 zErrMsg 里，由 step 侧的 sqlite3VdbeTransferError 取回。
+- **以为寄存器可以运行时增长**：aMem 编译期定长，执行期用裸下标访问，不做边界检查。
+- **以为子程序是 C 递归**：OP_Program 把父程序状态压进 VdbeFrame，OP_Halt 用 sqlite3VdbeFrameRestore 弹回；深度由 SQLITE_LIMIT_TRIGGER_DEPTH（默认 1000）限制。
+- **以为 OP_Goto 与 OP_InitCoroutine 只在检查上不同**：后者走 jump_to_p2，不做中断与进度检查。
+
+- 以为跳转目标是直接存下标：OP_Goto 是 pOp = &aOp[p2-1]，靠循环末尾 pOp++ 落到目标，所以 p2 要加一存。
+- 以为 OP_Program 之后会回到 C 递归：VdbeFrame 压栈、OP_Halt 里 sqlite3VdbeFrameRestore 弹回。
+
+- 以为 check_for_interrupt 每条指令都跳：只有 OP_Next/OP_Prev/OP_VNext/OP_SorterNext 这类「循环最后一次迭代」的指令跳到它。
+- 以为 debug 下的操作数检查是运行时必做的：只在 SQLITE_DEBUG 构建里。
+
+- 以为 vm 的调用栈能无限深：触发器嵌套受 SQLITE_LIMIT_TRIGGER_DEPTH 限制（默认 1000），超了报 triggers nested too deep。
+- 以为 RETURN 的错误码与 p->rc 一致：合法返回码只有 OK/ROW/DONE/ERROR/BUSY/NOMEM 一小撮，细节在 p->rc。
 
 ## 机制是什么
 
