@@ -2,7 +2,7 @@
 project: sqlite
 feature: btree-delete-and-rebalance
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/btree.c
     symbols: [sqlite3BtreeDelete, sqlite3BtreeClearCursor, sqlite3BtreeDropTable]
@@ -10,9 +10,103 @@ refs:
 
 # B-tree 删除与页合并
 
+<figure class="wiki-viz" data-viz="sqlite-f04-btree-delete-and-rebalance" data-kind="flow-chart" data-title="SQLite B-tree 删除与页合并：dropCell、balance 与 balance_nonroot"></figure>
+
 ## 一句话职责
 
 在 B-tree 中删掉一个单元后，把因删除而空出来的空间还给页、把相邻页的内容重新分配或合并，使树的填充度重新落在合法区间内。
+
+## 先讲个场景
+
+一条 DELETE 语句最终落到 B-tree 的一个单元上：sqlite3BtreeDelete 从页里把它摘掉，再判断这一页还能不能撑住 —— 空闲空间超过可用空间的三分之二，就调 balance 在兄弟页之间重新分配内容，必要时把树变矮。
+
+场景一：索引树里删掉一个字。字所在叶页变得太空，balance 把右边兄弟的一些单元搬过来；如果两边加起来还装不满一页，就把它们合并成一页，把多出来的一页还给空闲页链表（freePage），父页里对应的分隔单元也删掉。
+
+场景二：一个存了几百字节文本的单元被删。它的负载存在溢出页链里，clearCellOverflow 按 (nPayload-nLocal+ovflPageSize-1)/ovflPageSize 算出要释放的溢出页数，逐页 freePage2 归还。
+
+这一页讲三件事：删除的入口与前提（机制）、balance 的三条分派（实现）、以及页内数据怎么重排与回收（细节）。
+
+### 删除与插入共享同一套平衡
+
+SQLite 的平衡逻辑不是只为删除写的：balance 在插入（页溢出、有溢出单元）与删除（页太空、nOverflow 为 0）两条路上都被调用。删除走的是「空闲太多」分支：nOverflow==0 且 nFree*3 > usableSize*2 时进入 balance_nonroot；插入走的是「单页装不下」分支。两条路最终都要保证页内填充度与兄弟间分布合理。
+
+### 删除的三种粒度
+
+最小的粒度是删一个单元（sqlite3BtreeDelete）；整页删除走 dropPage 一类路径；最大的是删整张表（sqlite3BtreeDropTable）—— 它先 sqlite3BtreeClearTable 递归清空所有页，再回收根页（auto-vacuum 下可能把最大根页搬进来）。三者的平衡与回收机制不同：单元删除需要 rebalance，整表删除不需要平衡，因为它把整棵树都还给了空闲链表。
+
+## 数据结构长什么样
+
+相关结构、标志与常量：
+
+- **MemPage**：nCell（单元数）、nFree（空闲字节）、aCellIdx（单元指针数组）、nOverflow 与 aiOvfl（溢出单元）、leaf、intKeyLeaf、hdrOffset、xCellSize 等。
+- **BtCursor**：eState（CURSOR_VALID / REQUIRESEEK / SKIPNEXT / INVALID）、curFlags（BTCF_WriteFlag、BTCF_Multiple）、iPage、ix、info（nKey/nSize）。
+- **标志**：BTREE_SAVEPOSITION(0x02)、BTREE_AUXDELETE(0x04)；pBt->btsFlags 里的 BTS_READ_ONLY、BTS_FAST_SECURE；hints 里的 BTREE_BULKLOAD。
+- **阈值**：空闲空间判定 nFree*3 <= usableSize*2；balance 的 NB=3（每侧 NN=1）；分隔单元缓冲 13 字节。
+- **递归上限**：BTCURSOR_MAX_DEPTH=20，clearDatabasePage 用 freePageFlag 的高位存深度。
+- **溢出页大小**：ovflPageSize = usableSize - 4；usableSize = pageSize - 页 1 偏移 20 的保留字节。
+
+### 单元与溢出链的结构
+
+一个单元在页里的布局是：如果该单元带负载变量（varint），则后面跟变长长度，再跟本地载荷（nLocal），后面是可选的 4 字节溢出页号；溢出页本身是「4 字节指向下一页的指针 + (usableSize-4) 字节数据」。nLocal 的大小由 usableSize 与表/索引的「局部载荷上限」决定。只要 nPayload != nLocal，就说明有溢出页需要释放。
+
+### 页头的两个计数
+
+MemPage 的 nCell 是单元数，nFree 是空闲字节数（可正可负：负数表示页头与单元指针区已超出可用空间，需要 btreeComputeFreeSpace 重算）。nFree 与 nCell 都由 dropCell、insertCell、freeSpace 维护；每删或加一个单元，nFree 都会改变（指针槽本身也要算 2 字节）。页头里的单元数也从 nCell 写回。
+
+### 关键常量与阈值
+
+usableSize 是页大小减去页 1 偏移 20 处的保留字节；nFree*3 <= usableSize*2 表示空闲不超过 2/3，此时不需要 rebalance。balance_nonroot 的 NB=3，每侧 NN=1 个邻居。balance_quick 的分隔单元最多 13 字节（4 字节页号 + 至多 9 字节变长整数）。clearDatabasePage 的递归深度上限是 BTCURSOR_MAX_DEPTH（20）。
+
+### 平衡用的临时缓冲
+
+balance 在栈上准备 aBalanceQuickSpace[13] 与一个 pFree 指针；balance_nonroot 调 sqlite3PageMalloc(pageSize) 作为父页溢出单元的暂存区；balance 里还用 aOvflSpace[] 在 FAST_SECURE 时存被摘下的分隔单元。还有 apOld[]、apNew[]、apDiv[]、apCell[] 等局部数组 —— 它们都是一次平衡调用内的临时结构，平衡结束后由 balance_cleanup 统一归还。
+
+### balance_nonroot 的局部数组
+
+balance_nonroot 用一组固定大小的局部数组工作：apOld[]（旧页，最多 NB=3）、apNew[]（新页）、apDiv[]（父页分隔单元）、apCell[]（全部单元）。这些数组的大小上限来自 NB 与 k 的常数界（N 不超过 NB+2，即 5）。另外还有 szNew[]（每页字节占用）、cntNew[]（每页起始单元下标）、leafCorrection（叶页 4 / 非叶页 0）。源码把多个溢出单元的相邻性写成断言：k==0 || pOld->aiOvfl[k-1]+1==pOld->aiOvfl[k]。
+
+### 单元指针数组与页头的偏移
+
+页头在页内 hdrOffset 处开始：偏移 0-2 是页类型与单元数等，偏移 8 存最右孩子页号。紧随页头之后是单元指针数组 aCellIdx，每项 2 字节（大页上有的位置用 4 字节变体之外，标准 B-tree 页的单元偏移固定 2 字节）。单元内容从页尾向前生长；两区相向而行，之间的空隙就是 nFree。dropCell 摘一个单元：内容区归还（freeSpace 更新 nFree），指针数组里让出 2 字节（之后 memmove 把后项前移，nFree 再加 2）。
+
+## 一次操作里数据怎么变
+
+**一次删除**：① 断言写事务、非只读、游标带写标志、无读冲突；② 游标非 VALID 则恢复或报损坏；③ 三处边界检查（nCell>iCellIdx、nFree 不为负、cell 指针不越界）；④ 决定 bPreserve 并可能 saveCursorKey / saveAllCursors / invalidateIncrblobCursors；⑤ 非叶页先 sqlite3BtreePrevious 找前驱；⑥ sqlite3PagerWrite → BTREE_CLEAR_CELL（溢出页走 clearCellOverflow）→ dropCell；⑦ 非叶页再从叶页取最右单元插入补位并 dropCell；⑧ nFree*3 > usableSize*2 才调 balance；⑨ 收尾：SKIPNEXT 或 moveToRoot / REQUIRESEEK。
+
+**一次 dropCell**：nFree 为负先重算；pc+sz 越界报损坏；freeSpace 回收内容区；nCell 减一；归零时页头复位，否则 memmove 单元指针前移 2 字节并 nFree+=2。
+
+**一次平衡**：balance 逐层循环：先重算空闲；nOverflow 为 0 且空闲不超阈值就停；根页有溢出 → balance_deeper；非根页引用>1 → 损坏；否则 balance_quick 或 balance_nonroot；末尾 nOverflow=0、releasePage、游标上移一层。
+
+### 一次平衡的逐层上移
+
+balance 是 do-while 循环：每轮处理当前页（先重算空闲空间），需要时做 quick/deeper/nonroot，然后 nOverflow 清零、releasePage、pCur->iPage-- 上移一层。停在父页时再判断父页是否也需要平衡（它也可能因为子页的溢出单元而超满）。所以一次删除可能一路平衡到根页，从而把树变矮。
+
+### 一次 balance_quick 的旁路
+
+条件满足时（intKeyLeaf、恰好一个溢出单元且位于页尾、父页不是页 1 且是最后一个孩子）balance_quick 分配一个新页做右兄弟，rebuildPage 把溢出单元放进新页；构造一个分隔单元（4 字节新页号 + 变长键）插进父页；返回后父页的分隔单元顺序也变了。这条旁路避免了通用 nonroot 重排的代价。
+
+### 一次页号重排
+
+balance_nonroot 在算出新页集合之后、写回之前，把新页号按升序重排：因为页在文件中的顺序影响操作系统预读。排序用冒泡式的 O(N*N)；交换用 sqlite3PagerRekey 完成，同时把使用旧页号的地方（父页单元、分隔单元）一并改掉。源码说这个优化能在大规模插入和删除时带来约 25% 的提升。
+
+### 一次树变矮
+
+isRoot 为真、父页已无单元、且根页的空闲空间 hdrOffset 足够容纳子页（pParent->hdrOffset <= apNew[0]->nFree）时，走 balance-shallower：先把子页 defragmentPage 整理碎片，再 copyNodeContent 把子页内容整体拷进根页，最后 freePage(apNew[0]) 回收子页。树高减一 —— 根页保留在页 1，内容被换成了原先子页的内容。
+
+## 边界与常见误解
+
+- **以为删完就一定会调 balance**：只有 nFree*3 > usableSize*2 才调；否则空闲不足三分之二，balance 是空操作。
+- **以为内部节点删除会删自己的那格**：删内部节点上的单元前先用 sqlite3BtreePrevious 找到子树里最大的条目来补位。
+- **以为保存位置存的是页号**：存的是键（saveCursorKey）—— 页合并与页号重排会让页内位置失效。
+- **以为 balance_nonroot 可以不做左偏修正**：源码注释明确说这是必须的：最右兄弟可能因此完全为空，那样的分布非法。
+- **以为可以一次涉及很多页**：参与平衡的页数固定为 NB=3（每侧 1 个兄弟 + 自己 + 自己），所以页号排序用 O(N*N) 即可。
+- **以为 clearCellOverflow 可以不检查引用计数**：它检查 sqlite3PagerPageRefcount != 1 并报损坏 —— 防止 secure-delete 清零页内容前覆盖掉正在用的页。
+- **以为删表的根页一定被释放**：清空（ClearTable）保留根页；DropTable 在 auto-vacuum 下会把最大根页搬进空位并更新文件头。
+- **以为递归清空没有深度限制**：freePageFlag 高位存深度，超过 BTCURSOR_MAX_DEPTH（20）报损坏。
+
+### FAST_SECURE 与 secure-delete
+
+secure-delete 模式下释放的页会被清零。balance_nonroot 摘父页分隔单元时，若 pBt->btsFlags 带 BTS_FAST_SECURE，dropCell 会把整个单元清零 —— 所以必须先把它拷进 aOvflSpace[] 缓冲再用。同样，clearCellOverflow 在释放溢出页前检查 pager 引用计数是否为 1，避免清零时把正在用的页覆盖掉。
 
 ## 机制是什么
 

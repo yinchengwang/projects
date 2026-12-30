@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SQLite B-tree 删除与页合并：dropCell、balance 与 balance_nonroot</title>
+<!-- viz: project=sqlite feature: btree-delete-and-rebalance
+ source: src/btree.c#sqlite3BtreeDelete
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">SQLITE / BTREE / DELETE</div>
+<h1>删掉一个单元之后：把空间还回去，再让树重新平衡</h1>
+<p class="sub">删单元 → 释放溢出链 → dropCell 摘掉内容与指针 → 空闲空间超过三分之二才调 balance；balance 按页面状态分派到 quick、deeper 或 nonroot。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {t:'1. 删除入口：sqlite3BtreeDelete 的前置与游标',c:['断言：写事务、非只读、游标带写标志、无读冲突；flags 只许 SAVEPOSITION(0x02) 与 AUXDELETE(0x04)','游标状态不是 CURSOR_VALID 就先 btreeRestoreCursorPosition 恢复','三处损坏检查：nCell<=iCellIdx、nFree<0 且重算非零、cell 指针越过数组尾'],mid:'bPreserve 三态：0 不保存、1 用 REQUIRESEEK 保存键、2 置 SKIPNEXT 不再移动游标',foot:'内部节点删除先调 sqlite3BtreePrevious 找子树里最大的条目来补位',n:'判定「删除后必然再平衡」的条件：非叶页，或 nFree+cellSize+2 超过 usableSize*2/3，或 nCell==1。'},
+ {t:'2. 物理删除：清溢出、摘单元、回收空闲空间',c:['sqlite3PagerWrite 把页置可写；BTREE_CLEAR_CELL 解析单元大小并在有溢出时 clearCellOverflow','clearCellOverflow：溢出页数 = (nPayload-nLocal+ovflPageSize-1)/ovflPageSize，ovflPageSize=usableSize-4','dropCell 把内容区交还给页空闲区，单元指针数组 memmove 前移 2 字节，nFree 加 2；归零时 pPage 头复位'],mid:'溢出页号越界或引用计数不为 1 → SQLITE_CORRUPT_BKPT；正常路径 freePage2 还回空闲链表',foot:'内部节点再插入叶子最右单元（insertCell + dropCell）完成补位。',n:'BTREE_AUXDELETE 表示这是一次删除的附带效果，不必再检查组游标。'},
+ {t:'3. balance：按页面状态选三条路',c:['每轮先 btreeComputeFreeSpace 修正 nFree；nOverflow==0 且 nFree*3<=usableSize*2 就停','根页有溢出单元 → balance_deeper：整页下移一层，iPage 置 1','非根页且 pager 引用计数 >1 → 返回 SQLITE_CORRUPT_PAGE（只能是祖先页）'],mid:'balance_quick 条件：intKeyLeaf、恰一个溢出单元、在页尾、父不是页 1 且是最后一个孩子',foot:'否则 balance_nonroot：分配一页 pSpace 暂存父页溢出单元，按 BTREE_BULKLOAD 提示处理。',n:'quick 路径的分隔单元最长 13 字节（4 字节页号 + 变长键），对应 balance 栈上的 aBalanceQuickSpace[13]。'},
+ {t:'4. balance_nonroot：收集、重算、写回九步',c:['收集最多 NB=3 个兄弟页 apOld[]，把父页分隔单元摘下（FAST_SECURE 时先拷进 aOvflSpace）','全部单元塞进 apCell[]（叶页去掉 4 字节子指针），按 usableSize-12+leafCorrection 贪心装页','修正左偏是必须的：最右兄弟可能空，不合法；然后分配复用页、按序重排页号、写回父页'],mid:'isRoot 且父页无单元时 balance-shallower：defragmentPage 后 copyNodeContent 把子页内容搬进根页',foot:'多余旧页 freePage 回收；树高可能减一。',n:'页号重排收益：NB==3 时大表插删快约 25%；排序用 O(N*N) 因为 N 从不超过 5。'}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
