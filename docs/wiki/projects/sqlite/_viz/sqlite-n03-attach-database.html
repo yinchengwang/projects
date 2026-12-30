@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SQLite 附加数据库：aDb 槽位、attachFunc 的三条硬规则与 DETACH</title>
+<!-- viz: project=sqlite feature: attach-database
+ source: src/attach.c#sqlite3Attach
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">SQLITE / ATTACH / DATABASE</div>
+<h1>附加数据库：一个连接挂多个文件，槽位从 2 开始</h1>
+<p class="sub">db->aDb[] 槽位 0 是 main、1 是 temp；ATTACH 走 attachFunc：打开文件、登记 Db、读模式，三条硬规则缺一不可。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {t:'1. aDb 数组：槽位固定，附加的从 2 开始',c:['槽位 0 固定 main，槽位 1 固定 temp，槽位 2 起是 ATTACH 进来的库','每个 Db 有 zDbSName（名字，查重用 sqlite3DbIsNamed 大小写不敏感比较）、pBt、pSchema、pCache','main 永远是槽位 0 的别名'],mid:'DETACH 把槽位关掉并从数组里摘掉 —— 中间槽位的编号不能随便挪',foot:'边界：本页不负责主日志的原子提交（g05）、不负责模式加载（b05）',n:'db->aDb[] 是 sqlite3 连接结构上的定长数组；模式与 Btree 各挂在对应 Db 上'},
+ {t:'2. attachFunc：三条硬规则',c:['每个库有自己的名字：sqlite3DbIsNamed 按 zDbSName 比，大小写不敏感','编码必须与主库一致：file_format 非零且 enc!=ENC(db) 时 SQLITE_ERROR','数量上限：db->nDb >= aLimit[SQLITE_LIMIT_ATTACHED]+2 报 too many attached databases'],mid:'上限常量默认 7，另加 main 与 temp 两个槽位 —— 所以是 max 7',foot:'报错文本里 %d 打的就是 db->aLimit[SQLITE_LIMIT_ATTACHED]',n:'查重、编码、数量三道检查都在 attachFunc 里，失败时不留半成品槽位'},
+ {t:'3. 一次 ATTACH 的步骤',c:['解析 ATTACH DATABASE file AS alias：先查别名是否与已有库重名','限制检查（编码、数量）通过后，给 aDb 数组追加槽位，sqlite3BtreeOpen 打开文件并建 Btree','读该文件的 schema（b05），把表信息挂到 pSchema；成功后新库可用 alias.table 引用'],mid:'ATTACH 在事务里不能随便做：它既改连接状态又动文件，失败要回滚到干净状态',foot:'附件库参与当前事务：提交时主日志（g05）一起原子提交',n:'attach 之后 SELECT * FROM alias.t 可用；表名查询走名字解析的 X.Y.Z 路径（b03）'},
+ {t:'4. DETACH：关文件、摘槽位、别留尾巴',c:['先 sqlite3BtreeClose 关掉这个库的 Btree，再释放 Schema 与缓存','不能 detach 正在参加的库（temp 或 main）；也不会在事务里把已写库拆掉','sqlite3FixSrcList / sqlite3FixExpr 用来修正引用：表名挂着旧 schema 时按新槽位更新'],mid:'DETACH 之后原来指向该库的游标与语句都失效',foot:'跨库事务的原子性：用事务日志保证多库的提交或回滚一致（g05）',n:'sqlite3Attach/sqlite3Detach 是 VDBE 指令的入口：ATTACH 语句编译成 OP_Attach'}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>

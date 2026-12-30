@@ -2,7 +2,7 @@
 project: sqlite
 feature: attach-database
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/attach.c
     symbols: [sqlite3Attach, sqlite3Detach, sqlite3FixSrcList, sqlite3FixExpr]
@@ -10,9 +10,137 @@ refs:
 
 # 附加数据库
 
+<figure class="wiki-viz" data-viz="sqlite-n03-attach-database" data-kind="flow-chart" data-title="SQLite 附加数据库：aDb 槽位、attachFunc 的三条硬规则与 DETACH"></figure>
+
 ## 一句话职责
 
+ATTACH DATABASE file AS alias 把另一个数据库文件挂到当前连接上，成为一个具名槽位；DETACH 把这个槽位摘掉。db->aDb[] 的第 0 槽是 main、第 1 槽是 temp，附加进来的库从第 2 槽开始 —— 所以「最多附加几个」的判定要扣掉这两个。
+
+场景一：ATTACH 一个只读的参考库：打开文件、读它的 schema，然后 SELECT * FROM ref.t 就能跨库查。
+
+场景二：编码不一致的文件。attachFunc 检查 pNew->pSchema->file_format 非零且 enc != ENC(db) 时报错「attached databases must use the same text encoding as main database」—— 同一个连接里的库必须用同一种文本编码。
+
+场景三：附加太多。db->nDb >= aLimit[SQLITE_LIMIT_ATTACHED]+2 时报 too many attached databases - max 7。
+
+这一页讲三件事：aDb 槽位长什么样（机制）、attachFunc 的三道检查（实现）、DETACH 与跨库事务的边界（取舍）。
+
 把另一个数据库文件挂到当前连接上，让它成为连接内的一个具名数据库槽位：ATTACH 负责打开文件、登记进 `db->aDb[]` 并加载其模式，DETACH 负责卸载并回收槽位；跨库事务的原子性由主日志（g05）保证，模式加载的细节由 b05 覆盖。
+
+## 先讲个场景
+
+### 为什么连接能同时开多个库
+
+SQLite 的一个 sqlite3* 连接背后可以有多个数据库文件同时打开 —— 这就是 ATTACH 的能力。它和「在一个进程里多开连接」不一样：同一个连接里的库共享事务上下文，跨库的写入能在一个事务里原子提交（通过主日志）。
+
+### ATTACH 与 main 的区别
+
+main 是打开连接时指定的那个文件（sqlite3_open），temp 是临时库。两者都在 aDb 数组里占着固定槽位，所以 ATTACH 的库从下标 2 开始 —— 这个「+2」不是笔误，而是数组布局决定的。
+
+### 场景四：一个事务里写多个库
+
+BEGIN；写 main.t、写 alias.u；COMMIT。两本库的改动都进同一个事务，主日志把两本库的日志一起记录，提交时一起落盘。如果中间失败，两本一起回滚 —— 这就是「跨库原子性」在 SQLite 里的样子；它避免了两阶段提交，代价是写者唯一。
+
+### 场景五：DETACH 之后的引用
+
+原来编译好的 SELECT * FROM alias.t 在 DETACH 之后会失效 —— 因为模式变了。SQLite 用 schema cookie 检测这一点：prepare 过的语句发现 cookie 不匹配就自动重编译（v2 接口才保留原文）。
+
+## 数据结构长什么样
+
+Db 是每个数据库槽位的描述：zDbSName（名字，查重时 sqlite3DbIsNamed 大小写不敏感比较）、pBt（Btree）、pSchema（模式对象树：表、索引、视图、触发的哈希表与指针）、pCache（共享缓存句柄）、safety_level、bSyncSet、zDbSName 与 pBlob 等附属字段。sqlite3 连接上还有 nDb（当前槽位数）、aDb[]（定长数组，由 SQLITE_LIMIT_ATTACHED 约束）与 aLimit[]（各上限）。
+
+Schema 里的表对象（Table）是内存结构，它不随 ATTACH 凭空存在：attachFunc 在打开文件后要走模式加载（b05）把该文件的 sqlite_master 读成内存结构。这就是「ATTACH 慢」的来源之一 —— 它要做一次模式加载。
+
+边界（与页面清单的 boundary 一致）：本页负责 ATTACH/DETACH 的语义；不负责主日志的原子提交（g05），也不负责模式加载（b05）。
+
+### aDb 数组与 nDb
+
+sqlite3 上的 aDb 是一个定长数组（按 SQLITE_LIMIT_ATTACHED+2 分配），前两个槽 main/temp 是连接生来就有的；nDb 是当前有效的槽位数，ATTACH 成功后加一、DETACH 后减一。查找库名走 sqlite3DbIsNamed，大小写不敏感。
+
+### Db 上跟 attach 有关的字段
+
+zDbSName：库名（main、temp 或用户给的 alias）；pBt：该库的 Btree 句柄（NULL 表示这个槽位还没打开）；pSchema：模式对象（sqlite_master 加载结果的内存结构）；pCache：共享缓存指针；safety_level：安全级别；bSyncSet：是否已设同步；mDbFlags 中的 DBFLAG_* 位。
+
+### 编码检查用的字段
+
+pNew->pSchema->file_format（文件头里读出的格式版本）与 enc（文本编码）—— attachFunc 拿它们与主库的 ENC(db) 比；file_format 为零表示文件还没被格式化过。
+
+### Schema 与模式加载
+
+ATTACH 打开文件后要读它的 sqlite_master：schema 里的 Table、Index、View、Trigger 对象与两个哈希表（tblHash/idxHash/trigHash）都要重建一次。这是「attach 慢」的一个原因；b05 页讲完整过程。
+
+### 名字查重与 zDbSName 的约束
+
+库名不长也不能空：上限是 SQLITE_LIMIT_ATTACHED 之外还要考虑名字长度（长度限制来自 SQLITE_MAX_PATHNAME 之类）。别名不能与已有库重名 —— 查重用 sqlite3DbIsNamed，大小写不敏感（"Main" 与 "main" 视为同名）。另外别名不能是 "main" 或 "temp"。
+
+### 附件库的日志文件名
+
+多库事务下每个库有自己的 journal 文件：附件库的日志文件名在主库日志名后加「-库号」后缀（例如 foo.db-journal1）。这就是「跨库原子提交」的实现方式：主日志里记录了各个附件库的日志位置，提交时统一写入。
+
+### 槽位上的标志位与权限
+
+Db 上的 mDbFlags 记录该库的性质（DBFLAG_*）：例如是否为只读、是否处于事务中。连接上的 SQLITE_LIMIT_ATTACHED 是可调的上限 —— sqlite3_limit(db, SQLITE_LIMIT_ATTACHED, n) 能把它改大，但必须覆盖所有既有槽位。附件库的 `zDbSName` 若被用户定义成 SQL 关键字或数字开头，要与标识符规则一致。
+
+## 一次操作里数据怎么变
+
+一次 ATTACH 的流程：① 解析：ATTACH DATABASE file AS alias 被编译成 OP_Attach 指令（VDBE 执行时进 attachFunc）。② 查重：alias 不能与已有库同名，也不能是 main/temp。③ 限额：db->nDb >= aLimit[SQLITE_LIMIT_ATTACHED]+2 报错。④ 编码：文件格式非零时要求与主库相同。⑤ 打开：sqlite3BtreeOpen 打开文件，建 Btree，挂上 pSchema。⑥ 模式加载：读该库的 sqlite_master，把表/索引装进内存。⑦ 成功后 db->nDb 加一，新库可用 alias.t 引用。
+
+一次 DETACH：sqlite3BtreeClose 关掉该库的 Btree、释放 Schema 与缓存、从数组里摘掉槽位。DETACH 不能摘 main；temp 与正在使用的库也不能摘。摘掉之后，原来引用该库的语句会失效。
+
+还有 sqlite3FixSrcList 与 sqlite3FixExpr：当模式变化或库被重新挂上时，它们把表达式里指向旧 Schema 的表/列引用改成新的 —— 这是「槽位可以移动」这件事的补偿机制。
+
+### 一次成功的 ATTACH 之后
+
+成功后：nDb 加一（新槽位是数组末尾）；sqlite_master 里的表已经挂进内存；alias.t 可以用了；连接 pParse 上的 NameContext 里也能看到新的库名。再查 sqlite3_db_filename(db, alias) 会返回该库的文件名。
+
+### 一次失败的 ATTACH
+
+失败时不能留下半成品槽位：查重失败、限额失败、编码失败、打开失败、模式加载失败——每一种都在返回前把已分配的资源放掉，nDb 不递增。尤其「模式加载失败」时已经打开的文件要 releas。
+
+### 一次 DETACH 之后
+
+DETACH 关掉目标 Btree、释放 Schema 与其上的表对象、把槽位从 aDb 里摘掉并据此重排（或置空）。之后原来引用 alias.t 的语句会因为 schema 变化而失效（prepare 语句在 schema cookie 变化时自动重编译）。
+
+### 跨库事务里的 ATTACH
+
+ATTACH 本身不能在事务里做？可以，但它会修改连接状态。真正决定原子性的，是事务日志：主日志记录了所有库的页变更，提交时一起写。多库写入时每本都会有自己的 journal 文件（名字带编号），回滚时一起撤。
+
+### 一次 resolve 之后表引用的变化
+
+ATTACH 成功之后，模式加载会把表的 zName 挂进新 Schema 的 tblHash。名字解析遇到 alias.t 时先在 db->aDb 为 alias 的 Schema 里找表 —— 如果 alias 在数组中被移动过（例如前面的库 DETACH 了），sqlite3FixSrcList 会把它修成正确的槽位号。
+
+### 一次 DETACH 后的引用修复
+
+DETACH 摘掉槽位后，数组后面的槽位会前移。所有编译期中引用这些槽位的表达式（Expr.iTable）都需要重定位 —— 这正是 sqlite3FixExpr 的职责：它按新的槽位表改写 iTable 与 pTab 指针。
+
+## 边界与常见误解
+
+附件库参与当前事务：提交时主日志（g05）一起原子提交 —— 这是「跨库」这个词在 SQLite 里唯一可靠的含义。所以有了不需要「两阶段提交」的跨库事务，代价是写者只能有一个。
+
+边界：不负责主日志的原子提交（g05）、不负责模式加载（b05）。
+
+- 本页不负责的东西
+
+主日志的原子提交（g05）、模式加载（b05）—— 这两块各有专页；这里是「挂上去」这个动作本身。
+
+- 编码一致性的报错
+
+attachFunc 里那条 "attached databases must use the same text encoding as main database" 就出现在 enc != ENC(db) 时 —— 换编码是不允许的。
+
+- 数量上限的「+2」
+
+上限判断用 aLimit[SQLITE_LIMIT_ATTACHED]+2：数据库总槽数 = 附加数 + main + temp。把 7 当成「一共只能有 7 个库」就错了。
+
+- DETACH main 是不可能的
+
+DETACH 的主体只能是附加库；main 永远存在。temp 也不能 DETACH（它对连接是必需的）。
+
+### ATTACH 与文件锁
+
+附件的库在事务中也要加锁：共享锁、保留锁、排他锁按各自文件的协议走。DETACH 时要把该文件的锁释放干净，否则另一个连接可能被卡住。
+
+### 附加只读库
+
+ATTACH 一个只读的文件是可以的：它只能被读、不能写；但它的 schema 与主库一起进入同一个事务视图。
 
 ## 机制是什么
 
