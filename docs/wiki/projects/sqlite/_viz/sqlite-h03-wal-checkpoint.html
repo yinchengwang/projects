@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SQLite WAL 检查点：把帧搬回主库，再决定怎么截断</title>
+<!-- viz: project=sqlite feature: wal-checkpoint
+ source: src/wal.c#sqlite3WalCheckpoint
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">SQLITE / WAL / CHECKPOINT</div>
+<h1>WAL 检查点：读者卡住的最大帧号决定能搬多少</h1>
+<p class="sub">walCheckpoint 从 aReadMark 算出 mxSafeFrame，把 nBackfill 到它的帧按页号升序写回主库；FULL 要等写者，RESTART 还要等读者，TRUNCATE 再把 WAL 截成 0 字节。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {t:'1. 入口与四种模式：NOOP 到 TRUNCATE',c:['sqlite3PagerCheckpoint 是 pager 唯一入口；pWal 为空但已处于 WAL 时先用 PRAGMA table_list 初始化','模式：NOOP=-1、PASSIVE=0、FULL=1、RESTART=2、TRUNCATE=3；eMode<=PASSIVE 时不传 busy handler','sqlite3WalCheckpoint 取 WAL_CKPT_LOCK 排他锁：这一步不调用 busy handler（即使配了）'],mid:'非 PASSIVE 还要 walBusyLock 抢 WAL_WRITE_LOCK；抢不到就降级为 PASSIVE 并继续做部分回写',foot:'返回时若 eMode != eMode2（降级发生且请求不是 PASSIVE）报 SQLITE_BUSY。',n:'sqlite_checkpoint 遍历 db->nDb 逐个调 BtreeCheckpoint，遇到 BUSY 记下再处理下一个库。'},
+ {t:'2. 回写主体：mxSafeFrame 与迭代器',c:['szPage 从 hdr.szPage 还原；只有 nBackfill < mxFrame 才干活','mxSafeFrame 初值 mxFrame；遍历读槽 1..4，aReadMark 高于它的槽位去抢锁，抢不到把边界收缩到 y','walIteratorInit 选 WALITER-1 或 WALITER-2（看页映射与哈希表哪个省内存）'],mid:'walIteratorNext 总是按页号升序产出：对数据库文件的写尽量是顺序写',foot:'抢到 WAL_READ_LOCK(0) 排他锁后比对 salt；不等就说明 WAL 被回绕过，本轮不回写。',n:'进入回写前 nBackfillAttempted = mxSafeFrame，之后 sqlite3OsSync 把 WAL 落盘。'},
+ {t:'3. 逐页搬运：读 WAL 页，写主库页',c:['按 nReq = mxPage*szPage 预告数据库文件大小：SIZE_HINT；小得离谱判 CORRUPT','跳过条件：iFrame<=nBackfill、iFrame>mxSafeFrame、iDbpage>mxPage','读 WAL 帧体（偏移 walFrameOffset+WAL_FRAME_HDRSIZE），写主库 (iDbpage-1)*szPage'],mid:'每轮循环先查 db->u1.isInterrupted，被打断就 SQLITE_INTERRUPT',foot:'全搬完才 sqlite3OsTruncate 主库到 nPage*szPage 并同步；无错时 AtomicStore nBackfill = mxSafeFrame。',n:'读槽 0 的排他锁回写全程持有，释放后若 rc==SQLITE_BUSY 置回 SQLITE_OK。'},
+ {t:'4. 收尾：重置头、截断 WAL 与关闭前的检查点',c:['PASSIVE 以外：没搬完返回 SQLITE_BUSY；RESTART 起再锁住槽位 1..4 全部读者','TRUNCATE 先 walRestartHdr 重置头（nCkpt+1、mxFrame 0、salt 变、readmark 复位）再截文件为 0 字节','关闭时 sqlite3WalClose 拿数据库排他锁后做 PASSIVE，再按 PERSIST_WAL 决定删 -wal 或截到 0'],mid:'自动检查点：sqlite3WalDefaultHook 帧数到阈值时调 PASSIVE，包在 benign malloc 区间',foot:'独占模式由 sqlite3WalExclusiveMode 管：op 大于 0 进独占、等于 0 接回共享读锁、小于 0 只干跑。',n:'写锁降级后不释放 checkpoint 锁：两把锁分别释放，先在收尾释放 WAL_WRITE_LOCK。'}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>

@@ -2,7 +2,7 @@
 project: sqlite
 feature: wal-checkpoint
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/wal.c
     symbols: [sqlite3WalCheckpoint, sqlite3WalExclusiveMode, sqlite3WalWriteLock]
@@ -12,9 +12,121 @@ refs:
 
 # WAL 检查点
 
+<figure class="wiki-viz" data-viz="sqlite-h03-wal-checkpoint" data-kind="flow-chart" data-title="SQLite WAL 检查点：把帧搬回主库，再决定怎么截断"></figure>
+
 ## 一句话职责
 
 把 WAL 文件里已提交的帧按页回写进数据库文件，并按需截断或重置 WAL，同时在四种检查点模式之间做阻塞程度的取舍。
+
+## 先讲个场景
+
+事务在 WAL 模式下都提交到 -wal 文件里，主库文件本身没变。要把它变回去，只能做检查点：把 WAL 里已提交的帧按页写回主库，然后看情况截断或重置 WAL —— 这样 -wal 才能被重复使用。
+
+场景一：自动检查点。sqlite3_wal_autocheckpoint 设置一个帧数阈值；连接提交到第 N 个帧时，wal hook（sqlite3WalDefaultHook）触发一次 PASSIVE 检查点，能搬多少搬多少。
+
+场景二：读者卡住检查点。一个读事务还持有 WAL_READ_LOCK(3)，它的 read-mark 是 100。检查点想搬 120 帧，但只能搬到 100 —— 再往后就会覆盖读者正在读的页。它把 mxSafeFrame 收缩到 100，只回写 100 帧以内的那部分。
+
+场景三：PRAGMA wal_checkpoint(TRUNCATE)。除了要等所有读者，还要把 WAL 文件截回 0 字节，并把 wal-index 头重置成「零有效帧」。
+
+这一页讲三件事：四种检查点模式与锁的阶梯（机制）、mxSafeFrame 怎么算（实现）、以及读槽位与 salt 的细节（取舍）。
+
+### 检查点与 WAL 文件的生命周期
+
+WAL 文件是一圈一圈用的 FIFO：帧从开头追加，到一定程度后检查点把它搬回主库并重置。重置会让 mxFrame 归零、salt 变掉，下一轮写者从文件开头重新写。没有检查点，WAL 只会越来越大 —— 所以检查点不只是「同步」的手段，也是回收 WAL 空间的手段。
+
+### 为什么要有四种模式
+
+四种模式是同一个检查点在「阻塞程度」上的阶梯：PASSIVE 不等任何人；FULL 等写者（因为它们可能还在追加帧）；RESTART 还要等读者全部离开（这样才知道没人还需要旧 WAL）；TRUNCATE 在此基础上再把文件缩回 0。应用按自己对延迟与磁盘的取舍选模式：自动检查点用 PASSIVE，关闭库时用 PASSIVE，手工用 TRUNCATE 腾空间。
+
+## 数据结构长什么样
+
+相关的常量、字段与模式：
+
+- **五种模式常量**（sqlite.h.in）：SQLITE_CHECKPOINT_NOOP=-1、PASSIVE=0、FULL=1、RESTART=2、TRUNCATE=3。
+- **wal-index 头里的字段**：WalCkptInfo 的 nBackfill（已回写帧数）、nBackfillAttempted（尝试回写到的帧）、aReadMark[5]（读槽号）。
+- **读锁与槽位**：WAL_WRITE_LOCK(0)、WAL_CKPT_LOCK(1)、WAL_RECOVER_LOCK(2)、WAL_READ_LOCK(I)=3+I、WAL_NREADER=SQLITE_SHM_NLOCK-3=5（槽 0 给检查点，1–4 给读者）。
+- **迭代器两种算法**：WALITER-1（哈希表式）与 WALITER-2（页映射式），按 (iLast-iZero)*sizeof(ht_slot) 与 hdr.nPage*sizeof(u32) 的大小选择。
+- **同步标志**：WAL_SYNC_FLAGS(X)=X&0x03（提交用）、CKPT_SYNC_FLAGS(X)=(X>>2)&0x03（检查点用），pPager->walSyncFlags = syncFlags<<2。
+- **页大小编码**：hdr.szPage 的 16 位里 nga 0xfe00 加 (szPage&1)<<16，65536 被编码为 1。
+- **中间常量**：WAL_FRAME_HDRSIZE=24、WAL_MAX_VERSION/WALINDEX_MAX_VERSION=3007000、READMARK_NOT_USED=0xffffffff。
+
+### nBackfill 的三个伙伴字段
+
+WalCkptInfo 里与回写相关的几个字段：nBackfill（已经搬回主库的帧数，只增不减）、nBackfillAttempted（尝试搬到的帧号，读快照要靠它判失效）、aReadMark（五个读槽，槽 0 为 0）。nBackfill 与 nBackfillAttempted 的差别说明了为什么「这次没搬完」也要更新后者 —— 因为这是给快照判据看的，不是进度。
+
+### 迭代器的两种实现
+
+walIteratorInit 按大小比较选 WALITER-1 还是 WALITER-2：前者用哈希表映射页号到帧，后者用页号数组直接映射。选择依据是 (iLast-iZero)*sizeof(ht_slot) 与 hdr.nPage*sizeof(u32) 哪个更省内存。WALITER-1 需要遍历多个 segment 取页号最小的项；WALITER-2 可以按 aPgno 顺序前进。两者都保证输出的页号是升序。
+
+### 共享内存里的锁与槽位
+
+检查点用的锁：WAL_CKPT_LOCK(1) 排他，防止并发检查点；WAL_WRITE_LOCK(0) 在 FULL 以上时也要拿，防止写者追加帧；WAL_READ_LOCK(0) 是回写期间独占的 —— 它对应「忽略 WAL」的读槽，持它表示这一段没人可以绕开 WAL 直接读主库。读槽位的共享内存大小是 WAL_NREADER=5。
+
+### 模式常量与返回值
+
+模式由整数 eMode 表达（-1 到 3），sqlite3_wal_checkpoint_v2 把 *pnLog 与 *pnCkpt 初始化为 -1 后校验 eMode 范围，越界返回 SQLITE_MISUSE_BKPT。检查点完成后回填 *pnLog（当前 mxFrame）与 *pnCkpt（nBackfill），PRAGMA 返回的三列则是 busy、log、checkpointed。
+
+### 读槽位的语义：槽 0 与其他
+
+读槽 0 的 read-mark 永远是 0，它表示「完全不读 WAL」的承诺 —— 检查点回写时必须排他地持有它，才能保证这段期间没有读者看到主库里的过渡状态。槽 1 到 4 是普通读者槽，read-mark 记录该槽读者的可见上界；检查点用 mxSafeFrame 把它们都挡在回写范围之外。
+
+### 头结构里与检查点相关的字段
+
+hdr.mxFrame 是 WAL 里最后一个有效帧号、hdr.nPage 是数据库应有的页数、hdr.szPage 是页大小（压缩编码）、hdr.aSalt 是文件的重置标识、hdr.nCkpt 是已经做过的检查点轮次。这些字段和 WalCkptInfo 里的 nBackfill/nBackfillAttempted/aReadMark 拼起来，就是一次检查点需要的全部状态 —— 它们都在共享内存里，所以多个连接看到的判断一致。
+
+### 回写缓冲区与 SHM 大小
+
+回写缓冲区 zBuf 的页大小等于 walPagesize(pWal)，调用方传入 nBuf 并校验 mxFrame 非零时二者必须一致（否则 CORRUPT）。迭代器内存由 sqlite3_malloc64(nByte + nExtra) 分配，失败返回 SQLITE_NOMEM_BKPT；回写结束后由 SEH_FREE_ON_ERROR 与 walIteratorFree 释放。
+
+## 一次操作里数据怎么变
+
+**一次检查点**：① sqlite3PagerCheckpoint（pWal 为空时先初始化）→ sqlite3WalCheckpoint；② 取 WAL_CKPT_LOCK 排他锁（不调 busy handler）；③ 非 PASSIVE 时 walBusyLock 抢 WAL_WRITE_LOCK，抢不到就把 eMode2 降为 PASSIVE 并清 xBusy2；④ SEH 内 walDisableBlocking、walIndexReadHdr 读头；⑤ 若 mxFrame 非零且页大小与 nBuf 不符返回 CORRUPT；⑥ 调 walCheckpoint(eMode2)；⑦ 回填 *pnLog=mxFrame、*pnCkpt=nBackfill；⑧ 收尾释放写锁与 CKPT 锁；⑨ 返回 (rc==OK && eMode!=eMode2) ? BUSY : rc。
+
+**一次 walCheckpoint**：szPage 还原；nBackfill<mxFrame 才继续；算 mxSafeFrame（遍历读槽 1..4）→ walIteratorInit → 抢 READ_LOCK(0) 排他锁并比对 salt → nBackfillAttempted=mxSafeFrame → sqlite3OsSync(WAL) → SIZE_HINT→ walIteratorNext 循环读帧写页 → CKPT_DONE → 全搬完截断并同步主库 → AtomicStore nBackfill → 解锁 → RESTART 起锁槽 1..4、TRUNCATE 再 walRestartHdr + 截 WAL 到 0。
+
+### 一次 PRAGMA 的调用链
+
+PRAGMA wal_checkpoint 由 pragma.c 的 PragTyp_WAL_CHECKPOINT 解析模式关键字（passive/full/restart/truncate/noop）后生成 OP_Checkpoint 指令；VDBE 执行时调 sqlite3Checkpoint 遍历所有数据库；每个库的 Btree 若在事务中返回 LOCKED，否则调 sqlite3PagerCheckpoint。返回三列：若收到 BUSY 就把第一列置 1 而不是报错。
+
+### 一次 WAL 头的读取与校验
+
+sqlite3WalCheckpoint 进 SEH 之后：walDisableBlocking（PASSIVE 不应阻塞），调 walIndexReadHdr 读 wal-index 头进 pWal->hdr。若头发生变化且 VFS iVersion>=3，调 sqlite3OsUnfetch 丢掉预读缓存的数据库页 —— 头变了说明页可能已经被回写改了。之后若 mxFrame 非零但页大小与 nBuf 不符，判 CORRUPT。
+
+### 一次逐页回写的边界判断
+
+循环里先看 isInterrupted；再跳过三类帧：已回写的（iFrame<=nBackfill）、超出安全边界的（iFrame>mxSafeFrame）、超出数据库页数的（iDbpage>mxPage）。通过的帧从 WAL 读页体写入主库；读写任一步出错就 break。读多了错回不会继续 —— 出错之后 CKPT_DONE 仍会发，但 nBackfill 不更新。
+
+### 一次独占模式的切换
+
+sqlite3WalExclusiveMode 管 WAL 子系统进出 locking_mode=EXCLUSIVE：op>0 时断言当前是 WAL_NORMAL_MODE，释放读锁的共享锁、置 WAL_EXCLUSIVE_MODE；op==0 时切回 NORMAL 并重新取当前读槽的共享锁，失败就回退；op<0 是干跑只返回当前是否 NORMAL。sqlite3PagerBegin 会先干跑再问 pagerLockDb 拿排他锁，成功才真正切换。
+
+### 一次大小预告与损坏判定
+
+回写前 nReq = mxPage*szPage 告诉 VFS 数据库文件最终应该多大：先发 SQLITE_FCNTL_CKPT_START，再 sqlite3OsFileSize 取当前大小。若当前文件比 nReq 小，且 nSize+65536+mxFrame*szPage 仍小于 nReq，判为损坏（65536 是 pending-byte 页的最大字节数）；否则发 SIZE_HINT 提示。截断主库只在全部搬完时做：szDb = pWal->hdr.nPage*szPage。
+
+### 一次 vdbe 层的 OP_Checkpoint
+
+OP_Checkpoint 调 sqlite3Checkpoint(...)；返回 rc 为 SQLITE_BUSY 时不报错，而是把结果三列的第一列置 1；其余两列是 log（总帧数）与 checkpointed（已回写帧数）。三列都是整数，PRAGMA 把它作为普通查询结果返回。
+
+## 边界与常见误解
+
+- **以为检查点按帧顺序写回**：它按页号升序（迭代器保证）写回主库，写尽量顺序。
+- **以为 PASSIVE 会等读者**：PASSIVE 不等任何人、不调 busy handler；它只回写 mxSafeFrame 以内。
+- **以为 FULL 只是等写者**：FULL 要等写锁，但没有回完也返回 SQLITE_BUSY；RESTART 还要锁另外四个读槽。
+- **以为降级后也报成功**：抢写锁失败时内部降级为 PASSIVE 继续做，但返回时 eMode!=eMode2 就报 BUSY。
+- **以为 WAL_CKPT_LOCK 也会走 busy handler**：用 walLockExclusive 硬取；源码标注了「即使配了 busy handler 也不会在这里被调用」。
+- **以为 salt 不等可以继续**：salt 不同（WAL 被回绕过）就跳过回写，本轮不做。
+- **以为 nBackfill 在回写中逐步加**：它只在结尾 AtomicStore 一次，值是 mxSafeFrame。
+- **以为截断数据库文件是检查点的日常**：只有整个 WAL 都搬完（mxSafeFrame==mxFrame）才截主库。
+- **以为 TRUNCATE 只是把文件清空**：先改 wal-index 头（nCkpt+1、mxFrame 0、salt 更新、读标记复位）再截文件。
+
+### 关闭时的检查点
+
+sqlite3WalClose 只有在拿到数据库文件 EXCLUSIVE 锁时才会做回到 PASSIVE 检查点。成功后按 SQLITE_FCNTL_PERSIST_WAL 决定：不持久就 isDelete=1 准备删 -wal；持久且 mxWalSize>=0 就 walLimitSize(pWal, 0) 把 WAL 截到 0。源码注释说持久模式下不能按 journal_size_limit 截断，否则会在盘上留下损坏的 WAL 文件。
+
+### 头变化之后为什么要把 hdr 清零
+
+SEH 块结束时若 *pChanged 为真，sqlite3WalCheckpoint 会把 pWal->hdr memset 为 0，让上层知道这份私有头已经作废、需要重新读。配合 VFS iVersion>=3 时 sqlite3OsUnfetch 丢弃数据库页的读缓存 —— 检查点可能已经改写了那些页。
 
 ## 机制是什么
 
