@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SQLite 表达式代码生成：ExprCode 与 ExprCodeTarget 的两段式</title>
+<!-- viz: project=sqlite feature: expression-codegen
+ source: src/expr.c#sqlite3ExprCode
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">SQLITE / EXPR / CODEGEN</div>
+<h1>表达式代码生成：内层随便选寄存器，外层负责归位</h1>
+<p class="sub">ExprCodeTarget 不保证结果进 target、返回实际寄存器号；ExprCode 是薄包装，若 inReg != target 就补一条搬运指令 —— 这就是整层的两段式设计。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {t:'1. 寄存器模型：结果不返回，落进寄存器',c:['VDBE 程序有一组固定编号的寄存器；Parse.nMem 记已用数量','代码生成函数不返回「值」，而是把值写进某个寄存器，调用方再从那里读','断言 target>0 && target<=pParse->nMem 出现在几乎每个入口'],mid:'寄存器的编号是编译期确定的 —— 这一步决定了后面虚拟机怎么寻址',foot:'代码生成是编译与运行的真正交界：Expr 树之上，VDBE 指令之下',n:'寄存器号在编译期就能定，因为寄存器数组的大小在 prepare 时已经算好'},
+ {t:'2. 两段式：Target 不保证归位，Code 负责搬运',c:['sqlite3ExprCodeTarget 是主体：结果可能存在别的寄存器里，返回值才是实际寄存器号','sqlite3ExprCode 是薄包装：调 Target 拿 inReg，若 inReg!=target 就补搬运指令','注释写明：ExprCode「results are guaranteed to appear in register target」'],mid:'内层可以在任何方便的位置算 —— 这让常量、列值、函数调用各自找到最省的路',foot:'外层保证目标，内层追求自由：所有表达式代码生成的入口都站在这一点上',n:'expr.c 里几乎每个子节点处理都调 ExprCodeTarget —— 不需要搬运时就不发搬运'},
+ {t:'3. 三类叶子取值动作',c:['常量（整数/浮点/字符串/BLOB/NULL）：物化到目标寄存器，不依赖行','列值 TK_COLUMN：需要游标指向当前行，发 OP_Column 把列取出来','函数调用 TK_FUNCTION：实参先逐个求值到连续寄存器，再发 OP_Function / OP_PureFunc'],mid:'叶子节点到底发什么指令，看的是 op 种类；不是叶子则继续分解',foot:'三类取值动作之外还有分支跳转类（下一屏）',n:'OP_PureFunc 与 OP_Function 的差别在于是否可能带副作用（比如随机数）'},
+ {t:'4. 分支与跳转：比较与逻辑运算',c:['比较（TK_LT/TK_EQ 等）：生成带条件跳转的 OP_Lt / OP_Eq 一类指令','逻辑（TK_AND/TK_OR）：OP_And / OP_Or 加上短路跳转','短路：AND 左边为假就不再算右边；OR 左边为真就不再算右边'],mid:'分支跳转类的跳转目标由调用方给出（ifTrue / ifFalse）',foot:'比较运算也可以不进分支路径：默认按「两路各自求值再比较」生成',n:'跳转地址是「先发跳转、后回填」：生成器先把 P2 留空，最后填上落到的地方'}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>

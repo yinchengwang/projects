@@ -2,7 +2,7 @@
 project: sqlite
 feature: expression-codegen
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/expr.c
     symbols: [sqlite3ExprCode, sqlite3ExprCodeGetColumn, sqlite3ExprCodeTarget]
@@ -10,9 +10,127 @@ refs:
 
 # 表达式代码生成
 
+<figure class="wiki-viz" data-viz="sqlite-c02-expression-codegen" data-kind="flow-chart" data-title="SQLite 表达式代码生成：ExprCode 与 ExprCodeTarget 的两段式"></figure>
+
 ## 一句话职责
 
+SELECT a+1 FROM t WHERE b>2 里，a+1 与 b>2 是表达式树上的节点；要把它们变成能跑的东西，得把每个节点译成 VDBE 指令并把结果放进寄存器。sqlite3ExprCode 与 sqlite3ExprCodeTarget 就是这个翻译器的两个入口。
+
+场景一：常量 42。它不依赖行数据，直接物化到目标寄存器 —— 一个 OP_Integer 就够。
+
+场景二：列值 a。它要先让游标指向当前行，再用 OP_Column 把列读进寄存器。
+
+场景三：a AND b。按逻辑运算生成 OP_And 和短路跳转 —— 左边为假就不再算右边。
+
+这一页讲三件事：寄存器模型（机制）、两类取值动作怎么发指令（实现）、两段式归位设计的取舍（边界）。
+
 把已经解析好的表达式树翻译成一串 VDBE 操作码（常量入寄存器、列值取值、函数调用、比较与逻辑运算），并保证结果落在调用方指定的寄存器里。
+
+## 先讲个场景
+
+### 为什么不是「求值函数」
+
+如果代码生成是「给这个表达式算个值」，调用方就需要一个内存里的结果；而 SQLite 的执行模型是寄存器机 —— 一切都是「把结果写进某个寄存器」。因此这一层的函数签名是 (pParse, pExpr, target) → 寄存器号，而不是返回一个值。理解这一点，后面所有细节都顺了。
+
+### target 的两种用法
+
+调用方给 target 有两个目的：一种是「我就想要结果在 target」（用 ExprCode，它会补搬运）；一种是「借用这个寄存器当暂时缓冲」（用 ExprCodeTarget，不保证落点）。两套入口的差别就是这个「保证」—— 也是整层的两段式设计的由来。
+
+### 场景四：一条表达式里的多个临时寄存器
+
+SELECT a+b*c FROM t —— b*c 的结果要先落在一个临时寄存器（假设 5 号），a 在别处，加法发 OP_Add 把两者相加进目标寄存器。表达式嵌套多深，临时寄存器就用多少；注册器号是编译期分配的。这就是为什么表达式代码生成总在 pParse->nMem 上做加法。
+
+### 场景五：EXISTS 里的子查询
+
+EXISTS (SELECT 1 FROM s) 在表达式树里是一个节点，但它要生成一段子程序（C04 页讲）—— 这里的代码生成串起子查询的入口。表达式层与子查询层的交界就在这一处。
+
+## 数据结构长什么样
+
+寄存器模型：VDBE 有一组固定编号的寄存器；Parse.nMem 记录已用数量，代码生成前后的断言 target>0 && target<=pParse->nMem 保证目标寄存器存在。寄存器号是编译期数字 —— 执行时虚拟机直接用下标寻址，不做名字查找。
+
+Expr 树上的每个节点都有 op（类型）与 pLeft/pRight（子节点，可空）：叶子节点的 op 直接决定取什么值（TK_INTEGER、TK_FLOAT、TK_STRING、TK_BLOB、TK_NULL、TK_COLUMN），非叶子的 op 决定发什么指令（TK_FUNCTION、比较、逻辑）。
+
+Expr 上还有 affExpr（亲和性）、iTable（列所在的表游标号）、iColumn（列号）：这些在名称解析（B03）阶段写进去，代码生成阶段读它们。
+
+边界：本页讲表达式这一层的代码生成；外层查询的规划（D 组）与子查询特有路径（C04）各有专页。
+
+### Expr 节点上代码生成读的字段
+
+op（节点类型）；pLeft/pRight（子节点）；affExpr（亲和性）；iTable 与 iColumn（列所在的表游标与列号）；u.zToken（字符串值，例如常量文本、函数名）；y.pTab（Table 指针）；x.pList（函数调用的参数列表）。
+
+### 寄存器的分配与释放
+
+寄存器是编号连续的数组：代码生成器按需申请（pParse->nMem++），用完不必归还 —— 它在 prepare 结束时一次性统计最大用量。生成器里常用「临时寄存器」模式：从 nMem 起取一段当作目标，嵌套表达式往里写，结束后那段可以复用。
+
+### VdbeOp 一条指令的样子
+
+VdbeOp 有 opcode、P1/P2/P3 三个整数参数、P4 指针参数、P4type（决定 P4 是字符串、指针、intarray 等）。OP_Column 的 P1 就是寄存器目标，P3 是列号；OP_Integer 的 P1 是目标寄存器、P2 是值（超出 int 时用 P4）。理解这条指令的布局，才能读懂代码生成器在发什么。
+
+### ExprCodeGen 的调用约定
+
+sqlite3ExprCode(pParse, pExpr, target) 保证结果落 target；sqlite3ExprCodeTarget 不保证，返回实际寄存器号；sqlite3ExprCodeTemp 会临时申请一个寄存器然后归还。这三个函数是 expr.c 里的公共面孔。
+
+### 寄存器区与 Pillar
+
+Vdbe 的寄存器区是一段连续数组（aMem），按 Number 0 开始编号；特殊寄存器 0 是 NULL 值、1 起是一般临时。target 参数传入的寄存器号必须在这个数组已分配范围内 —— 这就是 nMem 断言的意义。代码生成器自己在 Parse 上维护 nMem 这个「高水位」，生成结束才把上限写进 Vdbe 头。
+
+### Mem 里值的类型：代码生成要知道的
+
+寄存器里的值放在 Mem 结构：那一块的标志与意义与「列读取」页的讲解一致。但代码生成这边更关心「接下来要发什么指令」：整数需要 OP_Integer，实数需要 OP_Real，文本/Blob 需要 OP_String/OP_Blob —— 常量按它的字面类型选择物化指令，而不是先转再存。
+
+## 一次操作里数据怎么变
+
+一次 sqlite3ExprCode(pParse, pExpr, target)：① 调 sqlite3ExprCodeTarget(pParse, pExpr, target) 得到 inReg；② 若 inReg!=target，就发一条搬运指令（OP_Copy 或 OP_SCopy）把 inReg 的值复制到 target；③ 返回。函数头注释明确保证结果落在 target。
+
+一次 ExprCodeTarget 处理常量：根据 op 的类型发 OP_Integer/OP_Real/OP_String/OP_Blob/OP_Null，参数是常量值、目标是寄存器号 —— 常量不碰任何表，所以指针与长度直接内嵌在指令里。
+
+一次 ExprCodeTarget 处理列值：发 OP_Column 指令，参数包含列号与表游标号（iTable），结果进目标寄存器。这一步以「游标当前指着的行」为前提 —— 游标必须已经被前面的代码定位好。
+
+一次 ExprCodeTarget 处理函数调用：先把每个实参各自 ExprCode 到一段连续寄存器（寄存器基址 r1），然后发 OP_Function / OP_PureFunc，参数包含函数指针与寄存器基址；结果写回目标寄存器。
+
+一次比较运算：生成 OP_Eq/OP_Lt 之类，结果是一个布尔值写进寄存器，或者带「两路跳转」的版本直接把控制流交给 ifTrue/ifFalse。
+
+### 一次 OP_Column 的取值
+
+发 OP_Column 之前，游标（iTable）必须已经指向当前行 —— 这一点由外层代码保证（例如扫描循环先 OP_Rewind / OP_Next）。OP_Column 从游标所指行的第 iColumn 列读出 Mem，写进目标寄存器；若列的类型是整数则只放整数，文本/Blob 则可能带指针。
+
+### 一次函数的实际生成
+
+函数调用：发 OP_Function 之前先把每个实参按顺序 ExprCode 到 base+0、base+1…；函数对象（FuncDef）里带 xSFunc 指针、nArg（参数个数）、retType 等。OP_Function 的 P1 是结果寄存器、P4 是函数指针、P2 是参数基址、P3 是参数个数 —— 看指令表就能对上。
+
+### 一次 NOT 与短路
+
+逻辑 NOT 由一个字节的语气标记区分：发 OP_Not 或带 jump 的版本。AND/OR 的短路：先算左值到某寄存器；OUT 是 boolean 时前面已消去 NULL —— Otherwise 由 OP_If/OP_IfNot 跳过去决定要不要算右值。
+
+### 一次类型亲和性的传递
+
+affExpr 决定比较时是否做类型转换（整数列 vs 文本）。代码生成时这一信息被传给比较指令的 P4 或操作码变体（例如 OP_Eq 带 aff 参数）。常量与列值两条路径的亲和性来源不同：常量按字面类型；列的亲和性来自列声明。
+
+## 边界与常见误解
+
+不负责外层查询规划（D 组）、不负责子查询特有的代码路径（C04）。
+
+边界：比较与逻辑运算是「默认两路求值再比较」，短路只是在生成时对逻辑运算符专门处理；这一层的选择体现的是「易读」而不是「最省指令」。
+
+- 本页不讲什么
+
+外层查询规划（D 组）、子查询与 IN 特有的代码路径（C04）。
+
+- 比较运算是默认两路求值
+
+代码生成默认先算左边、再算右边、再比较 —— 「短路」只对逻辑运算符专门处理。这使表达式生成更易读，但有时多算了一个操作数。
+
+- 短路的语义只对 AND/OR 有意义
+
+AND 左假即假、OR 左真即真 —— 只有这两种能提前放弃右操作数。短路跳转用 OP_If/OP_IfNot + 一个「跳过去」的地址。
+
+- 常量折叠是另一层的事
+
+表达式树里 2+3 会不会在编译期变成 5，那是优化器（D 组）的工作；本页的代码生成只负责把节点变成指令，不做常量折叠。
+
+- 寄存器溢出
+
+寄存器数组在 prepare 时定长；若代码生成需要更多，会重新分配——寄存器是 VDBE 的内部缓冲，不涉及磁盘。
 
 ## 机制是什么
 
