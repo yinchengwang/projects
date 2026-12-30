@@ -2,7 +2,7 @@
 project: sqlite
 feature: alter-table
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/alter.c
     symbols: [sqlite3AlterRenameTable, sqlite3AlterRenameColumn, sqlite3AlterBeginAddColumn, sqlite3AlterFinishAddColumn, sqlite3AlterDropColumn]
@@ -10,9 +10,161 @@ refs:
 
 # ALTER TABLE
 
+<figure class="wiki-viz" data-viz="sqlite-n01-alter-table" data-kind="flow-chart" data-title="SQLite ALTER TABLE：改写 CREATE TABLE 文本的四种形态"></figure>
+
 ## 一句话职责
 
+ALTER TABLE 是 SQLite 里唯一能改既有表模式的语句。它的策略非常直接：一个表的全部定义就是 sqlite_schema 里的一行（type=table、name、tbl_name、rootpage、sql）—— 于是「改模式」就是改 sql 字段的 SQL 原文，再重新解析它。
+
+场景一：RENAME TO —— 不动 B-tree，只改 sql 文本里的表名与 name/tbl_name 列（还要改 sqlite_sequence 里的表名）。
+
+场景二：ADD COLUMN —— 不动既有行；把列定义插进 CREATE TABLE 的括号里，旧行读出时新列取默认值。
+
+场景三：DROP COLUMN —— 既改 sql 文本，又必须逐行重写 B-tree 记录（把被删列字段从每条 record 里抠掉）。
+
+这一页讲三件事：改 sql 文本的策略（机制）、五个 parser 动作（实现）、以及改名时的连带影响（边界）。
+
 `ALTER TABLE` 是 SQLite 里唯一能改动既有表模式的语句家族，它不新建表、不改表，而是**改写 `sqlite_schema`（`sqlite_master`）里那条 `CREATE TABLE` 文本**，再让数据库重新解析这段文本；只有 `ALTER TABLE ... DROP COLUMN` 还会额外重写底层 B-tree 的行记录。
+
+## 先讲个场景
+
+### 为什么改模式就是改 SQL 文本
+
+SQLite 的表并不把定义拆成「列数组 + 约束对象」的结构化描述存进文件 —— 它存的就是原始的 CREATE TABLE 语句（sqlite_schema 的 sql 列）。运行时再解析这段文本得到内存结构。所以任何 ALTER 只要改了定义，就必须改这段文本，再让它重新解析。
+
+### 为什么 DROP COLUMN 要重写记录
+
+SQLite 的 record 是「列值序列」：第 i 个字段就是第 i 列的值（由记录头里的 type 与长度判断边界）。删掉中间一列 → 后面所有字段的位置都要前移。所以 DROP COLUMN 不能只改文本，要逐行重新编码每条记录。
+
+### 「不开新表」的迁移代价
+
+要改列类型、改约束，SQLite 没有直接的 ALTER —— 只能「建新表 + 搬数据 + 删旧表 + 改名」。ALTER LINEAR 的四形态覆盖了最常见的变体（改名、加列、删列）。
+
+### 场景四：RENAME COLUMN
+
+把 CREATE TABLE t(a, b) 的 b 改名叫 bb：只改 sql 文本里那个 token，B-tree 不动；旧数据里的字段位置也不动 —— 只是以后引用它用新名字。
+
+### 场景五：视图引用了被改名的表
+
+一条视图 CREATE VIEW v AS SELECT * FROM t 在 t 改名后会自动跟着改（SQLite 把 schema 里每段 sql 重新解析，替换提到旧名的 token）—— 否则视图就会失效。
+
+## 数据结构长什么样
+
+sqlite_schema（sqlite_master）的一行：type、name、tbl_name、rootpage、sql。表的「定义」就是 sql 文本。sqlite_sequence 是 AUTOINCREMENT 表的序列（name、seq）—— RENAME TO 时要一起改它的 name。
+
+行记录是「列值的序列」而不是「列名 → 值」的映射：所以加一列只需让旧记录短一截（缺的字段取默认值）；删一列则必须重排每个字段 —— 这就是 DROP COLUMN 要重写的原因。
+
+模式里所有引用旧名字的对象：视图、触发器、索引、外键 —— 它们的 sql 文本都要同步改。
+
+边界：本页讲 ALTER 的四种形态与它们的代价。
+
+### sqlite_schema 的 5 列
+
+type（table/index/view/trigger）、name（对象名）、tbl_name（所属表名 —— 索引与触发器挂在这张表上）、rootpage（根页号）、sql（建表/建索引的语句原文）。ALTER 改的就是这一行的 name/tbl_name/sql。
+
+### sqlite_sequence 表
+
+AUTOINCREMENT 表的序列：name（表名）、seq（最后一个 rowid）。RENAME TO 要把它的 name 也改掉 —— 否则序列对不上。
+
+### 列定义文本的结构
+
+CREATE TABLE 的括号里是「列定义逗号分隔」：列名、类型、约束（NOT NULL/DEFAULT/UNIQUE/CHECK/PRIMARY KEY）。ADD COLUMN 要在末尾插入「, 列定义」—— 所以改文本要做字符串拼接（在括号之前）。
+
+### 内存中的 Table 上的标记
+
+ALTER 之后内存的 Table 结构（aCol 等）要同步更新：改名要更新列名、加列要在 aCol 里加一个新列项。这些由 sqlite3AlterBeginAddColumn / FinishAddColumn 配合 Parse 里的 pNewTable 做。
+
+### Token 化后的 SQL 文本
+
+qlite3AlterRenameTable 不能简单做字符串替换（会把同名的列或子串改坏）—— 它先把 sql 字段 token 化成 Token 数组，找到目标表名的 token 位置再拼回新文本。所以在数据层面，改名是一次「token 级编辑」。
+
+### 索引与视图的 sql 文本
+
+索引的 CREATE INDEX 语句、视图的 CREATE VIEW 语句同样存在 sqlite_schema 的 sql 列。改名表时，这些对象的 sql 里引用的旧表名也要一起改 —— 否则视图会失效。
+
+### Expr 节点与列号
+
+程序里的 Expr 引用列用的是列号（表内序号），不是列名 —— 所以 ADD COLUMN 只是往 Table.aCol 数组尾部加一个新 Col 对象；已有 Expr 的列号不变，这是「加列不动数据」能成立的依据。
+
+### Table.aCol 与 schema cookie
+
+内存里的 Table.aCol 是列数组（列名、类型、notNull、默认值）。ALTER 后重新解析会重建这个数组。另外 sqlite_schema 的 schema cookie 会递增 —— 准备语句发现 cookie 变了就自动重编译，这就是「改表后旧语句失效」的机制。
+
+### Schema 与内存里的模式对象
+
+解析 sqlite_schema 得到内存的 Schema（表、索引、视图、触发器的哈希与链表，带 pTable 的 Table 对象）。ALTER 改的是磁盘上的 sql 文本 + 让内存 Schema 重载。
+
+### 表的根页不随改名移动
+
+ALTER 之后 Table.tnum（根页号）不变 —— 数据始终在老位置，变的只是「用什么 SQL 文本去描述它」。
+
+## 一次操作里数据怎么变
+
+一次 RENAME TO：改 sqlite_schema 里这一行的 name、tbl_name（sql 里的表名也要改）；更新 sqlite_sequence；然后「重新 parse 整个 schema」把别的对象里对旧表名的引用改掉。
+
+一次 ADD COLUMN：查约束（新列必须是 NULL 默认可改、不能是主键/唯一等）；把列定义文本插进 CREATE TABLE 的括号里；旧的 record 不带这一列（取默认）。
+
+一次 DROP COLUMN：走 sqlite3AlterDropColumn；检查没有依赖（不能删被索引/约束用到的列）；然后逐行重写 B-tree 记录（把该列字段去掉）。
+
+一次 RENAME COLUMN：改 sql 文本里的列名（只改定义位置）—— 别的对象里的引用也由重 parse 整个 schema 来改。
+
+### 一次 RENAME TO 的六个步骤
+
+① 找到 sqlite_schema 里那一行（按表名）；② 校验 name 不重名；③ 改 name 列与 sql 文本里表名（CREATE TABLE 后的标识符）；④ 改 tbl_name 列；⑤ 改 sqlite_sequence 里该表的 name；⑥ 重 parse schema 改所有引用（视图/触发器/外键里的文本）。
+
+### 一次 ADD COLUMN 的两段
+
+语法解析阶段（parse.y 的 carglist）调 sqlite3AlterBeginAddColumn 把列加进内存表结构；然后语句完成时调 sqlite3AlterFinishAddColumn：把新列定义文本插进 sqlite_schema 的 sql 里、更新 SQL 文本。
+
+### 一次 DROP COLUMN 的重写
+
+检查：这一列不能被索引、主键、约束、生成列用到（否则报错）。之后逐行读记录、把被删列字段去掉、重新编码、写回（sqlite3Btree插入）；整表的记录长度因此变小。
+
+### 一次 RenameColumn 的引用改动
+
+列名改了 —— 所有用到「表.列」的地方（索引定义、CHECK 约束、视图里）都要改。做法仍是：重 parse 整个 schema，找出引用旧列名的 token 替换。
+
+### 一次 ADD COLUMN 的完整路径
+
+解析到 ADD COLUMN → 检查已有行是否满足新列的约束（若新列有 NOT NULL 且无默认值）→ 把列定义文本插进 CREATE TABLE 括号末尾 → 重写 sqlite_schema 的 sql → schema 版本号递增 → 重新解析。旧行不动：读旧行时缺的那个字段按默认值解释。
+
+### 一次 DROP COLUMN 的完整路径
+
+解析到 DROP COLUMN → 检查该列是否被索引/约束引用（被引用就拒绝）→ 改 sql 文本 → 逐行读 B-tree 记录、把该列字段删掉、重新编码写回 → 所有索引按新记录重建。这就是唯一动数据的 ALTER。
+
+## 边界与常见误解
+
+四种形态以外的（例如改列类型、改约束）SQLite 不支持 —— 只能用 VACUUM/建新表迁移。
+
+边界：ALTER 有编译开关（SQLITE_OMIT_ALTERTABLE）可以完全关掉。
+
+- 不支持的模式变更
+
+改列类型、加/删约束（除加列自带约束）都不支持 —— 只能建新表搬数据。SQLite 不提供「ALTER COLUMN TYPE」。
+
+- ALTER 不能撤销
+
+没有「ALTER ... UNDO」。一旦改了 sqlite_schema 与记录就落地了（可回滚的是事务，不是语句）。
+
+- 视图与触发器里的引用是文本
+
+视图是「保存的 SELECT 文本」；改名要改它。否则视图引用旧名字 → no such table。
+
+- ADD COLUMN 的限制
+
+新列不能是 PRIMARY KEY/UNIQUE，默认值必须是常量（不能是 CURRENT_TIME 之类）—— 这样旧记录无需重写即可视为「该列为默认值」。
+
+### 改名不会自动改存储
+
+RENAME TO 只改了模式与 sqlite_schema，B-tree 页位置不变（rootpage 还是那个）。表名变了，数据原地不动。
+
+### 加列不能加 NOT NULL 默认值之外的限制
+
+如果新列有 NOT NULL 而没给 DEFAULT，已有行会违反约束 —— SQLite 直接报错拒绝，不会去重写全部旧行。
+
+### 改列类型/约束做不到
+
+ALTER TABLE 没有改列类型的形态，只能建新表、搬数据、扔旧表、改名（重建模式）。这是 SQL 层面同旧版 SQLite 的限制。
 
 ## 机制是什么
 
