@@ -2,7 +2,7 @@
 project: sqlite
 feature: group-by-and-aggregate
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/expr.c
     symbols: [sqlite3ExprAnalyzeAggList, sqlite3ExprAnalyzeAggregates]
@@ -10,9 +10,173 @@ refs:
 
 # 分组与聚合
 
+<figure class="wiki-viz" data-viz="sqlite-d05-group-by-and-aggregate" data-kind="flow-chart" data-title="SQLite 分组与聚合：AggInfo 两张表与聚合分析"></figure>
+
 ## 一句话职责
 
+SELECT a, max(b) FROM t GROUP BY a 里要算清三件事：哪些表达式是分组键（a）、哪些调用是聚合函数（max）、每个聚合函数读哪些列（b）。编译期把它们算进 AggInfo 的 aCol[] 与 aFunc[] 两张表，后续代码生成再把分组键取到排序索引里、把聚合调用翻成 OP_AggStep / OP_AggFinal。
+
+场景一：没有 GROUP BY。整表是一组 —— 扫完所有行后一个 OP_AggFinal 得到结果。
+
+场景二：有 GROUP BY。分组键进排序器（或临时表），按序分组；每组结束时调 OP_AggFinal。
+
+场景三：同一个源列被多个聚合函数引用 —— aCol 里的那一槽被共享（不重复登记）。
+
+这一页讲三件事：三个阶段与 AggInfo（机制）、分析阶段怎么填表（实现）、以及聚合函数本体（L 组）的边界（取舍）。
+
 分组与聚合在编译期把「哪些表达式是分组键」「哪些调用是聚合函数」「每个聚合函数要读哪些列」这三件事算清楚，结果写进 `AggInfo` 结构里的 `aCol[]` 与 `aFunc[]` 两张表，供后续代码生成阶段把分组键取到排序索引里、把聚合调用翻译成 `OP_AggStep` / `OP_AggFinal`。
+
+## 先讲个场景
+
+### 为什么要在编译期分析聚合
+
+聚合函数不是「遇到就调」的函数 —— 它有状态（累加器）：每行调一次 step，然后 finalize 一次。要在编译期定的是：这个查询里有哪些聚合函数、每个的累加器放哪个寄存器、输入来自哪些列。这些定下来，运行时的代码就只是 OP_AggStep 的循环。
+
+### 分组键（GROUP BY）与聚合函数的配合
+
+GROUP BY a 表示「按 a 的值分组」。编译期把 a 的表达式登记进 pGroupBy，并把它加入排序索引的键 —— 于是排序之后相同的 a 值连在一起，每组结束时 finalize。分组键也可以出现在 SELECT 列表里 —— 因为它们对同一个组的值恒定。
+
+### 场景四：聚合出现在 WHERE 里
+
+SELECT * FROM t WHERE count(*)>1 —— 聚合在 WHERE 里不合法（misuse of aggregate）。这个检查靠 NameContext 的 NC_HasAgg 与 walker 的上下文：解析到聚合调用时发现当前不在合法的聚合位置，报错。
+
+### 场景五：聚合里再嵌聚合
+
+SELECT max(count(*)) FROM t —— 聚合函数不能嵌套（misuse of aggregate）。分析阶段在遇到聚合节点后会带着「已在聚合内」的标记继续走 —— 再遇到聚合就报错。
+
+## 数据结构长什么样
+
+AggInfo（定义在 sqliteInt.h）：aCol[] 是用到的源表列（每项记录 table、iColumn、寄存器号、affinity 等）；aFunc[] 是聚合函数（每项是 FuncDef 指针、寄存器区等）；另有 pGroupBy（分组键列表）、nSortingColumn（排序列数）、iFirstReg（累加器寄存器区起点）。
+
+AuxInfo 是辅助：在 expr.c 与 select.c 之间传递（pAggInfo 等）。
+
+聚合函数的定义（FuncDef）里有 xSFunc（步进）、xFinalize（收尾）两个函数指针 —— 用于区分「是聚合函数」：聚合函数的 xSFunc 是 step、xFinalize 是 finalize 的签名。
+
+边界（条目 boundary）：负责 GROUP BY/HAVING 的分组键提取与聚合累加器的组织；不负责聚合函数本身的实现（L 组）、不负责排序的执行（D06）。
+
+### AggInfo 的字段
+
+AggInfo（sqliteInt.h）：aCol[]（AggInfo_col 数组：iTable、iColumn、iSorterColumn、在 aFunc 里引用的 regCol 等），nAccumulator（累加器个数），aFunc[]（AggInfo_func 数组：pFunc、regAccum、regAccumFinal 等），iFirstReg，nColumn，pGroupBy，nSortingColumn，list。
+
+### AggInfo_col 与 AggInfo_func
+
+AggInfo_col 描述一个用到的源列：pTab、iTable（表游标）、iColumn（列号）。AggInfo_func 描述一个聚合函数：pFunc（FuncDef），pFExpr（表达式节点），iDistinct 的寄存器，以及累加器寄存器地址。
+
+### FuncDef 怎么表明它是聚合函数
+
+FuncDef 上有 xSFunc（步进）与 xFinalize（收尾）两个函数指针；聚合函数的 xFinalize 非空 —— 这区分了普通函数与聚合函数。此外 nArg（参数个数）与 funcFlags（SQLITE_FUNC_* 标志）也对判断有帮助。
+
+### NameContext 与聚合查询
+
+如果表达式含聚合，NameContext 的 ncFlags 里置 NC_HasAgg —— 这会被 walker 和 select 层用来做合法性检查（聚合不能出现在 WHERE 里等）。
+
+### AggInfo 里的寄存器号
+
+AggInfo 不只记录「是什么」，还记录「在哪」：每个聚合函数的累加器对应一个寄存器号（regAccum），聚合上下文在哪（iFirstReg 起的连续区）。所以 aFunc[] 的槽位同时是「函数」和「它的寄存器地址」。
+
+### AggInfo 上的 list（HAVING）
+
+AggInfo 的 list 是 ExprList 指针 —— 指向包含聚合的表达式列表（通常就是 HAVING 列表）。分析时这里会被逐个处理。
+
+### pGroupBy 与 nSortingColumn
+
+pGroupBy 是 GROUP BY 项列表（ExprList）：分析阶段只关心它的表达式；nSortingColumn 是其中的列数 —— 在代码生成时排序器用它决定键有几项。
+
+### 聚合上下文怎么存
+
+聚合的上下文（accumulator）是几个连续的寄存器：每个聚合函数一组（由 iFirstReg 起算）。第一个寄存器是 Mem 里的「初值/当前累计」；OP_AggStep 每次往里加；OP_AggFinal 把它转成结果。
+
+### AggInfo_col 里的 iSorterColumn
+
+AggInfo_col 里 iSorterColumn 记录这个列在排序器里的列序 —— 代码生成时从这个序号把值取出来喂给 OP_AggStep。
+
+### AggInfo 的 nColumn 与 nAccumulator
+
+nColumn 是普通列数（含分组键）；nAccumulator 是累加器个数。iFirstReg 是「累加器区的起点」。代码生成用这三个数算出各槽位寄存器号。
+
+### 聚合函数的 FuncDef 标志
+
+除了 xFinalize 非空，FuncDef 的 funcFlags 还有 SQLITE_FUNC_* 位；分析时按它判断「是否是聚合」。COUNT 之类的内置函数与用户自定义（sqlite3_create_function_v2 注册）同样走这条路。
+
+## 一次操作里数据怎么变
+
+一次分析：sqlite3ExprAnalyzeAggregates(pParse, pExpr) 用 Walker 遍历表达式树，expr 回调是 analyzeAggregate：遇到聚合函数（FuncDef 上带 xFinalize / 有 SQLITE_FUNC_ACT_COUNT 之类标志）就登记进 aFunc[] 并分配上下文寄存器；遇到对源表列的引用就登记进 aCol[]（已登记过则复用）。
+
+一次分组键的收集：像 a 这样的 GROUP BY 项按表达式（而不是列名）进 pGroupBy；与 SELECT 列表的项对照，确认它出现（SQLite 要求 GROUP BY 的项能在结果里找到）。
+
+一次寄存器分配：assignAggregateRegisters 在 select.c 里给每个聚合上下文分配寄存器区（iFirstReg 起），aAggInfo 的 iFirstReg 指向起点。
+
+一次代码生成：updateAccumulator 对每条记录，为每个聚合函数发 OP_AggStep 指令（参数是上下文寄存器、FuncDef、值）；一组结束时发 OP_AggFinal 得到结果。
+
+### 一次 HAVING 的处理
+
+HAVING 条件在分组完成后求值：代码生成里 HAVING 的表达式用到聚合函数时，直接读已算好的聚合结果寄存器（OP_AggFinal 的输出）。否则 HAVING 就是普通表达式。
+
+### 一次 DISTINCT 聚合
+
+COUNT(DISTINCT x)：聚合函数的参数要先去重 —— 代码生成用一张 ephemeral 表收集 x 的不同值（DISTINCT 的寄存器），再喂给聚合步进。
+
+### 一次「没有 GROUP BY 的聚合」
+
+SELECT count(*) FROM t：整个表是一组。生成代码先初始化上下文、每行 OP_AggStep、最后 OP_AggFinal。若表是空的，count 的初始值是 0（函数定义里的初值），所以结果仍为一行。
+
+### 一次聚合与 ORDER BY
+
+SELECT a, sum(b) FROM t GROUP BY a ORDER BY a：GROUP BY 的键通常就是排序键（pGroupBy 的列序），所以排序器可以省掉 —— where.c 回报 nOBSat，最终是否用排序器由 SELECT 层决定。
+
+### 一次 sqlite3ExprAnalyzeAggregates 的 walk 过程
+
+Walker 的 xExprCallback 是 analyzeAggregate：对每个 TK_FUNCTION 节点检查 FuncDef（xFinalize 非空即聚合）→ 登记 aFunc 并分配上下文 → 对实参继续走（实参里引用列 → 登记 aCol）。数组扩容（aCol 与 aFunc 的 n 与 nAlloc）也是这一步。
+
+### 一次 aCol 的复用
+
+同一个源列（同一 table+column）被多个聚合引用时：分析时发现已存在，就不新增槽位而是把下标返回给调用点 —— 这样 aCol 里不会有重复项。OP_AggStep 的参数用这个下标取列值。
+
+### 一次 AggFinal 的时机
+
+每结束一个组（分组键变化时，或扫描结束时）发一次 OP_AggFinal 把上下文转成结果；之后该组的输出（含各聚合结果）被 OP_ResultRow 送出。组与组之间上下文要重置（重新初始化一次）。
+
+### 一次「重新计数的聚合」
+
+当 SELECT 里有多个聚合、又带 DISTINCT 时，每个聚合函数的上下文与 DISTINCT 的临时表都要分开 —— 分析阶段为每个函数登记各自的 aFunc 项，使寄存器划分互不干扰。
+
+## 边界与常见误解
+
+不负责聚合函数本身的实现（L 组 func.c）、不负责排序的执行（D06）。
+
+边界：本页讲第一行「分析」—— 累加器怎么排（select.c 的 assignAggregateRegisters）与函数体怎么执行（L 组）都是别页的事。
+
+- 本页不管什么
+
+聚合函数本身的实现（L 组 func.c）、排序的执行（D06）不在本页。
+
+- 分组键必须能被当作排序键
+
+GROUP BY 的项在代码生成里被放进排序索引；若它是表达式，要把它作为那一项的表达式算好。这与「允许 GROUP BY 任意表达式」是一致的。
+
+- 聚合函数不能在 WHERE 里
+
+sqlite3ResolveExprNames 在 WHERE 里遇到聚合会报错（misuse of aggregate）。这个检验靠 NameContext 的 NC_* 标志与 walker 的上下文 —— 是本页机制的一部分。
+
+- 只有 DISTINCT 的聚合才需要临时表
+
+普通聚合只是累加器；只有 COUNT(DISTINCT x) 这类要在函数调用前先去重，才需要 ephemeral 表。
+
+### 聚合函数与 NULL
+
+SUM 对全 NULL 的组返回 NULL；COUNT(*) 数行数（不看 NULL）；COUNT(x) 只数非 NULL 的 x。这些行为是 L 组函数体的定义 —— 本页不管。
+
+### 聚合查询的空表
+
+ SELECT count(*) FROM t 空表时仍返回一行（0）；SELECT max(x) FROM t 空表返回 NULL。分析阶段不处理这些 —— 它们由函数的初值与 finalize 决定。
+
+### 聚合语句里不能有裸列
+
+SELECT a, count(*) FROM t（没有 GROUP BY）：a 不是聚合，也不是分组键 → 报错 misuse of aggregate 或 ambiguous column。数据源分析阶段会抓这个错。
+
+### GROUP BY 与排序
+
+GROUP BY 会隐含排序（SQLite 在没有 ORDER BY 时按分组键的顺序输出）。若 GROUP BY 的键能由索引满足，就不需要排序器 —— 这个判定同 D06 的 nOBSat。
 
 ## 机制是什么
 
