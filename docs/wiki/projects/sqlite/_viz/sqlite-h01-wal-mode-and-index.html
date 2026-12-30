@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SQLite WAL 模式与索引文件：-wal、-shm 与 wal-index</title>
+<!-- viz: project=sqlite feature: wal-mode-and-index
+ source: src/wal.c#sqlite3WalOpen
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">SQLITE / WAL / SHM</div>
+<h1>WAL 模式与索引文件：三个文件、136 字节头与八把锁</h1>
+<p class="sub">开 WAL 要判 VFS 能力、关 WAL 要拿排他锁；-shm 是把 wal-index 映射进来的共享内存，四个哈希页加两个头部，读者在它上面协商快照。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {t:'1. 开 WAL：Pager 判能力，WAL 层建对象',c:['sqlite3PagerOpenWal 先排除临时库与已打开 WAL（pWal 非空）','sqlite3PagerWalSupported：非 noLock，且独占模式或 VFS iVersion>=2 带 xShmMap','能力不足 SQLITE_CANTOPEN，不进入 WAL；否则关掉 jfd，调 pagerOpenWal'],mid:'pagerOpenWal 独占模式先取 EXCLUSIVE 锁，再调 sqlite3WalOpen，最后 pagerFixMaplimit',foot:'成功置 journalMode = PAGER_JOURNALMODE_WAL，eState = PAGER_OPEN。',n:'已存在 -wal 的库经 pagerOpenWalIfPresent：非空库调 sqlite3PagerOpenWal，空库删 -wal。'},
+ {t:'2. -wal 文件与 Wal 对象：bNoShm 决定索引放哪',c:['sqlite3WalOpen 一次分配 sizeof(Wal)+szOsFile，pWalFd 安置在尾部','exclusiveMode = bNoShm ? WAL_HEAPMEMORY_MODE(2) : WAL_NORMAL_MODE(0)','设备带 SEQUENTIAL 则 syncHeader=0，带 POWERSAFE_OVERWRITE 则 padToSectorBoundary=0'],mid:'函数开头的 assert 钉住 WalIndexHdr 48、WalCkptInfo 40、WALINDEX_HDR_SIZE 136',foot:'失败走 walIndexClose、关 pWalFd、释放对象；*ppWal 保持未改。',n:'readLock 初值 -1 表示未持有读者锁；readOnly = WAL_RDONLY 由 VFS 回填的 flags 决定。'},
+ {t:'3. 索引页与哈希表：WALINDEX_PGSZ = 32768',c:['walIndexPage 先查 apWiData 缓存，未覆盖才 walIndexPageRealloc','重分配 apWiData：sqlite3Realloc 按 (1+iPage) 个指针放大，新增区间清零','共享内存模式调 xShmMap，堆内存模式 malloc 一页 32768 字节'],mid:'HASHTABLE_NPAGE 4096（2 的幂），NSLOT 8192，HASH_1 383；首块只有 HASHTABLE_NPAGE_ONE 4062 个槽',foot:'xShmMap 返回 SQLITE_READONLY 时置 WAL_SHM_RDONLY 并改写成 SQLITE_OK。',n:'walIndexHdr 取首块首地址，walCkptInfo 取偏移 sizeof(WalIndexHdr)/2 处。'},
+ {t:'4. 读事务与关闭：重试节奏、降级与排他锁',c:['walBeginReadTransaction 反复调 walTryBeginRead 直到不是 WAL_RETRY（=-1）','前 5 次不睡；第 6 次睡 1 微秒；第 10 次起 (cnt-9)^2*39，共 100 次上限','收到 SQLITE_READONLY_CANTINIT 就置 bShmUnreliable=1 改用私有堆内存索引'],mid:'WALINDEX_MAX_VERSION = 3007000，与 WAL_MAX_VERSION 同值',foot:'sqlite3PagerCloseWal 取 EXCLUSIVE 锁后调 sqlite3WalClose：检查点成功再按 PERSIST_WAL 决定删 -wal 或截断。',n:'WAL_NREADER = SQLITE_SHM_NLOCK-3 = 5，读锁编号是 3+I，锁字节从偏移 120 起。'}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>

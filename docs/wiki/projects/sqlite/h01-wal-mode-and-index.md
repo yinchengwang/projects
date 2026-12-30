@@ -2,7 +2,7 @@
 project: sqlite
 feature: wal-mode-and-index
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/wal.c
     symbols: [sqlite3WalOpen, sqlite3WalClose, sqlite3WalBeginReadTransaction]
@@ -12,9 +12,117 @@ refs:
 
 # WAL 模式与索引文件
 
+<figure class="wiki-viz" data-viz="sqlite-h01-wal-mode-and-index" data-kind="flow-chart" data-title="SQLite WAL 模式与索引文件：-wal、-shm 与 wal-index"></figure>
+
 ## 一句话职责
 
 该机制负责 WAL 模式的开启与关闭、WAL 文件本身以及其共享内存索引（wal-index，即 `-shm` 文件）的建立与映射；帧的写入与读回（h02）、帧回写进数据库并截断 WAL 的检查点（h03）不在本页范围内。
+
+## 先讲个场景
+
+执行一句 PRAGMA journal_mode=WAL，磁盘上就多出两个文件：-wal —— 预写日志，记录每一次提交的帧；-shm —— 共享内存索引（wal-index），让多个进程能在同一份映射上协调「谁在写、谁在读、读到第几帧」。
+
+场景一：应用从回滚日志模式切到 WAL。sqlite3PagerOpenWal 先问 VFS「支不支持共享内存」，再调 sqlite3WalOpen 打开日志文件、分配 Wal 对象；这一步同时决定索引是走 mmap 的共享内存还是进程内的堆内存（独占锁模式下 -shm 被省掉）。
+
+场景二：读者开始一个读事务。sqlite3WalBeginReadTransaction 会反复尝试拿到某个读锁，失败就按退避节奏重试；拿到之后，读者看到的是「某个帧号之前」的快照，后续写者继续追加帧也不会影响它。
+
+场景三：切回 DELETE 模式。sqlite3PagerCloseWal 先取数据库的 EXCLUSIVE 锁（别的连接会挡住它），检查点成功后按 PERSIST_WAL 决定删掉 -wal 还是截断它。
+
+这一页讲三件事：三个文件与 136 字节索引头的布局（机制）、打开与关闭的流程（实现）、以及快照与锁这些读事务的细节。
+
+### 为什么 WAL 模式需要 -shm 这个文件
+
+回滚日志模式里每个连接轮流读写数据库文件，靠的是文件系统的字节锁。WAL 让读者不再阻塞写者：写者往 -wal 追加帧，读者按帧号读旧版本。要做到这一点，多个连接必须共享一份「当前帧号、页号到帧的映射、谁在写」的状态 —— 这就是 -shm 的作用。它不是数据库的持久化内容，所以崩溃后不需要它。
+
+### 一次模式切换的完整流程
+
+PRAGMA journal_mode=WAL 最终调用 sqlite3PagerOpenWal。Pager 层先确认这个 VFS 提供了 xShmMap（共享内存映射的方法），然后关掉回滚日志句柄、调用 sqlite3WalOpen 打开 -wal 文件并分配 Wal 对象。此时 pWal->hdr 还是空的，真正的索引头由第一次读事务去读（或恢复）。
+
+## 数据结构长什么样
+
+相关常量与结构：
+
+- **WalIndexHdr（48 字节）**：索引头的两份拷贝里的第一份，含 iVersion、mxFrame 等字段；`assert(48 == sizeof(WalIndexHdr))`。
+- **WalCkptInfo（40 字节）**：检查点信息，含 nBackfill（已回填到主库的帧数）、aLock 等；与两份头一起占 WALINDEX_HDR_SIZE = 136 字节。
+- **索引页（WALINDEX_PGSZ = 32768）**：一个哈希表（ht_slot 槽 × HASHTABLE_NSLOT 8192）加一段页号数组（u32 × HASHTABLE_NPAGE 4096）。首个索引块被头部挖掉约 136 字节，只容纳 HASHTABLE_NPAGE_ONE = 4062 个槽。
+- **锁**：WAL_WRITE_LOCK(0)、WAL_CKPT_LOCK(1)、WAL_RECOVER_LOCK(2)、WAL_READ_LOCK(I) = 3+I；读者锁数 WAL_NREADER = SQLITE_SHM_NLOCK - 3 = 5。锁字节从 WALINDEX_LOCK_OFFSET = 120 起，正好 8 个。
+- **WAL 文件头**：WAL_HDRSIZE = 32 字节；每帧带 24 字节 WAL_FRAME_HDRSIZE 的帧头，正文是 pageSize 字节。
+- **Wal 对象**：pWalFd（文件句柄，尾随在结构体后）、hdr（最近读到的头）、apWiData 与 nWiData（索引页指针数组）、readLock（-1 未持锁）、exclusiveMode（0 普通 / 1 独占 / 2 堆内存）、bShmUnreliable、syncHeader、padToSectorBoundary。
+
+### 136 字节索引头怎么拼
+
+WALINDEX_HDR_SIZE = 136 = 两份 WalIndexHdr（各 48 字节）加一份 WalCkptInfo（40 字节）。首块索引页的布局是：头部（136 字节，挖掉了哈希表与页号数组的前 136 字节空间，所以首块只有 4062 个槽），之后是哈希表槽数组与页号数组。walIndexHdr 返回首块首地址，walCkptInfo 返回偏移 24 字节处（sizeof(WalIndexHdr)/2）—— 也就是两份头之后的位置。
+
+### 索引页：哈希表 + 页号数组
+
+每页 32768 字节 = HASHTABLE_NSLOT 个 ht_slot 槽（8192 × 4 字节）加 HASHTABLE_NPAGE 个 u32 页号（4096 × 4 字节）。哈希函数用 HASHTABLE_HASH_1 = 383 做步长，把页号散列到槽里；冲突时沿槽向后探测。页号数组把「第 i 帧对应的数据库页号」按帧序存放，查映射时先哈希表定位再核对页号。
+
+### 锁字节的布局
+
+索引头后面紧跟着 8 个锁字节，从 WALINDEX_LOCK_OFFSET = 120 起：WAL_WRITE_LOCK 在 120，WAL_CKPT_LOCK 在 121，WAL_RECOVER_LOCK 在 122，五个读锁 WAL_READ_LOCK(0..4) 在 123 到 127。每个字节是一个 sqlite3_shm 锁（VFS 的 xShmLock 用）。八把锁里只有一把写锁、一把检查点锁、一把恢复锁，其余都是读者锁 —— 所以多个读者可以同时持有不同的读锁。
+
+### Wal 对象里几个字段的含义
+
+hdr 是最近一次成功读到的 WalIndexHdr 副本（判断快照用）；readLock 是当前持有的读锁下标，-1 表示没持锁；nBackfill 在 WalCkptInfo 里，表示已经回填到主库的帧数；mxFrame 是 WAL 里最后一个有效帧号；iCallback / pCallback 在检查点时回调上层。exclusiveMode 三态：0 普通共享内存、1 独占、2 堆内存（bNoShm 时为 2）。
+
+### 帧与帧头
+
+WAL 文件以 32 字节的文件头开始（magic、版本 3007000、页大小、检查点序号、salt 等），之后是一帧一帧的记录：每帧先一个 24 字节的帧头（页号、已提交库大小 dbSize、salt 两份、校验和），后面跟 pageSize 字节的页内容。一帧里页号与 dbSize 都为 0 时是提交标记。整帧大小 = 24 + pageSize。
+
+### 哈希函数与槽位
+
+walHashGet 用 HASHTABLE_HASH_1 = 383 作为初始槽位：哈希值由页号乘 383 再与表长取模得到；冲突时线性探测下一个槽。槽里存的是「页号数组的下标」，0 表示空槽。哈希表只建在 wal-index 的共享内存页里，不写进 -wal 文件 —— 所以 -shm 可以丢弃后由 walIndexRecover 按 -wal 内容重建。
+
+### 读者与写者的锁状态
+
+WAL 有四类参与者：写者持 WAL_WRITE_LOCK 排他锁；检查点持 WAL_CKPT_LOCK；恢复者持 WAL_RECOVER_LOCK；读者各持一个 WAL_READ_LOCK(I) 的共享锁，I 表示它读的帧之后的「读标记」槽位（read-mark）。读标记记录在 WalCkptInfo 的 aReadMark[5] 数组里，共 WAL_NREADER = 5 项。
+
+## 一次操作里数据怎么变
+
+**一次开启（PRAGMA journal_mode=WAL）**：① sqlite3PagerOpenWal 排除 tempFile 与已开 WAL；② sqlite3PagerWalSupported 检查非 noLock 且有 xShmMap（或 exclusiveMode）；③ 关掉回滚日志句柄 jfd，调 pagerOpenWal；④ 独占模式先取数据库 EXCLUSIVE 锁；⑤ sqlite3WalOpen：sqlite3MallocZero 分配 Wal + 文件对象，以 READWRITE|CREATE|WAL 打开 -wal，按 bNoShm 定 exclusiveMode，按设备能力清两个标志；⑥ 成功置 journalMode = PAGER_JOURNALMODE_WAL。
+
+**一次读事务**：walBeginReadTransaction 循环调 walTryBeginRead；约第 6 次起开始 sleep，第 10 次起延迟 (cnt-9)*(cnt-9)*39 微秒，最多重试 100 次，超了返回 SQLITE_PROTOCOL。walIndexReadHdr 先 walIndexPage 映射首块；返回 SQLITE_READONLY_CANTINIT 就置 bShmUnreliable 并把 exclusiveMode 改成堆内存模式。之后 walIndexTryHdr 读两份头并验校验和，失败则取 WAL_WRITE_LOCK 重试，仍失败就 walIndexRecover 重建索引。
+
+**一次关闭 WAL**：sqlite3PagerCloseWal 发现 pWal 为空但 -wal 存在就先 SQLITE_ACCESS_EXISTS，取 SHARED_LOCK 并 pagerOpenWal；然后取 EXCLUSIVE 锁调 sqlite3WalClose：先做 PASSIVE 检查点，读 PERSIST_WAL，不保留就 isDelete=1，最后 walIndexClose（堆内存逐页 free / 否则 xShmUnmap）、关 -wal、删或不删。
+
+### 一次 walIndexPage 的取页
+
+walIndexPage(pWal, iPage, ppPage) 先看 pWal->apWiData[iPage] 是否已经映射过：有就直接返回指针。否则进 walIndexPageRealloc：它先用 sqlite3Realloc 把 apWiData 放大到 (1+iPage) 个指针并清零新区间，然后按模式取页 —— 堆内存模式 malloc 32768 字节，共享内存模式调 xShmMap(pDbFd, iPage, 32768, writeLock, addr)。返回 SQLITE_READONLY 时置 WAL_SHM_RDONLY 位并把错误码改成 OK，让只读 shm 能继续用。
+
+### 一次读锁的重试节奏
+
+walTryBeginRead 返回 WAL_RETRY（-1）时，walBeginReadTransaction 继续循环。walTryBeginRead 内部用 cnt 计数：前 5 次不 sleep；第 6 次 sleep 1 微秒；从第 10 次起是 (cnt-9)*(cnt-9)*39 微秒，第 100 次约 323 毫秒，全部加起来约 10 秒；超过 WAL_RETRY_PROTOCOL_LIMIT 100 次返回 SQLITE_PROTOCOL。这段数字说明「读锁被占用」是预期内的常态，不是错误。
+
+### 一次索引头的读与恢复
+
+walIndexReadHdr 先映射首块，失败（非只读降级）直接返回错误码。接着 walIndexTryHdr 读两份头并验校验和：失败时，若 bShmUnreliable 为 0 且只读 shm，取 WAL_WRITE_LOCK 共享锁重试一次；仍失败返回 SQLITE_READONLY_RECOVERY。否则取写锁（排他）重试，拿到锁时 writeLock 置 2，重试仍失败说明头损坏，调 walIndexRecover 重建索引并置 *pChanged = 1。最后检查 hdr.iVersion != WALINDEX_MAX_VERSION 就 SQLITE_CANTOPEN。
+
+### 一次检查点回填的入口
+
+sqlite3WalClose 先取数据库文件 EXCLUSIVE 锁成功才进删除流程：置 exclusiveMode 为 WAL_EXCLUSIVE_MODE，调 sqlite3WalCheckpoint(...SQLITE_CHECKPOINT_PASSIVE...)，把 wal 里的帧全部回填到主库。成功后读 SQLITE_FCNTL_PERSIST_WAL：不为 1 就 isDelete=1（后续删 -wal）；为 1 且 mxWalSize>=0 则 walLimitSize(pWal, 0) 把 WAL 截到 0 字节。
+
+### 一次全回填后的读锁选择
+
+walTryBeginRead 会比对 pInfo->nBackfill 与 pWal->hdr.mxFrame：相等说明 WAL 已经全部回填到主库。此时取 WAL_READ_LOCK(0) 的共享锁并再读一次头，若头已变化（写者走了）就说明快照不一致，需要重试。持 READ_LOCK(0) 是「完全忽略 WAL 文件、直接读主库」的记号 —— 这是读者能走的最快路径。
+
+### 一次模式切换的失败处理
+
+sqlite3PagerOpenWal 在能力不足时返回 SQLITE_CANTOPEN 且不改变状态；sqlite3WalOpen 失败时调 walIndexClose(pRet, 0)、关闭 pWalFd、释放 pRet，*ppWal 不动。sqlite3PagerCloseWal 若拿不到 EXCLUSIVE 锁就返回 SQLITE_BUSY，关闭日志连接这一步不发生。这些失败路径都保证「要么完成切换，要么保持原样」。
+
+## 边界与常见误解
+
+- **以为 -shm 里存着数据库内容**：它只是索引与锁，不存页内容，也不落盘 fsync；删掉它后下次打开会通过 walIndexRecover 重建。
+- **以为 VFS 不支持共享内存也能开 WAL**：sqlite3PagerWalSupported 要求 xShmMap 存在（或处于独占模式），否则 SQLITE_CANTOPEN，日志模式保持原值。
+- **以为只读挂载的设备不能开 WAL**：共享内存不可写时会退化成私有堆内存索引（bShmUnreliable），代价是看不到别的连接的新写入。
+- **以为关闭 WAL 不会阻塞**：sqlite3PagerCloseWal 需要 EXCLUSIVE 锁，其它连接没断开时拿不到锁，返回 SQLITE_BUSY。
+- **以为 WAL 模式的锁和回滚模式一样**：WAL 的写锁、检查点锁、恢复锁与五个读锁都编在 -shm 索引头后面的 8 个字节里。
+- **以为 wal-index 的大小是 4096 个槽**：每页哈希表 8192 个槽、页号数组 4096 项；首块因头部占位只剩 4062 项。
+- **以为读事务第一次失败就报错**：walTryBeginRead 会重试上百次，第一次挂 SLEEP 的延迟只有 1 微秒，后面的延迟是平方增长。
+- **以为 WAL 版本号是随便写的**：WALINDEX_MAX_VERSION 与 WAL_MAX_VERSION 都是 3007000，头里的 iVersion 不等就 SQLITE_CANTOPEN。
+
+### 只读媒体与不可靠共享内存
+
+只有 SQLITE_READONLY_CANTINIT（可打开但不可写、且无法确认有别的连接在维护它）才会触发降级：置 bShmUnreliable=1，exclusiveMode 改 WAL_HEAPMEMORY_MODE，此后读事务走 walBeginShmUnreliable，不再调 walIndexReadHdr。代价是这个连接看不到别的连接刚提交的内容。只有 xShmMap 返回低 8 位是 SQLITE_READONLY 时才置 WAL_SHM_RDONLY；恰好等于 SQLITE_READONLY 时把错误改成 OK。
 
 ## 机制是什么
 
