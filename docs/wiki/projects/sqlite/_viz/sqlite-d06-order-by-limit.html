@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SQLite 排序与 LIMIT：两条判定链与 pushOntoSorter 交点</title>
+<!-- viz: project=sqlite feature: order-by-limit
+ source: src/select.c#sqlite3CopySortOrder
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">SQLITE / SELECT / ORDER-LIMIT</div>
+<h1>排序与 LIMIT：两条独立的判定链，在 pushOntoSorter 处汇合</h1>
+<p class="sub">排序链看 ORDER BY 有几项能被索引直接满足（SortCtx.nOBSat）；截断链把 LIMIT/OFFSET 展开成寄存器与跳转。交点：排序器要不要为 LIMIT 提前裁剪。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {t:'1. 两条独立判定链，最后汇合',c:['排序链：ORDER BY 有几项能被索引直接满足 —— SortCtx.nOBSat，由 sqlite3WhereIsOrdered 回报','截断链：LIMIT/OFFSET 展开成哪几个寄存器、跳到哪个标签 —— Select.pLimit/pOffset 由 computeLimitRegisters 生成','交点：pushOntoSorter 里排序器要不要为 LIMIT 提前裁剪'],mid:'iLimit 取值规则：带 OFFSET 时按 LIMIT+OFFSET 条裁剪，否则按 LIMIT 条',foot:'边界：排序器实现（F 组 sorter）与索引扫描（F 组）不在本页',n:'两链在 codegen 阶段才汇合 —— 编译期确定，不是运行时决定'},
+ {t:'2. 排序键的表达：两个字段',c:['u.x.iOrderByCol：该 ORDER BY 项是结果集的第几列（1 基）；0 表示不是结果集列的引用','排序方向与 COLLATE 由另一字段独立记录','sqlite3CopySortOrder 把 ORDER BY 项归约成「结果集列引用 + 方向」'],mid:'ORDER BY 里的列可能「就是结果集第 N 列」—— 这是标准 SQL 的行为',foot:'复合 SELECT 被改写成子查询后，sqlite3ConvertedOrderByColl 补回 COLLATE 排序规则',n:'这两条规则在 select.c 里 —— 它们只做语法层面的归约'},
+ {t:'3. 索引能否直接满足顺序',c:['规划器（where.c）知道扫描用了哪个索引、索引列的次序是否匹配 ORDER BY','nOBSat = 已经被索引满足的前缀项数','剩下的项交给排序器 —— 若 nOBSat == 全部，直接不用排序器'],mid:'ORDER BY id 而扫描走 id 索引：nOBSat 满，无排序步骤（EXPLAIN 里无 USE TEMP B-TREE FOR ORDER BY）',foot:'排序方向（DESC）会影响「索引能否满足」的判定',n:'这里 SQLite 只消费回报；「怎么知道」是 WHERE 层的事'},
+ {t:'4. LIMIT/OFFSET 与排序器的裁剪',c:['LIMIT 与 OFFSET 被放进寄存器；每产出一行让计数器递减，归零就跳去收尾','带 OFFSET 时：前 offset 行被跳过、后面的才进结果','若排序器有序、且只需要前 N 条：排序器可以提前裁剪（pushOntoSorter 的 iLimit）'],mid:'Oracle 式的「先排完再截断」 vs 「边排边截断」：后者少处理很多行',foot:'OFFSET 也会让被截掉的行要先跳过 —— 所以取 iOffset+1 的规则',n:'LIMIT 0 会直接跳过整个查询体（没有任何行）'}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>

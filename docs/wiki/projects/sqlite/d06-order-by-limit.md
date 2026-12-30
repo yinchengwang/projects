@@ -2,7 +2,7 @@
 project: sqlite
 feature: order-by-limit
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/select.c
     symbols: [sqlite3CopySortOrder, sqlite3ConvertedOrderByColl]
@@ -10,9 +10,157 @@ refs:
 
 # 排序与 LIMIT
 
+<figure class="wiki-viz" data-viz="sqlite-d06-order-by-limit" data-kind="flow-chart" data-title="SQLite 排序与 LIMIT：两条判定链与 pushOntoSorter 交点"></figure>
+
 ## 一句话职责
 
+SELECT ... ORDER BY x LIMIT 10 这半句里有两件事要在编译期定下来：排序键从「ORDER BY 项」归约成「结果集列引用 + 方向」；LIMIT/OFFSET 变成 VDBE 的计数器寄存器、跳转标签与截断指令。这两条判定链各自独立，在代码生成阶段才汇合：要不要用排序器、排序器要不要为 LIMIT 提前裁剪。
+
+场景一：ORDER BY 的列正好是索引的列 —— where.c 回报 nOBSat 满了，不需要排序器。
+
+场景二：ORDER BY 只能部分被索引满足 —— nOBSat 只满足前缀，剩下的交给排序器。
+
+场景三：LIMIT 带 OFFSET —— 排序器要按 LIMIT+OFFSET 条裁剪（前 offset 条是跳过的）。
+
+这一页讲三件事：两条判定链（机制）、排序键的归约与 LIMIT 寄存器（实现）、以及 nOBSat 与索引扫描的边界（取舍）。
+
 本页负责两件在 SELECT 编译期确定的事：一是 ORDER BY 的排序键表达如何从「ORDER BY 项」归约成「结果集列引用 + 排序方向」，以及在复合 SELECT 被改写成子查询后如何补回 COLLATE 排序规则；二是 LIMIT/OFFSET 的截断语义如何变成 VDBE 里的计数器寄存器、跳转标签与截断指令。其中「顺序能否由索引直接满足」由 WHERE 层（`src/where.c`）回报给 SELECT 层，SQLite 只是在收到回报后决定用不用排序器。
+
+## 先讲个场景
+
+### 为什么排序键要归约成列引用
+
+ORDER BY x 里的 x 可能不是结果集的列（它在结果里被改名），也可能是表达式。把它归约成「结果集第 N 列 + 方向」之后，后面的排序器只需要知道 sortkey 的位置 —— 不必再解析表达式。这就是 sqlite3CopySortOrder 干的事。
+
+### 为什么 LIMIT 需要寄存器
+
+LIMIT 是个运行时才知道的值（可以绑定参数），所以它不能是常量清零 —— 得放进寄存器，执行时每次减一。而「归零跳去收尾」的跳转目标也是编译期发好、运行时比较的。
+
+### 场景四：ORDER BY 有表达式
+
+SELECT a, b FROM t ORDER BY a+b LIMIT 5 —— 排序键 a+b 不是结果集列，于是 iOrderByCol 为 0；表达式求值到寄存器后交给排序器。LIMIT 5 又进入截断链。两条链在同一处相遇。
+
+### 场景五：ORDER BY 1
+
+SELECT a, b FROM t ORDER BY 1 —— 整数 1 在 ORDER BY 里是「结果集第 1 列」的意思，不是常量。这就是 iOrderByCol 所用的「1 基结果集列序号」的日常用法。
+
+### 场景六：复合 SELECT 的 COLLATE 丢失
+
+SELECT ... UNION ALL SELECT ... ORDER BY a COLLATE NOCASE —— 联合被改写成子查询后，排序列的 COLLATE 可能被丢掉。sqlite3ConvertedOrderByColl 把它补回来；不补就会按默认的 BINARY 排序，结果的次序与预期不符。
+
+## 数据结构长什么样
+
+排序键的表达落在 ExprList_item 的两个字段上：u.x.iOrderByCol（该 ORDER BY 项是结果集里的第几列，1 基；0 = 不是结果集列的引用）与方向位。排序方向（ASC/DESC）与 COLLATE 排序规则各自独立记录。
+
+SortCtx.nOBSat：已经被索引直接满足的 ORDER BY 项数 —— 由 where.c 的 sqlite3WhereIsOrdered 回报、select.c 消费。
+
+LIMIT/OFFSET 的载体是 Select 上的 iLimit、iOffset、pLimit：它们是寄存器号；computeLimitRegisters 在编译期把这两个数放进寄存器。
+
+边界（条目 boundary）：负责 ORDER BY 的排序键与 LIMIT/OFFSET 的截断语义（含是否可用索引直接满足顺序）；不负责排序器的具体实现（F 组 sorter）、不负责索引扫描（F 组）。
+
+### ExprList_item 与排序
+
+ExprList_item 有两个字段与排序有关：u.x.iOrderByCol（结果集列序号，1 基，0 表示不是结果集列）以及排序方向位（在 flags 里的排序位）。COLLATE 的规则（排序规则）也挂在项上。
+
+### SortCtx：排序上下文
+
+SortCtx 记录排序器相关状态：nOBSat（索引已经满足的项数）、iECursor（排序器的 ephemeral 游标）、pOrderBy（排序键列表）、addrPush、regRowid 等。nOBSat 是和 where.c 沟通的接口 —— 由 sqlite3WhereIsOrdered 回报。
+
+### Select.iLimit / iOffset / pLimit
+
+Select 上的 iLimit、iOffset 是寄存器号，pLimit 指向 LIMIT 的 Expr。三样给出「LIMIT 怎么算、结果落哪」。这句编译期的「预计算」由 computeLimitRegisters 完成。
+
+### 与排序方向有关的「次序」
+
+ORDER BY 的每一列都带方向（ASC/DESC）。排序规则与方向一起决定排序器的比较（sqlite3VdbeRecordCompare）；而索引能否满足顺序，也要求两样都匹配 —— 这种全面匹配的判断在 where.c 里做。
+
+### 排序器相关的寄存器与游标
+
+排序器的 ephemeral 游标（iECursor）指向一个临时 B-tree：每次 OP_SorterInsert 就把一行按 key 插入。排序器有容量（能放进内存的条数），满了会溢出到磁盘 —— 「溢出」这一部分由 sorter 实现（F 组）负责。
+
+### 与 LIMIT 有关的 VDBE 指令
+
+OP_DecrJumpZero 与 OP_IfZero 等是「减一再判零」的计数器跳转；OP_OffsetLimit 之类的组合处理 OFFSET+LIMIT。看这些指令在脚本里配对出现，就能从 EXPLAIN 里认出 LIMIT 链。
+
+### ORDER BY 项里可能含表达式
+
+ORDER BY a+b：项不是结果集列引用，不是简单列 —— 这种项没有 iOrderByCol；它的表达式在编译期就被求值到寄存器（用 exprList 的求值结果）。排序器就按这个寄存器的值排。
+
+### LIMIT 的表达式与参数绑定
+
+LIMIT 可以是一个参数（?），也可以是表达式。pLimit 存表达式节点；computeLimitRegisters 求值它到寄存器 —— 求值本身走普通的 EXPR 代码生成（可能包含子查询）。所以「LIMIT 的值」也是运行时才知道的。
+
+### 排序器输出：按 key 排好的流
+
+排序器（ephemeral B-tree）插入时按 key 排；取出时按序遍历 —— 所以它给后续流程的是「有序的行流」，与索引扫描给的有序行流形态一致，能直接喂给 LIMIT 的计数器。
+
+## 一次操作里数据怎么变
+
+一次 ORDER BY 的归约：sqlite3CopySortOrder 把 ORDER BY 列表按结果列引用归约成 (ku1) 形式的条目；sqlite3ConvertedOrderByColl 在复合 SELECT 被改写为子查询后补回 COLLATE 排序规则（因为改写后列的信息可能丢了）。
+
+一次 computeLimitRegisters：从 pLimit 表达式求值到 iLimit 寄存器（OFFSET 进 iOffset）；若 LIMIT 是负值或被规定为「无限制」则不设计数器。生成的计数器在运行时每产出一行就减一，归零就跳去收尾。
+
+一次 pushOntoSorter：算「提前裁剪的条数」—— 规则是 pSelect->iOffset ? pSelect->iOffset+1 : pSelect->iLimit，即带 OFFSET 时按 LIMIT+OFFSET 条裁剪，不带时按 LIMIT 条。
+
+一次「能不能用索引」的判定来源：where.c 里扫描的实际索引与 ORDER BY 的列次序比对，回报 nOBSat；SELECT 层只看这个数 —— 决定要不要创建排序器。
+
+### 一次 ORDER BY 走索引的判定
+
+扫描用一个索引，其列次序与 ORDER BY 的列序列（同方向、同排序规则）一致 —— where.c 计算 nOBSat 填成全部项数。此时 select.c 看到《已全部满足》，就不再发 OP_SorterOpen / OP_SorterInsert 这类指令。
+
+### 一次 LIMIT 计数器的递减
+
+computeLimitRegisters 生成：把 LIMIT 值装入 iLimit；每产出一行减一（OP_DecrJumpZero）；归零就跳到收尾标签。OFFSET 类似：每行减 iOffset，直到归零才「开始算 LIMIT 的条数」。
+
+### 一次 pushOntoSorter 的裁剪
+
+排序器只关心前 N 条时，可以「满了就丢」：N 条以内插入排序器，超过后丢弃行的处理由裁剪控制。N 的取值规则是 iOffset ? iOffset+1 : iLimit —— 因为前 OFFSET 条要跳过、后面的才算 LIMIT。
+
+### 一次复合 SELECT 的 COLLATE 补回
+
+复合 SELECT（UNION 等）的 ORDER BY 被改写到子查询里之后，列的 COLLATE 可能丢失 —— sqlite3ConvertedOrderByColl 把 COLLATE 规则补回去（用原 ORDER BY 项上的）。这保证「排序规则」在改写后不丢。
+
+### 一次 nOBSat 的消费
+
+select.c 里拿到 nOBSat：若等于 ORDER BY 项数，排序器可以不建（省掉 OP_SorterOpen）。若只满足前缀，排序器只对剩余项排（把已经按序的部分当作前缀）。这个「部分满足」的判定在代码生成的循环里体现为「从第 nOBSat+1 项开始比较」。
+
+### 一次 OFFSET 的执行方式
+
+运行时每产出一行就把 iOffset 减一：还大于 0 就跳过这一行（不输出）；减到 0 才开始真的输出，并开始让 iLimit 递减计数。所以「OFFSET 与 LIMIT 都在同一个循环里」—— 这是它们能合并成一段检查的原因。
+
+## 边界与常见误解
+
+不负责排序器的具体实现（F 组 sorter）、不负责索引扫描（F 组）。
+
+边界：这里 SQLite 只是消费 WHERE 层的回报 —— 「顺序能不能由索引直接满足」是 where.c 说的，不是 select.c 自己判断的。
+
+- 本页不管什么
+
+排序器的具体实现（F 组 sorter）与索引扫描（F 组）不在本页。
+
+- 索引满足顺序，谁说了算
+
+「顺序能否由索引直接满足」是 where.c 回报的 —— select.c 只消费 nOBSat，不自己比较索引列。
+
+- LIMIT 0 与负 LIMIT
+
+LIMIT 0 意味着一行都不取（可以跳过整个查询）；负的 LIMIT 在 SQLite 里表示「无上限」。这些边界由 computeLimitRegisters 处理。
+
+- OFFSET 也参与裁剪
+
+带 OFFSET 时排序器按 LIMIT+OFFSET 条裁剪 —— 因为要跳过前 OFFSET 条。忘记这一点会得到「截断得太早」的错误结果。
+
+### LIMIT 与 DISTINCT
+
+DISTINCT 与 LIMIT 同时出现时：先去重，再截断 —— LIMIT 的「行」指去重后的行。代码生成里这两个开关如何叠加，是 select.c 的职责。
+
+### ORDER BY 里的 NULL 与排序位置
+
+NULL 在排序里的位置由 NULLS FIRST/LAST 决定（SQLite 支持 NULLS FIRST/LAST 语法）。这是排序规则的一部分，与索引能否满足顺序的判定也有关。
+
+### 索引满足顺序需要「完全匹配」
+
+若索引列是 (a, b) 而 ORDER BY 是 (b, a) —— 不满足。若 ORDER BY 是 (a DESC) 而索引是升序 —— 也不算（除非往反方向扫）。这些判定都来自 where.c，select.c 只知道 nOBSat 的结果。
 
 ## 机制是什么
 
