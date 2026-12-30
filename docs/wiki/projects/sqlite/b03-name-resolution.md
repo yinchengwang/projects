@@ -2,7 +2,7 @@
 project: sqlite
 feature: name-resolution
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/resolve.c
     symbols: [sqlite3ResolveExprNames, sqlite3ResolveSelectNames, sqlite3ResolveOrderGroupBy]
@@ -10,9 +10,135 @@ refs:
 
 # 名称解析
 
+<figure class="wiki-viz" data-viz="sqlite-b03-name-resolution" data-kind="flow-chart" data-title="SQLite 名称解析：NameContext 链与 resolveExprStep"></figure>
+
 ## 一句话职责
 
+SELECT t.a, b FROM t WHERE t.a = 1 里，名字 t.a 和 b 在语法树里只是一串字符：解析器要决定它们「指向哪个库、哪张表、哪一列、哪个游标」。这一步叫名称解析，在 resolve.c 里做：遍历表达式树，碰到名字就查当前的 NameContext，命中之后把那个 Expr 节点改成 TK_COLUMN。
+
+场景一：SELECT b FROM t —— 先在本层 FROM 的表里找列 b；找不到再看 select 的结果集别名；再找不到就顺着 pNext 往外层找（相关子查询）。
+
+场景二：SELECT x.b FROM main.x —— 带库名的三节名：先按 X 找 db->aDb 里的 Schema，再找表，再找列。
+
+场景三：歧义。SELECT a FROM t1, t2 两个表都有 a —— 报错 ambiguous column name。
+
+这一页讲三件事：NameContext 这个上下文长什么样（机制）、名字的三种形态怎么找（实现）、以及找不到时错误怎么报（边界）。
+
 名称解析把语法树里的表名/列名绑定到模式中的具体对象：把 `Z`、`Y.Z`、`X.Y.Z` 三种形态的名字解析成「哪个库、哪张表、哪一列、哪条游标」，并对别名、歧义、越界等情况报出确定的错误。
+
+## 先讲个场景
+
+### 为什么解析在编译期完成
+
+名字一旦绑定成列号，执行时就不需要再查任何字符串了：VDBE 的指令里存的是 iTable（游标号）与 iColumn（列号）。这让执行路径变得极简，也让「改表结构后要重新 prepare」成为必然 —— 绑定结果写在表达式树里，schema 变了就不成立。
+
+### 为什么要有外层链
+
+相关子查询 SELECT * FROM t WHERE EXISTS(SELECT 1 FROM s WHERE s.x = t.y) 里的 t.y 属于外层的 t。NameContext 的 pNext 链就是为此存在：内层解析到 t.y 时会一层层往外找，找到后在外层 NC 的 nRef 上加一 —— 这个计数让优化器知道该子查询是相关的、结果随外层每行变化。
+
+### 场景四：同名别名的遮蔽
+
+SELECT id AS a FROM t1，同时 FROM 里还有一个叫 a 的表 —— 结果集别名 a 优先于表名 a，但仅限结果集里出现的名字。这类优先级规则（别名先于真名、内层先于外层）都在 resolve 里一条条实现，语法树本身并不知道谁优先。
+
+### 场景五：UPDATE / DELETE 里的名字
+
+UPDATE t SET x = y 的 y 要么是表里的列、要么是行值引用；解析时同样走 NameContext。WHERE 里出现子查询时情况更麻烦：解析器要在子查询内部与外层来回切上下文，这也是 Delete/Update 编译比 SELECT 更绕的原因。
+
+## 数据结构长什么样
+
+NameContext 是「当前正在解析的名字可以指向哪里」的描述。它挂在 Parse 上的一条链里：pNext 指向外层（父查询）的 NameContext，链尾是 NULL（最外层）。字段包括 pSrcList（FROM 里的来源表列表：表名、别名、游标号）、uNC 联合体（按场景装 pEList / pAggInfo / pUpsert / iBaseReg）、nRef（本层已解析的名字计数，用来判断子查询是否相关）、nNcErr（本层累计的错误数）、ncFlags（NC_* 位标志）。
+
+ncFlags 每一位都对应一句「此处允许什么」：NC_AllowAgg 允许聚合函数、NC_AllowWin 允许窗口函数、NC_NoSelect 禁止下钻进子查询、NC_IsDDL 表示正在编 DDL。源码在 sqliteInt.h 里用 assert 把这些常量与 Expr/Select 的对应位钉成相等 —— 它们其实是同一套位，借两个名字给不同层读。
+
+解析的「输出」不是新树：Expr 节点被就地改写。命中一列后 Expr.op 变成 TK_COLUMN、iTable 存该表在 FROM 中的游标号（-1 表示 rowid）、iColumn 存列号、y.pTab 指向 Table 结构、affExpr 记录亲和性。
+
+### SrcList 与 SrcItem
+
+SrcList 是一张来源表数组：nSrc 个 SrcItem；SrcItem 里 zName（表名）、zAlias（别名）、iCursor（游标号）、pTab（指向 Table）、fg（标志位，如 JT_LEFT/JT_RIGHT 等）。名字解析找「Y.Z」的 Y 时，就是在这些 SrcItem 的 zName/zAlias 上比 —— 别名优先于真名。
+
+### Expr 节点的字段
+
+Expr 是表达式树的通用节点：op（节点类型，TK_ID/TK_COLUMN/TK_STRING…）、affExpr（亲和性）、iTable（表在 FROM 里的游标号）、iColumn（列号）、u.zToken（字符串或名字）、y.pTab（Table 指针）、pLeft/pRight。解析前 op 是 TK_ID、u.zToken 是名字；解析后 op 变 TK_COLUMN、iColumn 是列号 —— 同一个节点换了含义。
+
+### Table 与列描述
+
+Table 里 aCol 是列数组（每列 zCnName、eType、notNull、pDflt），iPKey 是 INTEGER PRIMARY KEY 列的序号（没有则 -1）。解析时在 aCol 中按名字找列，返回列号；rowid 被当成一个虚拟列，用特殊列号 -1 表示。
+
+### Walker
+
+Walker 是遍历器：xExprCallback 处理每个 Expr 节点，xSelectCallback 处理 Select 结构，walk 结果（WRC_Continue / WRC_Prune / WRC_Abort）决定是否继续或中止。名称解析的 walker 把 expr 回调设成 resolveExprStep，把 select 回调设成 resolveSelectStep，w.u.pNC 指向当前上下文。
+
+### Parse 上的名字解析入口字段
+
+Parse 里有 pNewTable（正在建的表的 Table 指针）、pSrcList（当前语句的来源表）、pAuxlist、nErr（累计错误数）、rc（错误码）、pOuterNC（外层 NameContext）。这些字段把「当前在解析哪条语句、它的上下文是什么」固定下来，resolve 的每个步骤都从这里取信息。
+
+### SrcItem 上的标志位
+
+SrcItem 的 fg 是 JT_* 位标志（JT_INNER、JT_LEFT、JT_RIGHT、JT_CROSS 等），记录 JOIN 类型。名字解析不看它，但它在同一个数组里 —— 这提醒我们 SrcList 的一份数据被优化器、解析器、代码生成器共享，谁都能读，改则要谨慎。
+
+### 名字解析用到的游标号约定
+
+FROM 里每个来源表在 Prepare 时分配一个游标号（iCursor），同时是 VDBE 的寄存器基址组。Expr.iTable 就存这个号 —— 所以「别名命中」最终不是把名字换成一个字符串，而是换成一个运行时可寻址的整数。行值（row value）出现在 >1 列的等式里时，会产生一个 rowid 游标（-1）与若干列游标。
+
+## 一次操作里数据怎么变
+
+一次 sqlite3ResolveExprNames(pNC, pExpr) 的大致步骤：① 保存并清零 NC_HasAgg、NC_MinMaxAgg、NC_HasWin、NC_OrderAgg 四个聚合标志；② 构造 Walker（xExprCallback = resolveExprStep，xSelectCallback = resolveSelectStep）；③ 调 sqlite3WalkExprNN 走完整棵树；④ 把这四个位的结果并回 pExpr 的 EP_* 属性；⑤ 返回 pNC->nNcErr>0 || w.pParse->nErr>0。
+
+resolveExprStep 里对 TK_ID 的处理：先走「结果集别名」这条路 —— 拿当前 NC 的 uNC.pEList 去匹配（当 NC_UEList 置位）；再走「FROM 来源表」这条路 —— 在 pSrcList 的每个 SrcItem 里按名字匹配（表名或别名）；找不到就在外层 NameContext 里递归。
+
+名字的三种形态：Z 与 Y.Z 和 X.Y.Z。带两点的是「库.表.列」：先在 db->aDb 里按库名找 Schema，再在该 Schema 的表中找。带一点的是「表.列」：在当前的来源表里找那个表名或别名。不带点的是裸列名：本层 → 别名 → 外层逐层找。
+
+终端结果：命中则把 Expr 就地改写成 TK_COLUMN 并把 y.pTab、iColumn 填好；不命中则 sqlite3ErrorMsg 报 no such column —— 错误消息里带着原始名字，方便排查。
+
+### 一次 resolveExprStep 的判定顺序
+
+先看 Expr.op：若是 TK_ID（名字），先按结果集别名匹配（pEList 里 azName 与 zName 相同者），命中则用该表达式的副本替换当前节点；否则在 pSrcList 里逐个 SrcItem 比表名/别名；都没命中且当前 NC 有 pNext，就递归到外层（nRef 加一表示「用到了外层的名字」）。
+
+### 一次 SELECT 列表的解析
+
+sqlite3ResolveSelectNames 逐个表达式调 sqlite3ResolveExprNames；一个 SELECT 的 pEList 解析完之后把它的列名（azName）记到 NC 的 uNC.pEList 上（NC_UEList 置位）—— 这样后面的 WHERE、ORDER BY 里就能用 SELECT 列表里的别名。
+
+### 一次 ORDER BY / GROUP BY 的解析
+
+sqlite3ResolveOrderGroupBy 处理排序和分组里出现的「整数」：SELECT a, b FROM t ORDER BY 2 —— 2 是一个数字，要按「SELECT 列表的第 2 列」来解析（而不是字面量 2）。函数在 pEList 里按位置找那一列并改写引用。数字超出列数则报错。
+
+### 一次错误：no such column
+
+resolveExprStep 找不到列时调 sqlite3ErrorMsg(pParse, "no such column: %T", pExpr) —— %T 是 SQLite 的错误格式符，会把 Expr 按原始文本打印出来。错误记到 Parse 上，解析继续往下走（累计多条），最后由 sqlite3ResolveExprNames 的返回值决定。
+
+### 一次全限定名字 X.Y.Z 的判定
+
+X 只可能是库名（main/temp 或 ATTACH 进来的名字）。resolveExprStep 用 sqlite3LocateTable 在这三者上查表。X 这节支持字面量字符串 main，也支持标识符（main）—— 语法层两者都允许。查不到就报 no such table: X.Y。
+
+### 从 TK_ID 到 TK_COLUMN 的字段变化
+
+一次成功解析会把节点的 op 从 TK_ID 改为 TK_COLUMN，同时清掉 u.zToken、把 iTable/iColumn 填上；而对「结果集别名」的命中，则要用 exprDup 把对应表达式复制过来替换整个节点。后面还要再看 affExpr 的亲和性。
+
+## 边界与常见误解
+
+不负责语法树的构造（B02），也不负责生成执行代码（C 组）—— 名字解析结束时，表达式里不再有「名字」，只剩列引用，后续只看 TK_COLUMN。
+
+边界由页面清单的 boundary 条目规定：名字解析负责绑定与歧义报错，其余不在此页。
+
+- 不负责构造树
+
+解析器给出的是语法树；名字解析只是改写它 —— 树的形状（哪些节点、怎么嵌套）不归它管，那是 B02 的事。
+
+- 不负责生成代码
+
+解析完成后表达式树里只剩 TK_COLUMN 与各种操作符节点；怎么把它们变成 VDBE 指令，是 C 组（表达式代码生成）的事。
+
+- NC_NoSelect 就是「不下钻」
+
+有些上下文（例如聚合函数的参数里）不允许出现子查询。这时 NC_NoSelect 置位，遍历器把 Select 回调置空 —— 解析不会进入子查询节点。这个开关的意义在于「让不合法的 SQL 在编译期就报错」。
+
+- 相关子查询的 nRef 是计数不是布尔
+
+nRef 累加的是「引用了几个外层的名字」，一个子查询可能引用多个外层列。这个数字后来被用在「能否缓存子查询结果 / 是否需要每行重算」的判断上。
+
+- 别名可以遮蔽真名
+
+SELECT a AS a FROM t 与 SELECT id AS name FROM t 中，结果集别名在同一层优先于来源表的列名。这是标准 SQL 的行为，但容易让人误以为「真名总是优先」。
 
 ## 机制是什么
 
