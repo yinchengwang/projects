@@ -323,7 +323,7 @@ public int hashCode() {
 
 **看「合计 12 行」**。
 
-**本章补记（小补）**：`ReloadAnalyzersRequest` 的字段只有三样：资源模式数组、`preview` 布尔与 `timeout`。它的流式构造器先读 `resource` 再读 `preview`，最后读 `timeout`，写侧按同样顺序写出。
+`ReloadAnalyzersRequest` 的字段只有三样：资源模式数组、`preview` 布尔与 `timeout`。它的流式构造器先读 `resource` 再读 `preview`，最后读 `timeout`，写侧按同样顺序写出。
 
 ## 怎么实现的
 

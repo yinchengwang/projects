@@ -425,7 +425,7 @@ protected void doExecute(Task task, RemoteClusterStatsRequest request, ActionLis
 
 **看「于是 `indicesBytes` 第四、`heapBytes` 第五、`memBytes` 第六」**。
 
-**本章补记（操作）**：远端的一条请求先由外层节点把本地请求「翻译」为 `RemoteClusterStatsRequest`，经传输层送到远端集群；远端用自己那份 `TransportClusterStatsAction` 算出普通响应，再转换成 `RemoteClusterStatsResponse`（只保留九个字段）回传。外层的 `newResponse` 把回传的瘦身对象合并进总响应：只补上它带回来的那几个字段，不留原始完整响应。于是两端之间只走「被挑出来」的那部分数据，省流量但也丢信息——如果外层之后还想知道被丢掉的块，只能再发一次请求。
+远端的一条请求先由外层节点把本地请求「翻译」为 `RemoteClusterStatsRequest`，经传输层送到远端集群；远端用自己那份 `TransportClusterStatsAction` 算出普通响应，再转换成 `RemoteClusterStatsResponse`（只保留九个字段）回传。外层的 `newResponse` 把回传的瘦身对象合并进总响应：只补上它带回来的那几个字段，不留原始完整响应。于是两端之间只走「被挑出来」的那部分数据，省流量但也丢信息——如果外层之后还想知道被丢掉的块，只能再发一次请求。
 
 ## 关键取舍
 

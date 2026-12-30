@@ -498,7 +498,7 @@ public class ClusterStatsNodes implements ToXContentFragment {
 
 **看「于是构造器里 `this.fs = deduplicator.getTotal();`」**。
 
-**本章补记（操作）**：汇总阶段逐个节点读 `ClusterStatsNodeResponse`：先按角色把节点计入对应的 `Counts`；再累加各自的 `jvm` 版本与最大内存；`versions` 在节点各自声明的版本上做计数；`fs` 这边用一个以磁盘路径为键的集合去重，同一路径只保留一份再相加，这也正是「去重」二字的来处。`plugins` 与 `indices` 的版本统计在同一个循环里累加。最后输出的 `nodes` 块包含 `count`、`roles`、`jvm`、`fs`、`plugins`、`network_types` 等对象；其中任何一份空的块都不会被写成空对象，而是直接不出现。
+汇总阶段逐个节点读 `ClusterStatsNodeResponse`：先按角色把节点计入对应的 `Counts`；再累加各自的 `jvm` 版本与最大内存；`versions` 在节点各自声明的版本上做计数；`fs` 这边用一个以磁盘路径为键的集合去重，同一路径只保留一份再相加，这也正是「去重」二字的来处。`plugins` 与 `indices` 的版本统计在同一个循环里累加。最后输出的 `nodes` 块包含 `count`、`roles`、`jvm`、`fs`、`plugins`、`network_types` 等对象；其中任何一份空的块都不会被写成空对象，而是直接不出现。
 
 ## 关键取舍
 

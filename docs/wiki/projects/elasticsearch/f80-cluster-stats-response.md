@@ -315,7 +315,7 @@ public class ClusterStatsResponse extends BaseNodesResponse<ClusterStatsNodeResp
 
 **看「`RemoteClusterStats` 的 `Optional<Boolean> skipUnavailable` 星型」**：`Optional` 泛型。
 
-**本章补记（小补）**：`ClusterStatsResponse` 的字段分五组：`ClusterName`、`clusterUuid`、`timestamp`、`status`（`ClusterHealthStatus`），以及四个聚合块 `nodes`、`indices`、`os`、`fs` 与一个步进值 `numberOfPendingTasks`。它不是 `ToXContentChunked` 而是直接实现 `ToXContent`，所以 JSON 一次写完。
+`ClusterStatsResponse` 的字段分五组：`ClusterName`、`clusterUuid`、`timestamp`、`status`（`ClusterHealthStatus`），以及四个聚合块 `nodes`、`indices`、`os`、`fs` 与一个步进值 `numberOfPendingTasks`。它不是 `ToXContentChunked` 而是直接实现 `ToXContent`，所以 JSON 一次写完。
 
 ## 怎么实现的
 

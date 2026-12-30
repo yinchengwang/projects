@@ -200,9 +200,9 @@ refs:
 
 **本章补记**：`ClusterHealthRequest` 的字段分三组。等待条件：`waitForStatus`、`waitForNodes`、`waitForRelocatingShards`、`waitForInitializingShards`、`waitForActiveShards`、`waitForActivePrimaryShards` 与较新的 `waitForNoRelocatingShards`、`waitForNoInitializingShards`。索引相关：`indices`、`indicesOptions`、`includeDataStreams`。其它：`timeout`、`waitForEvents`、`clusterManagerNodeTimeout`（父类）以及一个四布尔 `clusterHealth` 的请求级开关。`waitForStatus` 默认 `null`，表示不等待状态。
 
-**本章补记（再补）**：几个等待条件的默认值并不一致：`waitForStatus` 为 `null`、`waitForNodes` 为 `null`、`waitForActiveShards` 为 `ActiveShardCount.DEFAULT`，而 `waitForRelocatingShards` 与 `waitForInitializingShards` 是布尔默认 `false`。`indicesOptions` 由 `IndicesOptions.lenientExpandOpen()` 给出；`timeout` 默认 `TimeValue.timeValueSeconds(30)`，`waitForEvents` 默认 `null`。
+几个等待条件的默认值并不一致：`waitForStatus` 为 `null`、`waitForNodes` 为 `null`、`waitForActiveShards` 为 `ActiveShardCount.DEFAULT`，而 `waitForRelocatingShards` 与 `waitForInitializingShards` 是布尔默认 `false`。`indicesOptions` 由 `IndicesOptions.lenientExpandOpen()` 给出；`timeout` 默认 `TimeValue.timeValueSeconds(30)`，`waitForEvents` 默认 `null`。
 
-**本章补记（收尾）**：另外 `ClusterHealthRequest` 的 `waitForNodes` 不是数字而是字符串：它可以是 `>2`、`ge(2)`、`le(2)`、`<2` 这样的不等式写法，也可以是纯数字表示「等于」，由动作层的 `prepareResponse` 按前缀解析。字符串形态让不等式与等号统一在一个字段里表达。
+另外 `ClusterHealthRequest` 的 `waitForNodes` 不是数字而是字符串：它可以是 `>2`、`ge(2)`、`le(2)`、`<2` 这样的不等式写法，也可以是纯数字表示「等于」，由动作层的 `prepareResponse` 按前缀解析。字符串形态让不等式与等号统一在一个字段里表达。
 
 ## 怎么实现的
 
@@ -444,7 +444,7 @@ refs:
 
 **看「于是两条路径写的是同一个 `waitForActiveShards`」**。
 
-**本章补记（操作）**：`timeout(TimeValue)` 与 `timeout(String)` 共用一个字段；`waitForStatus(ClusterHealthStatus)` 把枚举存进 `waitForActivePrimaryShards` 之外的那个字段。`clear()` 之类的方法并不存在——所有开关都是单独设的。真正的「变化」发生在设完之后的读取：动作层调 `getWaitCount` 逐项检查这些字段是否为「空或默认值」，因此 `waitForStatus` 置 `null` 就不算一项等待条件，而 `waitForNodes` 置 `null` 或 `` 也不算。若索引数组空，则不检查任何索引；一旦非空，动作层会去解析索引表达式，解析失败时直接把状态设成 `RED`。
+`timeout(TimeValue)` 与 `timeout(String)` 共用一个字段；`waitForStatus(ClusterHealthStatus)` 把枚举存进 `waitForActivePrimaryShards` 之外的那个字段。`clear()` 之类的方法并不存在——所有开关都是单独设的。真正的「变化」发生在设完之后的读取：动作层调 `getWaitCount` 逐项检查这些字段是否为「空或默认值」，因此 `waitForStatus` 置 `null` 就不算一项等待条件，而 `waitForNodes` 置 `null` 或 `` 也不算。若索引数组空，则不检查任何索引；一旦非空，动作层会去解析索引表达式，解析失败时直接把状态设成 `RED`。
 
 ## 关键取舍
 

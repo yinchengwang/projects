@@ -269,7 +269,7 @@ public class ClusterStatsFeatures implements FeatureSpecification {
 
 **看「于是类无字段、record 有组件」**。
 
-**本章补记（小补）**：`ClusterStatsFeatures` 是一个只有两个常量字段的类：一个正式的 `FEATURE_NAME` 与一个测试用的 `TEST_FEATURE_NAME`。两者都以 `String` 写死名字、以静态常量形式出现，类里没有集合、没有 Map，也没有按名字查找的入口。输出时它们被作为一组字符串放进 `cluster_stats` 响应的 `features` 数组。
+`ClusterStatsFeatures` 是一个只有两个常量字段的类：一个正式的 `FEATURE_NAME` 与一个测试用的 `TEST_FEATURE_NAME`。两者都以 `String` 写死名字、以静态常量形式出现，类里没有集合、没有 Map，也没有按名字查找的入口。输出时它们被作为一组字符串放进 `cluster_stats` 响应的 `features` 数组。
 
 ## 怎么实现的
 

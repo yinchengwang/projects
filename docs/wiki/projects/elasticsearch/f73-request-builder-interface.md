@@ -278,7 +278,7 @@ public interface RequestBuilder<Request, Response extends RefCounted> {
 
 **看「`request` 的类型」**：`Request` 泛型。
 
-**本章补记（收尾）**：`RequestBuilder` 是接口而非类，它声明了请求、动作、若干执行入口与监听器重载；真正的状态在 `ActionRequestBuilder` 这个父类里，也就是被包住的那个 `request`。
+`RequestBuilder` 是接口而非类，它声明了请求、动作、若干执行入口与监听器重载；真正的状态在 `ActionRequestBuilder` 这个父类里，也就是被包住的那个 `request`。
 
 ## 怎么实现的
 

@@ -539,7 +539,7 @@ doc：`the caller is responsible for opening and closing the enclosing {@code se
 
 **看「于是跨类同名」**。
 
-**本章补记（操作）**：看一次读取：`readFrom(in)` 调 `in.readVInt()` 造出对象，这一步之后它再没别的字段可写。写侧 `writeTo` 先写那一个 VInt，`toXContent` 则把它作为 `min_search_vcu` 写进当前对象。JSON 里这个字段可以是任意整数：类里没有校验它非负，也没有把 0 当作「未设置」的约定——`null` 才是「未设置」。因为只有这一个整数，快照本身没有任何集合语义，合并与比较都由调用方按这个整数做。
+看一次读取：`readFrom(in)` 调 `in.readVInt()` 造出对象，这一步之后它再没别的字段可写。写侧 `writeTo` 先写那一个 VInt，`toXContent` 则把它作为 `min_search_vcu` 写进当前对象。JSON 里这个字段可以是任意整数：类里没有校验它非负，也没有把 0 当作「未设置」的约定——`null` 才是「未设置」。因为只有这一个整数，快照本身没有任何集合语义，合并与比较都由调用方按这个整数做。
 
 ## 关键取舍
 

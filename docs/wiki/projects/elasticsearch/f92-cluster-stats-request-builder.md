@@ -453,7 +453,7 @@ public class ClusterStatsRequestBuilder extends NodesOperationRequestBuilder<
 
 **看「于是 `client` 与 `request` 不检查」**。
 
-**本章补记（操作）**：`create(client)` 走的是默认路径：请求里 `flags` 为全开（含 `useAllNodes`），节点集合为空，请求会传给 `TransportClusterStatsAction`。`createLocal(client)` 先把 `useAllNodes(false)` 之类本地限定打开，再由构造器把请求交给父类。之后 `includeCCSMetrics(true)` 是链式的，调完返回 `this`；`execute()` 转发给 `ActionRequestBuilder` 的 `doExecute`。这里唯一的「状态变化」就是请求对象内的那几个布尔，builder 自身没有可变状态。
+`create(client)` 走的是默认路径：请求里 `flags` 为全开（含 `useAllNodes`），节点集合为空，请求会传给 `TransportClusterStatsAction`。`createLocal(client)` 先把 `useAllNodes(false)` 之类本地限定打开，再由构造器把请求交给父类。之后 `includeCCSMetrics(true)` 是链式的，调完返回 `this`；`execute()` 转发给 `ActionRequestBuilder` 的 `doExecute`。这里唯一的「状态变化」就是请求对象内的那几个布尔，builder 自身没有可变状态。
 
 再补一句状态上的事实：`includeCCSMetrics(boolean)` 与 `includeShardsStats(boolean)` 这类链式方法，改的都是 `request` 字段；builder 自己没有其它可变字段，构造完成后也不保存上一次请求的任何副本。`createLocal` 与 `create` 的差别也仅是请求的初始标志不同。
 

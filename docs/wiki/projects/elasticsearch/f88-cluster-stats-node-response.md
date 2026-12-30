@@ -493,7 +493,7 @@ javadoc：`Cluster Health Status, only populated on master nodes.`——**于是
 
 **看「于是本类九个赋值紧随其后」**。
 
-**本章补记（操作）**：在收集阶段，每个节点对自己做 `nodeService.stats(...)` 得到 `NodeStats`，同时从本地登记表取出索引统计、映射统计、分析统计与 `ccs` 遥测，一起打包成 `ClusterStatsNodeResponse`。写出去时 `toXContent` 先写 `node` 的子对象，再按 `includeCCSMetrics` 之类的参数与版本条件逐块写：不满足条件的块直接跳过。读侧 `newFromStream` 按同样条件读回。读到这里应当注意：上一页提到的 `remote` 瘦身响应并不是这个类的另一种写法，它们是两个不同的类，字段集合也不同。
+在收集阶段，每个节点对自己做 `nodeService.stats(...)` 得到 `NodeStats`，同时从本地登记表取出索引统计、映射统计、分析统计与 `ccs` 遥测，一起打包成 `ClusterStatsNodeResponse`。写出去时 `toXContent` 先写 `node` 的子对象，再按 `includeCCSMetrics` 之类的参数与版本条件逐块写：不满足条件的块直接跳过。读侧 `newFromStream` 按同样条件读回。读到这里应当注意：上一页提到的 `remote` 瘦身响应并不是这个类的另一种写法，它们是两个不同的类，字段集合也不同。
 
 ## 关键取舍
 

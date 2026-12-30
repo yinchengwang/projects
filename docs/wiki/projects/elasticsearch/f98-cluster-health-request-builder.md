@@ -443,7 +443,7 @@ refs:
 
 **看「于是优先级条件也能由 builder 来设上值」**。
 
-**本章补记（操作）**：以链式写法看它：`new ClusterHealthRequestBuilder(client).setWaitForStatus(YELLOW).waitForNoRelocatingShards(true).setWaitForNodes("2")` 每一步都只改同一个请求对象；`setWaitForActiveShards(ActiveShardCount.ONE)` 把枚举存进请求，`indices("logs-*", "app-*")` 换成新的索引数组。最后 `execute()` 才把这份请求发出去。由于没有中间拷贝，若把同一个 builder 再拿去发第二次请求，两次看到的是同一个已被改过的请求对象；需要重发应当新建 builder。
+以链式写法看它：`new ClusterHealthRequestBuilder(client).setWaitForStatus(YELLOW).waitForNoRelocatingShards(true).setWaitForNodes("2")` 每一步都只改同一个请求对象；`setWaitForActiveShards(ActiveShardCount.ONE)` 把枚举存进请求，`indices("logs-*", "app-*")` 换成新的索引数组。最后 `execute()` 才把这份请求发出去。由于没有中间拷贝，若把同一个 builder 再拿去发第二次请求，两次看到的是同一个已被改过的请求对象；需要重发应当新建 builder。
 
 还要补一句关于「请求对象是共享的」：builder 只有 `request` 一个字段，所以同一个 builder 连续 `execute()` 两次时，第二次用的是上一次已经被改过的请求；要保证两次请求互不影响，必须在两次之间新建 builder 或至少新建请求对象。
 

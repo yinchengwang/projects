@@ -273,7 +273,7 @@ public ClusterStatsRequest(boolean doRemotes, boolean isCPS, String... nodesIds)
 
 **看「于是是实例方法」**。
 
-**本章补记（小补）**：`ClusterStatsRequest` 与 `ClusterStatsRequestBuilder` 里都有同一个 `includeCCSMetrics` 布尔，二者默认都为 `true`。其余几个开关——`useAllNodes`、`includeNodesStats`、`includeShardsStats`——同样都是简单布尔，没有复杂结构。
+`ClusterStatsRequest` 与 `ClusterStatsRequestBuilder` 里都有同一个 `includeCCSMetrics` 布尔，二者默认都为 `true`。其余几个开关——`useAllNodes`、`includeNodesStats`、`includeShardsStats`——同样都是简单布尔，没有复杂结构。
 
 ## 怎么实现的
 

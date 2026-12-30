@@ -195,7 +195,7 @@ refs:
 
 **本章补记**：`NodesStatsRequest` 的字段分三类：`nodeIds`（`String[]`）、`metrics`（`Set<String>`，存的是指标名字符串而不是枚举值）、以及 `NodesStatsRequestParameters` 与兼容旧版本的若干布尔。它有两个静态工厂：`nodesStatsRequest(String... nodesIds)` 与 `nodesStatsRequest(Metric... metrics)`，另有 `all(String... nodesIds)` 之类的便捷入口。`NodesStatsRequestParameters` 里则放着索引数组、`includeShardsStats` 与 `requestedMetrics()` 返回的枚举集合。两层结构让「按名字给出的指标」在 `getNodesStatsRequestParameters()` 时被翻译成枚举集合。
 
-**本章补记（再补）**：`NodesStatsRequest` 里 `metrics` 是一个 `Set<String>`，初值为 `ALL` 与 `NONE` 之一；每个布尔 setter 实际是对这个集合做增删，而不是对布尔字段赋值。`nodesStatsRequestParameters` 则由 `getNodesStatsRequestParameters()` 在每次读取时把集合翻译成 `EnumSet`。字段 `indices` 默认为空数组、`includeShardsStats` 默认为 `true`。
+`NodesStatsRequest` 里 `metrics` 是一个 `Set<String>`，初值为 `ALL` 与 `NONE` 之一；每个布尔 setter 实际是对这个集合做增删，而不是对布尔字段赋值。`nodesStatsRequestParameters` 则由 `getNodesStatsRequestParameters()` 在每次读取时把集合翻译成 `EnumSet`。字段 `indices` 默认为空数组、`includeShardsStats` 默认为 `true`。
 
 ## 怎么实现的
 
@@ -443,7 +443,7 @@ refs:
 
 **看「于是 `EnumSet.addAll` 能收一个 `Set`」**。
 
-**本章补记（操作）**：构造时 `metrics` 置为 `ALL`（全指标名字），`nodeIds` 来自形参；`clear()` 把 `metrics` 改成 `NONE` 并把索引清空。随后若调用 `jvm(true)` 这类布尔 setter，它们会先判断当前集合里是否包含对应名字，再据此把集合里的名字挪动——比如从 `ALL` 中删掉一个，或从 `NONE` 中加入一个。最后 `getNodesStatsRequestParameters()` 把这组名字连同索引与 `includeShardsStats` 翻译成带枚举集合的参数对象交给动作层。因此同名布尔与指标名一一对应，而名字集合才是真正的状态。
+构造时 `metrics` 置为 `ALL`（全指标名字），`nodeIds` 来自形参；`clear()` 把 `metrics` 改成 `NONE` 并把索引清空。随后若调用 `jvm(true)` 这类布尔 setter，它们会先判断当前集合里是否包含对应名字，再据此把集合里的名字挪动——比如从 `ALL` 中删掉一个，或从 `NONE` 中加入一个。最后 `getNodesStatsRequestParameters()` 把这组名字连同索引与 `includeShardsStats` 翻译成带枚举集合的参数对象交给动作层。因此同名布尔与指标名一一对应，而名字集合才是真正的状态。
 
 再补一层：请求读写的形状——`NodesStatsRequestParameters` 有 `writeTo` 与 `StreamInput` 构造器；`metrics` 集合在写入时逐项写名字、读取时再按名字还原，因此一份请求在两个节点之间往返之后，同名的指标集合保持一致，但集合内的枚举值相同与否并不写在流里。
 

@@ -538,7 +538,7 @@ doc 说 `A snapshot of the project's tag configuration`——**于是**「某一
 
 **看「本页不展开 `ClusterStatsTagsProvider` 的读取」**。
 
-**本章补记（操作）**：把它放进一次 `cluster_stats` 的输出里：`ClusterStatsNodes` 收集各节点上报的配置后，把要展示的部分包成 `TagsConfigSnapshot`；写 JSON 时由 `ClusterStatsResponse` 调它的 `toXContent`，在顶层写出 `tags` 对象。流式一侧由 `writeTo` 先写 `tags` 的大小、再逐对写键与值；读侧 `new TypedTagger(TagsConfigSnapshot::new, ...)` 从流里还原同一张 Map。因为 record 本身没有可变状态，一次读入之后的快照不会再变，后续任何修改都只能造一份新的。
+把它放进一次 `cluster_stats` 的输出里：`ClusterStatsNodes` 收集各节点上报的配置后，把要展示的部分包成 `TagsConfigSnapshot`；写 JSON 时由 `ClusterStatsResponse` 调它的 `toXContent`，在顶层写出 `tags` 对象。流式一侧由 `writeTo` 先写 `tags` 的大小、再逐对写键与值；读侧 `new TypedTagger(TagsConfigSnapshot::new, ...)` 从流里还原同一张 Map。因为 record 本身没有可变状态，一次读入之后的快照不会再变，后续任何修改都只能造一份新的。
 
 ## 关键取舍
 

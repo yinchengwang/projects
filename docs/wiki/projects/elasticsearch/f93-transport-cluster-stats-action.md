@@ -205,7 +205,7 @@ refs:
 
 **本章补记**：这个动作链上有几个类：`ClusterStatsRequest`（请求）、`ClusterStatsNodeResponse`（单节点响应）、`ClusterStatsNodeRequest`（内部节点请求，只包一个 `nodeId` 与 `clusterStatsRequest`）。动作类本身还持有两个缓存字典：`mappingStatsCache` 与 `analysisStatsCache`，它们以索引名或项目为键缓存上一轮的映射与分析统计，以便在没有变化时不重复计算。缓存的存在使同一个动作对象跨请求保留状态，这是它和 `TransportNodesStatsAction`（无状态）的主要区别。
 
-**本章补记（再补）**：`TransportClusterStatsAction` 的四个字段都是 `private final`：`mappingStatsCache`、`analysisStatsCache`、`localNode`、`threadPool`。两个缓存是 `ConcurrentHashMap` 形态的按需构建映射。`ClusterStatsResponse` 与 `ClusterStatsNodeResponse` 是两条不同的输出路：前者是汇总后的顶层响应，后者是每个节点上报的原始响应。
+`TransportClusterStatsAction` 的四个字段都是 `private final`：`mappingStatsCache`、`analysisStatsCache`、`localNode`、`threadPool`。两个缓存是 `ConcurrentHashMap` 形态的按需构建映射。`ClusterStatsResponse` 与 `ClusterStatsNodeResponse` 是两条不同的输出路：前者是汇总后的顶层响应，后者是每个节点上报的原始响应。
 
 ## 怎么实现的
 
@@ -467,7 +467,7 @@ refs:
 
 **看「于是它不在调用线程里跑」**。
 
-**本章补记（操作）**：一次调用：`masterOperation` 先挑出要问的节点，为每个节点造一个内部请求并发出去；每个节点用 `nodeOperation` 回一份 `ClusterStatsNodeResponse`。等所有响应回来，`newResponse` 走 `ClusterStatsResponse` 把节点列表汇总。缓存这一步穿插在 `masterOperation` 里：拿到索引统计后，先按索引名查缓存，缓存命中就跳过对映射与分析统计的重新计算，未命中才重算并回填。这意味着「同一集群连续两次调用」与「中间插入一次调用」看到的可能不同的地方只在缓存命中与否，数值应该相同。
+一次调用：`masterOperation` 先挑出要问的节点，为每个节点造一个内部请求并发出去；每个节点用 `nodeOperation` 回一份 `ClusterStatsNodeResponse`。等所有响应回来，`newResponse` 走 `ClusterStatsResponse` 把节点列表汇总。缓存这一步穿插在 `masterOperation` 里：拿到索引统计后，先按索引名查缓存，缓存命中就跳过对映射与分析统计的重新计算，未命中才重算并回填。这意味着「同一集群连续两次调用」与「中间插入一次调用」看到的可能不同的地方只在缓存命中与否，数值应该相同。
 
 ## 关键取舍
 

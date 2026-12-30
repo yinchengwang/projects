@@ -302,7 +302,7 @@ public class ReloadAnalyzersResponse extends BroadcastResponse {
 
 **看「两个名字里都有 `Reloaded`」**。
 
-**本章补记（小补）**：`ReloadAnalyzersResponse` 的字段是一个 `Map<String, ReloadDetails>` 与一个 `clusterName`：`ReloadDetails` 是一个记录，四个组件分别是三个计数器与一个 `Map<String, String>`。整个响应没有独立数组字段，读侧 `new ReloadAnalyzersResponse(in)` 先读 `clusterName`、再读这张表。
+`ReloadAnalyzersResponse` 的字段是一个 `Map<String, ReloadDetails>` 与一个 `clusterName`：`ReloadDetails` 是一个记录，四个组件分别是三个计数器与一个 `Map<String, String>`。整个响应没有独立数组字段，读侧 `new ReloadAnalyzersResponse(in)` 先读 `clusterName`、再读这张表。
 
 ## 怎么实现的
 

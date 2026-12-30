@@ -219,7 +219,7 @@ refs:
 
 **本章补记**：`ClusterHealthResponse` 的字段可分五组。身份：`clusterName`、`clusterUuid`、`status`。计数：`numberOfNodes`、`numberOfDataNodes`、`activePrimaryShards`、`activeShards`、`relocatingShards`、`initializingShards`、`unassignedShards`、`numberOfPendingTasks`、`numberOfInFlightFetch`、`numberOfBlockedIndices`（仅在有 `globalBlocks` 时）。索引层：`indices`（`Map<String, ClusterIndexHealth>`）与 `clusterStateHealth`。另有 `timedOut` 与 `taskFailure`。
 
-**本章补记（再补）**：`ClusterHealthResponse` 没有 `final` 字段；它的字段可分成三组：`clusterName`、`clusterUuid`、`status`、`timedOut`、`taskFailure`；十三个整数计数（`numberOfNodes` 到 `numberOfBlockedIndices`）；以及 `indices` 与 `clusterStateHealth` 两个对象引用。`indices` 的类型是 `Map<String, ClusterIndexHealth>`，其键是索引名而不是索引 uuid。
+`ClusterHealthResponse` 没有 `final` 字段；它的字段可分成三组：`clusterName`、`clusterUuid`、`status`、`timedOut`、`taskFailure`；十三个整数计数（`numberOfNodes` 到 `numberOfBlockedIndices`）；以及 `indices` 与 `clusterStateHealth` 两个对象引用。`indices` 的类型是 `Map<String, ClusterIndexHealth>`，其键是索引名而不是索引 uuid。
 
 ## 怎么实现的
 
@@ -439,7 +439,7 @@ refs:
 
 **看「于是 `active_shards_percent` 与 `_as_number` 两个键落在 JSON 里」**。
 
-**本章补记（操作）**：动作层在 `clusterHealth(...)` 里用 `ClusterStateHealth` 算出计数后，构造响应时把 `clusterName.value()`、具体索引名与 `ClusterStateHealth` 一起传入。若要求按分片展开（`ClusterHealthRequest` 的某个级别），`indices` 里会带出每个索引的 `ClusterIndexHealth`；否则只有计数。`toXContent` 写出的键就是这五组字段：身份组写出字符串、计数组写出整数、`indices` 写对象；`timedOut` 与 `taskFailure` 这两个在常规取状态时不出现。`setTimedOut(boolean)` 是动作层在判定等待结果之后才调用的，所以同一份响应里字段值完全由「实际计算」与「是否等到」两件事共同决定。
+动作层在 `clusterHealth(...)` 里用 `ClusterStateHealth` 算出计数后，构造响应时把 `clusterName.value()`、具体索引名与 `ClusterStateHealth` 一起传入。若要求按分片展开（`ClusterHealthRequest` 的某个级别），`indices` 里会带出每个索引的 `ClusterIndexHealth`；否则只有计数。`toXContent` 写出的键就是这五组字段：身份组写出字符串、计数组写出整数、`indices` 写对象；`timedOut` 与 `taskFailure` 这两个在常规取状态时不出现。`setTimedOut(boolean)` 是动作层在判定等待结果之后才调用的，所以同一份响应里字段值完全由「实际计算」与「是否等到」两件事共同决定。
 
 ## 关键取舍
 

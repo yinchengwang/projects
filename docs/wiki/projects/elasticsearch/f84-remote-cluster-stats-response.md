@@ -527,7 +527,7 @@ public class RemoteClusterStatsResponse extends ActionResponse {
 
 **看「`writeTo` 里 `out.writeLong(nodesCount)` 后接 `shardsCount`」**：两行连着。
 
-**本章补记（操作）**：远端返回时先产生完整的 `ClusterStatsResponse`，本类从其中取 `clusterName`、`clusterUuid`、`transportAddress` 与本地整理过的节点统计摘要，构造成这个瘦身对象；之后它进流时用 `writeTo` 写这几个字段（都走 `StreamOutput` 的标准写方法），JSON 输出走自己的 `toXContent`。读侧拿到的仍是同一个瘦身形态，不会重新补出被丢掉的那些块。如果还需要完整的节点级统计，就得回到普通路径去问，因为本类一旦构造完成，九个字段之外的东西已经不可恢复。
+远端返回时先产生完整的 `ClusterStatsResponse`，本类从其中取 `clusterName`、`clusterUuid`、`transportAddress` 与本地整理过的节点统计摘要，构造成这个瘦身对象；之后它进流时用 `writeTo` 写这几个字段（都走 `StreamOutput` 的标准写方法），JSON 输出走自己的 `toXContent`。读侧拿到的仍是同一个瘦身形态，不会重新补出被丢掉的那些块。如果还需要完整的节点级统计，就得回到普通路径去问，因为本类一旦构造完成，九个字段之外的东西已经不可恢复。
 
 ## 关键取舍
 

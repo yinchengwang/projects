@@ -496,7 +496,7 @@ public class ClusterStatsIndices implements ToXContentFragment {
 
 **看「于是它是 `public` 的」**。
 
-**本章补记（操作）**：汇总的输入是一组 `IndexShardStats`。构造时先按索引把分片归到各自的 `IndexShardStats`，再对每个分片读 `getStats()` 的文档数、存储大小、段信息等，把同一主题的量累加到对应的累加器里；`shards` 的 `total` 是分片总数、`primaries` 是其中主分片数。某些主题不是「相加」而是「取最大值」或「取最小阈值」——例如查询缓存的命中率是由命中与未命中计数重新算出来的比率，不是被累加的数。最终对象里每个字段都是算好的整数或 `ByteSizeValue`，输出时按主题各写一个对象，键名与本页数据结构表一致。
+汇总的输入是一组 `IndexShardStats`。构造时先按索引把分片归到各自的 `IndexShardStats`，再对每个分片读 `getStats()` 的文档数、存储大小、段信息等，把同一主题的量累加到对应的累加器里；`shards` 的 `total` 是分片总数、`primaries` 是其中主分片数。某些主题不是「相加」而是「取最大值」或「取最小阈值」——例如查询缓存的命中率是由命中与未命中计数重新算出来的比率，不是被累加的数。最终对象里每个字段都是算好的整数或 `ByteSizeValue`，输出时按主题各写一个对象，键名与本页数据结构表一致。
 
 ## 关键取舍
 

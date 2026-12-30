@@ -242,7 +242,7 @@ public static ActionRequestValidationException addValidationError(
 
 **看「该方法 `static`」**。
 
-**本章补记（收尾）**：`ValidateActions` 是一个只有静态方法的工具类，没有实例状态；`addValidationError` 收一个可能为 `null` 的 `ActionRequestValidationException` 与一条消息，若前者为 `null` 就新建一个再写入，并把它返回给调用方继续拼接。
+`ValidateActions` 是一个只有静态方法的工具类，没有实例状态；`addValidationError` 收一个可能为 `null` 的 `ActionRequestValidationException` 与一条消息，若前者为 `null` 就新建一个再写入，并把它返回给调用方继续拼接。
 
 ## 怎么实现的
 

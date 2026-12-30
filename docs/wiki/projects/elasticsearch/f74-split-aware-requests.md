@@ -248,7 +248,7 @@ public interface RetryableSplitAwareRequest extends SplitAwareRequest {
 
 **看「约 L204 与约 L323」**。
 
-**本章补记（收尾）**：`SplitAwareRequest` 与它的可重试子接口只增加了按分片拆分与重试的约定方法；它们不持有自己的字段，字段仍在实现它们的请求类里。
+`SplitAwareRequest` 与它的可重试子接口只增加了按分片拆分与重试的约定方法；它们不持有自己的字段，字段仍在实现它们的请求类里。
 
 ## 怎么实现的
 
