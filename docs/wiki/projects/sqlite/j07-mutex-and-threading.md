@@ -2,7 +2,7 @@
 project: sqlite
 feature: mutex-and-threading
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/mutex.c
     symbols: [sqlite3_mutex_enter, sqlite3_mutex_leave, sqlite3_mutex_alloc, sqlite3MutexInit]
@@ -10,9 +10,145 @@ refs:
 
 # 互斥与多线程
 
+<figure class="wiki-viz" data-viz="sqlite-j07-mutex-and-threading" data-kind="flow-chart" data-title="SQLite 互斥与多线程：mutex_methods 分发层与三种线程模式"></figure>
+
 ## 一句话职责
 
+同一个进程里多线程同时用 SQLite，就要有互斥。SQLite 的互斥系统分两层：mutex.c 是一层分发（把 sqlite3_mutex_enter 转发到方法表里的函数指针），真正的实现按平台分文件（pthread、Win32、空实现）。另有一个编译期开关 SQLITE_THREADSAFE 决定要不要这套东西。
+
+场景一：默认配置 SQLITE_THREADSAFE=1 —— 串行化模式：每条连接的每个 API 调用都自动拿连接锁，多线程同时用同一个连接也安全（但会排队）。
+
+场景二：多线程但连接不共享 —— MULTITHREAD 模式：连接级锁关掉（bCoreMutex=1，bFullMutex=0），只要不共享连接就无需加锁，快得多。
+
+场景三：自定义互斥实现 —— sqlite3_config(SQLITE_CONFIG_MUTEX, &methods) 换掉整个方法表，分发层不用改。
+
+这一页讲三件事：方法表分发（机制）、线程模式两个布尔量（实现）、以及进程内互斥与文件锁/WAL 锁的边界（取舍）。
+
 给 SQLite 提供一套可替换的互斥原语与三种线程模式（单线程 / 多线程 / 串行化）的选择机制：负责互斥实现方法的初始化、互斥量的分配与进入离开，以及"某条连接要不要自带互斥量"的判定。
+
+## 先讲个场景
+
+### 为什么 mutex.c 只是分发层
+
+SQLite 要跑在 Linux、Windows、嵌入式、甚至无系统调用的环境 —— 互斥原语各平台不同。把它抽象成一组函数指针（sqlite3_mutex_methods），上层的 sqlite3_mutex_enter 就能在所有平台上长得一模一样；换实现只要换方法表。
+
+### 为什么线程模式要两个布尔量
+
+库级的共享状态（全局锁、共享缓存）与连接内的状态（一条连接的语句、游标）是两组不同的东西。是否加锁保护要分开决定：多线程模式关了连接锁（单条连接只允许一个线程用），只开核心锁；串行化模式两个都开。
+
+### 场景四：同一连接被两个线程同时用
+
+SERIALIZED 模式下每个 API 调用进函数先拿连接锁、返回前放开 —— 两个线程轮流调 sqlite3_step，不会互相踩。副作用是它们排队，吞吐不升反降。MULTITHREAD 模式下没有这把锁，同样的用法就出问题了。
+
+### 场景五：平台不提供互斥原语
+
+嵌入式环境没有 pthread / Win32 原语时，可以编成 SQLITE_MUTEX_NOOP 或直接 SQLITE_THREADSAFE=0。这时 sqlite3_mutex_enter 变成空操作 —— 代码照样编过，但只有在「确实单线程」的前提下才安全。
+
+## 数据结构长什么样
+
+核心结构是 sqlite3_mutex_methods：九个函数指针 xMutexInit、xMutexEnd、xMutexAlloc、xMutexFree、xMutexEnter、xMutexTry、xMutexLeave、xMutexHeld、xMutexNotheld。办法是把这组指针装进全局配置 sqlite3GlobalConfig.mutex。
+
+线程模式是两个布尔量：bCoreMutex（核心级互斥，保护库级共享状态：全局锁、共享缓存、页缓存组）与 bFullMutex（连接级互斥，保护一条 sqlite3 连接）。三个配置选项分别映射成 (0,0)、(1,0)、(1,1)。
+
+sqlite3Config 的初值：bCoreMutex = 1、bFullMutex = (SQLITE_THREADSAFE==1)；SQLITE_THREADSAFE 未显式定义时默认为 1。
+
+mutex 对象的具体结构由平台定义：pthread 下是 pthread_mutex_t 的包装、Win32 下是 CRITICAL_SECTION 包装、noop 下是 cnt 计数。分发层只认识 sqlite3_mutex 这个不透明指针类型。
+
+边界：不负责 WAL 的读写锁（H 组），不负责文件锁（Pager/VFS，G06）。
+
+### sqlite3_mutex_methods 的九个函数
+
+xMutexInit：一次性全局初始化（造静态锁）；xMutexEnd：销毁（释放静态锁）；xMutexAlloc(type)：分配一个互斥量，type 决定是静态全局锁、还是连接锁、还是默认（递归）；xMutexFree：释放；xMutexEnter / xMutexTry / xMutexLeave：进入、尝试进入（非阻塞，失败返回非 0）、离开；xMutexHeld / xMutexNotheld：断言用，判断当前线程是否持有。
+
+### sqlite3_mutex 就是不透明指针
+
+它不暴露具体类型：pthread 下是 pthread_mutex_t 的包装、Win32 下是 CRITICAL_SECTION 包装、noop 下是一个计数器。分发层只认指针 —— 这正是「可替换」的关键。
+
+### SQLITE_MUTEX_STATIC_* 的静态锁
+
+sqlite3_mutex_alloc 里有一批固定的静态互斥量（编号 0..N）：用于保护全局状态（静态主锁、页缓存锁、内存分配器锁等）。它们由 xMutexInit 在初始化时一次性建好 —— 所以任何线程都能拿到它们，而不用自己分配。
+
+### sqlite3GlobalConfig 里的 related 字段
+
+bCoreMutex 与 bFullMutex 说明线程模式；mutex 是方法表指针；另外还有 dbmutex 等字段表示已分配的锁。sqlite3_config 只允许在初始化之前改这些配置 —— 「初始化前配置、初始化后使用」是 SQLite 的一个基本约定。
+
+### 静态互斥量的编号
+
+SQLITE_MUTEX_STATIC_MAIN、STATIC_APPCACHE、STATIC_LRU、STATIC_PCPU 等以 STATIC 开头的常量就是「不需要动态分配、随 xMutexInit 一次建好」的那一批。sqlite3_mutex_alloc(SQLITE_MUTEX_STATIC_MAIN) 返回的指针在整个进程生命周期内有效，不调 free —— 分发层把它们和连接锁同样对待。
+
+### 一把锁保护的到底是什么
+
+库级锁保护的是进程内所有连接共享的东西：全局配置、共享缓存、内存分配器的统计（status.c 的 statMutex）。连接锁保护一颗 sqlite3 结构上的状态：语句链表、游标、事务。谁保护什么写在 sqlite3_mutex_enter 的调用点上 —— 分发层本身不记录归属。
+
+### 锁的生命周期与 WSD
+
+静态锁在 xMutexInit 时创建、进程退出时由 xMutexEnd 销毁；连接锁随 sqlite3_open 创建，随 close 释放。全局配置本身用 SQLITE_WSD 存放（mutex.c 的 SQLITE_WSD 宏），在 OMIT_WSD 平台上会被挪到运行期分配的进程本地存储中，这里没有可写静态数据。
+
+## 一次操作里数据怎么变
+
+一次初始化：sqlite3MutexInit 调方法表的 xMutexInit（一次），失败则整个初始化失败；随后全局配置的 mutex 指针就绪。这发生在 sqlite3_initialize 里，早于任何连接创建。
+
+一次分配：sqlite3_mutex_alloc(type) 调 xMutexAlloc，返回一个 sqlite3_mutex*。type 参数决定要不要递归：静态全局锁、连接锁、以及「默认为递归」的锁。
+
+一次加锁：sqlite3_mutex_enter(p) → 方法表的 xMutexEnter(p)；acquire 到就返回 —— 需要等待的实现在 xMutexEnter 里做（pthread mutex lock）。
+
+一次线程模式配置：sqlite3_config(SQLITE_CONFIG_SERIALIZED) 在 main.c 的 sqlite3_config 里设置 SQLITE_CONFIG_SINGLETHREAD / MULTITHREAD / SERIALIZED 三项 —— 把 sqlite3GlobalConfig.bCoreMutex 与 bFullMutex 设成 (0,0)/(1,0)/(1,1)。
+
+编译期裁剪：SQLITE_THREADSAFE=0 时 mutex.h 推出 SQLITE_MUTEX_OMIT，于是互斥函数变成空操作、sqlite3MutexInit 直接返回 OK —— 整个子系统没有了，代码里仍有调用点但什么都不做。
+
+### 一次 SQLITE_CONFIG_SERIALIZED 的效果
+
+sqlite3_config(SQLITE_CONFIG_SERIALIZED)：把 sqlite3GlobalConfig.bCoreMutex 与 bFullMutex 都设 1。之后每创建连接，连接自己会有一个互斥量：每个 API 调用进入时 sqlite3_mutex_enter(db->mutex)、返回时 leave —— 这就是「多线程可以共用同一连接」的实现方式。
+
+### 一次 MULTITHREAD 模式
+
+bCoreMutex=1、bFullMutex=0：不建连接锁；只要每个线程各自用不同连接，就无需加锁。共享库级状态仍由核心锁保护。少了一路锁的开销，代价是「连接不能被多线程共享」。
+
+### 一次进入和离开的配对
+
+sqlite3_mutex_enter(pMutex) 的配对 leave 由调用者负责；分发层不做计数。进入一个已经持有的互斥量会被方法表（递归锁）允许 —— 方法表里「默认是递归锁」的说明正是为此：SQLite 内部很多路径在持锁的情况下再次进入。
+
+### 一次 try 失败
+
+sqlite3_mutex_try：如果别的线程正持有就直接返回非 0（忙），不阻塞。代码里多见于「能拿到就优化性拿，拿不到就走别的路」的场景，比如共享缓存页的加锁。
+
+### 一次 sqlite3_mutex_held 的用途
+
+代码里常见 assert(sqlite3_mutex_held(pMutex)) —— 用方法表的 xMutexHeld 断言当前线程持有这把锁。这在调试构建里把「忘了解锁」「加锁顺序错」这类漏洞在第一次出现时就抓出来。release 构建里这些断言被编译掉。
+
+### 一次 WAL 读写锁与本页的区别
+
+WAL 模式下要协调多个连接之间的读写 —— 靠的是 wal.c 里的读标记（read mark）与 WAL 写锁（在共享内存上）。它不是 SQLite 的通用互斥量：它是 WAL 专用的协议。同进程多线程的互斥保证「同一份内存不被两个线程同时改」，而 WAL 锁保证「两个连接不互相踩掉对方的页」。
+
+## 边界与常见误解
+
+不负责 WAL 的读写锁、不负责文件锁 —— 两类「跨进程/跨机器」的锁属于持久化层，本页只讲同进程多线程的互斥。
+
+边界：mutex.c 的 enter/leave 配对由调用方负责；分发层不做引用计数。
+
+- 本页不负责的两种锁
+
+WAL 读写锁（H 组）与文件锁（Pager/VFS，G06）—— 它们的对象是跨连接/跨进程的持久化资源，不是同进程的多线程。
+
+- 编译期裁剪不等于正确性变化
+
+SQLITE_THREADSAFE=0 时互斥函数变成空操作；这不是「锁出问题」，而是「编译器假设只有一个线程」—— 此时多线程同时用是不安全的，是使用者的责任。
+
+- 配置必须早于初始化
+
+sqlite3_config 只能在 sqlite3_initialize 之前调。之后改线程模式，要么没效果、要么返回错误。
+
+- 未定义 SQLITE_THREADSAFE 时是 1
+
+有人以为默认是 0（单线程）。默认是串行化 —— 所以默认编译有全套连接锁，多线程用得更安全（也稍慢）。
+
+### 线程模式与乘法
+
+线程模式不是「安全等级」而是三档明确的契约：SINGLETHREAD 下连职责的多线程调用都不安全；MULTITHREAD 下「不同连接各用各线程」安全；SERIALIZED 下连同一个连接也可多线程用。
+
+### 递归锁的默认
+
+sqlite3_mutex_alloc 的默认类型是递归锁（同一线程再次进入不阻塞）。这一约定避免了很多内部路径的死锁 —— 但也意味着「锁重入」不是错误。
 
 ## 机制是什么
 
