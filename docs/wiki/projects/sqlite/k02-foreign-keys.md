@@ -2,7 +2,7 @@
 project: sqlite
 feature: foreign-keys
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/fkey.c
     symbols: [sqlite3FkCheck, sqlite3FkActions, sqlite3FkRequired, sqlite3FkLocateIndex]
@@ -10,9 +10,106 @@ refs:
 
 # 外键约束
 
+<figure class="wiki-viz" data-viz="sqlite-k02-foreign-keys" data-kind="flow-chart" data-title="SQLite 外键约束：FKey、延迟计数器与级联动作"></figure>
+
 ## 一句话职责
 
 给 SQLite 的写入路径补上一套**外键引用完整性**机制：在 DML 编译期判断"父表有没有对应行、要不要级联、子键被改没被改"，并把判定结果编译成 VDBE 指令（计数器增减、查找父行、扫描子行）或等价的触发器程序；约束不成立时以 `SQLITE_CONSTRAINT_FOREIGNKEY` 中止当前语句。
+
+## 先讲个场景
+
+子表 orders 里有一列 customer_id REFERENCES customers(id)，删掉一个 customer 时，SQLite 得回答「还有没有订单引用它」。外键在 SQLite 里不是运行期拦截器，而是**编译期生成 VDBE 代码**：写 DML 语句时就把「找父行」「扫子行」「计数器加减」编进指令流，运行期按指令走。约束不成立时以 SQLITE_CONSTRAINT_FOREIGNKEY 中止当前语句。
+
+这一页讲外键在内部怎么描述（FKey）、在 DML 编译期被判定与生成代码，以及延迟约束的计数器、级联动作、DROP TABLE 时的检查。
+
+外键有两种时机：immediate 约束一旦被违反，立即报错并回滚当前语句；deferred 约束允许违例暂时存在，只在提交前仍没修复时才失败。后者靠一个计数器：事务打开时置零，每条语句造成一次违例就加一、消解一次已有违例就减一，提交时计数大于零就提交失败。
+
+为什么要区分 immediate 与 deferred？immediate 让错误尽早暴露，代价是中间状态无法流转；deferred 允许「先删父行、再改子行」这类需要多步操作才能自洽的用法，代价是错误要到提交时才报、且报不出是哪条外键哪一行。SQLite 两者都支持，由建表时的 DEFERRABLE 子句与 PRAGMA defer_foreign_keys 决定。
+
+## 数据结构长什么样
+
+外键对象是 struct FKey（sqliteInt.h）：pFrom（子表）、pNextFrom（同子表下一条外键）、zTo（父表名）、pNextTo/pPrevTo（同父表外键链）、nCol（列数）、isDeferred（延迟标记）、aAction[2]（下标 0 是 ON DELETE、1 是 ON UPDATE；动作码 OE_None/OE_Restrict/OE_SetNull/OE_SetDflt/OE_Cascade）、apTrigger[2]（缓存的触发器）、aCol[]（iFrom 子表列下标与 zCol 父列名，zCol 为 NULL 表示映射到父表主键）。
+
+两张索引让表之间互相找：子表到父表走 Table.u.tab.pFKey 链表；父表到子表走 Schema.fkeyHash 哈希（键是父表名），sqlite3FkReferences 就是 sqlite3HashFind(&pTab->pSchema->fkeyHash, pTab->zName)。
+
+另有两处计数器：deferred 的挂在数据库句柄上（事务打开时置零、每条语句加/减、提交时判），immediate 的放在语句对象 Vdbe 里（语句跑完后计数大于零就回滚并报错）。
+
+### aCol 与动作码
+
+aCol[] 是 struct sColMap 的数组：iFrom 是子表列下标，zCol 是父表列名（NULL 表示该列映射到父表主键）。aAction[2] 的取值来自 sqliteInt.h 的常量组 OE_None(0)、OE_Restrict(7)、OE_SetNull(8)、OE_SetDflt(9)、OE_Cascade(10)。
+
+### 摘链与释放
+
+sqlite3FkDelete 把 FKey 从 fkeyHash 里摘掉（链表首元素走 sqlite3HashInsert，其余改写 pPrevTo->pNextTo），调 fkTriggerDelete 释放 apTrigger[0] 与 apTrigger[1]，最后 sqlite3DbFree(db, pFKey)。
+
+### Schema 上的哈希
+
+fkeyHash 的键是父表名；sqlite3FkReferences(pTab) 一行 sqlite3HashFind(&pTab->pSchema->fkeyHash, pTab->zName) 拿到「引用这张表的全部外键」。这决定了「删父行时要不要看子表」是一次哈希查询。
+
+### 外键怎么被登记到表上
+
+建表时 REFERENCES 子句交给 sqlite3CreateForeignKey(pParse, ...)：它构造 FKey、填 pFrom/zTo/nCol/aAction/aCol 等，并挂到子表的 Table.u.tab.pFKey 链表上；同时按父表名把这条外键串进父表 Schema 的 fkeyHash。因此「这条外键属于哪个子表、哪个父表」两边都能 O(1) 查到。
+
+### 父键索引的选择
+
+sqlite3FkLocateIndex 为一条外键在父表上找「唯一索引」：父表的唯一索引列必须与 aCol 的父列对应上，否则报错（外键必须指向父表的主键或唯一键）。这一步在编译期完成，结果（索引号与键列）被写进生成的指令里。
+
+### 动作触发器
+
+apTrigger[2] 是两个缓存好的 Trigger 对象，分别是 ON DELETE 与 ON UPDATE 动作的载体；当动作是 CASCADE/SET NULL/SET DEFAULT 时，sqlite3FkActions 用它们生成代码。它们随 FKey 一起在 sqlite3FkDelete 里被释放。
+
+### 两个计数器的结构归属
+
+immediate 的计数在 Vdbe 里（语句对象），随语句的生死而生灭；deferred 的在 sqlite3 句柄上，跟着事务走。源码注释提到「计数器与数据库句柄关联：事务打开时置零」。
+
+### 外键与表的双向关系
+
+Table.u.tab.pFKey 是「这张子表的所有父表」，Schema.fkeyHash 以父表名查「引用这张表的全部外键」。sqlite3FkDelete 摘链时首元素走 sqlite3HashInsert、其余改 pPrevTo->pNextTo，两边的链都要维护。
+
+### 动作码与冲突处理的对应
+
+aAction[2] 的五个动作码与解析层的冲突处理常量是同一套：OE_None 表示没有动作、OE_Restrict 拒绝、OE_SetNull / OE_SetDflt / OE_Cascade 分别对应置空、置默认、级联。它们由建表时的 FOREIGN KEY ... ON DELETE/UPDATE 子句填入，解析层在 src/parse.y 的 refarg 规则里用位掩码（ON DELETE 0x0000ff、ON UPDATE 0x00ff00）把动作编进去。
+
+## 一次操作里数据怎么变
+
+以「子表插入一行」为例：① 编译 INSERT 时调 sqlite3FkRequired 判断要不要跑外键逻辑；② fkLookupParent 生成「到父表里找一行」的代码：用集中在 iPk 起 nPk 个寄存器的键值按父表唯一索引查，找到则减计数（I.2 之后的情况），找不到则在 deferred 下给计数器加一，immediate 下立刻报错（或单行 INSERT 的例外分支直接 halt）；③ 若是父子两边都改的 UPDATE，走全部四步但只对真正改动的外键列做，运行期还要比较旧值与新值；④ 父表被删时 sqlite3FkActions 生成级联动作：OE_Cascade 递归级联、OE_SetNull 置 NULL、OE_SetDflt 置默认值、OE_Restrict 拒绝；⑤ 事务提交时若计数器大于零，提交失败。
+
+### 代码生成里的三个函数
+
+sqlite3FkLocateIndex 找父键的唯一索引（没有就报错）；fkLookupParent 编译「到父表里找一行」：键值在 iPk 起 nPk 个寄存器里，按父表索引查，找到或找不到各分支；fkScanChildren 编译「扫子表找引用行」，用父键值扫描子表索引以定位所有引用行。
+
+### 计数器的落点
+
+immediate 计数放在语句对象 Vdbe 里，语句跑完后若大于零就返回 SQLITE_CONSTRAINT_FOREIGNKEY 并回滚语句事务；deferred 计数挂在数据库句柄，只有事务提交时才判。
+
+### UPDATE 时为什么四步都走
+
+UPDATE 既可能让子表的新值失去父行（I.1 加一），也可能让父表的新值匹配上子表（I.2 减一），还可能让旧值失去引用或被改掉（D.1/D.2）。所以四步都可能涉及；但只有真正被改动的外键列才需要比较，列值在运行期比较（旧值从 OLD 寄存器取、新值从新行取）。
+
+### 计数与提交
+
+每条语句执行完，若它自己的 immediate 计数（Vdbe 里那个）大于零，就返回 SQLITE_CONSTRAINT_FOREIGNKEY 并回滚语句事务；deferred 计数保留在数据库句柄上，等 COMMIT 时再判是否为零。
+
+### 父表被删时扫子表
+
+fkScanChildren 用父键值在子表索引里定位所有引用行，这是 D.2 的落点：每找到一条引用行就把计数加一（延迟约束下）；若动作是 CASCADE 等则由 sqlite3FkActions 生成的动作触发器处理。
+
+### 延迟约束的失灵场景
+
+源码注释明写：若数据库在事务打开时就已经存在外键违例，计数器从零起算会看不到这些既有违例，机制失灵。这也是 deferred 外键建议配合 PRAGMA foreign_key_check 使用的原因。
+
+## 边界与常见误解
+
+- **以为外键是运行期拦截器**：它在 DML 编译期被判定并生成 VDBE 代码，运行时执行的是那些指令。
+- **以为延迟约束会指出哪一行违约**：源码注释自承提交失败时无法告知是哪条外键、哪一行不满足；若事务打开时就已存在违例，这套计数器机制也会失灵。
+- **以为计数器只有一个**：deferred 的在数据库句柄上，immediate 的在语句对象里。
+- **以为 aAction 的下标无所谓**：下标 0 是 ON DELETE、1 是 ON UPDATE。
+- **以为 UPDATE 也只看所有外键列**：只对受影响列真正被改动的外键做，列值必须在运行期比较。
+- **以为单行 INSERT 也走计数器**：不带触发器、不开启语句事务的单行 INSERT 改为立刻抛异常。
+
+- 以为 DROP TABLE 一定能删：sqlite3FkDropTable 会检查外键引用，必要时报错。
+- 以为级联只靠递归删子行：SQLite 把 ON CASCADE / SET NULL / SET DEFAULT 编译成动作代码，并用缓存好的动作触发器（apTrigger[2]）承载，同时仍要遵守外键约束。
+- 以为外键约束对 NULL 也适用：外键列的 NULL 值不参与匹配（标准 SQL 语义：NULL 不与任何值相等，因此找不到父行也不算违例）。
 
 ## 机制是什么
 
