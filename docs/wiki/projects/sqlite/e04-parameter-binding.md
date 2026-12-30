@@ -2,7 +2,7 @@
 project: sqlite
 feature: parameter-binding
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/vdbeapi.c
     symbols: [sqlite3_bind_int64, sqlite3_bind_text, sqlite3_bind_blob, sqlite3_bind_parameter_index, sqlite3_bind_parameter_count]
@@ -10,9 +10,111 @@ refs:
 
 # 参数绑定
 
+<figure class="wiki-viz" data-viz="sqlite-e04-parameter-binding" data-kind="flow-chart" data-title="SQLite 参数绑定：变量槽位、bindText 与绑定值的所有权"></figure>
+
 ## 一句话职责
 
 把调用方准备好的值写进已编译语句的变量槽位（`Vdbe.aVar[]`），并提供「参数名 → 参数序号」的解析入口，使占位符与宿主语言的数据之间只通过一条受控通道相连。
+
+## 先讲个场景
+
+SQL 文本里的占位符（?、?1、:name 等）在 prepare 阶段被编译成 OP_Variable 操作码：占位符不带值，值由调用方在执行前通过 sqlite3_bind_* 系列写进语句对象内部的变量数组 aVar[]。这样值永远不会被拼回 SQL 文本，也不需要转义 —— 这是 SQL 注入防线在机制层面的落点，也是「同一个模板反复换值执行」的基础。
+
+这一页讲：变量槽位是怎么来的（编号规则）、两类写入路径（走 vdbeUnbind 与不走）、bindText 的编码分岔与析构责任、按名解析、以及绑定与计划失效（expmask/smimask）之间的关系。
+
+同一个 SELECT ... WHERE id = ? 模板会被反复用不同值执行：第一次绑 3、第二次绑 7。insert 值的过程只改语句对象里的槽，不重新编译 SQL。但如果绑的值会影响计划（例如绑在 WHERE 里的一个会被索引选择的列），语句会被标记 expired，下一次 step 自动重编译。
+
+值不进入 SQL 文本这一点还有个直接后果：SQL 文本在 prepare 后可以被缓存、被语句缓存复用，而同一模板的每一次执行可以带完全不同的参数。如果值被内联进 SQL，那每次都要重新解析、重新编译。
+
+## 数据结构长什么样
+
+槽位阵列是 Vdbe.aVar[]，长度 nVar；每个槽是一个 Mem（flags + 联合值）。另有 pVList 变量名表（一个 int 数组：长度槽、已用长度槽、(序号, 记录长度, 名字字节) 三元组若干条）。
+
+两个位掩码 expmask 与 smimask 是 32 位，给「绑定这个参数会让当前语句的计划失效」做标记；第 32 个及以后的变量共用最高位 0x80000000。p->expired 一旦置位，下一次 step 就像遇到 schema 变更一样重编译。
+
+几个常量：VDBE_READY_STATE=1（只有处于这个状态才允许绑定）、MEM_Null=0x0001 / MEM_Int=0x0004 / MEM_Term=0x0200、SQLITE_MAX_VARIABLE_NUMBER 默认 32766、SQLITE_MAX_LENGTH 默认 1000000000。
+
+### nVar 与 aVar 是怎么定下来的
+
+pParse->nVar 是槽位总数，sqlite3VdbeMakeReady 里把 pParse->nVar 搬进语句对象的 p->nVar，并把 pParse->pVList（变量名表）移交给 p->pVList。名占位符与序号占位符共享同一个 1 起始的序号空间：?NNN 的 N 必须在 1 到 db->aLimit[SQLITE_LIMIT_VARIABLE_NUMBER] 之间（默认 32766），否则报 variable number must be between ?1 and ?N。
+
+### pVList 的布局
+
+VList 是一个 int 数组：开头两个 int 是长度槽与已用长度槽，之后每项是 (序号, 记录长度, 名字字节) 三元组，记录长度按 nName/4 + 3 个 int 算（sqlite3VListAdd）。查询走 sqlite3VListNameToNum / sqlite3VListNumToName 两个函数。
+
+### Mem 槽位
+
+每个槽是 Mem（flags 位标 + 联合值），未绑定的槽 flags 是 MEM_Null=0x0001；整数是 MEM_Int=0x0004；带结尾零的文本是 MEM_Term=0x0200。
+
+### 变量名表与序号空间
+
+pVList 里每条记录的序号就是该参数在 aVar 里的下标加一（1 起）。sqlite3VListNameToNum 按名字匹配（strncmp(z,zName,nName)==0 && z[nName]==0），sqlite3VListNumToName 按序号字段匹配，返回名字指针 —— 后者是「连接内存储的指针」，不是调用方的拷贝。
+
+### 位掩码到底是给谁用的
+
+expmask 标「绑定这个变量会让当前语句的计划失效」；smimask 是它的子集，标「只有值在 0 与 1 之间来回变化时才失效」。两者都是 32 位，因此第 32 个及以后的变量只能共用最高位 0x80000000——这些变量里任何一个被重绑，都会触发整条语句过期。
+
+### Vdbe 上那些和绑定有关的字段
+
+除了 nVar 与 aVar，Vdbe 上还有 pVList（变量名表指针）、expmask、smimask、expired 四个字段；expired 置位后下一次 step 就像遇到 schema 变更一样重编译，并借 sqlite3TransferBindings 把旧语句的 aVar 搬进新语句（循环 sqlite3VdbeMemMove(&pTo->aVar[i], &pFrom->aVar[i])）。
+
+### 两种状态：READY 才允许绑定
+
+所有绑定入口都要求语句处于 VDBE_READY_STATE（值 1，「Ready to run but not yet started」），否则返回 SQLITE_MISUSE_BKPT 并打日志 bind on a busy prepared statement。这条约束保证了绑定不会与正在执行的语句竞争同一批内存单元。
+
+### 名字与序号的查找入口
+
+sqlite3VdbeParameterIndex 在 p==0 或 zName==0 时返回 0，否则调 sqlite3VListNameToNum(p->pVList, zName, nName)；sqlite3_bind_parameter_index 只是包了一层 sqlite3Strlen30(zName)。反向的 sqlite3_bind_parameter_name 调 sqlite3VListNumToName。
+
+### 槽位与参数名的生命周期
+
+名字表 pVList 与槽阵列 aVar 都归语句对象所有，随语句 finalize 一起释放；重编译时 sqlite3TransferBindings 会把旧语句的 aVar 逐个 sqlite3VdbeMemMove 到新语句，绑定因此不丢。
+
+## 一次操作里数据怎么变
+
+以 sqlite3_bind_text(p, 2, z, n, xDel) 为例：① sqlite3_bind_text 调 bindText(p, i, z, n, xDel, SQLITE_UTF8)；② bindText 先 vdbeUnbind(p, i-1)：查空指针与语句状态（必须是 VDBE_READY_STATE，否则 SQLITE_MISUSE_BKPT）、查范围（越界 SQLITE_RANGE）、按 expmask/smimask 判断是否置 expired、释放旧值并把槽置成 MEM_Null；③ 按编码走分支：UTF8 走 sqlite3VdbeMemSetText；UTF8_ZT 额外置 MEM_Term；Blob（编码 0）走 sqlite3VdbeMemSetStr 并补 pVar->enc；④ xDel 决定所有权：SQLITE_STATIC 不复制、SQLITE_TRANSIENT 立刻复制一份并补结尾零、函数指针则在槽位被覆盖或 reset/finalize 时调它；⑤ 编码非 0 时 sqlite3VdbeMemChangeEncoding 转成连接原生编码；⑥ 失败时若 xDel 不是 STATIC/TRANSIENT 则调 xDel 释放数据（避免泄漏）。
+
+### 一个整数绑定时会发生什么
+
+sqlite3_bind_int64 自己写全流程：查空指针与语句状态、把 i 减 1 后与 nVar 比较（i<=0 或越界都报 SQLITE_RANGE）、算 expmask 的位（i>=32 用 0x80000000）、看该位是否在 smimask 里：在的话只有旧值 0/1 与新值 0/1 不一致才置 expired；不在的话旧值不是整数或新旧整数值不同就置。最后 sqlite3VdbeMemSetInt64 写值——若槽上还持有动态内存则先释放（vdbeReleaseAndSetInt64），否则直接 u.i=val、flags=MEM_Int。
+
+### 清空绑定的代价
+
+sqlite3_clear_bindings 把每个槽释放并置 MEM_Null，同时记下哪些槽原先是 0/1 整数（maskSmallInt）；只要 (expmask&~smimask) 非零，或 smimask 与 maskSmallInt 有交集，就置 expired —— 清绑定同样会让语句过期。
+
+### 绑一个 Blob 时会发生什么
+
+sqlite3_bind_blob 调 bindText 时编码参数传 0，于是 bindText 走 sqlite3VdbeMemSetStr(pVar, zData, nData, 0, xDel) 这一支，并在编码为 0 时补 pVar->enc = ENC(p->db) —— Blob 不带编码，正是与 Text 的分岔点。Text 走 SQLITE_UTF8，因而进 sqlite3VdbeMemSetText，并在编码非 0 时调 sqlite3VdbeMemChangeEncoding 转成连接原生编码。
+
+### 长度上限在哪里拦
+
+sqlite3VdbeMemSetText 里若 nByte > pMem->db->aLimit[SQLITE_LIMIT_LENGTH]（默认 1000000000）则按 xDel 释放数据、把槽置 NULL、返回 SQLITE_TOOBIG。
+
+### vdbeUnbind 一次清槽做了什么
+
+先查空指针与状态，再持连接互斥量；i >= p->nVar 报 SQLITE_RANGE（用的是无符号比较，所以 i==0 在 (u32)(i-1) 之后变成 0xffffffff 也落进越界分支）；然后按 expmask/smimask 置 p->expired（smimask==0、或该位不在 smimask 中、或旧值是 0/1 整数时置位）；最后 sqlite3VdbeMemRelease(pVar)、pVar->flags = MEM_Null、db->errCode = SQLITE_OK。
+
+### 绑定与查询计划失效的契约
+
+源码注释标了需求编号 R-57496-20354：若绑定到 WHERE 子句的宿主参数会影响计划选择，则参数绑定值变化后的第一次 sqlite3_step 会像发生 schema 变更一样自动重编译。
+
+### sqlite3_bind_value 怎么转给别人
+
+sqlite3_bind_value 按 sqlite3_value_type 分派：SQLITE_INTEGER 调 sqlite3_bind_int64，SQLITE_FLOAT 调 sqlite3_bind_double，SQLITE_BLOB 看 MEM_Zero 标志决定 bind_zeroblob 或 bind_blob(SQLITE_TRANSIENT)，SQLITE_TEXT 直接调 bindText(SQLITE_TRANSIENT)，其余调 sqlite3_bind_null。
+
+## 边界与常见误解
+
+- **以为绑定值和计划无关**：expmask/smimask 决定重绑是否让 p->expired 置位、进而触发重编译；从 0/1 变到别的值（或反过来）在 smimask 下会触发，重绑同一个 0/1 不会。
+- **以为第 32 个以后参数有独立状态**：它们共用最高位 0x80000000，一个变就整条语句过期。
+- **以为 sqlite3_bind_blob 与 bind_text 是两条路径**：都走 bindText，区别只是编码参数（UTF8 与 0）从而走出不同的分支。
+- **以为越界绑定会被忽略**：返回 SQLITE_RANGE；两条入口的检查写法不同（vdbeUnbind 用无符号比较、bind_int64 先减一），但对外一致。
+- **以为可以把 SQLITE_DYNAMIC 传给 bind_text64**：有 assert( xDel!=SQLITE_DYNAMIC )，它与 TRANSIENT 的语义冲突。
+- **以为绑定失败时内存还是调用方管**：若 xDel 是自定义函数指针，失败路径会由 SQLite 调它释放数据。
+
+- 以为 sqlite3_bind_parameter_count 返回用户绑过几个：它返回的是 nVar（语句编译期决定的槽位总数），语句为空返回 0。
+- 以为 bind_parameter_index 找不到时返回 -1：它返回 0，合法序号从 1 开始。
+- 以为 bind_parameter_name 返回的字符串归调用方：它返回的是连接内存储的指针，生命周期随语句。
+- 以为 in 语句里同名占位符各自占槽：同名重复出现复用同一个序号。
 
 ## 机制是什么
 
