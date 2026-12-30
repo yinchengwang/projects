@@ -2,7 +2,7 @@
 project: sqlite
 feature: db-close
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/main.c
     symbols: [sqlite3_close, sqlite3_close_v2, sqlite3LeaveMutexAndCloseZombie]
@@ -10,9 +10,107 @@ refs:
 
 # 连接关闭与僵尸连接
 
+<figure class="wiki-viz" data-viz="sqlite-a02-db-close" data-kind="flow-chart" data-title="SQLite 连接关闭：close 与 close_v2 的僵尸态"></figure>
+
 ## 一句话职责
 
 `sqlite3_close()` / `sqlite3_close_v2()` 是 `sqlite3` 连接的析构器：前者遇到未 finalize 的语句或未完成的 backup 就返回 `SQLITE_BUSY` 并保持连接打开；后者无条件返回 `SQLITE_OK`，把连接转成 `SQLITE_STATE_ZOMBIE` 状态，等最后一个语句或 backup 释放后再由 `sqlite3LeaveMutexAndCloseZombie()` 真正回收资源。
+
+## 先讲个场景
+
+应用准备退出，调 sqlite3_close(db)。如果此时还有一条 prepare 过但没 finalize 的语句，或者一个没结束的 backup 还挂着，sqlite3_close 会返回 SQLITE_BUSY，连接保持原样 —— 这就是「为什么我的 close 总是失败」的经典场景。
+
+换 sqlite3_close_v2(db)，同样的调用时髦地返回 SQLITE_OK，但连接并没有立刻被拆掉：它被标成 SQLITE_STATE_ZOMBIE，内存与句柄要等到最后一个语句 finalize、最后一个 backup finish 时才由 sqlite3LeaveMutexAndCloseZombie 真正回收。宿主语言里有垃圾回收的项目正是需要这种「先答应、后收拾」的语义。
+
+这一页讲三件事：关闭被拆成「逻辑关闭 + 物理回收」两段的设计（机制）、sqlite3Close 与 sqlite3LeaveMutexAndCloseZombie 各自按什么顺序做什么（实现）、以及僵尸态对普通 API 的影响。
+
+### 为什么 close 要分两个版本
+
+第一版 sqlite3_close 的契约是「调用它就结束了」：发现还有语句没 finalize 就返回 SQLITE_BUSY，让调用方修好自己的代码。这对 C 程序容易做到（语句都是显式 finalize 的），但对带垃圾回收的语言很别扭 —— 对象析构顺序不确定，连接可能先于它的语句被回收。close_v2 的答法是：把连接转成僵尸，把真正的资源回收推迟到最后一个语句释放的那一刻。
+
+### 一个典型的失败调用栈
+
+某服务在请求结束时调 sqlite3_close，偶发返回 SQLITE_BUSY。排查手段是先看 db->pVdbe 是否非空，再看是否有 backup 在跑（sqlite3BtreeIsInBackup）。多数情况下是某条语句在异常分支上被漏掉了 finalize —— 这与 sqlite3_close 不自动 finalize 语句的设计一致：它只检查，不替调用方收拾。
+
+## 数据结构长什么样
+
+相关常量与结构：
+
+- **连接状态 eOpenState**：SQLITE_STATE_OPEN(0x76)、CLOSED(0xce)、SICK(0xba)、BUSY(0x6d)、ERROR(0xd5)、ZOMBIE(0xa7)，值是随机挑的。
+- **connectionIsBusy 的两个判据**：db->pVdbe 非空（有活着的 VDBE），或任一 Btree 的 sqlite3BtreeIsInBackup 为真（p->nBackup != 0）。
+- **db->pVdbe 链表**：sqlite3VdbeCreate 把新语句挂上去，sqlite3VdbeDelete 摘掉；connectionIsBusy 只看这条链表。
+- **db->pDbData 链表**：每个节点是 DbClientData，带 xDestructor 与 pData；关闭时逐个调用析构器再释放节点。
+- **db->aFunc / aCollSeq / aModule 三个哈希**：关闭时分别由 functionDestroy、CollSeq 的 xDel、sqlite3VtabModuleUnref 释放。
+- **db->aExtension 数组与 nExtension**：已加载的扩展句柄，关闭时逐个 sqlite3OsDlClose 卸载。
+- **db->lookaside**：bMalloced 标记缓冲区是否堆分配，关闭时断言已用计数归零再释放。
+
+### 状态机：六个状态与两次状态写入
+
+eOpenState 的六种状态里，OPEN 是正常可用，BUSY 是正在执行，SICK 是内部出错，ERROR 是出错，CLOSED 是彻底关闭。关闭路径上状态被写两次：sqlite3Close 在进入清理前写 ZOMBIE，清理接近尾声时写 ERROR，最后写 CLOSED。中间那个 ERROR 态只存在几十行代码的时间，用于表示「资源已释放但连接对象还在」。
+
+### 忙碌判定的两个来源
+
+connectionIsBusy 只有两句判断：db->pVdbe 是否非空、每个 Btree 的 nBackup 是否为 0。前者来自 sqlite3VdbeCreate 把语句挂进 db->pVdbe 链表，后者来自 backup 对象持有源与目标两个 Btree 的引用。没有别的来源 —— 这一点值得强调：已 prepare 但未执行的语句同样算忙。
+
+### 关闭要释放的资源清单
+
+关闭过程中要被释放的东西按顺序是：事务（回滚）、savepoint、各 Btree、TEMP schema、虚拟表锁、附加数据库项、unlock-notify 登记、函数表 aFunc、排序规则表 aCollSeq、模块表 aModule、错误字符串 pErr、扩展句柄、autovac 数据、互斥量、lookaside 缓冲区、连接结构体本身。清单里的每一项都对应 sqlite3LeaveMutexAndCloseZombie 的一段代码。
+
+### 关闭路径里的两个临时结构
+
+sqlite3CollapseDatabaseArray 用堆上的 db->aDb 数组来存放附加数据库，当成了一项就被移除；当 nDb 回落到 2 以内时把内容拷回 db->aDbStatic 并把堆数组释放。另一个是 sqlite3VtabUnlockList 的待解锁列表，虚拟表断开时暂存的 vtab 对象要在这里统一解锁。
+
+### DbClientData：挂在连接上的析构器
+
+db->pDbData 是一条链表，每个节点保存一个 xDestructor 回调与一个 pData 指针。任何需要「连接关闭时做点什么」的客户端都可以挂上来：VFS 层、扩展、虚拟表都会用。关闭时按链表头到尾遍历：先调 xDestructor(pData)，再 sqlite3_free 节点。它的生命周期说明了一件事 —— 清理顺序是有契约的，连接对象要等这些析构器都跑完才能释放。
+
+### 扩展句柄与 lookaside
+
+已加载的扩展在 db->aExtension[] 里按 db->nExtension 个元素计数，关闭时逐个调 sqlite3OsDlClose(db->pVfs, aExtension[i])，再把数组本身 sqlite3DbFree 掉。这段在 SQLITE_OMIT_LOAD_EXTENSION 下被裁成空宏。lookaside 是连接自带的快速内存池：pStart 指向块首，bMalloced 标记它是不是堆上分配的；关闭前有 assert(sqlite3LookasideUsed(db,0)==0)，用完才 free 掉 pStart。
+
+### Savepoint 与事务状态
+
+db->nSavepoint 是打开的 savepoint 个数，nStatement 是其中由 SAVEPOINT 语句创建的数量，isTransactionSavepoint 标记当前是否在事务级 savepoint 内。sqlite3CloseSavepoints 在关闭时把它们全部释放并清零，然后才去回滚事务 —— 顺序上先丢 savepoint 再回滚，因为回滚不需要它们。
+
+## 一次操作里数据怎么变
+
+**一次 sqlite3_close**：① db 为 NULL 直接 SQLITE_OK；② sqlite3SafetyCheckSickOrOk 检查状态，ZOMBIE 或 CLOSED 给 SQLITE_MISUSE_BKPT；③ 按 mTrace 发 SQLITE_TRACE_CLOSE trace 回调；④ disconnectAllVtab 遍历每个 Schema 的 tblHash 对虚拟表调 xDisconnect，并处理 pEpoTab 与 VtabUnlockList；⑤ sqlite3VtabRollback 对 aVTrans[] 的虚拟表调 xRollback（必须在忙碌检查之前，因为虚拟表可能持有内部语句）；⑥ !forceZombie && connectionIsBusy(db) 时 sqlite3ErrorWithMsg(SQLITE_BUSY) 并返回；⑦ 遍历 pDbData 调析构器；⑧ eOpenState = SQLITE_STATE_ZOMBIE，调 sqlite3LeaveMutexAndCloseZombie；⑨ return SQLITE_OK。
+
+**一次最终回收**：在连接是 ZOMBIE 且不再忙时，先 sqlite3RollbackAll 回滚所有写事务，再 sqlite3CloseSavepoints 清 savepoint，接着逐个 sqlite3BtreeClose，清 TEMP schema、VtabUnlockList、sqlite3CollapseDatabaseArray、sqlite3ConnectionClosed、functionDestroy(aFunc)、各 CollSeq 析构、aModule 释放、sqlite3ValueFree(pErr)、sqlite3CloseExtensions；随后状态改 ERROR 释放 temp schema 与 autovac 数据，释放互斥量，状态改 CLOSED，free 互斥量，断言 lookaside 归零，最后 sqlite3_free(db)。
+
+### 一次 finalize 触发的回收
+
+sqlite3_finalize(pStmt) 最后一步是 sqlite3VdbeDelete(v)，它把语句从 db->pVdbe 链表摘下；紧接着调 sqlite3LeaveMutexAndCloseZombie(db)。此时若连接已处于 ZOMBIE 且没有别的语句与 backup，函数就一路走到完整回收。所以「连接真正被释放」这件事，往往发生在 sqlite3_finalize 的调用栈里，而不是 sqlite3_close 里 —— 这是 close_v2 最反直觉的地方。
+
+### 一次 backup_finish 触发的回收
+
+sqlite3_backup_finish(p) 在清理完备份对象后，对目标库调 sqlite3LeaveMutexAndCloseZombie(p->pDestDb)，对源库调 pSrcDb 的同一函数。两个库都可能在此时从僵尸态被回收，因此一个 backup 会同时「解冻」两个数据库连接。源码把这两个调用放在函数末尾，意味着 backup 的清理必须先于连接回收完成。
+
+### 回滚里的模式复位
+
+sqlite3RollbackAll 在 schemaChange 为真时先 expire 所有已准备语句再 reset 所有 schema，二者组成一个原子操作（期间 Btree 互斥量一直持有）。注释说这是为了避免共享缓存模式下另一个连接在回滚与复位之间插进来，从而误报数据库损坏。复位之后延迟约束计数归零，flags 上的 DeferFKs 与 CorruptRdOnly 清掉。
+
+### 一次僵尸回收的完整副作用
+
+当 sqlite3LeaveMutexAndCloseZombie 真正执行时，它不只是释放内存：sqlite3RollbackAll 会把未提交的写事务全部回滚，sqlite3ConnectionClosed 会让该连接退出 unlock-notify 的阻塞列表，sqlite3CloseExtensions 会把已加载的扩展用 sqlite3OsDlClose 卸掉。也就是说从「进入僵尸态」到「最后一条语句 finalize」这段时间里，连接虽然不可用，但它的文件句柄、扩展与共享内存仍然活着。
+
+### 共享缓存下的一次关闭
+
+共享缓存模式（shared cache）里多个连接共用一组 Btree 的 pager。关闭一个连接时 sqlite3BtreeClose 只是把自己对 Btree 的引用放下，只有当引用计数归零时 Btree 才真正关闭、schema 才被清掉。因此 db->aDb[j].pBt 的非空判断很重要：一个连接关掉时，别的连接可能还拿着同一个 Btree。这也是为什么逐个 Btree 释放而不是一次性整体释放。
+
+## 边界与常见误解
+
+- **以为 sqlite3_close 返回 BUSY 时连接已经部分关闭**：不，连接完全不动（状态、资源都不变），只有 disConnectAllVtab 已经跑过。
+- **以为 close_v2 之后就立刻安全释放了**：返回 OK 只是登记僵尸态，资源要等最后一个语句或 backup 释放；期间连接仍占内存与文件句柄。
+- **以为僵尸连接还能正常用**：普通 API 过 sqlite3SafetyCheckOk 会判为 MISUSE，只有 sqlite3_interrupt 与 sqlite3_is_interrupted 被显式放行。
+- **以为 close_v2 是「忽略错误」**：它是「无条件接受关闭请求」，后续的资源回收由 finalize / backup_finish 扛着。
+- **以为 backup 不参与忙碌判定**：connectionIsBusy 会查每个 Btree 的 nBackup。
+- **以为关闭时不会回滚未提交事务**：sqlite3RollbackAll 会回滚所有 SQLITE_TXN_WRITE 的事务并复位 schema。
+- **以为状态常量是 enum 序号**：它们是随机值，任意两状态至少差三位，避免单比特翻转误判。
+
+### 关闭时与 Vtab 的先后顺序
+
+disconnectAllVtab 与 sqlite3VtabRollback 都排在 connectionIsBusy 检查之前，因为虚拟表实现内部可能持有已准备的语句，不先解开就会让忙碌检查误判成「连接忙」。副作用是：当 sqlite3_close 返回 SQLITE_BUSY 时，虚拟表其实已经被断开过一次了 —— 调用方若打算继续使用连接，需要知道这一点。
 
 ## 机制是什么
 

@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SQLite 连接关闭：close 与 close_v2 的僵尸态</title>
+<!-- viz: project=sqlite feature: db-close
+ source: src/main.c#sqlite3Close
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">SQLITE / MAIN / CLOSE</div>
+<h1>连接关闭：一次逻辑关闭，一次物理回收</h1>
+<p class="sub">sqlite3_close 遇到未释放语句或未结束的 backup 返回 SQLITE_BUSY；close_v2 把连接置为 ZOMBIE 并立即返回 OK，等最后一个语句或 backup 释放时再真正回收。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {t:'1. 两个公开入口与 state 判断',c:['sqlite3_close(db) 调 sqlite3Close(db, 0)；sqlite3_close_v2 调 sqlite3Close(db, 1)','先 sqlite3SafetyCheckSickOrOk：ZOMBIE、CLOSED 状态直接 SQLITE_MISUSE_BKPT','进互斥量，发 SQLITE_TRACE_CLOSE trace，disconnectAllVtab 解虚拟表，sqlite3VtabRollback 回滚'],mid:'连接有六种状态，数值随机挑选，任意两个至少差三位：OPEN、CLOSED、SICK、BUSY、ERROR、ZOMBIE',foot:'!forceZombie 且 connectionIsBusy(db) 时才返回 SQLITE_BUSY，连接原封不动。',n:'db 为 NULL 是无害的 no-op，直接返回 SQLITE_OK。'},
+ {t:'2. connectionIsBusy：判定谁还持有连接',c:['db->pVdbe 非空：还有活着的 VDBE 语句','遍历 db->aDb[] 的每个 Btree，调 sqlite3BtreeIsInBackup(pBt)（返回 nBackup != 0）','两条命中一条即算忙；close_v2 里 forceZombie 为 1，这个判断整体被跳过'],mid:'SQLITE_BUSY 时错误信息是 unable to close due to unfinalized statements or unfinished backups',foot:'不忙则继续往下：遍历 db->pDbData 调各析构器，再置 eOpenState = SQLITE_STATE_ZOMBIE。',n:'sqlite3VdbeCreate 把新语句挂到 db->pVdbe 链表头，是「有未释放语句」的来源。'},
+ {t:'3. 僵尸回收：sqlite3LeaveMutexAndCloseZombie',c:['入口检查：不是 ZOMBIE 或仍忙，就只放互斥量直接返回','三个触发点：sqlite3_finalize 末尾、sqlite3_backup_finish 对源与目标各一次、sqlite3Close 自身','清理：sqlite3RollbackAll → sqlite3CloseSavepoints → 关各 Btree → 清 TEMP schema → VtabUnlockList → 压缩 aDb'],mid:'后面依次清 aFunc 哈希、aCollSeq 哈希、aModule 哈希，再释放错误值、卸载扩展',foot:'最后 eOpenState 设 ERROR 再设 CLOSED，释放互斥量、断言 lookaside 归零、释放连接对象。',n:'sqlite3CloseSavepoints 把 nSavepoint、nStatement、isTransactionSavepoint 三个计数清零。'},
+ {t:'4. 回滚与模式复位：sqlite3RollbackAll',c:['sqlite3BtreeEnterAll 一次拿住所有 Btree 互斥量，防共享缓存下另一个连接插进来','逐个 aDb 检查 txnState == SQLITE_TXN_WRITE 就调 sqlite3BtreeRollback','schemaChange 为真时 expire 语句并 reset 所有 schema'],mid:'tripCode 传 SQLITE_OK，表示这是正常关闭带来的回滚',foot:'清延迟约束计数 nDeferredCons 与 nDeferredImmCons，有条件地调 xRollbackCallback。',n:'ZOMBIE 态下 sqlite3_interrupt 与 sqlite3_is_interrupted 是显式例外，仍可调用。'}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
