@@ -2,7 +2,7 @@
 project: sqlite
 feature: sqlite-file-header
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/pager.c
     symbols: [sqlite3PagerReadFileheader, sqlite3PagerSetPagesize]
@@ -10,17 +10,99 @@ refs:
 
 # 数据库文件头
 
+<figure class="wiki-viz" data-viz="sqlite-g07-sqlite-file-header" data-kind="flow-chart" data-title="SQLite 数据库文件头：100 字节自描述入口与页大小裁决"></figure>
+
 ## 一句话职责
 
 `sqlite3PagerReadFileheader` 负责在分页器创建后、尚未进入 WAL 模式之前，把数据库文件开头的 100 个字节一次性读进调用方的缓冲区（读不满时补零），为上层解析头字段提供原始字节；`sqlite3PagerSetPagesize` 负责校验并落实页大小与每页预留字节数这两个头字段 —— 在满足「无内存库或内存库为空页」「页缓存无引用」「新页大小与当前不同」三个前提时真正切换 `Pager.pageSize` 并重新分配临时页缓冲，否则原样保留旧页大小并把旧值回写给调用方。
 
+## 先讲个场景
+
+你打开一个 .db 文件，SQLite 的第一件事不是去找表，而是读文件开头的 100 个字节。这 100 字节是它的自描述入口：页多大（偏移 16、17）、每页留多少空（偏移 20）、文件格式的读写版本号（偏移 18、19）、载荷分数（偏移 21 到 23）、变更计数器（偏移 24 与 92）、库内页数（偏移 28）、以及 16 个 meta 项（偏移 36 起，其中一个就是模式 cookie）。读完这些，它才知道「这一页该按 4096 还是 65536 字节解释」「这是不是个合法的库」。
+
+这一页讲的就是这 100 字节：谁把它读进来、每个字段在哪个偏移、谁校验它的合法性（魔数、版本号、页大小、预留空间）、页大小怎么被裁决与落地，以及几个反复被引用的常量（`SQLITE_MAX_PAGE_SIZE`=65536 等）。
+
+在读头这件事上，最容易踩的坑是「以为短读会报错」。实际上一份全新的文件是 0 字节，`sqlite3OsRead` 读不到 100 字节，返回的是 `SQLITE_IOERR_SHORT_READ` —— 而 `sqlite3PagerReadFileheader` 直接把它改写成 `SQLITE_OK`，让缓冲区（预先 memset 过的）尾部保持为零。于是「读到一份全零的头」既可能是新库，也可能是文件被截断，真正的区分要交给 `lockBtree` 的魔数校验（零魔数不等于 `SQLite format 3`，会报 `SQLITE_NOTADB`）。这条路径的设计意图就写在函数注释里。
+
+## 数据结构长什么样
+
+文件头是一段定长 100 字节的记录，字段按固定偏移排布，没有长度前缀：
+
+- **魔数**：偏移 0..15，固定 `"SQLite format 3"` 加结尾的 0（共 16 字节，`SQLITE_FILE_HEADER`）。
+- **页与空间**：偏移 16..17 是页大小（大端，`(z[16]<<8)|(z[17]<<16)`）；偏移 18 写版本号、19 读版本号（1 表示回滚日志模式，2 表示 WAL）；偏移 20 是一字节的每页预留字节数；偏移 21..23 是 64/32/32 三个载荷分数（最大、最小、叶），自 3.6.0 起固定。
+- **计数与指针**：偏移 24..27 变更计数器；28..31 库内页数；32..35 空闲链表首页；36..99 是 16 个 4 字节 meta 项（每项 `36 + idx*4`，`SQLITE_N_BTREE_META`=16）。其中下标 4 是 autovacuum 标志（偏移 52）、下标 7 是增量 vacuum（偏移 64）、下标 1 是模式 cookie（偏移 40）。偏移 92..95 是 version-valid-for 号，96..99 是写入库的版本号。
+
+
+另外，文件头物理上就是**第 1 页的前 100 字节**，但读它和读第 1 页是两件事：`sqlite3PagerReadFileheader` 是一次独立的偏移 0 读，而第 1 页本身要作为 B-tree 页参与缓存与事务。
+
+### 头里那 16 个 meta 项
+
+偏移 36 起是 `SQLITE_N_BTREE_META`（16）个 4 字节大端整数，读写都用 `sqlite3BtreeGetMeta()`/`sqlite3BtreeUpdateMeta()` 按 `36 + idx*4` 取址。其中被反复用到的几个：下标 1 是模式 cookie（偏移 40，见 a04）、下标 4 是 `autoVacuum` 标志（偏移 52）、下标 7 是增量 vacuum 标志（偏移 64）。它们和文件头其余字段共用同一个 100 字节区，但更新时机不同 —— cookie 由 `OP_SetCookie` 写，autovacuum 标志在建库与 vacuum 时写。
+
+### 几个常量
+
+`SQLITE_FILE_HEADER` 在 `src/btreeInt.h` 定义为 `"SQLite format 3"`（必须恰好 16 字节含结尾零字节，可在编译期用 `-DSQLITE_FILE_HEADER=...` 覆盖）；`SQLITE_MAX_PAGE_SIZE` 在 `src/sqliteLimit.h` 写死 65536 且先 `#undef`；`SQLITE_DEFAULT_PAGE_SIZE` 默认 4096，`SQLITE_MAX_DEFAULT_PAGE_SIZE` 是 8192（SQLite 自行选页大小时的上限）。
+
+### 一个具体例子
+
+设页大小 4096（0x1000），头里则是：偏移 0 起 `SQLite format 3` 加 0；偏移 16、17 两字节 `0x10 0x00`（4096 = 16<<8）；偏移 18、19 各为 1（回滚日志模式）；偏移 20 若预留 0 就是 0；偏移 21..23 是 `0x40 0x20 0x20`（64、32、32）；偏移 24 起是变更计数器；偏移 28 是库内页数。若这个库留下 4 个空页、空闲链表从第 5 页开始，则偏移 28 写 4、偏移 32 写 5。
+
+### 那一对计数器
+
+偏移 24 与偏移 92 是同一个值的两份副本：`pager_write_changecounter` 把 `dbFileVers+1` 同时写进这两处，并在偏移 96 写 `SQLITE_VERSION_NUMBER`。它们加偏移 28 的页数一起构成「头内页数是否可信」的三元组 —— 24 与 92 相等且页数非零才采信 28，否则按文件实际大小算。
+
+### 文件头与第 1 页的关系
+
+第 1 页本身是一页 B-tree 页，它的前 100 字节被文件头占掉；页的其余部分放 sqlite_schema 表的单元（所以第 1 页的 cell 区从更靠后的位置开始）。读文件头走的是独立的偏移 0 读（`sqlite3PagerReadFileheader`），而读第 1 页走页缓存与事务管理 —— 两件事不要混：头信息可以没有页对象就拿到，第 1 页作为 B-tree 页还带着它的 pager 引用与写锁。
+
+## 一次操作里数据怎么变
+
+以打开一个已有库为例，数据在头字段上的流动是：
+
+① `sqlite3BtreeOpen` 先 `sqlite3PagerOpen`，成功后立刻调 `sqlite3PagerReadFileheader(pPager, 100, zDbHeader)`；② 函数先 `memset(pDest, 0, N)` 把缓冲区清零，再 `sqlite3OsRead(fd, pDest, N, 0)` 从偏移 0 读 100 字节，遇到短读把 `SQLITE_IOERR_SHORT_READ` 改写成 `SQLITE_OK` —— 于是「新库」与「读不满」在分页器层得到同一份「尾部为零」的缓冲区；③ B-tree 层解析：`pageSize = (z[16]<<8)|(z[17]<<16)`，合法（512..65536 的 2 的幂）就取 `nReserve = z[20]` 并置 `BTS_PAGESIZE_FIXED`，否则 `pageSize=0` 走「新建库」路径；④ 再读偏移 52 与 64 两个 autovacuum 标志（`get4byte(&z[36+4*4])`、`get4byte(&z[36+7*4])`）；⑤ 之后 `lockBtree` 拿到第 1 页做语义校验：魔数、版本号、载荷分数、页大小、预留空间，任意一项不过就是 `SQLITE_NOTADB`；⑥ 这里的页大小与预读值不一致时，它会 `releasePageOne` 后调 `sqlite3PagerSetPagesize` 改掉分页器的页大小再返回，让调用方重入。
+
+### 新建库时整头一次写满
+
+走 `newDatabase(pBt)` 的路径时，这 100 字节是一次性写进去的：`memcpy(data, zMagicHeader, 16)`，偏移 16、17 写页大小，18、19 写 1（回滚日志模式），20 写 `pageSize - usableSize`，21..23 写 64/32/32，然后 `memset(&data[24], 0, 100-24)` 把后半截清零，再 `put4byte` 填 autovacuum 与增量 vacuum 标志，最后把偏移 31 置 1。注意这不是「逐字段追加」，而是「先整体构造再写一页」，所以头与第 1 页是同一份数据。
+
+### 打开旧库时 `lockBtree` 怎么走
+
+`lockBtree` 取到第 1 页后逐项校验：魔数不等 `SQLITE_NOTADB`；偏移 18（写版本号）大于 2 只是置 `BTS_READ_ONLY`；偏移 19（读版本号）大于 2 才是 `SQLITE_NOTADB`；载荷分数不是 64/32/32 也判不合法；页大小不是 2 的幂、超上限或 `<=256` 同样失败；`usableSize = pageSize - page1[20]` 若小于 480 也失败。全部过了才继续读页数与各 meta 项。
+
+若页大小与预读值不同，它 `releasePageOne` 后改 `pBt->pageSize`/`usableSize`、置 `BTS_PAGESIZE_FIXED`、`freeTempSpace`，再调 `sqlite3PagerSetPagesize` 并直接返回 —— 让调用方用正确页大小重来一次。
+
+### 写第 1 页时头字段再更新
+
+事务提交前后头还会被改写：`pager_incr_changecounter` 在 `!changeCountDone && dbSize>0` 时取第 1 页，先 `sqlite3PagerWrite` 让它可写，再 `pager_write_changecounter` 把变更计数器加一同时写到偏移 24 与 92、把版本号写到 96；`btreeBeginTrans` 开写事务时若 `pBt->nPage` 与头内偏移 28 的页数不一致，也会 `sqlite3PagerWrite(pPage1->pDbPage)` 后 `put4byte(&aData[28], nPage)` 校正。
+
+### 头里的页数与按文件算出的页数不一致时
+
+`lockBtree` 取 `nPage = get4byte(28 + aData)` 与 `sqlite3PagerPagecount(pPager, &nPageFile)` 两个值；若 `nPage` 为零或 24/92 两处计数器不相等，就用 `nPageFile`。若采信的 `nPage` 反而大于 `nPageFile`，且库不可写（`sqlite3WritableSchema(pBt->db)==0`），直接报 `SQLITE_CORRUPT_BKPT`。这条判断意味着：头内页数只是「软优先」，文件实际大小才是兜底。
+
+## 边界与常见误解
+
+- **以为分页器会校验魔数**：`sqlite3PagerReadFileheader` 只搬运字节，不解释任何字段；魔数、版本号、载荷分数的判定在 `src/btree.c` 的 `lockBtree`。分页器因此不需要知道文件格式版本。
+- **以为短读是错误**：`SQLITE_IOERR_SHORT_READ` 被就地改写成 `SQLITE_OK`，因为「新建的临时库或零长度库，其文件头全部由零构成」；「文件被截断」与「全新文件」在分页器层无法区分，区分推给上层的魔数校验。
+- **以为偏移 28 的库内页数总能直接用**：它只有在非零、且偏移 24 与偏移 92 的 4 字节相等时才被采信，否则 `lockBtree` 回退到按文件实际大小算出的 `nPageFile`；若 `nPage>nPageFile` 且库不可写，报 `SQLITE_CORRUPT_BKPT`。
+- **以为页大小随时能改**：`sqlite3PagerSetPagesize` 要过三个前提（非内存库或零页、页缓存无引用、新大小不同），且 `BTS_PAGESIZE_FIXED` 置位后 `sqlite3BtreeSetPageSize` 直接返回 `SQLITE_READONLY`；上限 `SQLITE_MAX_PAGE_SIZE` 也不可在编译期改。
+- **以为 `sqlite3PagerReadFileheader` 什么时候都能调**：断言要求此刻还没进入 WAL 模式 —— 只能在 `Pager` 对象刚创建、尚未有任何 WAL 转换机会时调用。
+- **以为页面大小读出来就能用**：`lockBtree` 判 `pageSize<=256` 即失败（实际生效下限 512），而 `sqlite3BtreeOpen` 判 `<512`，两层下限写法不一致。
+
 ## 机制是什么
+
+### 100 字节的自描述入口
 
 SQLite 数据库文件的前 100 个字节是**数据库文件头**（database file header），它是整个文件的自描述入口：文件头里记录了页大小、文件格式读写版本号、每页预留字节数、载荷分数、文件变更计数器、库内页数、空闲链表头、schema cookie、schema 格式号、文本编码、autovacuum 指针映射根页号，以及写入库的版本号。
 
+### 读头与读第 1 页是两件事
+
 文件头的位置是「物理上就是第 1 页的前 100 字节」，因此读文件头与读第 1 页是两件事：`sqlite3PagerReadFileheader` 走的是一次独立的 `sqlite3OsRead(fd, pDest, N, 0)`（偏移 0），而第 1 页本身还要作为 B-tree 页参与缓存与事务管理。
 
+### 本机制的边界
+
 **本机制的边界**（与页面清单一致）：负责数据库文件头的字段含义、版本号与页大小的解析校验，以及写回时的头信息维护；不负责页的读写（G02/G04）、不负责 B-tree 的结构（F 组）。
+
+### 分页器层与 B-tree 层的分工
 
 需要区分两层职责：
 
