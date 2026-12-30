@@ -2,7 +2,7 @@
 project: sqlite
 feature: select-compile
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/select.c
     symbols: [sqlite3SelectPrep, sqlite3Select, sqlite3GenerateColumnNames]
@@ -10,9 +10,118 @@ refs:
 
 # SELECT 编译
 
+<figure class="wiki-viz" data-viz="sqlite-d01-select-compile" data-kind="flow-chart" data-title="SQLite SELECT 编译：准备层与代码生成层"></figure>
+
 ## 一句话职责
 
 `sqlite3Select` 把一棵已解析、已解析名字的 `Select` 树编译成 VDBE 程序：分配游标、展开 FROM 子句、生成结果列名与类型、组织 WHERE 过滤、GROUP BY 聚合、ORDER BY 排序和 DISTINCT 去重，并决定结果输出去向。
+
+## 先讲个场景
+
+当你写一句 SELECT a, b FROM t WHERE a>1 ORDER BY b，SQLite 并不会把它逐字解释着跑，而是先把它编译成一条 VDBE 字节码程序，再由虚拟机执行。这段编译分两层：sqlite3SelectPrep 做语义准备——展开 FROM 与星号、解析标识符、补齐列类型，它一条指令也不产；sqlite3Select 拿着准备好的树，安排游标、WHERE、GROUP BY、ORDER BY、DISTINCT 与子查询，落成 opcode。
+
+为什么要分两层？因为「这棵树意味着什么」和「这棵树怎么变成指令」是两类问题：前者要回答通配符展开后有几列、名字指向哪个表、比较用什么排序规则；后者只关心按哪条路生成代码。
+
+### 从一条语句看两层分工
+
+一条 SELECT 从解析树到 bytecode 只有两个入口：sqlite3SelectPrep 与 sqlite3Select。前者把树整理成「每列名字、类型、指向都确定」的形态；后者把树翻译成指令。想做「语句为什么执行得慢」的分析，可以从 sqlite3Select 里 WHERE 层返回的 WInfo 入手；想查「列名为什么不对」，则要看准备层与 GenerateColumnNames。
+
+再看子查询：FROM (SELECT ...) 这样的形态在代码生成期有三种可能——协程、物化、扁平化。走哪条并不由 SQL 写法决定，而是由 sqlite3Select 在遍历 FROM 项时逐个判断条件后选出来的。
+
+## 数据结构长什么样
+
+编译期在树上读写的状态有：
+
+- **Select**：pEList（结果表达式列表，每项有 zEName 与 fg.eEName）、pSrc（FROM 子句，SrcList）、pWhere、pGroupBy、pOrderBy、pHaving、pPrior / pNext（复合 SELECT 的前后分支）、pLimit、selFlags 位集（SF_Aggregate、SF_HasTypeInfo、SF_OrderByReqd、SF_Recursive、SF_UFSrcCheck）。
+- **Parse**：同一编译上下文里各层共用的临时状态，nErr（错误计数）、pVdbe（正在构造的程序）、colNamesSet（列名是否已定）。
+- **AggInfo**：聚合路径的累加器描述：nSortingColumn、pGroupBy、若干 AggInfo_func。
+- **sqlite3WhereInfo（WInfo）**：WHERE 层的句柄，whereOutputRowCount / WhereIsOrdered 用来把行数与顺序反馈回来。
+
+结果列的「名字」挂在 Vdbe 上：sqlite3VdbeSetNumCols 定列数，逐列用 sqlite3VdbeSetColName 写入；名字来源按优先级是 AS 别名、源表列名（必要时拼成 表名.列名）、最后回退 column%d。
+
+### 位集 selFlags 上的几个关键位
+
+SF_Aggregate 标「这个 SELECT 带聚合或 GROUP BY」，聚合路径的开关；SF_HasTypeInfo 是准备层已完成幂等检查；SF_OrderByReqd 表示 ORDER BY 不能删；SF_Recursive 表示递归 CTE 内部；SF_UFSrcCheck 用于 UPDATE...FROM 的目标表名冲突检查。这些位在 sqlite3Select 的各处分支里被读改。
+
+### Expr 与 ExprList
+
+结果列表、WHERE、GROUP BY、ORDER BY、HAVING 都是 Expr 或 ExprList。Expr 是表达式树的节点（op 字段是语法记号，如 TK_COLUMN、TK_AGG_FUNCTION、TK_FUNCTION），ExprList 是带序号的表达式数组（nExpr 长度）。聚合分析 sqlite3ExprAnalyzeAggregators 会遍历这些树，把 TK_AGG_FUNCTION 节点改指向 AggInfo。
+
+### UPDATE...FROM 的冲突检查
+
+当 SELECT 是以 UPDATE...FROM 的形式被编译（SF_UFSrcCheck 置位）时，三端的表名必需互不相同（目标表与 FROM 中的表名），否则报 ambiguous column name 一类错误。
+
+### 结果列的去向：eDest
+
+pDest 指向的结果目的地决定代码怎样输出：SRT_Output 交给 VDBE 寄存器、SRT_EphemTab 写临时表（物化子查询的结果）、SRT_DistQueue / SRT_DistFifo 用于 UNION 一类的去重队列、SRT_Coroutine 走协程、SRT_Exists 用于 EXISTS 求值、SRT_Discard 则是「只算不交」的丢弃。IgnorableDistinct 正是按这个字段判断 DISTINCT 与 ORDER BY 是否可以省掉。
+
+### 表达式与列名的元数据
+
+Expr 上有 op（记号）与 affExpr（仿射表达式信息）、flags；列节点 TK_COLUMN 带 iTable（第几个 FROM 项的游标号）与 iColumn（该表第几列，负数表示 rowid）。ExprList 每项的 zEName 是列名，fg.eEName 记名字来源：来自 AS 记为 ENAME_NAME。结果列的类型由 sqlite3ExprAffinity 等函数从表达式推出后再写进 Vdbe。
+
+### AggInfo 里的两个滑块
+
+AggInfo 的 nSortingColumn 是排序键列数、pGroupBy 指向 GROUP BY 的 ExprList，另有 aFunc[] 数组，每项描述一个聚合函数：pF / pFunc（函数定义）、iDistinct（是否 DISTINCT）、iOBTab（专用排序表号）、pFExpr。sDistinct 与 sAggInfo 都是 sqlite3Select 的局部变量。
+
+### 排序与去重的临时表
+
+sSort 是 SQLite 内部的结构，pOrderBy 是要排的列表、eTnctType 是排序器类型、pOBTab 是排序临时表的游标号。DISTINCT 用 OP_OpenEphemeral 开表，GROUP BY 用 OP_SorterOpen 开排序器，两者都在收尾时按计划器反馈决定是否改成空操作。
+
+### 子查询在 FROM 里长什么样
+
+FROM 项（SrcItem）上的 pSub 指向子查询的 Select，pTab 是给这个子查询临时造的 Table（列名来自子查询结果列），iCursor 是分配好的游标号；### 后面 flattenSubquery 能否成功，取决于子查询有没有聚合、DISTINCT、LIMIT 等不可扁平化的成分。
+
+## 一次操作里数据怎么变
+
+### 一次编译走到哪一步
+
+1. 入口：sqlite3Select 取 db，sqlite3GetVdbe 拿程序；p==0 或 pParse->nErr 非零直接返回 1；SQLITE_SELECT 授权检查失败也返回 1。
+2. 准备：sqlite3SelectPrep(pParse, p, 0) 依次走三步，每步之后看 pParse->nErr。
+3. 列名：目的地是 SRT_Output 时 sqlite3GenerateColumnNames，末尾 generateColumnTypes 补类型。
+4. FROM：遍历 pTabList->nSrc，逐项做外连接强度削弱（FULL/LEFT JOIN 在「该表不可能是 NULL 行」时可降级为 JOIN）、子查询列数检查、子查询 ORDER BY 删除判断与 flattenSubquery 扁平化尝试。
+5. 主路径：非聚合时 sqlite3WhereBegin 选索引；聚合时构造 AggInfo、分析聚合函数，GROUP BY 用排序器或 WHERE_GROUPBY 直出。
+6. 收尾：generateSortTail 生成排序输出循环，sqlite3VdbeResolveLabel 闭合 LIMIT 目标，rc = (pParse->nErr>0)。
+
+### 一个能说明整套流程的细节
+
+SELECT count(*) FROM t 被 isSimpleCount 认出后不走通用累加器，而是优先挑一个最小的索引直接 OP_OpenRead + OP_Count + OP_Close；挑索引的条件是 bUnordered==0、szIdxRow<pTab->szTabRow、pPartIdxWhere==0。
+
+### WHERE 层返回了什么
+
+sqlite3WhereBegin 选完计划返回 pWInfo，里面带 rows（估算输出行数）与 orderBy（计划是否已按某顺序出数）。sqlite3Select 用 whereOutputRowCount 覆盖 p->nSelectRow；若 WhereIsOrdered 的返回值等于 sSort.pOrderBy->nExpr，说明计划器已按 ORDER BY 的列序输出，于是把 sSort.pOrderBy 置 0、之前开的排序临时表 sqlite3VdbeChangeToNoop 改空。
+
+### 聚合路径为什么用排序器
+
+有 GROUP BY 时，若计划器不能直接按组序出数（WhereIsOrdered(pWInfo) != pGroupBy->nExpr），就 OP_SorterInsert 把每一行插进排序器，OP_SorterSort 排出次序，再用 OP_Compare 比较相邻两组的键：组一变，OP_Gosub 进「输出子程序」，OP_Gosub 进「resetAccumulator」清零累加器。
+
+### OFFSET 与 LIMIT 为什么要拖到最后才闭合
+
+LIMIT 的跳转目标 iEnd 在 sqlite3Select 里延迟到所有分支之后才 sqlite3VdbeResolveLabel(v, iEnd)：因为前面任一分支（排序、去重、聚合输出）都可能提前 hits。而 OFFSET 要在去重之后生效，所以带 DISTINCT 的语句不能把 DISTINCT 优化掉。
+
+### 一个 EXISTS 子查询的产物
+
+sqlite3Select 处理 SRT_Exists 时，把它当作「只问有没有一行」：把 ORDER BY 摘掉、可能把 DISTINCT 保留（取决于 LIMIT/OFFSET），然后走相同的 WHERE 代码生成，只是结果不交给调用方而是设「找到了」。OP_Once 用于保证只求值一次的子查询。
+
+### 复合 SELECT 走 multiSelect
+
+遇到复合 SELECT（UNION / UNION ALL / INTERSECT / EXCEPT）时，sqlite3Select 不再自己按 FROM 生成，而是转给 multiSelect 处理：它把每个分支当独立 SELECT 递归编译，再用 OP_Compound 需要的临时表与去重手段拼起来，列名由最左分支决定（GenerateColumnNames 开头的 while(pSelect->pPrior) 跳转到最左分支）。
+
+## 边界与常见误解
+
+常见误解与边界：
+
+- 以为准备阶段会生成字节码：不会，它只改树（展开通配符、绑定名字、补类型）。
+- 以为列名由表定义决定：名字唯一正式的保证只有 AS 子句那一档，其余是历史兼容行为。
+- 以为 ORDER BY 永远保留：目的地为 SRT_Exists / SRT_Discard / SRT_DistQueue 等时 ORDER BY 会被摘掉并登记释放；子查询的 ORDER BY 在六个条件同时成立时也会被删。
+- 以为 DISTINCT 总能省掉：SRT_Exists 且带 LIMIT/OFFSET 的形态要保留，因为 OFFSET 必须作用在去重之后。
+- 以为排序与去重索引都是按最终计划开的：代码生成先无条件开，随后按计划器反馈用 sqlite3VdbeChangeToNoop / sqlite3VdbeChangeOpcode 改掉。
+
+- 以为 FROM 项的游标号在优化之后才分配：sqlite3SrcListAssignCursors 在 sqlite3SelectExpand 里就分好了，目的是让后续的寄存器、OP_Open 都能引用稳定编号。
+- 以为扁平化总是好事：flattenSubquery 只在条件满足时才把子查询并进父查询，带聚合或 GROUP BY 的子查询通常留在物化路径。
+- 以为外连接只能原样生成：当能证明右表不会产生 NULL 行时（ExprImpliesNonNullRow），LEFT JOIN 可降级为 JOIN，FULL 与 RIGHT 也按同样思路处理。
+
+- 以为 SELECT 编译只调一次 sqlite3Select：涉及子查询、视图视图层与复合语句时，sqlite3Select 会被递归或多次调用。
+- 以为 ORDER BY 里可以用结果列序号：代码生成阶段会先把序号解析成对应的表达式（按 pEList）。
 
 ## 机制是什么
 

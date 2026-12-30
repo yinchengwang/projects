@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SQLite SELECT 编译：准备层与代码生成层</title>
+<!-- viz: project=sqlite feature: select-compile
+ source: src/select.c#sqlite3Select
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">SQLITE / SELECT / COMPILE</div>
+<h1>SELECT 编译：准备层与代码生成层</h1>
+<p class="sub">sqlite3SelectPrep 负责语义准备（展开、解析名字、补类型），sqlite3Select 负责把准备好的树翻译成 VDBE 指令。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {t:'1. 准备层：展开、解析、补类型',c:['sqlite3SelectExpand 展开 FROM 与星号通配符','sqlite3ResolveSelectNames 解析标识符、绑定表达式','sqlite3SelectAddTypeInfo 补齐结果列类型与排序规则'],mid:'SF_HasTypeInfo 已置位则直接返回（幂等）',foot:'每步之后检查 pParse->nErr，出错即停。展开必须先于解析：名字解析要知道星号展开后的真实列集合；类型补齐放最后，因为它依赖解析完的标识符。',n:'准备层不产生任何字节码。'},
+ {t:'2. 入口裁剪：无用的 ORDER BY 与 DISTINCT',c:['IgnorableDistinct 为真时摘掉 p->pOrderBy 并置 0','SRT_Exists 且 LIMIT 非空而 pLimit->pRight 为 0 时保留 DISTINCT','sqlite3GenerateColumnNames 定下结果列名与列数'],mid:'rc = (pParse->nErr &gt; 0)',foot:'丢 ORDER BY 需要用 sqlite3ParserAddCleanup 登记释放；清 DISTINCT 保留了一个例外，因为此时 OFFSET 必须作用在去重之后。',n:'结果列名只在 SRT_Output 目的地下生成，且受 pParse->colNamesSet 保护，重复调用直接返回。'},
+ {t:'3. 主路径：WHERE 与两条聚合分支',c:['非聚合：sqlite3WhereBegin 选索引，selectInnerLoop 出数','聚合：构造 AggInfo，sqlite3ExprAnalyzeAggList / AnalyzeAggregates','GROUP BY 用 OP_SorterOpen + SorterInsert/Sort，或 WHERE_GROUPBY 直出'],mid:'pGroupBy 非空时 p->nSelectRow 压到 66（LogEst(100)）',foot:'GROUP BY 与 ORDER BY 列表相同（sqlite3CopySortOrder 成立且 ExprListCompare 返回 0）时置 orderByGrp=1；isSimpleCount 命中 SELECT count(*) 时直接 OP_Count。',n:'计划器若能按序出数（sqlite3WhereIsOrdered），原先开的排序临时表会被 sqlite3VdbeChangeToNoop 改空。'},
+ {t:'4. 子查询的四条互斥路径与收尾',c:['fromClauseTermCanBeCoroutine：OP_InitCoroutine + OP_EndCoroutine','CTE 已物化：OP_Once + OP_Gosub + OP_OpenDup','自连接视图复用 / 否则 SRT_EphemTab 物化，OP_Goto 跳过 OP_Return'],mid:'select_end：释放 pMinMaxOrderBy，返回 pParse->nErr&gt;0',foot:'外层有 ORDER BY 且子查询无 LIMIT、无 SF_OrderByReqd/SF_Recursive、外层无 SF_OrderByReqd、SQLITE_OmitOrderBy 开启时，才删子查询的 ORDER BY。',n:'排序收尾由 generateSortTail 生成输出循环，LIMIT 跳转目标由 sqlite3VdbeResolveLabel 闭合。'}
+];
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
