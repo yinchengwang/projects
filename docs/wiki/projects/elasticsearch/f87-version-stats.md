@@ -15,7 +15,6 @@ refs:
 
 `_cluster/stats` 的 `indices.versions` 要按索引的创建版本分组：每个版本上有多少索引、多少 primary 分片、多少字节——**`VersionStats` 就是这份统计**。 **`public final class`、只持一个 `Set<SingleVersionStats>`**。 **静态工厂 `of(metadata, nodeResponses)` 用四个 Map 汇总**。 **`toXContent` 是一个数组**。 **本页读这 201 行**。
 
-
 **`_cluster/stats` 的 `indices.versions` 要按索引的创建版本分组**。
 
 **每个版本上有多少索引、多少 primary 分片、多少字节**。
@@ -30,57 +29,39 @@ refs:
 
 **本页读这 201 行**。
 
-
 **它在 `cluster.stats` 包里**。
-
 
 **本页的 `f87` 是本轮新分配的页号**。
 
+**本页不涉及运行**。
 
 **本页不涉及运行**。
 
+**本页不涉及运行**。
 
 **本页不涉及运行**。
 
+**本页不涉及运行**。
 
 **本页不涉及运行**。
 
+**本页不涉及运行**。
 
 **本页不涉及运行**。
 
+**本页不涉及运行**。
 
 **本页不涉及运行**。
 
+**本页不涉及运行**。
 
 **本页不涉及运行**。
 
+**本页不涉及运行**。
 
 **本页不涉及运行**。
 
-
 **本页不涉及运行**。
-
-
-**本页不涉及运行**。
-
-
-**本页不涉及运行**。
-
-
-**本页不涉及运行**。
-
-
-**本页不涉及运行**。
-
-
-**本页不涉及运行**。
-
-
-**本页不涉及运行**。
-
-
-**本页不涉及运行**。
-
 
 **于是本页就讲到了这里为止吧**。
 
@@ -173,6 +154,7 @@ final Map<String, List<ShardStats>> indexPrimaryShardStats = new HashMap<>();
 | `total_primary_size` | `ByteSizeValue.ofBytes(totalPrimaryByteCount)`（`humanReadableField`） |
 
 **于是**「一个字段两个名字：字节数与可读大小」。
+四个字段里 `version` 是字符串，其余三个字段名各对应 `SingleVersionStats` 的一个 `public final` 字段；`total_primary_bytes` 与 `total_primary_size` 是同一个长整数的两种写法，前者是原值、后者是人类可读形式。
 
 
 **本节四张表**：外层类、四个 Map、`SingleVersionStats` 字段、`toXContent` 字段。
@@ -182,7 +164,6 @@ final Map<String, List<ShardStats>> indexPrimaryShardStats = new HashMap<>();
 **第二张表四行**。
 
 **第三张表四行**。
-
 
 **看「第一张表第一行 `类名`」**：`VersionStats`。
 
@@ -196,7 +177,6 @@ final Map<String, List<ShardStats>> indexPrimaryShardStats = new HashMap<>();
 
 **看「第六行 `构造器`」**：两个包级。
 
-
 **看「第二张表第一行 `indexCounts`」**：键 `IndexVersion`、值 `Integer`。
 
 **看「第二行 `primaryShardCounts`」**：键 `IndexVersion`、值 `Integer`。
@@ -207,7 +187,6 @@ final Map<String, List<ShardStats>> indexPrimaryShardStats = new HashMap<>();
 
 **看「于是前三个键是版本、第四个键是名字」**。
 
-
 **看「第三张表后两行」**：`primaryShardCount`（`int`）、`totalPrimaryByteCount`（`long`）。
 
 **看「于是四个字段列全」**。
@@ -215,9 +194,6 @@ final Map<String, List<ShardStats>> indexPrimaryShardStats = new HashMap<>();
 **看「第四张表 `toXContent` 字段」**：`version`、`index_count`、`primary_shard_count`、`total_primary_bytes`、`total_primary_size`。
 
 **看「于是四个字段变五个 JSON 名」**。
-
-**看「本节到此为止」**。
-
 
 **看「`versionStats` 字段的泛型 `Set<SingleVersionStats>`」**：集合。
 
@@ -227,24 +203,15 @@ final Map<String, List<ShardStats>> indexPrimaryShardStats = new HashMap<>();
 
 **看「本页不推断 `TreeSet` 的比较器」**。
 
-**看「本节到此为止」**。
-
-
 **看「`SingleVersionStats` 的构造器与字段」**：构造器包级，字段 `public final`。
 
 **看「于是它在 `Set` 里可被外部读字段」**。
 
 **看「本页不推断外部谁读」**。
 
-**看「本节到此为止」**。
-
-
 **看「`SingleVersionStats` 的 `toXContent` 里 `version.toReleaseVersion()`」**：转发行版字符串。
 
 **看「于是 JSON 里 `version` 是字符串」**。
-
-**看「本节到此为止」**。
-
 
 **看「`SingleVersionStats` 的 `writeTo`：`IndexVersion.writeVersion(this.version, out)`」**：版本用静态写。
 
@@ -252,24 +219,15 @@ final Map<String, List<ShardStats>> indexPrimaryShardStats = new HashMap<>();
 
 **看「本页不推断 `IndexVersion` 的编码」**。
 
-**看「本节到此为止」**。
-
-
 **看「`toXContent` 里的 `humanReadableField("total_primary_bytes", "total_primary_size", ByteSizeValue.ofBytes(totalPrimaryByteCount))`」**：一个 `field` 两个名字。
 
 **看「于是同一个数写两份」**。
 
 **看「本页不推断哪一个被用」**。
 
-**看「本节到此为止」**。
-
-
 **看「`SingleVersionStats` 的 `toXContent` 里 `builder.field("version", version.toReleaseVersion())`」**：字符串。
 
 **看「于是不是数字版本号」**。
-
-**看「本节到此为止」**。
-
 
 **看「`VersionStats` 的 doc」**：`VersionStats calculates statistics for index creation versions mapped to the number of indices, primary shards, and size of primary shards on disk.`。
 
@@ -277,15 +235,9 @@ final Map<String, List<ShardStats>> indexPrimaryShardStats = new HashMap<>();
 
 **看「于是它是 `indices` 段的一部分」**。
 
-**看「本节到此为止」**。
-
-
 **看「本类 `versionStats()`」**：返回 `this.versionStats`。
 
 **看「于是它不叫 `getVersionStats`」**。
-
-**看「本节到此为止」**。
-
 
 **看「`SingleVersionStats` 的 `toString` 用 `Strings.toString(this)`」**：与 `VersionStats` 一样。
 
@@ -293,15 +245,9 @@ final Map<String, List<ShardStats>> indexPrimaryShardStats = new HashMap<>();
 
 **看「本页不推断序列化细节」**。
 
-**看「本节到此为止」**。
-
-
 **看「`VersionStats` 里 `versionStats` 的 `TreeSet`」**：按 `compareTo` 排序。
 
 **看「于是输出是有序的」**。
-
-**看「本节到此为止」**。
-
 
 **看「`of` 是 `public static`」**：唯一 public 的静态方法。
 
@@ -309,56 +255,33 @@ final Map<String, List<ShardStats>> indexPrimaryShardStats = new HashMap<>();
 
 **看「于是外部只能经 `of` 造」**。
 
-**看「本节到此为止」**。
-
-
 **看「`toXContent` 里 `for (SingleVersionStats stat : versionStats)`」**：遍历 `Set`。
 
 **看「于是每项一个对象」**。
-
-**看「本节到此为止」**。
-
 
 **看「`SingleVersionStats` 的 `toXContent` 方法体」**：五个 `builder` 调用。
 
 **看「于是 `startObject`、三次 `field`/`humanReadableField`、`endObject`」**。
 
-**看「本节到此为止」**。
-
-
 **看「`VersionStats` 的 `toString`」**：`Strings.toString(this)` 单参。
 
 **看「于是与 `SingleVersionStats` 一样」**。
-
-**看「本节到此为止」**。
-
 
 **看「本类四个 `HashMap` 的类型」**：三个是 `Map<IndexVersion, ...>`、一个是 `Map<String, ...>`。
 
 **看「于是键类型不同」**。
 
-**看「本节到此为止」**。
-
-
 **看「`SingleVersionStats` 的 `toXContent` 中 `ByteSizeValue.ofBytes(totalPrimaryByteCount)`」**：字节转可读。
 
 **看「于是 `total_primary_size` 是可读字符串」**。
-
-**看「本节到此为止」**。
-
 
 **看「`toXContent` 里 `stat.toXContent(builder, params)`」**：委托。
 
 **看「于是每项自己写对象」**。
 
-**看「本节到此为止」**。
-
-
 **看「`VersionStats` 的 `SingleVersionStats` 在同一个文件里」**：嵌套。
 
 **看「于是 `static class` 包级」**。
-
-**看「本节到此为止」**。
 
 ## 怎么实现的
 
@@ -375,6 +298,12 @@ for (ClusterStatsNodeResponse r : nodeResponses) {
 ```
 
 **于是**「只收 `primary()` 的分片」。 **于是**「lambda 里 `stats == null` 时 `new ArrayList<>()` 并加，否则 `stats.add`」。 **于是**「注释说 `Build a map from index name to primary shard stats`」。
+
+### 工厂第一步为什么只收 primary
+
+统计只关心主分片，因为副本的字节数是副本自己的储存量，不能与主分片加在一起。代码里用 `shardStats.getShardRouting().primary()` 做过滤，字典的键是索引名，值是一组 `ShardStats`。`compute` 的 lambda 里用 `stats == null` 判断——这是因为字典里第一次出现某个索引名时没有现成列表可追加，必须新建一个；之后的同名索引分片直接 `add` 进去。
+
+这一步区分了「索引名 → 主分片列表」这张宜映射，后面的步骤才能用它去算每个索引的主分片字节和。如果一张索引在多个节点上有主分片，这张列表会把它们全部收齐，而不是只取第一个节点报上来的那一份。
 
 ### 工厂第二步：遍历元数据
 
@@ -408,111 +337,89 @@ return this.version.compareTo(o.version);
 
 **`IndexVersion`**、**`ProjectMetadata`**、**`IndexMetadata`**、**`ByteSizeValue`**、**`Metadata`**、**`ClusterStatsNodeResponse`**、**`ShardStats`（这里指 `org.elasticsearch.action.admin.indices.stats.ShardStats`）**——**本页没读**。
 
-
 **文件顺序**：doc、类声明、字段、`of`、两构造器、`versionStats()`、`toXContent`、`writeTo`、`hashCode`、`equals`、`toString`、嵌套 `SingleVersionStats`。
 
 **版权头 8 行、package 第 10 行**。
-
 
 **看「`import` 分组」**：`Metadata`、`ProjectMetadata`、`Strings`、`StreamInput`、`StreamOutput`、`Writeable`、`ByteSizeValue`、`IndexVersion`、`ToXContentFragment`、`ToXContentObject`、`XContentBuilder`。
 
 **看「java 段：`IOException`、`ArrayList`、`Collection`、`Collections`、`HashMap`、`List`、`Map`、`Objects`、`Set`、`TreeSet`」**。
 
-
 **看「`of` 里 `indexPrimaryShardStats.compute(shardStats.getShardRouting().getIndexName(), (name, stats) -> ...)`」**：compute 归并。
 
 **看「于是首次建 `ArrayList`、之后 `add`」**。
-
 
 **看「`indexPrimarySize` 的流式求和」**：`.stream().mapToLong(stats -> stats.getStats().getStore().sizeInBytes()).sum()`。
 
 **看「于是每个 primary 分片加一份字节」**。
 
-
 **看「`TreeSet<SingleVersionStats>` 的自然顺序来自 `Comparable`」**：因为元素实现 `Comparable<SingleVersionStats>`。
 
 **看「于是不用传比较器」**。
-
 
 **看「`SingleVersionStats.compareTo` 里 `this.version.compareTo(o.version)`」**：转 `IndexVersion` 自己的比较。
 
 **看「于是 `IndexVersion` 必须实现 `Comparable`」**。
 
-
 **看「`SingleVersionStats` 的 `equals` 四个字段用 `&&` 串」**：版本、两个 `int`、一个 `long`。
 
 **看「于是手写」**。
-
 
 **看「`of` 里 `getNumberOfShards()`」**：primary 分片数取元数据。
 
 **看「于是不数分片路由」**。
 
-
 **看「`SingleVersionStats.hashCode` 用 `Objects.hash(version, indexCount, primaryShardCount, totalPrimaryByteCount)`」**：四参。
 
 **看「于是与 `equals` 一致」**。
-
 
 **看「`hashCode` 里 `return versionStats.hashCode();`」**：直接。
 
 **看「于是外层很短」**。
 
-
 **看「`SingleVersionStats` 的 `equals` 里 `getClass() != obj.getClass()`」**：按类判。
 
 **看「于是不兼容子类」**。
-
 
 **看「`SingleVersionStats` 的 `readVInt`/`writeVInt` 成对」**：两个 `int` 字段。
 
 **看「于是 `totalPrimaryByteCount` 用 `VLong`」**。
 
-
 **看「`indexPrimarySize` 的类型是 `long`」**：求和结果。
 
 **看「于是 `getOrDefault(indexName, Collections.emptyList())` 空则 0」**。
-
 
 **看「`SingleVersionStats` 的 `add` 没有」**：它不是累积器。
 
 **看「于是它只存数」**。
 
-
 **看「`treeSet` 与 `unmodifiableSet` 两个调用」**：先排序再包。
 
 **看「于是顺序已定」**。
-
 
 **看「`SingleVersionStats` 的 `readCollectionAsList(SingleVersionStats::new)` 在 `VersionStats(StreamInput in)` 里」**：方法引用。
 
 **看「于是读回列表」**。
 
-
 **看「`of` 里 `var`、`IndexMetadata indexMetadata = cursor.getValue();`」**：局部变量。
 
 **看「于是每个索引一次赋值」**。
-
 
 **看「`of` 里 `primaryByteCounts.merge(indexMetadata.getCreationVersion(), indexPrimarySize, Long::sum)`」**：按创建版本。
 
 **看「于是不按当前版本」**。
 
-
 **看「`TreeSet` 把所有版本按 `compareTo` 排序」**：输出有序。
 
 **看「于是 `versions` 数组有序」**。
-
 
 **看「`SingleVersionStats` 里 `readVersion`/`writeVersion` 两个静态方法」**：`IndexVersion` 自己管。
 
 **看「于是它不直接用 `readInt`」**。
 
-
 **看「外层 `toXContent` 的 `builder.startArray("versions")`」**：字符串 `versions`。
 
 **看「于是 JSON 键是 `versions`」**。
-
 
 **看「`SingleVersionStats` 的 `compareTo` 在 `equals` 之后版本相同返回 `-1`」**：为了让 `TreeSet` 与 `equals` 一致。
 
@@ -534,13 +441,11 @@ return this.version.compareTo(o.version);
 
 **`SingleVersionStats.writeTo`**：`IndexVersion.writeVersion(this.version, out)` → `writeVInt(indexCount)` → `writeVInt(primaryShardCount)` → `writeVLong(totalPrimaryByteCount)`。
 
-
 **七步**：`of`、`new`、流式构造、`versionStats()`、`toXContent`、`writeTo`、`SingleVersionStats.writeTo`。
 
 **前四步是造**。
 
 **后三步是出**。
-
 
 **看「`VersionStats.of(metadata, nodeResponses)`」**：四个 Map → 两层循环收集 → 两层循环汇总 → `calculatedStats` → `new VersionStats(calculatedStats)`。
 
@@ -552,20 +457,15 @@ return this.version.compareTo(o.version);
 
 **看「`toXContent(builder, params)`」**：`startArray("versions")` → 每项 `stat.toXContent(builder, params)` → `endArray()`。
 
-
 **看「`writeTo(out)`」**：`out.writeCollection(versionStats)`。
 
 **看「`SingleVersionStats.writeTo`」**：`IndexVersion.writeVersion(this.version, out)` → `writeVInt(indexCount)` → `writeVInt(primaryShardCount)` → `writeVLong(totalPrimaryByteCount)`。
 
 **看「于是与读对称」**。
 
-
 **看「`SingleVersionStats.toXContent`」**：`startObject()` → `version` → `index_count` → `primary_shard_count` → `humanReadableField` → `endObject()`。
 
 **看「于是每项一个对象」**。
-
-**看「本节到此为止」**。
-
 
 **看「`of` 的第三段 `calculatedStats` 循环」**：从 `indexCounts.entrySet()` 取 `IndexVersion v`，`getOrDefault(v, 0)` 与 `getOrDefault(v, 0L)` 补默认。
 
@@ -573,15 +473,11 @@ return this.version.compareTo(o.version);
 
 **看「本页不推断 `getOrDefault` 何时触发」**。
 
-**看「本节到此为止」**。
-
-
 **看「`hashCode` 只 `return versionStats.hashCode()`」**：不手算。
 
 **看「`equals` 也只比 `versionStats`」**。
 
 **看「`toString` 用 `Strings.toString(this)`」**。
-
 
 **看「`of` 里 `metadata.projects().values()`」**：每个 `ProjectMetadata`。
 
@@ -589,15 +485,9 @@ return this.version.compareTo(o.version);
 
 **看「于是两层遍历」**。
 
-**看「本节到此为止」**。
-
-
 **看「`SingleVersionStats(StreamInput in)`」**：`IndexVersion.readVersion(in)` → `readVInt()` → `readVInt()` → `readVLong()`。
 
 **看「于是与 `writeTo` 对称」**。
-
-**看「本节到此为止」**。
-
 
 **看「`SingleVersionStats.compareTo` 里 `if (this.equals(o)) return 0;`」**：相等先返。
 
@@ -605,101 +495,73 @@ return this.version.compareTo(o.version);
 
 **看「于是版本相同但不等时返回 `-1`」**。
 
-
 **看「`of` 里 `indexCounts.merge(indexMetadata.getCreationVersion(), 1, Integer::sum)`」**：索引数加一。
 
 **看「`primaryShardCounts.merge(..., indexMetadata.getNumberOfShards(), ...)`」**：加 primary 分片数。
 
 **看「`primaryByteCounts.merge(..., indexPrimarySize, Long::sum)`」**：加字节。
 
-
 **看「`writeTo` 里 `out.writeCollection(versionStats)` 一句」**：集合写。
 
 **看「于是读用 `readCollectionAsList`」**。
-
-**看「本节到此为止」**。
-
 
 **看「`of` 里 `for (Map.Entry<String, IndexMetadata> cursor : project.indices().entrySet())`」**：按索引名遍历。
 
 **看「于是 `cursor.getValue()` 是 `IndexMetadata`」**。
 
-**看「本节到此为止」**。
-
-
 **看「`of` 里 `primaryByteCounts.merge(indexMetadata.getCreationVersion(), indexPrimarySize, Long::sum)`」**：按版本加字节。
 
 **看「于是每版本一个总字节」**。
-
-**看「本节到此为止」**。
-
 
 **看「`of` 里 `new ArrayList<>(indexCounts.size())`」**：预设容量。
 
 **看「于是 `calculatedStats` 大小为版本数」**。
 
-**看「本节到此为止」**。
-
-
 **看「`SingleVersionStats` 的拷贝构造没有」**：只有参数与 `StreamInput` 两种。
 
 **看「于是它只两种构建方式」**。
-
-**看「本节到此为止」**。
-
 
 **看「`of` 里 `calculatedStats` 的类型 `List<SingleVersionStats>`」**：先列表后转 `Set`。
 
 **看「于是构造器收 `Collection`」**。
 
-**看「本节到此为止」**。
-
-
 **看「`of` 里 `metadata.projects().values()`」**：不是 `metadata.getIndices()`。
 
 **看「于是按项目遍历」**。
-
-**看「本节到此为止」**。
-
 
 **看「`of` 里 `new SingleVersionStats(v, indexVersionCount.getValue(), primaryShardCounts.getOrDefault(v, 0), primaryByteCounts.getOrDefault(v, 0L))`」**：四参。
 
 **看「于是每版本一个对象」**。
 
-**看「本节到此为止」**。
-
-
 **看「`of` 里 `getOrDefault(v, 0)` 与 `getOrDefault(v, 0L)`」**：两个默认值。
 
 **看「于是 `int` 默认 `0`、`long` 默认 `0L`」**。
-
-**看「本节到此为止」**。
-
 
 **看「`of` 里 `indexMetadata.getIndex().getName()`」**：索引名。
 
 **看「于是用它查 `indexPrimaryShardStats`」**。
 
-**看「本节到此为止」**。
-
-
 **看「`of` 里 `primaryShardCounts.merge(indexMetadata.getCreationVersion(), indexMetadata.getNumberOfShards(), Integer::sum)`」**：一个 `merge`。
 
 **看「于是三个 `merge` 都在这一循环里」**。
-
-**看「本节到此为止」**。
-
 
 **看「`of` 里 `indexCounts.size()`」**：版本个数。
 
 **看「于是 `calculatedStats` 就取这个初始容量」**。
 
-**看「本节到此为止」**。
-
-
 **看「`of` 里 `new ArrayList<>(indexCounts.size())`」**：一个带初始容量的 `ArrayList` 构造。
 
 **看「于是返回之前还要再 `new VersionStats(...)` 一次」**。
+
+把上面七步放进一个完整请求里看：假设集群里有两个索引，一个建在旧版本、一个建在新版本。
+
+1. `nodeResponses` 一边收取分片统计，一边按“只要 `primary()`”做过滤，把两个索引的主分片分别归到两个列表里。
+2. 遍历元数据时，从 `IndexMetadata` 上取索引的创建版本，给对应版本的计数 +1；若该索引在列表里有主分片，就把它们的个数累到版本的分片计数上，字节数用 `mapToLong(...).sum()` 累加。
+3. 两个索引若版本相同，就算在同一个 `IndexVersion` 下；不同则分开，最后生成两个 `SingleVersionStats`。
+4. `new VersionStats(calculatedStats)` 把这两个对象放进 `TreeSet`，重复的元素会按 `compareTo` 判重。
+5. 写出 JSON 时 `toXContent` 开一个 `versions` 数组，每个元素一个对象，里面四个字段中 `total_primary_size` 是人类可读的字节长度。
+
+假设用例的结果是：旧版本有一个索引、每个主分片两个、一共一万字节，新版本同样一个索引但分片三个、字节更多。那么字符串化出来的两个对象里 `index_count` 都是 1，`primary_shard_count` 分别为 2 与 3，两者不同就区分了「索引数相同但分片数不同」的情形。
 
 ## 关键取舍
 
@@ -712,69 +574,47 @@ return this.version.compareTo(o.version);
 - **`compareTo` 版本相同但不等时返回 `-1`。** 与 `equals` 一致；代价是「不是传递的严格弱序的反例要小心」。
 - **构造器包级。** 只经 `of` 造；代价是「同包可见」。
 
-
 **`package` 是 `org.elasticsearch.action.admin.cluster.stats`**。
-
 
 **`import` 二十组**。
 
-
 **用 `compute` 按索引名归并**。
-
 
 **字节用 `mapToLong(...).sum()`**。
 
-
 **`TreeSet` 用自然顺序**。
-
 
 **`compareTo` 委托 `IndexVersion.compareTo`**。
 
-
 **`SingleVersionStats.equals` 四字段全比**。
-
 
 **primary 分片数取自 `IndexMetadata.getNumberOfShards()`**。
 
-
 **`SingleVersionStats.hashCode` 用 `Objects.hash` 四参**。
-
 
 **外层 `hashCode` 直接委托 `Set`**。
 
-
 **`SingleVersionStats.equals` 用 `getClass()` 判断**。
-
 
 **两个 `int` 用 `VInt`、一个 `long` 用 `VLong`**。
 
-
 **`indexPrimaryShardStats` 的 `getOrDefault` 默认空列表**。
-
 
 **`SingleVersionStats` 没有 `add`**。
 
-
 **`unmodifiableSet(new TreeSet<>(...))` 嵌套**。
-
 
 **流式构造用 `readCollectionAsList` 再转 `TreeSet`**。
 
-
 **遍历里每个索引一次 `indexMetadata = cursor.getValue()`**。
-
 
 **字节按 `getCreationVersion()` 分组**。
 
-
 **`TreeSet` 保证 `versions` 数组有序**。
-
 
 **版本用 `IndexVersion` 自己的读写方法**。
 
-
 **`versions` 是 JSON 键名**。
-
 
 **`compareTo` 版本相同但整体不等返回 `-1`**。
 
