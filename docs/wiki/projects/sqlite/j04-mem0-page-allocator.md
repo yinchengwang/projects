@@ -2,7 +2,7 @@
 project: sqlite
 feature: mem0-page-allocator
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/mem0.c
     symbols: [sqlite3MemInit, sqlite3MemFree, sqlite3MemSize, sqlite3MemRoundup, sqlite3MemShutdown]
@@ -10,9 +10,136 @@ refs:
 
 # 小内存块分配器
 
+<figure class="wiki-viz" data-viz="sqlite-j04-mem0-page-allocator" data-kind="flow-chart" data-title="SQLite 小内存块分配器：lookaside 切槽、取槽与还槽"></figure>
+
 ## 一句话职责
 
 为小尺寸申请提供按页切槽的固定尺寸内存池：一次性切好整块缓冲区，把余下的槽位挂进空闲链表反复复用，释放时按槽归还而不是还给系统分配器。
+
+## 先讲个场景
+
+每解析一条 SQL，SQLite 要做很多次小内存申请：解析器临时结构、记录字段、B-tree 单元。这些对象一两百字节，生命周期很短。每次都走一次 malloc/free，系统分配器的元数据开销比对象本身还大。lookaside 给出的对策：连接打开时申请一大块连续内存，按固定槽宽切成若干槽位，槽位只在四条空闲链表之间流转，从不还给系统。
+
+场景一：连接建立。setupLookaside 把 sqlite3GlobalConfig 里的默认 szLookaside/nLookaside 拿来切槽 —— 1200 字节一槽、40 槽，两尺寸折算后得到 30 个大槽与 93 个 128 字节小槽。
+
+场景二：一条 prepare 过程中的小申请。sqlite3DbMallocRawNN 先看尺寸：不超过 128 字节先去小池摘一串，再不行去大池；四张链表都空了才回落到通用分配器，并记一次池满。
+
+注意 mem0.c 不是这个机制：它整个文件在 SQLITE_ZERO_MALLOC 下只是六个恒失败的桩。真正干活的是 main.c 的 setupLookaside 和 malloc.c 的取槽还槽。
+
+这一页讲三件事：lookaside 的两尺寸槽位与四条链表（机制）、setupLookaside 的约束链（实现）、以及取槽还槽的区间判断（细节）。
+
+## 数据结构长什么样
+
+相关结构、字段与常量：
+
+- **Lookaside 字段（db->lookaside）**：pStart、pEnd、pTrueEnd、pMiddle、sz、szTrue、pInit、pFree、pSmallInit、pSmallFree、nSlot、bMalloced、bDisable、anStat[3]。
+- **四条链表**：pInit（从未用过的大槽）、pFree（释放过的大槽）、pSmallInit（从未用过的小槽）、pSmallFree（释放过的小槽）。
+- **常量**：LOOKASIDE_SMALL=128（两尺寸时）、sz 上限 65528（u16 能放下的最大 8 倍数）、总字节上限 0x7fff0000（约 2GB）、ROUNDDOWN8 与 ROUND8 两个宏。
+- **默认值**：SQLITE_DEFAULT_LOOKASIDE=1200,40（两尺寸打开，约 48KB）；关闭两尺寸时为 1200,100。
+- **统计**：anStat[0] 命中、anStat[1] 尺寸不匹配、anStat[2] 池满；sqlite3LookasideUsed 用 nSlot-(nInit+nFree)。
+- **内存类型标记**：MEMTYPE_LOOKASIDE、MEMTYPE_HEAP，由 sqlite3MemdebugSetType 设置。
+
+### 槽位与链表的四个指针
+
+Lookaside 结构里的四个链表头分别指向两条「从未使用过」与两条「释放过」的链表：pInit（大槽未用）、pFree（大槽已释放）、pSmallInit（小槽未用）、pSmallFree（小槽已释放）。每个槽的第一个指针位置存下家的 pNext。用「未用」和「已释放」分开两条链，是为了让「从未分配的槽」和「曾经用过又还回来的槽」（可能被 memset 涂过毒）各自走一条路 —— DEBUG 构建里涂毒只涂已释放的链。
+
+### 指针区间划出的三个区域
+
+pStart 是整块缓冲区起点，pMiddle 是大槽区结束、小槽区开始的位置，pEnd 是切槽后的末端，pTrueEnd 也是末端但记录切槽真实结束点。sz 是当前生效的槽宽（0 表示禁用），szTrue 是禁用前的原始槽宽 —— Disable/Enable 就是拿这两个数来回切。还槽与查尺寸全靠这几个指针做 uptr 区间比较：落在 pStart..pMiddle 是大槽，pMiddle..pEnd 是小槽。
+
+### 统计计数与内存类型
+
+anStat[3] 分别记命中、尺寸不匹配、池满；sqlite3LookasideUsed 从四条链表的长度推出已用槽数。bMalloced 标记这块缓冲区是不是由 setupLookaside 自己 malloc 的（是的话换配置时要 free）；bDisable 是禁用计数。内存类型由 sqlite3MemdebugSetType 设为 MEMTYPE_LOOKASIDE 或 MEMTYPE_HEAP，供 SQLITE_MEMDEBUG 下的断言区分来源。
+
+### 两尺寸的划分阈值
+
+LOOKASIDE_SMALL 是 128。当 sz>=128*3 时，一个大槽「折算」为 3 个小槽的空间：nBig = szAlloc/(3*128+sz)。当 sz>=128*2 但小于 3 倍时用 128+sz 的分母。否则所有槽都是大槽（nBig=szAlloc/sz，nSm=0）。这三种情形说明两尺寸机制不是「按尺寸分两档申请」，而是在同一块内存里按比例切给两种用途。
+
+### 四个链表头的含义
+
+- pInit / pSmallInit：从未被分配过的槽，只在 setupLookaside 铺设时填好一次。
+- pFree / pSmallFree：被释放过、可以复用的槽。
+- 取槽时「先 free 后 init」的次序（先看 pSmallFree 再看 pSmallInit）意味着已释放的先被复用，内存的集中度更低。
+- 这四个头与 pStart / pMiddle / pEnd 一起，构成整个 lookaside 的全部状态。
+
+### 两尺寸的默认值从哪来
+
+SQLITE_DEFAULT_LOOKASIDE 在 global.c 里定义，两尺寸打开时 1200,40，关闭时 1200,100。global.c 的注释给出实际效果：两尺寸打开时默认配置相当于 30 个 1200 字节大槽 + 93 个 128 字节小槽；关闭两尺寸则回到 100 个大槽的旧口径。切槽时 setupLookaside 从 sqlite3GlobalConfig 读这两个数，所以应用可先用 sqlite3_config 改默认值，或连接打开后用 sqlite3_db_config 覆盖。
+
+### 四个链表头的含义
+
+- pInit / pSmallInit：从未被分配过的槽，只在 setupLookaside 铺设时填好一次。
+- pFree / pSmallFree：被释放过、可以复用的槽。
+- 取槽时「先 free 后 init」的次序（先看 pSmallFree 再看 pSmallInit）意味着已释放的先被复用，内存的集中度更低。
+- 这四个头与 pStart / pMiddle / pEnd 一起，构成整个 lookaside 的全部状态。
+
+## 一次操作里数据怎么变
+
+**一次切槽 setupLookaside**：① 若 sqlite3LookasideUsed>0 返回 BUSY；② 若旧块 bMalloced 先 free；③ sz = ROUNDDOWN8(sz)；④ sz<=sizeof(void*) 归 0，sz>65528 截到 65528；⑤ cnt<1 归 0；sz*cnt 超 0x7fff0000 就夹 cnt；⑥ szAlloc=sz*cnt；pBuf 为 0 时 benign malloc 申请，再 sqlite3MallocSize 回读真实占用；⑦ 按 sz 与 LOOKASIDE_SMALL*2、*3 三档算 nBig/nSm；⑧ 铺设 pInit 与 pSmallInit，记 pMiddle、pEnd、pTrueEnd、nSlot。
+
+**一次取槽**：n > lookaside.sz 走 dbMallocRawFinish（anStat[1]++）；n<=128 先摘 pSmallFree、空则 pSmallInit；否则摘 pFree、空则 pInit；都空 anStat[2]++ 落回堆。
+
+**一次还槽**：按 uptr 区间判断；pMiddle..pEnd 挂 pSmallFree，pStart..pMiddle 挂 pFree，否则 sqlite3_free。DEBUG 构建还槽前 memset 0xaa。
+
+### 一次两尺寸折算的计算
+
+以默认配置为例：sz=1200、cnt=40、szAlloc=48000。nBig = 48000/(3*128+1200) = 48000/1584 ≈ 30；nSm = (48000 - 1200*30)/128 = (48000-36000)/128 = 93。也就是 30 个大槽与 93 个小槽。若没有两尺寸机制，同样的 48000 字节只能切成 40 个 1200 槽。源码注释说这个折算是为了在小尺寸频繁的解析阶段省下大槽。
+
+### 一次取槽的两次尝试
+
+sqlite3DbMallocRawNN 的 n>lookaside.sz 判断是总闸：超过槽宽直接走堆。n<=128 时先去小池（先 pSmallFree 后 pSmallInit），否则去大池（pFree、pInit）。命中后从链表头摘下来 —— 摘除就是读 p->pNext 然后更新头指针。anStat[0] 加一。如果大小两池都空，anStat[2] 加一，走 dbMallocRawFinish 的慢路径。
+
+### 一次 sqlite3_db_config 的配置
+
+sqlite3_db_config(db, SQLITE_DBCONFIG_LOOKASIDE, pBuf, sz, cnt)：应用可自带一块缓冲区当池。pBuf 非空时 SQLite 用这块现成的内存切槽，不再 malloc；这时 bMalloced 为 0，换配置时不释放它（由应用持有）。若 pBuf 为空，SQLite 自己 malloc 并置 bMalloced，之后关闭或换配置时 free。
+
+### 一次还槽的区间判定
+
+sqlite3DbFreeNN 先算好 uptr 值：若落在 [pMiddle, pEnd) 之间就是小槽，挂到 pSmallFree 头；落在 [pStart, pMiddle) 之间就是大槽，挂到 pFree 头；都不在就 sqlite3_free。顺序先判小槽区间，因为 pMiddle 之后的区间更靠后。指针区间的判断是 O(1)，不需要查表 —— 这是把槽位安排成一整块连续内存的直接收益。
+
+### 一次 sqlite3_db_status 的查询
+
+sqlite3_db_status64(db, SQLITE_DBSTATUS_LOOKASIDE_USED, ...) 用 sqlite3LookasideUsed 回答三件事：当前已用槽数（nSlot - (nInit+nFree)）、高水位（nSlot - nInit）、还有「已释放的槽数」。第二次查询可以传 reset 标志，把 pFree 并回 pInit、pSmallFree 并回 pSmallInit —— 统计从零重新计。
+
+### 一次 prepare 期间的禁用
+
+src/prepare.c 用 pParse->disableLookaside 计数并调用 DisableLookaside / EnableLookaside 宏 —— 解析期间某些路径（比如大字符串）希望所有内存都来自堆、便于统一管理；禁用时 bDisable 加一且 sz 置 0，于是 sqlite3DbMallocRawNN 的第一句判断就把所有请求送去堆。恢复时 bDisable 减一，归零才把 sz 还原成 szTrue。
+
+### 一次还槽的区间判定
+
+sqlite3DbFreeNN 先算好 uptr 值：若落在 [pMiddle, pEnd) 之间就是小槽，挂到 pSmallFree 头；落在 [pStart, pMiddle) 之间就是大槽，挂到 pFree 头；都不在就 sqlite3_free。顺序先判小槽区间，因为 pMiddle 之后的区间更靠后。指针区间的判断是 O(1)，不需要查表 —— 这是把槽位安排成一整块连续内存的直接收益。
+
+### 一次 sqlite3_db_status 的查询
+
+sqlite3_db_status64(db, SQLITE_DBSTATUS_LOOKASIDE_USED, ...) 用 sqlite3LookasideUsed 回答三件事：当前已用槽数（nSlot - (nInit+nFree)）、高水位（nSlot - nInit）、还有「已释放的槽数」。第二次查询可以传 reset 标志，把 pFree 并回 pInit、pSmallFree 并回 pSmallInit —— 统计从零重新计。
+
+### 一次 prepare 期间的禁用
+
+src/prepare.c 用 pParse->disableLookaside 计数并调用 DisableLookaside / EnableLookaside 宏 —— 解析期间某些路径（比如大字符串）希望所有内存都来自堆、便于统一管理；禁用时 bDisable 加一且 sz 置 0，于是 sqlite3DbMallocRawNN 的第一句判断就把所有请求送去堆。恢复时 bDisable 减一，归零才把 sz 还原成 szTrue。
+
+## 边界与常见误解
+
+- **以为 mem0.c 是可用分配器**：它是 SQLITE_ZERO_MALLOC 下的桩 —— 所有申请返回 NULL，SQLite 无法工作。
+- **以为槽宽可以任意**：ROUNDDOWN8 之后小于指针大小归零，大于 65528 截断（db->lookaside.sz 是 u16）。
+- **以为 lookaside 的指针可以直接交给系统 free**：还槽靠指针区间判断；区间内的指针挂回链表，不调 free。
+- **以为 sqlite3DbMallocSize 会问系统分配器**：区间内直接返回槽宽（LOOKASIDE_SMALL 或 szTrue）。
+- **以为 MEMTYPE_LOOKASIDE 表示一定来自 lookaside**：注释写着「可能来自」—— 太大或池满时也会回堆。
+- **以为 bDisable 是布尔**：它是计数；DisableLookaside 加一且 sz=0，Enable 减到 0 才恢复 szTrue。
+- **以为默认 lookaside 只有 1200 一档**：两尺寸默认 1200,40 提供 30 个大槽 + 93 个小槽。
+- **以为设置 lookaside 总成功**：已有槽位在用（sqlite3LookasideUsed>0）时返回 SQLITE_BUSY。
+- **以为涂毒在生产也做**：memset 0xaa 只在 SQLITE_DEBUG 构建里。
+
+### 槽满之后的回落
+
+池满（anStat[2]）并不意味着失败：dbMallocRawFinish 调 sqlite3Malloc 从通用分配器拿内存，照样成功。区别在于这样的块不在 lookaside 区间里，还的时候会走 sqlite3_free 而不是挂回链表。同样，请求尺寸超过槽宽时也直接回堆。所以 lookaside 只是「可能命中」的加速器，而不是内存来源的唯一。
+
+### 尺寸不匹配的统计
+
+n>lookaside.sz（请求超过槽宽）的请求记 anStat[1]，并在 bDisable 为 0 时还要看 db->mallocFailed 是否已置位（已置位就直接返回空）。这把「尺寸不匹配」当成一个正常的哨兵事件：不是错误，只是这个请求不走槽。
+
+### 尺寸不匹配的统计
+
+n>lookaside.sz（请求超过槽宽）的请求记 anStat[1]，并在 bDisable 为 0 时还要看 db->mallocFailed 是否已置位（已置位就直接返回空）。这把「尺寸不匹配」当成一个正常的哨兵事件：不是错误，只是这个请求不走槽。
 
 ## 机制是什么
 
