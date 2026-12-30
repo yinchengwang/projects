@@ -2,7 +2,7 @@
 project: sqlite
 feature: btree-transaction
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/btree.c
     symbols: [sqlite3BtreeBeginTrans, sqlite3BtreeCommit, sqlite3BtreeCommitPhaseOne, sqlite3BtreeCommitPhaseTwo, sqlite3BtreeRollback]
@@ -10,9 +10,175 @@ refs:
 
 # B-tree 事务与提交
 
+<figure class="wiki-viz" data-viz="sqlite-f07-btree-transaction" data-kind="flow-chart" data-title="SQLite B-tree 事务与提交：两级状态机与两阶段提交"></figure>
+
 ## 一句话职责
 
+sqlite3BtreeBeginTrans 在 B-tree 层开读事务或写事务；CommitPhaseOne / CommitPhaseTwo 把写事务按「两阶段提交」拆开；Commit 是把两阶段串起来的一次性入口；Rollback 撤销当前事务并把游标从被回滚的数据上拉下来。
+
+场景一：BEGIN 之后的第一条语句 → BeginTrans 拿锁、读页 1、进入写事务。
+
+场景二：COMMIT。PhaseOne 把脏页与日志刷盘（此时崩溃还能回滚）；PhaseTwo 把日志清零/删除 —— 宣告提交不可逆。
+
+场景三：语句失败。这个「语句级子事务」其实是匿名保存点（sqlite3BtreeBeginStmt）。
+
+这一页讲三件事：两级状态机（机制）、两阶段提交与回滚（实现）、以及语句级子事务归保存点的边界（取舍）。
+
 `sqlite3BtreeBeginTrans` 负责在 B-tree 层开启读事务或写事务，`sqlite3BtreeCommitPhaseOne` / `sqlite3BtreeCommitPhaseTwo` 负责把写事务按「两阶段提交」拆开落地（第一阶段把数据刷盘，第二阶段把日志清零/删除以宣告提交），`sqlite3BtreeCommit` 是把这两阶段串起来的一次性入口，`sqlite3BtreeRollback` 负责撤销当前事务并把游标从被回滚的数据上「拉下来」（trip）。
+
+## 先讲个场景
+
+### 为什么 B-tree 层要管事务
+
+B-tree 是「页」的读者：它知道哪些页被改（脏）、什么时候写回。所以它在 B-tree 句柄上记一个 inTrans —— 把「这个游标现在读到/写到哪个事务级别」固定在句柄上。共享的 BtShared 再记一个「最高事务级别」与「事务计数」。
+
+### 两阶段提交的由来
+
+一次提交要做两件不同的事：把数据持久写入（PhaseOne）；让旧的日志作废（PhaseTwo）。后者一旦发生就不能回滚了 —— 所以得在数据写好之后才做。分两步让「中途崩溃」有确定的含义：PhaseOne 之后崩溃 → 回滚；PhaseTwo 之后崩溃 → 已提交。
+
+### 场景四：两个连接共享缓存各自开事务
+
+共享缓存下两个连接共享一个 BtShared：inTransaction 记最高级别，nTransaction 计数。一个提交要等另一个也结束相关事务 —— 否则共享页的可见性会互相踩。
+
+### 场景五：语句执行失败
+
+一条 UPDATE 中途失败（约束冲突）→ 这条语句的匿名保存点回滚 —— 之前完成了整条事务里的语句的结果保留。这就是「语句级子事务」。
+
+## 数据结构长什么样
+
+两级状态：Btree.inTrans（句柄级：TRANS_NONE=0 / TRANS_READ=1 / TRANS_WRITE=2）与 BtShared.inTransaction（共享级的最高事务级别）、BtShared.nTransaction（当前打开的事务个数，读+写）。
+
+BtCursor 的状态（eState）记录游标位置 —— 回滚时要 trip 这些游标（把它们从被回滚的数据上拉下来）。
+
+Btree 上还有 pBt（BtShared）、pgnoRoot（根页号）、inTrans、sharable、hasContent 等字段。
+
+边界：不负责分页器的日志与提交（G 组）、不负责 WAL 的帧写入（H 组）。B-tree 层只是事务状态的持有者与调度者。
+
+### Btree 的字段
+
+Btree：pBt（指向 BtShared）、inTrans（0/1/2）、pgnoRoot（根页号）、sharable、hasContent。BtShared：inTransaction（最高级别）、nTransaction（事务数）、u1（保护相关的状态）、autoVacuum、incrVacuum、pPager、pSchema。
+
+### BtCursor 的游标状态
+
+BtCursor.eState：CURSOR_VALID（指向有效单元）、CURSOR_INVALID（未定位/空）、CURSOR_REQUIRESEEK（需要重定位）、CURSOR_FAULT。回滚时 trip 游标：把 CURSOR_VALID 变成 CURSOR_INVALID / REQUIRESEEK。
+
+### Btree 事务与 pager 的关系
+
+BtShared.pPager 是它下面的 pager：็บ-tree 调 sqlite3PagerBegin（BeginTrans）与 pager 的提交/回滚接口。B-tree 层不做日志 —— 只是告诉 pager「该提交了」。
+
+### 共享级状态与句柄级状态的区别
+
+多个 Btree 句柄可以共享同一个 BtShared（共享缓存下）。每个句柄的 inTrans 说自己的事务级别；BtShared.inTransaction 说共享上最高的事务级别（读/写）。共享下的提交必须等所有句柄一致。
+
+### 读事务与写事务的锁要求
+
+读事务（TRANS_READ）只需 SHARED 锁（pager 层的读锁）；写事务（TRANS_WRITE）要 RESERVED。升级时 pager 的 eLock 跟着变 —— B-tree 层通过 pager 拿这些锁，自己不直接碰 VFS。
+
+### BtShared 上的互斥与共享
+
+共享缓存下 BtShared 是被多个连接共享的（sqlite3BtreeEnter/Leave 管互斥）；inTransaction 记录最高状态，nTransaction 计数 —— 这些字段在共享下被各句柄共同修改。
+
+### pgnoRoot 与 rootpage
+
+Btree 的 pgnoRoot 是它的根页号：表 B-tree（每个表一个）与索引 B-tree（每个索引一个）都有自己的根页。事务状态则是共享的（同一连接同一事务）。
+
+### 保存点索引与语句号
+
+匿名保存点的索引 iStatement 是一个全局递增计数（pPager 的 nSavepoint）；它大于所有显式保存点 —— 所以「语句失败回滚到语句前」不会撞到用户显式创建的保存点。
+
+### pager 的 eState 对照
+
+pager 的 eState（PAGER_READER / PAGER_WRITER_LOCKED / PAGER_WRITER_CACHEMOD / …）与 B-tree 的 inTrans 相关但不相同：pager 管锁与日志，btree 管树。两者的状态一起描述事务。
+
+### 事务的「共享」与「独占」
+
+共享缓存的 B-tree 是 sharable 的：多个连接可共用同一 BtShared。非共享时每个连接自己的 BtShared。inTransaction/nTransaction 在共享下是协调依据 —— 事务结束要等所有句柄都对它说完了。
+
+### BtShared 上的 pageSize 与 autoVacuum
+
+BtShared 还带着 pageSize（页大小）、autoVacuum/incrVacuum（自整理模式）、pSchema（模式）、pPager（下层分页器）—— 提交时（PhaseOne）要用到的字段都在它上面。
+
+### 句柄与共享对象的一对多
+
+一个连接一个 Btree（每表/索引一个），多个句柄可指向同一 BtShared；共享的字段只有一份，句柄字段各有一份。
+
+## 一次操作里数据怎么变
+
+一次 BeginTrans：拿锁（读锁/写锁）；读页 1（库头）；把 inTrans 设为所需的级别（读或写）—— 这是唯一会调 sqlite3PagerBegin 的地方。
+
+一次 CommitPhaseOne：只在 p->inTrans==TRANS_WRITE 时做事 —— 做两件额外的事（auto-vacuum 收尾 + 截断镜像），再调 sqlite3PagerCommitPhaseOne 把脏页和日志刷到磁盘。
+
+一次 CommitPhaseTwo：调 sqlite3PagerCommitPhaseTwo（终结日志）；把共享事务状态从 TRANS_WRITE 降回 TRANS_READ；然后 btreeEndTransaction 收尾。
+
+一次 Rollback：调 sqlite3PagerRollback 让 pager 恢复数据库文件与缓存页；把共享事务状态降回 TRANS_READ；trip 游标。
+
+一次语句级子事务：sqlite3BtreeBeginStmt 转调 sqlite3PagerOpenSavepoint(pBt->pPager, iStatement)，其索引 iStatement 大于所有显式 SAVEPOINT 的索引。sqlite3BtreeSavepoint 用 op 区分 RELEASE/ROLLBACK；iSavepoint==-1 表示「整事务内容回滚但不释放锁、事务保持打开」。
+
+### 一次 BeginTrans 的细节
+
+拿锁：若当前不是写事务而请求写，要升到 RESERVED（pager 层加锁）。读页 1 拿到库头（页大小、页数……）。设置 inTrans 与 BtShared.inTransaction 为对应级别 —— 并更新 nTransaction。
+
+### 一次「提交只第二个句柄」（共享缓存下）
+
+共享缓存下多个 Btree 共享 BtShared：inTransaction 记录最高状态。Commit 时只降自己句柄的 inTrans，共享的 inTransaction 要等失效「所有」都结束。这就是 nTransaction 的意义。
+
+### 一次 CommitPhaseOne 的 auto-vacuum 收尾
+
+若 auto-vacuum 开启，PhaseOne 前先做「auto-vacuum 收尾」（把空闲页挪到文件末尾）与「截断」（把文件截到所需长度）—— 这两件事由 btree 层做，因为它们要动 ptrmap。之后才叫 sqlite3PagerCommitPhaseOne。
+
+### 一次 Rollback 后游标的 trip
+
+回滚把页内容恢复到事务前 —— 游标指向的「位置」在旧数据上可能已经不存在。所以必须 trip（标记不可用），调用方再重新定位。这就是「游标从被回滚的数据上拉下来」的实义。
+
+### 一次「自动提交模式」的开事务
+
+在 autoCommit 状态下，每条语句执行前都隐式 BeginTrans（读事务），执行完自动 commit。所以「INSERT 后立刻可见」是自动提交的副作用：每句一个事务。
+
+### 一次 sqlite3BtreeCommitPhaseOne 的返回与失败
+
+若 PhaseOne 失败（比如磁盘满/IO 错误）：事务还在 —— 可以回滚或重试。成功后进入 FINISHED 阶段 —— 之后只能 PhaseTwo（或补做）。
+
+### 一次事务里先读后写
+
+BeginTrans 先以读事务进入（SHARED 锁）；随后 sqlite3BtreeBeginTrans(p, 1)（参数 1 表示要写）升到 RESERVED。升级前若需要读页 1 确认格式。
+
+## 边界与常见误解
+
+不负责分页器层的日志与提交（G 组）、不负责 WAL 帧写入（H 组）。
+
+边界：语句级子事务在 B-tree 层不是独立机制，就是匿名保存点 —— 处理它在 pager 层的保存点数组里。
+
+- 本页不管什么
+
+分页器层的日志与提交（G 组）、WAL 帧写入（H 组）不在本页。
+
+- 语句级子事务不是独立机制
+
+它就是一个匿名保存点（sqlite3BtreeBeginStmt 的注释原文）—— 所以它享受 pager 的保存点机制（子日志，回滚）。
+
+- iSavepoint==-1 的特殊语义
+
+sqlite3BtreeSavepoint 在 iSavepoint==-1 时做「整事务内容回滚但不释放锁、事务保持打开」—— 这不是普通事务回滚。
+
+- 提交之后 inTrans 没回 0
+
+CommitPhaseTwo 之后 inTrans 降到 TRANS_READ（查询仍需要读事务），不是 NONE。
+
+### 多句柄共享下的提交
+
+共享缓存下，一个句柄提交时若还有别的句柄在读，inTransaction 不降到 0 —— 等待它们结束。这就是共享缓存下的「提交」比非共享复杂的地方。
+
+### 事务与语句子事务的区别
+
+事务（BEGIN…COMMIT）有锁与提交；语句子事务（匿名保存点）只是 pager 的一个保存点，不改变事务级别。
+
+### 事务回滚后 B-tree 的内存结构
+
+回滚后 B-tree 的 in-memory 页（MemPage）与页缓存（pager）可能已 stale —— 所以游标被 trip，下次读取重新读页。
+
+### B-tree 层不知道「是不是一个读查询」
+
+B-tree 只根据 inTrans 判断该事务能做什么（读/写）；「是否只读事务」的语义由 pager 的锁与 WAL 的读标记来保证。
 
 ## 机制是什么
 

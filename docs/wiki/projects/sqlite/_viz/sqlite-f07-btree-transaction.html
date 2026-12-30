@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SQLite B-tree 事务与提交：两级状态机与两阶段提交</title>
+<!-- viz: project=sqlite feature: btree-transaction
+ source: src/btree.c#sqlite3BtreeBeginTrans
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">SQLITE / BTREE / TRANSACTION</div>
+<h1>B-tree 事务：两级状态机，提交分两阶段</h1>
+<p class="sub">Btree.inTrans 是句柄级（NONE/READ/WRITE），BtShared.inTransaction 是共享级最高状态。BeginTrans 开事务，CommitPhaseOne 刷盘，CommitPhaseTwo 终结，Rollback 撤销。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {t:'1. 两级状态：句柄级与共享级',c:['Btree.inTrans：TRANS_NONE=0、TRANS_READ=1、TRANS_WRITE=2 —— 句柄级状态','BtShared.inTransaction：共享 B-tree 上当前的最高事务级别','BtShared.nTransaction：当前打开的事务个数（读 + 写）'],mid:'一个 Btree 句柄一个 inTrans；共享的 BtShared 上记录更高一级的总账',foot:'sqlite3BtreeBeginTrans 是唯一会调 sqlite3PagerBegin 的地方',n:'边界：不负责分页器日志与提交（G 组）、不负责 WAL 帧写入（H 组）'},
+ {t:'2. 四件事：开、提交一、提交二、回滚',c:['BeginTrans：拿锁、读页 1、进入读/写事务','CommitPhaseOne：inTrans==TRANS_WRITE 才做事（auto-vacuum 收尾 + 截断）→ sqlite3PagerCommitPhaseOne 刷盘','CommitPhaseTwo：sqlite3PagerCommitPhaseTwo → 状态降回 TRANS_READ → btreeEndTransaction；Rollback 调 sqlite3PagerRollback'],mid:'sqlite3BtreeCommit 把两阶段串起来 —— 一次性入口',foot:'B-tree 层只是事务状态的持有者与调度者：落盘原子性在 pager/WAL',n:'提交第二阶段成功后不「结束」而降到 TRANS_READ'},
+ {t:'3. 两阶段提交：为什么分两步',c:['PhaseOne：数据刷盘 + 日志同步 —— 此时崩溃还能用日志回滚','PhaseTwo：日志清零/删除 —— 宣告提交，此后不可逆','两阶段之间的崩溃点决定「回滚还是已提交」','B-tree 层在两个阶段之间做 auto-vacuum 的收尾与截断'],mid:'两阶段把「写得持久」和「不可逆」这两个动作分开',foot:'WAL 模式下用帧与 checkpoint 实现类似的分阶段（H 组）',n:'提交第一阶段只在 inTrans==TRANS_WRITE 时做事'},
+ {t:'4. 语句级子事务 = 匿名保存点',c:['sqlite3BtreeBeginStmt：注释原文 A statement sub-transaction is implemented as an anonymous savepoint','转调 sqlite3PagerOpenSavepoint(pBt->pPager, iStatement)，索引大于所有显式 SAVEPOINT','sqlite3BtreeSavepoint 用 op 区分 SAVEPOINT_RELEASE 与 SAVEPOINT_ROLLBACK','iSavepoint==-1：整事务内容回滚但不释放锁、事务保持打开'],mid:'语句级撤销不是独立机制 —— 它就是保存点（M02 讲的那套）',foot:'iSavepoint==-1 与普通事务回滚的差别：不释放锁、事务保持打开',n:'注释原文：this is different from a normal transaction rollback, as no locks are released and the transaction remains open'}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
