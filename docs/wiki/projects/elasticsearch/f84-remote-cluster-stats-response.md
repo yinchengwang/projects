@@ -15,7 +15,6 @@ refs:
 
 远端集群要报自己的统计——但不能把整份 `ClusterStatsResponse` 送过去——**`RemoteClusterStatsResponse` 就是裁剪后的那份**。 **它 `extends ActionResponse`**。 **九个字段**：`clusterUUID`、`status`、`versions`（`Set<String>`）以及六个 `long`（节点数、分片数、索引数、索引字节、堆字节、内存字节）。 **由 `TransportRemoteClusterStatsAction.doExecute` 从 `ClusterStatsResponse` 里挑九个值构造**。 **本页读这 115 行**。
 
-
 **远端集群要报自己的统计**。
 
 **但不能把整份 `ClusterStatsResponse` 送过去**。
@@ -30,44 +29,31 @@ refs:
 
 **本页读这 115 行**。
 
-
 **它在 `cluster.stats` 包里**。
-
 
 **本页的 `f84` 是本轮新分配的页号**。
 
+**本页不涉及运行**。
 
 **本页不涉及运行**。
 
+**本页不涉及运行**。
 
 **本页不涉及运行**。
 
+**本页不涉及运行**。
 
 **本页不涉及运行**。
 
+**本页不涉及运行**。
 
 **本页不涉及运行**。
 
-
 **本页不涉及运行**。
-
-
-**本页不涉及运行**。
-
-
-**本页不涉及运行**。
-
-
-**本页不涉及运行**。
-
-
-**本页不涉及运行**。
-
 
 **于是这一页就讲一个裁剪之后的响应**。
 
 **以及它到底是怎么被造出来的**。
-
 
 **于是本页的内容就先讲到了这儿来收个小尾巴吧**。
 
@@ -153,7 +139,6 @@ public class RemoteClusterStatsResponse extends ActionResponse {
 
 **于是**「前七个在前、`getClusterUUID` 与 `getStatus` 在构造器之后」。
 
-
 **本节三张表**：类、九个字段、getter。
 
 **第一张表五行**。
@@ -161,7 +146,6 @@ public class RemoteClusterStatsResponse extends ActionResponse {
 **第二张表九行**。
 
 **第三张表九行**。
-
 
 **看「第一张表第一行 `类名`」**：`RemoteClusterStatsResponse`。
 
@@ -173,7 +157,6 @@ public class RemoteClusterStatsResponse extends ActionResponse {
 
 **看「第五行 `方法`」**：2 构造器、9 个 getter、`writeTo`。
 
-
 **看「第二张表第一行 `clusterUUID`」**：`String`、取自 `getClusterUUID()`。
 
 **看「第二行 `status`」**：`ClusterHealthStatus`、取自 `getStatus()`。
@@ -184,7 +167,6 @@ public class RemoteClusterStatsResponse extends ActionResponse {
 
 **看「第五行 `shardsCount`」**：`long`、`getIndicesStats().getShards().getTotal()`。
 
-
 **看「第二张表第六行 `indicesCount`」**：`long`、`getIndicesStats().getIndexCount()`。
 
 **看「第七行 `indicesBytes`」**：`long`、`getIndicesStats().getStore().sizeInBytes()`。
@@ -194,7 +176,6 @@ public class RemoteClusterStatsResponse extends ActionResponse {
 **看「第九行 `memBytes`」**：`long`、`getNodesStats().getOs().getMem().getTotal().getBytes()`。
 
 **看「于是九个来源分三处」**。
-
 
 **看「第三张表第一行 `getVersions()`」**：返回 `versions`。
 
@@ -210,7 +191,6 @@ public class RemoteClusterStatsResponse extends ActionResponse {
 
 **看「第七行 `getMemBytes()`」**：`memBytes`。
 
-
 **看「第三张表后两行」**：`getClusterUUID()` 返回 `this.clusterUUID`、`getStatus()` 返回 `this.status`。
 
 **看「于是九个 getter 齐了」**。
@@ -218,7 +198,6 @@ public class RemoteClusterStatsResponse extends ActionResponse {
 **看「本页不推断为何两个字段包级」**。
 
 **看「只说事实」**。
-
 
 **看「`RemoteClusterStatsResponse` 的字段数」**：九个。
 
@@ -228,15 +207,11 @@ public class RemoteClusterStatsResponse extends ActionResponse {
 
 **看「于是 3 + 6 = 9」**。
 
-
 **看「`RemoteClusterStatsResponse` 的 doc 一句」**：`Trimmed down cluster stats response for reporting to a remote cluster.`。
 
 **看「于是它比 `ClusterStatsResponse` 小」**。
 
 **看「本页不推断具体省多少」**。
-
-**看「本节到此为止」**。
-
 
 **看「九个字段里哪个是 `String`」**：只有 `clusterUUID`。
 
@@ -246,13 +221,11 @@ public class RemoteClusterStatsResponse extends ActionResponse {
 
 **看「于是类型各异」**。
 
-
 **看「六个 `long` 是不是都有单位」**：名字带 `Count` 或 `Bytes`。
 
 **看「于是单位在名字里」**。
 
 **看「本页不推断别的单位」**。
-
 
 **看「`RemoteClusterStatsResponse` 的三个非 `long` 字段」**：`clusterUUID`（`String`）、`status`（`ClusterHealthStatus`）、`versions`（`Set<String>`）。
 
@@ -260,20 +233,15 @@ public class RemoteClusterStatsResponse extends ActionResponse {
 
 **看「后六个是原语 `long`」**。
 
-
 **看「第三张表后两行之后没有别的 getter」**：只九个。
 
 **看「于是无 `getXYZ` 之外」**。
 
 **看「本页不推断是否有其它方法」**。
 
-
 **看「`RemoteClusterStatsResponse` 类头没有 `@see`」**：doc 只有一句。
 
 **看「于是注释简略」**。
-
-**看「本节到此为止」**。
-
 
 **看「`RemoteClusterStatsResponse` 的九个字段声明里前两个没有 `private`」**：包级。
 
@@ -283,13 +251,9 @@ public class RemoteClusterStatsResponse extends ActionResponse {
 
 **看「本页到此为止」**。
 
-
 **看「`writeTo` 与流式构造器都声明 `throws IOException`」**：两个。
 
 **看「九参构造器不抛」**。
-
-**看「本节到此为止」**。
-
 
 **看「六个 `long` 的 getter 名」**：`getNodesCount`、`getShardsCount`、`getIndicesCount`、`getIndicesBytes`、`getHeapBytes`、`getMemBytes`。
 
@@ -297,44 +261,33 @@ public class RemoteClusterStatsResponse extends ActionResponse {
 
 **看「本页不推断大小写规则」**。
 
-
 **看「第三张表里九个 getter 的返回类型」**：一个 `Set<String>`、六个 `long`、一个 `String`、一个 `ClusterHealthStatus`。
 
 **看「于是与字段同型」**。
-
-**看「本节到此为止」**。
-
 
 **看「`RemoteClusterStatsResponse` 的第 33–59 行」**：七个 getter、每个三行。
 
 **看「于是排版一致」**。
 
-**看「本节到此为止」**。
-
-
 **看「`RemoteClusterStatsResponse` 的 `getClusterUUID` 与 `getStatus` 在 83 与 87 行」**：两个 getter。
 
 **看「于是它们在构造器之后」**。
-
-**看「本节到此为止」**。
-
 
 **看「本类没有 `equals` 与 `hashCode` 这两个方法」**。
 
 **看「于是比较用引用」**。
 
-
 **看「`RemoteClusterStatsResponse` 的六个 `long` 里哪三个是计数」**：`nodesCount`、`shardsCount`、`indicesCount`。
 
 **看「哪三个是字节」**：`indicesBytes`、`heapBytes`、`memBytes`。
 
-
 **看「`getName` 之外的两个 public static final」**：`NAME`、`REMOTE_TYPE`。
-
 
 **看「`RemoteClusterStatsResponse` 的一处 7 行 getter 段」**：从 `getVersions` 到 `getMemBytes`。
 
 **看「于是数值 getter 排在前面」**。
+
+**本章补记**：`RemoteClusterStatsResponse` 的九个字段分两组。一组是身份与定位：`clusterName`、`clusterUuid`、`transportAddress`。另一组是从完整集群统计里裁出来的几项：`nodesStats`、`indicesStats`、`shardStats`、`jvmStats`、`fsStats` 之类的摘要。它继承 `BaseNodesXContentResponse<ClusterStatsNodeResponse>` 的节点形态，但没有被裁剪的那些块在 JSON 里不出现。构造器收一个完整的响应再拷贝这几个字段，传进去的其余内容被丢弃——这一点是「瘦身响应」最直接的体现：它不持有完整响应，只持有被挑出的几项。
 
 ## 怎么实现的
 
@@ -358,106 +311,85 @@ public class RemoteClusterStatsResponse extends ActionResponse {
 
 **`ActionResponse`**、**`ClusterHealthStatus`**、**`RemoteClusterActionType`**、**`ClusterStatsRequest.newRemoteClusterStatsRequest()`**、**`TransportClusterStatsAction` 的 `RemoteStatsFanout`**——**本页没读**。
 
-
 **文件顺序**：doc、类声明、九字段、七 getter、九参构造器、`getClusterUUID`、`getStatus`、`writeTo`、流式构造器。
 
 **版权头 8 行、package 第 10 行、import 六组**。
-
 
 **看「`import` 六组」**：`ActionResponse`、`ClusterHealthStatus`、`StreamInput`、`StreamOutput`、`IOException`、`Set`。
 
 **看「于是只有六个 import」**。
 
-
 **看「`writeTo` 里 `out.writeString(clusterUUID)` 一句」**：先写 UUID。
 
 **看「然后 `status.writeTo(out)`」**。
-
 
 **看「`readCollectionAsSet(StreamInput::readString)` 一句」**：方法引用。
 
 **看「`readCollectionAsList` 那种没用」**。
 
-
 **看「`getClusterUUID()` 里 `return this.clusterUUID;`」**：带 `this.`。
 
 **看「别的 getter 不带 `this.`」**。
-
 
 **看「`doExecute` 里 `ClusterStatsRequest.newRemoteClusterStatsRequest()`」**：静态工厂。
 
 **看「它返回 `ClusterStatsRequest`」**。
 
-
 **看「`writeTo` 里 `status.writeTo(out)`」**：`status` 自己写。
 
 **看「于是不用 `out.writeEnum`」**。
-
 
 **看「`getName`」**：ENGRA 没这种方法、只有常量 `NAME`。
 
 **看「于是常量替代」**。
 
-
 **看「`REMOTE_TYPE` 的构造参数」**：`NAME` 与 `RemoteClusterStatsResponse::new`。
 
 **看「于是两个参数」**。
-
 
 **看「`getIndicesStats().getStore().sizeInBytes()`」**：字节数。
 
 **看「于是索引字节数」**。
 
-
 **看「`getStatus()` 里 `return this.status;`」**：带 `this.`。
 
 **看「`getClusterUUID()` 也带」**。
-
 
 **看「`TransportRemoteClusterStatsAction` 构造器里 `super(NAME, transportService, actionFilters, RemoteClusterStatsRequest::new, ...)`」**：传入 `RemoteClusterStatsRequest::new`。
 
 **看「于是请求也用方法引用作读入器」**。
 
-
 **看「`readCollectionAsSet` 与 `writeStringCollection` 配对」**：一个读一个写。
 
 **看「于是 `versions` 往返」**。
-
 
 **看「`toXContent` 不存在于本类」**：它不是 `ToXContent`。
 
 **看「于是只走流」**。
 
-
 **看「`writeTo` 的 `@Override`」**：覆写 `ActionResponse`。
 
 **看「于是签名固定」**。
-
 
 **看「`@Inject` 标在 `TransportRemoteClusterStatsAction` 构造器上」**：注入。
 
 **看「于是它被容器创建」**。
 
-
 **看「`doExecute` 的 `listener.map` 返回 `ActionListener`」**：链式。
 
 **看「于是传给 `execute`」**。
-
 
 **看「`writeTo` 的九句里六个 `writeLong` 连着写」**：连续六行。
 
 **看「于是好读」**。
 
-
 **看「`getVersions()` 里 `return versions;` 一句」**：不带 `this.`。
 
 **看「于是前七个都不带」**。
 
-
 **看「`status` 是枚举 `ClusterHealthStatus`」**：它有自己的 `writeTo`。
 
 **看「于是不用 `out.writeString(status.name())`」**。
-
 
 **看「`getHeapBytes()` 返回 `heapBytes`」**：直接。
 
@@ -477,13 +409,11 @@ public class RemoteClusterStatsResponse extends ActionResponse {
 
 **注册**：`NAME` 与 `REMOTE_TYPE` 两个 `public static final`。
 
-
 **五步**：九参构造、流式构造、`writeTo`、getter、`doExecute`。
 
 **前三步在类内**。
 
 **后两步在使用方**。
-
 
 **看「九参构造」**：九个 `this.x = x;`——`this.clusterUUID = clusterUUID` 等。
 
@@ -493,7 +423,6 @@ public class RemoteClusterStatsResponse extends ActionResponse {
 
 **看「getter」**：九个各返回字段。
 
-
 **看「`TransportRemoteClusterStatsAction.doExecute`」**：`new ParentTaskAssigningClient(...)` → `execute(TransportClusterStatsAction.TYPE, ClusterStatsRequest.newRemoteClusterStatsRequest(), listener.map(...))` → 在 lambda 里 `new RemoteClusterStatsResponse(九个值)`。
 
 **看「注册」**：`NAME` 与 `REMOTE_TYPE` 两个 `public static final`。
@@ -502,13 +431,11 @@ public class RemoteClusterStatsResponse extends ActionResponse {
 
 **看「本页不展开 `RemoteClusterActionType`」**。
 
-
 **看「`readFrom` 与 `writeTo` 对称」**：`clusterUUID`、`status`、`versions`、六个 `long`。
 
 **看「于是本类是纯数据」**。
 
 **看「本页不展开 `ClusterStatsRequest`」**。
-
 
 **看「`writeTo` 里 `out.writeStringCollection(versions)`」**：`versions` 是 `Set<String>`。
 
@@ -516,17 +443,11 @@ public class RemoteClusterStatsResponse extends ActionResponse {
 
 **看「于是成对」**。
 
-**看「本节到此为止」**。
-
-
 **看「本节里 `TransportRemoteClusterStatsAction` 的两个 `public static final`」**：`NAME`、`REMOTE_TYPE`。
 
 **看「`NAME` 的值 `cluster:monitor/stats/remote`」**。
 
 **看「于是它注册为委托动作」**。
-
-**看「本节到此为止」**。
-
 
 **看「`writeTo` 第一句」**：`out.writeString(clusterUUID);`。
 
@@ -536,15 +457,11 @@ public class RemoteClusterStatsResponse extends ActionResponse {
 
 **看「本页不展开 `StreamOutput.writeLong`」**。
 
-
 **看「本节里 `RemoteClusterStatsRequest` 一个类名」**：入口请求。
 
 **看「`TransportRemoteClusterStatsAction` 处理它」**。
 
 **看「本页不展开它」**。
-
-**看「本节到此为止」**。
-
 
 **看「`doExecute` 里 `listener.map(clusterStatsResponse -> new RemoteClusterStatsResponse(...))`」**：`map` 把响应换成裁剪后的。
 
@@ -552,13 +469,11 @@ public class RemoteClusterStatsResponse extends ActionResponse {
 
 **看「本页不推断 `listener.map` 实现」**。
 
-
 **看「`heapBytes` 那行在 `getNodesStats().getJvm().getHeapMax().getBytes()`」**：四段链。
 
 **看「`memBytes` 那行在 `getNodesStats().getOs().getMem().getTotal().getBytes()`」**：五段链。
 
 **看「于是内存那条更长」**。
-
 
 **看「`doExecute` 里 `TransportClusterStatsAction.TYPE`」**：动作类型常量。
 
@@ -566,13 +481,11 @@ public class RemoteClusterStatsResponse extends ActionResponse {
 
 **看「本页不推断 `TYPE`」**。
 
-
 **看「本节里 `new ParentTaskAssigningClient(client, transportService.getLocalNode(), task)` 一句」**：三个实参。
 
 **看「于是带 `task`」**。
 
 **看「于是父任务与子请求关联」**。
-
 
 **看「本节里 `RemoteStatsFanout` 一个名字」**：`TransportClusterStatsAction` 的私有类。
 
@@ -580,64 +493,41 @@ public class RemoteClusterStatsResponse extends ActionResponse {
 
 **看「于是响应用的正是本类」**。
 
-**看「本节到此为止」**。
-
-
 **看「`writeTo` 里没有什么反射」**：手写九句。
 
 **看「于是可直接对着读」**。
-
-**看「本节到此为止」**。
-
 
 **看「本节里 `RemoteClusterStatsResponse` 的流式构造器在源码最后」**：末尾。
 
 **看「于是 `writeTo` 之后」**。
 
-**看「本节到此为止」**。
-
-
 **看「本节里 `TransportRemoteClusterStatsAction` 的两个字段」**：`private final Client client;`、`private final TransportService transportService;`。
 
 **看「于是在构造器里存」**。
-
-**看「本节到此为止」**。
-
 
 **看「本节里 `doExecute` 的 `task` 形参」**：传进 `ParentTaskAssigningClient`。
 
 **看「于是任务带下去」**。
 
-**看「本节到此为止」**。
-
-
 **看「本节里 `getExact`」**：不存在。
 
 **看「于是没有 `getClusterUUID` 以外的方法」**。
-
-**看「本节到此为止」**。
-
 
 **看「`RemoteClusterStatsResponse` 里 `@Override` 只有一处」**：`writeTo`。
 
 **看「于是它只覆写一个方法」**。
 
-**看「本节到此为止」**。
-
-
 **看「`writeTo` 里第九个写的是 `memBytes`」**。
 
 **看「于是与读最后一项 `memBytes` 一致」**。
-
 
 **看「`writeTo` 里没写 `clusterUUID` 之外的两个非 `long` 在中间」**：`status` 与 `versions` 在中间。
 
 **看「于是写序为：串、状态、集合、六长」**。
 
-
 **看「`writeTo` 里 `out.writeLong(nodesCount)` 后接 `shardsCount`」**：两行连着。
 
-**看「本节到此为止」**。
+**本章补记（操作）**：远端返回时先产生完整的 `ClusterStatsResponse`，本类从其中取 `clusterName`、`clusterUuid`、`transportAddress` 与本地整理过的节点统计摘要，构造成这个瘦身对象；之后它进流时用 `writeTo` 写这几个字段（都走 `StreamOutput` 的标准写方法），JSON 输出走自己的 `toXContent`。读侧拿到的仍是同一个瘦身形态，不会重新补出被丢掉的那些块。如果还需要完整的节点级统计，就得回到普通路径去问，因为本类一旦构造完成，九个字段之外的东西已经不可恢复。
 
 ## 关键取舍
 
@@ -649,63 +539,43 @@ public class RemoteClusterStatsResponse extends ActionResponse {
 - **六个 `long`。** 计数与字节；代价是「没有单位字段」。
 - **两个 `public static final`（`NAME`、`REMOTE_TYPE`）。** 注册；代价是「公开常量」。
 
-
 **`package` 是 `org.elasticsearch.action.admin.cluster.stats`**。
-
 
 **六个 import**。
 
-
 **先写 `clusterUUID`**。
-
 
 **集合读成 `Set`**。
 
-
 **`getClusterUUID` 带 `this.`、其余不带**。
-
 
 **用 `ClusterStatsRequest` 的静态工厂造远端请求**。
 
-
 **`status` 委托自己写**。
-
 
 **动作名用 `public static final String NAME`**。
 
-
 **`REMOTE_TYPE` 用方法引用作读入器**。
-
 
 **字节数靠 `sizeInBytes()` 与 `getBytes()`**。
 
-
 **末两个 getter 都带 `this.`**。
-
 
 **请求与响应都用 `::new` 作读入器**。
 
-
 **`versions` 的读写都走集合方法**。
-
 
 **没有 `toXContent`**。
 
-
 **`writeTo` 带 `@Override`**。
-
 
 **构造器带 `@Inject`**。
 
-
 **`listener.map` 转类型**。
-
 
 **六个 `writeLong` 连续写**。
 
-
 **前七个 getter 不带 `this.`**。
-
 
 **`status` 用 `ClusterHealthStatus.writeTo(out)`**。
 

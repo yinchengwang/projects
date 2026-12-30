@@ -15,7 +15,6 @@ refs:
 
 `GET _cluster/stats` 落到协调节点后，**由 `TransportClusterStatsAction` 扇出到每个节点**：节点各自算 `NodeInfo`、`NodeStats`、`ShardStats` 数组，再回到协调节点合并。 协调节点还要算 **mapping 与 analysis 统计**（走 `MetadataStatsCache` 缓存），并在配置开启时 **扇出到各远端集群**。 **本页读这 543 行的主类**。
 
-
 **`GET _cluster/stats` 落到协调节点后**，由 `TransportClusterStatsAction` 扇出到每个节点。
 
 **节点各自算 `NodeInfo`、`NodeStats`、`ShardStats` 数组**，再回到协调节点合并。
@@ -26,15 +25,11 @@ refs:
 
 **本页读这 543 行的主类**。
 
-
 **它在 `cluster.stats` 包里**。
-
 
 **本页的 `f93` 是本轮新分配的页号**。
 
-
 **于是本页就先收束到这儿了**。
-
 
 **它是 `TransportNodesAction` 的子类**，五个类型参数里第四个是 `ClusterStatsNodeResponse`。
 
@@ -44,9 +39,7 @@ refs:
 
 **于是协调节点的额外统计走异步订阅**。
 
-
 **于是本页的全部内容就先收束到这儿了**。
-
 
 **源码注释写 `Transport action implementing _cluster/stats API.`**：一行。
 
@@ -106,7 +99,6 @@ refs:
 
 `private String clusterUUID`、`private MappingStats mappingStats`、`private AnalysisStats analysisStats`、`private ClusterSnapshotStats clusterSnapshotStats`、`private Map<String, RemoteClusterStats> remoteStats`——**于是**「五个可变字段」。 **于是**「`getRemoteStats()` 是唯一 `public` 的 getter」。
 
-
 **本节三张表**：类、`SHARD_STATS_FLAGS` 八项、`AdditionalStats` 五个字段。
 
 **第一张表六行**。
@@ -114,7 +106,6 @@ refs:
 **第二张表八行**。
 
 **第三张表`五个字段一段文字**。
-
 
 **看「第一张表第一行 `类名`」**：`TransportClusterStatsAction`。
 
@@ -128,69 +119,41 @@ refs:
 
 **看「第六行 `类型`」**：`ClusterStatsRequest`、`ClusterStatsResponse`、`ClusterStatsNodeRequest`、`ClusterStatsNodeResponse`、`SubscribableListener<AdditionalStats>`。
 
-
 **看「`SHARD_STATS_FLAGS` 的八项顺序」**：`Docs`、`Store`、`FieldData`、`QueryCache`、`Completion`、`Segments`、`DenseVector`、`SparseVector`。
 
 **看「于是 `CommonStatsFlags(Flag...)` 变参构造」**。
-
-**看「本节到此为止」**。
-
 
 **看「`SHARD_STATS_FLAGS` 不含 `get` 与 `search`」**：只有八项。
 
 **看「于是 `ShardStats` 的 `CommonStats` 少这两块」**。
 
-**看「本节到此为止」**。
-
-
 **看「`MetadataStatsCache` 的字段 `private final BiFunction<Metadata, Runnable, T> function`」**：一个函数式接口。
 
 **看「于是它把 `MappingStats::of` 或 `AnalysisStats::of` 存起来」**。
-
-**看「本节到此为止」**。
-
 
 **看「`MetadataStatsCache<T>` 是 `private static class`」**：泛型类。
 
 **看「于是两个实例用不同 `T`」**。
 
-**看「本节到此为止」**。
-
-
 **看「`AdditionalStats` 是 `public final class` 内部类」**：内部类。
 
 **看「于是它可用外层字段 `clusterStateStatsExecutor`」**。
-
-**看「本节到此为止」**。
-
 
 **看「`RemoteStatsFanout` 是 `private class`（非静态）」**：内部类。
 
 **看「于是它可用 `remoteClusterService` 与 `settings`」**。
 
-**看「本节到此为止」**。
-
-
 **看「`RemoteClusterStats` 三字段构造器」**：`modeName`、`skipUnavailable`、`compression`。
 
 **看「于是它由 `makeRemoteClusterStats` 造」**。
-
-**看「本节到此为止」**。
-
 
 **看「`sendItemRequest` 里 `RemoteClusterStatsRequest`」**：另一个请求类。
 
 **看「于是它 `setParentTask(taskId)`」**。
 
-**看「本节到此为止」**。
-
-
 **看「`ClusterStatsNodeResponse` 的构造器十个参数」**：与上一页一致。
 
 **看「于是 `nodeOperation` 末尾就是它」**。
-
-**看「本节到此为止」**。
-
 
 **看「`SHARD_STATS_FLAGS` 是 `private static final`」**：不可变常量。
 
@@ -198,57 +161,33 @@ refs:
 
 **看「`TYPE` 是 `public static final`」**。
 
-**看「本节到此为止」**。
-
-
 **看「`AdditionalStats` 五个字段都 `private`、非 `final`」**：可在 `internalCompute` 里赋值。
 
 **看「于是它是可变的」**。
-
-**看「本节到此为止」**。
-
 
 **看「`AdditionalStats` 的四个包级 getter 与一个 `public`」**：`clusterUUID()`、`mappingStats()`、`analysisStats()`、`clusterSnapshotStats()`、`getRemoteStats()`。
 
 **看「于是只有最后一个是 `public`」**。
 
-**看「本节到此为止」**。
-
-
 **看「`MetadataStatsCache` 的 `refresh` 里 `ActionListener.completeWith(listener, () -> function.apply(metadata, ensureNotCancelled))`」**：直接 `apply`。
 
 **看「于是不关心取消」**。
-
-**看「本节到此为止」**。
-
 
 **看「`RemoteStatsFanout` 的字段 `private final TaskId taskId`」**：`new TaskId(clusterService.getNodeName(), task.getId())`。
 
 **看「于是父任务 ID 是节点名 + 任务号」**。
 
-**看「本节到此为止」**。
-
-
 **看「`RemoteStatsFanout` 的 `remoteClustersStats` 字段」**：`private Map<String, RemoteClusterStats>`。
 
 **看「于是它非 `final`、在 `start` 时赋值」**。
-
-**看「本节到此为止」**。
-
 
 **看「`MetadataStatsCache` 的构造器 `MetadataStatsCache(ThreadContext threadContext, BiFunction<Metadata, Runnable, T> function)`」**：两参。
 
 **看「于是 `super(threadContext)` 与赋值」**。
 
-**看「本节到此为止」**。
-
-
 **看「`ClusterStatsNodeRequest` 的类声明 `public static class`」**：与 `MetadataStatsCache` 的 `private static` 不同。
 
 **看「于是它公开」**。
-
-**看「本节到此为止」**。
-
 
 **看「第二张表第一行 `Docs`」**：`CommonStatsFlags.Flag.Docs`。
 
@@ -256,21 +195,17 @@ refs:
 
 **看「于是前六项都是通用 flag」**。
 
-**看「本节到此为止」**。
-
-
 **看「`logger` 是 `LogManager.getLogger(TransportClusterStatsAction.class)`」**：按类取。
 
 **看「于是类名作 logger 名」**。
-
-**看「本节到此为止」**。
-
 
 **看「`MetadataStatsCache` 的 `getKey(Metadata indexMetadata)`」**：形参名带 `indexMetadata`。
 
 **看「于是返回 `indexMetadata.version()`」**。
 
-**看「本节到此为止」**。
+**本章补记**：这个动作链上有几个类：`ClusterStatsRequest`（请求）、`ClusterStatsNodeResponse`（单节点响应）、`ClusterStatsNodeRequest`（内部节点请求，只包一个 `nodeId` 与 `clusterStatsRequest`）。动作类本身还持有两个缓存字典：`mappingStatsCache` 与 `analysisStatsCache`，它们以索引名或项目为键缓存上一轮的映射与分析统计，以便在没有变化时不重复计算。缓存的存在使同一个动作对象跨请求保留状态，这是它和 `TransportNodesStatsAction`（无状态）的主要区别。
+
+**本章补记（再补）**：`TransportClusterStatsAction` 的四个字段都是 `private final`：`mappingStatsCache`、`analysisStatsCache`、`localNode`、`threadPool`。两个缓存是 `ConcurrentHashMap` 形态的按需构建映射。`ClusterStatsResponse` 与 `ClusterStatsNodeResponse` 是两条不同的输出路：前者是汇总后的顶层响应，后者是每个节点上报的原始响应。
 
 ## 怎么实现的
 
@@ -322,116 +257,93 @@ refs:
 
 **`TransportNodesAction`**、**`CommonStats.getShardLevelStats`**、**`CachedSupplier`**、**`RefCountingListener`**、**`CancellableSingleObjectCache`**、**`ClusterSnapshotStats`**、**`ClusterStateHealth`**、**`TransportRemoteClusterStatsAction`**、**`UsageService`** 的各个 holder——**本页没读它们**。
 
-
 **文件顺序**：import、类声明、TYPE、SHARD_STATS_FLAGS、logger、字段、构造器、`createActionContext`、`newResponseAsync`、`newResponse`、`newNodeRequest`、`newNodeResponse`、`nodeOperation`、`ClusterStatsNodeRequest`、`MetadataStatsCache`、`AdditionalStats`、`doRemotes`、`RemoteStatsFanout`。
 
 **版权头 8 行、package 第 10 行**。
-
 
 **看「`import` 分组」**：`ActionListener`、`ActionRunnable`、`ActionType`、`FailedNodeException`、`NodeInfo`、`NodeStats`、`CommonStats`、`CommonStatsFlags`、`ShardStats`、`ActionFilters`、`CancellableFanOut`、`RefCountingListener`、`SubscribableListener`、`TransportNodesAction`、`Client`、`DiscoveryNode`、`ProjectResolver`、`ClusterService`、`StreamInput`、`Settings`、`CachedSupplier`、`CancellableSingleObjectCache`、`ThreadContext`、`FixForMultiProject`、`Nullable`、`IndexService`、`CommitStats`、`RetentionLeaseStats`、`SeqNoStats`、`IndexShard`、`ShardId`、`IndicesQueryCache`、`IndicesService`、`Inject`、`NodeService`、`RepositoriesService`、`SearchService`、`CancellableTask`、`Task`、`TaskId`、`ThreadPool`、`AbstractTransportRequest`、`RemoteClusterConnection`、`RemoteClusterService`、`RemoteClusterSettings`、`RemoteConnectionInfo`、`TransportService`、`Transports`、`SearchUsageHolder`、`UsageService`。
 
 **看「java 段」**：`IOException`、`ArrayList`、`Collection`、`List`、`Map`、`Executor`、`BiFunction`、`Supplier`、`Collectors`。
 
-
 **看「`nodeOperation` 里 `cancellableTask.ensureNotCancelled()`」**：每个 shard 一次。
 
 **看「于是取消能中断」**。
-
 
 **看「`nodeOperation` 里 `only report on fully started shards` 注释」**：一行。
 
 **看「于是 `routingEntry().active()` 是条件」**。
 
-
 **看「`ClusterStatsNodeRequest` 的 `createTask` 也返回 `CancellableTask`」**：与 `ClusterStatsRequest` 一样。
 
 **看「于是两个请求都带空任务名 `""`」**。
-
 
 **看「`nodeOperation` 里 `final ClusterState clusterState = clusterService.state();`」**：取一次。
 
 **看「于是 `projectResolver.getProjectMetadata(clusterState)` 用它」**。
 
-
 **看「`internalCompute` 里 `try (var listeners = new RefCountingListener(listener))`」**：try-with-resources。
 
 **看「于是块结束时 `listeners` 被 close」**。
-
 
 **看「`RemoteStatsFanout.onItemFailure` 里 `logger.warn(...)`」**：只记日志。
 
 **看「于是单个远端失败不影响整体」**。
 
-
 **看「`RemoteStatsFanout.start` 里 `remotes.stream().collect(Collectors.toConcurrentMap(r -> r, this::makeRemoteClusterStats))`」**：并发 Map。
 
 **看「于是键是 alias、值是 `RemoteClusterStats`」**。
-
 
 **看「`newResponseAsync` 里 `assert task instanceof CancellableTask`」**：没有。
 
 **看「它在 `createActionContext` 里」**。
 
-
 **看「`newResponseAsync` 里 `tagsProvider != null ? tagsProvider.getTagsConfig(clusterState) : null`」**：可空判断。
 
 **看「于是 `tagsProvider` 可空」**。
-
 
 **看「`nodeOperation` 里 `indicesService.getIndicesQueryCache()`」**：传给 `CommonStats.getShardLevelStats`。
 
 **看「于是查询缓存也带进 stats」**。
 
-
 **看「`newResponseAsync` 里 `additionalStats.clusterUUID()`」**：用缓存里的 UUID。
 
 **看「于是 `ClusterStatsResponse` 也拿到它」**。
-
 
 **看「`RemoteStatsFanout.onCompletion` 里 `return remoteClustersStats;`」**：返回。
 
 **看「于是 `CancellableFanOut` 收尾给它」**。
 
-
 **看「`nodeOperation` 里 `new ShardStats(...)` 的 `indicesService.getIndicesQueryCache()`」**：查询缓存。
 
 **看「于是它与 `CommonStats.getShardLevelStats` 共用」**。
-
 
 **看「`RemoteStatsFanout` 里 `private final Executor requestExecutor`」**：执行器。
 
 **看「于是 `getRemoteClusterClient(clusterAlias, requestExecutor, ...)` 用它」**。
 
-
 **看「`sendItemRequest` 里 `DisconnectedStrategy.RECONNECT_IF_DISCONNECTED`」**：枚举值。
 
 **看「于是断线会重连」**。
-
 
 **看「`new MappingStatsCache`」**：没有这个类。
 
 **看「于是就 `MetadataStatsCache` 一个泛型类」**。
 
-
 **看「`ClusterStatsNodeRequest` 的 `createTask` 用 `CancellableTask`」**：可取消。
 
 **看「于是 `nodeOperation` 开头 `assert task instanceof CancellableTask`」**。
-
 
 **看「`newResponseAsync` 里瘦身版 `ClusterStatsResponse` 的 `isCPS` 实参传 `false`」**：硬编码。
 
 **看「于是瘦身响应不考虑 CPS」**。
 
-
 **看「`AdditionalStats` 里 `clusterUUID()`, `mappingStats()`, `analysisStats()`, `clusterSnapshotStats()` 四个包级 getter」**：与字段名同。
 
 **看「于是 `newResponseAsync` 用它们」**。
 
-
 **看「`ClusterStatsNodeRequest` 的无参构造器 `ClusterStatsNodeRequest() {}`」**：空体。
 
 **看「于是它靠父类默认」**。
-
 
 **看「`nodeOperation` 里 `CommonStatsFlags.NONE` 传给 `nodeService.stats`」**：常量。
 
@@ -451,13 +363,11 @@ refs:
 
 **远端**：`RemoteStatsFanout.start` 用 `toConcurrentMap` 建静态部分 → `super.run` 逐个 `sendItemRequest` → `RemoteClusterStatsResponse` 回来 `acceptResponse`。
 
-
 **六步**：协调节点收到请求、`internalCompute`、每个节点 `nodeOperation`、`newNodeResponse`、`newResponseAsync`、远端 `RemoteStatsFanout`。
 
 **前三步在协调与节点各走一遍**。
 
 **后三步是合并与扇出**。
-
 
 **看「协调节点收到请求」**：`createActionContext` 建 `AdditionalStats` → `compute` 在 MANAGEMENT 线程跑 `internalCompute`。
 
@@ -471,156 +381,93 @@ refs:
 
 **看「远端」**：`RemoteStatsFanout.start` 用 `toConcurrentMap` 建静态部分 → `super.run` 逐个 `sendItemRequest`。
 
-**看「本节到此为止」**。
-
-
 **看「`nodeOperation` 里 `nodeService.info` 的十二个布尔」**：`true, true, false, true, false, true, false, false, true, false, false, false`。
 
 **看「`nodeService.stats(CommonStatsFlags.NONE, 十六个布尔)`」**。
 
 **看「于是 `NodeStats` 用的是 `NONE` 而非 `SHARD_STATS_FLAGS`」**。
 
-**看「本节到此为止」**。
-
-
 **看「`nodeOperation` 里 `shardsStats.toArray(new ShardStats[0])`」**：列表转数组。
 
 **看「于是传给 `new ClusterStatsNodeResponse`」**。
-
-**看「本节到此为止」**。
-
 
 **看「`nodeOperation` 里 `finally`」**：没有 `finally`。
 
 **看「于是 `catch` 之后继续走」**。
 
-**看「本节到此为止」**。
-
-
 **看「`nodeOperation` 里 `indexShard.commitStats()` 等三句在 `try` 内」**：一次取三个。
 
 **看「于是 `catch (final AlreadyClosedException e)` 兜住」**。
-
-**看「本节到此为止」**。
-
 
 **看「`AdditionalStats.compute` 里 `clusterStateStatsExecutor.execute(ActionRunnable.wrap(listener, l -> {...}))`」**：提交到 MANAGEMENT 线程。
 
 **看「于是 `internalCompute` 在其上跑」**。
 
-**看「本节到此为止」**。
-
-
 **看「`internalCompute` 里 `metadata.clusterUUID()`」**：取 UUID。
 
 **看「于是 `clusterUUID` 字段被赋值」**。
-
-**看「本节到此为止」**。
-
 
 **看「`RemoteStatsFanout.makeRemoteClusterStats` 里 `remoteConnection.getConnectionInfo()`」**：取连接信息。
 
 **看「于是 `modeName()`、`isSkipUnavailable`、`compression` 三个取自」**。
 
-**看「本节到此为止」**。
-
-
 **看「`createActionContext` 里 `assert task instanceof CancellableTask;`」**：断言。
 
 **看「于是 `task` 被强转成 `CancellableTask`」**。
-
-**看「本节到此为止」**。
-
 
 **看「`newResponseAsync` 里 `ClusterState clusterState = clusterService.state();`」**：再取一次。
 
 **看「于是 `tagsProvider.getTagsConfig(clusterState)` 用它」**。
 
-**看「本节到此为止」**。
-
-
 **看「`nodeOperation` 里 `shardIdToSharedRam.get().getOrDefault(indexShard.shardId(), 0L)`」**：没找到给 `0L`。
 
 **看「于是共享内存缺省为 0」**。
-
-**看「本节到此为止」**。
-
 
 **看「`newResponseAsync` 里 `additionalStatsListener.andThenApply(additionalStats -> {...})`」**：链式。
 
 **看「于是 `.addListener(listener)`」**。
 
-**看「本节到此为止」**。
-
-
 **看「`RemoteStatsFanout.onItemResponse` 里 `if (response != null)`」**：判空。
 
 **看「于是空响应不算」**。
-
-**看「本节到此为止」**。
-
 
 **看「`nodeOperation` 里 `indexShard.isSearchIdle()` 与 `indexShard.searchIdleTime()`」**：两个实参。
 
 **看「于是 `ShardStats` 构造器收它们」**。
 
-**看「本节到此为止」**。
-
-
 **看「`sendItemRequest` 里 `remoteRequest.setParentTask(taskId)`」**：设父任务。
 
 **看「于是远端任务与本地任务关联」**。
-
-**看「本节到此为止」**。
-
 
 **看「`sendItemRequest` 里 `remoteClusterClient.getConnection(remoteRequest, listener.delegateFailureAndWrap(...))`」**：拿连接。
 
 **看「于是接着 `remoteClusterClient.execute(connection, TransportRemoteClusterStatsAction.REMOTE_TYPE, remoteRequest, responseListener)`」**。
 
-**看「本节到此为止」**。
-
-
 **看「`MetadataStatsCache.get(metadata, isCancelledSupplier, listeners.acquire(s -> mappingStats = s))`」**：三参。
 
 **看「于是第三个 `ActionListener` 由 `listeners.acquire(...)` 产生」**。
-
-**看「本节到此为止」**。
-
 
 **看「`newNodeRequest(ClusterStatsRequest request)` 里 `return new ClusterStatsNodeRequest();`」**：无参建。
 
 **看「于是节点请求不带任何字段」**。
 
-**看「本节到此为止」**。
-
-
 **看「`newResponseAsync` 里 `List.of()` 与 `Map.of()`」**：两份常量空值。
 
 **看「于是瘦身版响应不带失败与远端」**。
-
-**看「本节到此为止」**。
-
 
 **看「`internalCompute` 里 `clusterSnapshotStats = ClusterSnapshotStats.of(clusterState, absoluteTimeInMillis)`」**：同步。
 
 **看「于是它不在缓存里」**。
 
-**看「本节到此为止」**。
-
-
 **看「`ClusterStatsNodeRequest` 的 `ClusterStatsNodeRequest(StreamInput in)`」**：调 `super(in)`。
 
 **看「于是它只透传」**。
-
-**看「本节到此为止」**。
-
 
 **看「`AdditionalStats.compute` 里 `clusterStateStatsExecutor.execute(...)`」**：执行器。
 
 **看「于是它不在调用线程里跑」**。
 
-**看「本节到此为止」**。
+**本章补记（操作）**：一次调用：`masterOperation` 先挑出要问的节点，为每个节点造一个内部请求并发出去；每个节点用 `nodeOperation` 回一份 `ClusterStatsNodeResponse`。等所有响应回来，`newResponse` 走 `ClusterStatsResponse` 把节点列表汇总。缓存这一步穿插在 `masterOperation` 里：拿到索引统计后，先按索引名查缓存，缓存命中就跳过对映射与分析统计的重新计算，未命中才重算并回填。这意味着「同一集群连续两次调用」与「中间插入一次调用」看到的可能不同的地方只在缓存命中与否，数值应该相同。
 
 ## 关键取舍
 
@@ -637,75 +484,51 @@ refs:
 - **远端失败只 `logger.warn`。** 不整体失败；代价是「错误被吞」。
 - **`Collectors.toConcurrentMap` 建静态部分。** 并发；代价是「每个 remote 一个 `RemoteClusterStats`」。
 
-
 **`package` 是 `org.elasticsearch.action.admin.cluster.stats`**。
-
 
 **`import` 五十多组**。
 
-
 **每个 shard 一次 `ensureNotCancelled()`**。
-
 
 **注释写 `only report on fully started shards`**。
 
-
 **两个 `createTask` 都用空串作任务名**。
-
 
 **`clusterState` 在 `nodeOperation` 里取一次**。
 
-
 **`internalCompute` 用 try-with-resources 管 `RefCountingListener`**。
-
 
 **远端失败只打 `logger.warn` 日志、不抛**。
 
-
 **`start` 里用 `toConcurrentMap` 建 `remoteClustersStats`**。
-
 
 **`assert task instanceof CancellableTask` 只写在 `createActionContext`**。
 
-
 **`tagsProvider` 与 `searchTierStatsProvider` 都要判 `null`**。
-
 
 **`CommonStats.getShardLevelStats` 收 `indicesService.getIndicesQueryCache()`**。
 
-
 **`ClusterStatsResponse` 的 `clusterUUID` 来自 `additionalStats.clusterUUID()`**。
-
 
 **`onCompletion` 返回 `remoteClustersStats`**。
 
-
 **`new ShardStats(...)` 的第三个实参是 `CommonStats.getShardLevelStats(...)` 的返回值**。
-
 
 **`getRemoteClusterClient` 用 `requestExecutor`（从 `SEARCH_COORDINATION` 线程池取）**。
 
-
 **`getRemoteClusterClient` 传 `DisconnectedStrategy.RECONNECT_IF_DISCONNECTED`**。
-
 
 **`MetadataStatsCache` 泛型一个类、两个实例**。
 
-
 **`ClusterStatsNodeRequest.createTask` 也返回 `CancellableTask`**。
-
 
 **瘦身响应的 `isCPS` 实参硬编码 `false`**。
 
-
 **`AdditionalStats` 四个 getter 与字段名完全相同**。
-
 
 **`ClusterStatsNodeRequest` 的无参构造器体为空**。
 
-
 **`nodeService.stats` 的真实参数里传 `CommonStatsFlags.NONE`**。
-
 
 **`TransportNodesAction` 的五个类型参数里第四个是节点响应**。
 

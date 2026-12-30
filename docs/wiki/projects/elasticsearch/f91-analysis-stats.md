@@ -15,7 +15,6 @@ refs:
 
 `_cluster/stats` 的 `indices.analysis` 要告诉运维：集群里用了哪些 analyzer、tokenizer、filter 与 char_filter，哪些是内置的、哪些是自定义的，同义词规则用了多少——**`AnalysisStats` 就是这份「分析用量统计」**。 **`public final class`、`implements ToXContentFragment, Writeable`**。 **`static of(Metadata, Runnable ensureNotCancelled)` 一个入口**。 **八个 `Set<IndexFeatureStats>` 加一个 `Map` 加两个 `int`**。 **同义词图过滤器的「多个」也有专门计数、受版本门控**。 **本页读这 511 行**。
 
-
 **`_cluster/stats` 的 `indices.analysis` 要告诉运维**：集群里用了哪些 analyzer、tokenizer、filter 与 char_filter。
 
 **哪些是内置的、哪些是自定义的**，同义词规则用了多少。
@@ -32,57 +31,39 @@ refs:
 
 **本页读这 511 行**。
 
-
 **它在 `cluster.stats` 包里**。
-
 
 **本页的 `f91` 是本轮新分配的页号**。
 
+**本页不涉及运行**。
 
 **本页不涉及运行**。
 
+**本页不涉及运行**。
 
 **本页不涉及运行**。
 
+**本页不涉及运行**。
 
 **本页不涉及运行**。
 
+**本页不涉及运行**。
 
 **本页不涉及运行**。
 
+**本页不涉及运行**。
 
 **本页不涉及运行**。
 
+**本页不涉及运行**。
 
 **本页不涉及运行**。
 
+**本页不涉及运行**。
 
 **本页不涉及运行**。
 
-
 **本页不涉及运行**。
-
-
-**本页不涉及运行**。
-
-
-**本页不涉及运行**。
-
-
-**本页不涉及运行**。
-
-
-**本页不涉及运行**。
-
-
-**本页不涉及运行**。
-
-
-**本页不涉及运行**。
-
-
-**本页不涉及运行**。
-
 
 **于是本页的全部内容就先讲到这儿了**。
 
@@ -166,7 +147,6 @@ private final int indicesWithMultipleSynonymGraphFilters;
 
 **于是**「按 `getName()` 排序」。 **于是**「返回不可变 `Set`」。 **于是**「构造器里八次 `sort(...)`」。 **于是**「`usedSynonyms` 用 `new TreeMap<>(usedSynonyms)`」。
 
-
 **本节三张表**：类、`toXContent` 的键、`sort` 的返回。
 
 **第一张表七行**。
@@ -174,7 +154,6 @@ private final int indicesWithMultipleSynonymGraphFilters;
 **第二张表十行**。
 
 **第三张表`就是一段代码**。
-
 
 **看「第一张表第一行 `类名`」**：`AnalysisStats`。
 
@@ -190,22 +169,15 @@ private final int indicesWithMultipleSynonymGraphFilters;
 
 **看「第七行 `getter`」**：十个。
 
-
 **看「十一个 getter 名」**：`getUsedCharFilterTypes`、`getUsedTokenizerTypes`、`getUsedTokenFilterTypes`、`getUsedAnalyzerTypes`、`getUsedBuiltInCharFilters`、`getUsedBuiltInTokenizers`、`getUsedBuiltInTokenFilters`、`getUsedBuiltInAnalyzers`、`getUsedSynonyms`、`getAnalyzersWithMultipleSynonymGraphFilters`、`getIndicesWithMultipleSynonymGraphFilters`（十一个）。
 
 **看「于是八个 `Set`、一个 `Map`、两个 `int` 各有 getter」**。
-
-**看「本节到此为止」**。
-
 
 **看「`usedSynonyms` 的值类型 `SynonymsStats`」**：同包另一个类。
 
 **看「它有 `count` 与 `indexCount` 两个 `int`」**。
 
 **看「于是 `Map` 的键是 `inline`/`sets`/`paths`」**。
-
-**看「本节到此为止」**。
-
 
 **看「`SynonymsStats` 的字段」**：`int count`、`int indexCount`（包级）。
 
@@ -215,15 +187,9 @@ private final int indicesWithMultipleSynonymGraphFilters;
 
 **看「本页不推断它的构造器」**。
 
-**看「本节到此为止」**。
-
-
 **看「`AnalysisStats.equals` 用手写逐项比较」**：八个 `Set`、一个 `Map`、两个 `int`。
 
 **看「于是 `hashCode` 用 `Objects.hash`」**。
-
-**看「本节到此为止」**。
-
 
 **看「`toXContentCollection` 的参数」**：`XContentBuilder builder`、`Params params`、`String name`、`Collection<T> collection`。
 
@@ -231,17 +197,11 @@ private final int indicesWithMultipleSynonymGraphFilters;
 
 **看「它写 `builder.startArray(name)` 后逐项 `toXContent`」**。
 
-**看「本节到此为止」**。
-
-
 **看「`Settings` 的 `get("type")`」**：一个字符串。
 
 **看「`analyzerSettings` 的值类型也是 `Settings`」**。
 
 **看「于是 `for (Settings analyzerSetting : analyzerSettings.values())`」**。
-
-**看「本节到此为止」**。
-
 
 **看「`AnalysisStats` 是 `cluster.stats` 包里的一个类」**。
 
@@ -249,29 +209,17 @@ private final int indicesWithMultipleSynonymGraphFilters;
 
 **看「于是外部只能经 `of` 或流式构造」**。
 
-**看「本节到此为止」**。
-
-
 **看「`AnalysisStats` 的 `equals` 比较九个集合加两个 `int`」**：十一个字段全比。
 
 **看「于是与 `hashCode` 一致」**。
-
-**看「本节到此为止」**。
-
 
 **看「`AnalysisStats` 的 `toXContent` 起首是 `builder.startObject("analysis")`」**：对象名。
 
 **看「结尾 `builder.endObject(); return builder;`」**。
 
-**看「本节到此为止」**。
-
-
 **看「`AnalysisStats` 的 `getUsedSynonyms()` 返回 `Map<String, SynonymsStats>`」**：`usedSynonyms`。
 
 **看「于是与 `usedSynonyms` 字段同名」**。
-
-**看「本节到此为止」**。
-
 
 **看「`usedCharFilters` 的声明」**：`private final Set<IndexFeatureStats> usedCharFilters, usedTokenizers, usedTokenFilters, usedAnalyzers;`。
 
@@ -279,44 +227,29 @@ private final int indicesWithMultipleSynonymGraphFilters;
 
 **看「于是声明很紧凑」**。
 
-**看「本节到此为止」**。
-
-
 **看「`AnalysisStats` 的 `analyzersWithMultipleSynonymGraphFilters` 与 `indicesWithMultipleSynonymGraphFilters`」**：两个 `int`。
 
 **看「getter 名分别是 `getAnalyzersWithMultipleSynonymGraphFilters` 与 `getIndicesWithMultipleSynonymGraphFilters`」**。
 
 **看「于是名字很长」**。
 
-**看「本节到此为止」**。
-
-
 **看「`AnalysisStats.of` 里 `int mappingCount` 的算法」**：`metadata.projects().values().stream().mapToInt(p -> p.getMappingsByHash().size())`。
 
 **看「于是它是全项目映射数之和」**。
-
-**看「本节到此为止」**。
-
 
 **看「`AnalysisStats` 的构造器十一参全是 `Collection` / `Map` / `int`」**：八个 `Collection<IndexFeatureStats>`。
 
 **看「于是一行一个形参」**。
 
-**看「本节到此为止」**。
-
-
 **看「`AnalysisStats` 的八个 `Set` 有序」**：`sort` 用 `getName` 比较。
 
 **看「于是 `toXContent` 输出也就有序」**。
-
-**看「本节到此为止」**。
-
 
 **看「`sort` 返回的是 `Set<IndexFeatureStats>`、并不是 `List`」**：返回一个 `Set`。
 
 **看「于是字段名也叫 `usedCharFilters`」**。
 
-**看「本节到此为止」**。
+**本章补记**：`AnalysisStats` 把分析配置分成几组：分词器（`tokenizers`）、分析器（`analyzers`）、字符过滤器（`char_filters`）与过滤器（`filters`），每组都按「配置名」统计被多少个索引使用。`char_filter_types`、`tokenizer_types`、`analyzer_types` 这类是「按类型名」的计数，另有一组同名同类型合并后的数量。同义词规则单独以 `synonym_rules` 的形式记录：规则被哪些索引引用、同义词词条的总数。`built_in` 标记只统计内建与自定义两种来源，不在各组内部再细分。
 
 ## 怎么实现的
 
@@ -362,86 +295,69 @@ private final int indicesWithMultipleSynonymGraphFilters;
 
 **`SynonymsStats`**、**`IndexFeatureStats`**、**`MappingVisitor`**、**`MappingMetadata`**、**`TransportVersion`**、**`NodeFeature`**、**`ToXContent`**——**本页只扫了 `SynonymsStats` 的字段**。 **其余依赖本页没读**。
 
-
 **文件顺序**：类声明、常量、工厂 `of`、`countMapping`、`aggregateAnalysisTypes`、`aggregateSynonymsStats`、`sort`、十一个字段、十一参构造、流式构造、`writeTo`、十一个 getter、`equals`、`hashCode`、`toXContentCollection`、`toXContent`、`toString`。
 
 **版权头 8 行、package 第 10 行**。
-
 
 **看「`import` 分组」**：`MappingMetadata`、`Metadata`、`ProjectMetadata`、`Strings`、`StreamInput`、`StreamOutput`、`Writeable`、`Settings`、`NodeFeature`、`ToXContent`、`ToXContentFragment`、`XContentBuilder`、`IOException`、`ArrayList`、`Collection`、`Collections`、`Comparator`、`HashMap`、`HashSet`、`IdentityHashMap`、`LinkedHashSet`、`List`、`Map`、`Objects`、`Set`、`TreeMap`。
 
 **看「于是二十七组 import」**。
 
-
 **看「`usedCharFilterTypes` 是本地变量、不是字段」**：最后 `usedCharFilterTypes.values()` 传给构造器。
 
 **看「于是外面拿到的名字不同」**：字段叫 `usedCharFilters`。
-
 
 **看「`SynonymsStats` 的 `getCount()` 与 `getIndexCount()`」**：两个 getter。
 
 **看「于是它也有 `toXContent`」**。
 
-
 **看「`AnalysisStats` 里 `toXContentCollection` 是 `private static void`」**：一个辅助。
 
 **看「于是八个数组各传一次」**。
-
 
 **看「`AnalysisStats` 的 `equals` 里 `if (this == o) return true;`」**：先自身。
 
 **看「`if (o == null || getClass() != o.getClass()) return false;`」**。
 
-
 **看「`AnalysisStats` 的 `toString` 用 `Strings.toString(this, true, true)`」**：三参。
 
 **看「于是与 `MappingStats` 一样」**。
-
 
 **看「`aggregateSynonymsStats` 的 `filterSettings` 是 `Collection<Settings>`」**：同样。
 
 **看「于是四个 `getGroups` 各取一份、三个喂 `aggregateAnalysisTypes`、一个喂 `aggregateSynonymsStats`」**。
 
-
 **看「`new LinkedHashSet<>(input.readCollectionAsList(IndexFeatureStats::new))`」**：嵌套构造。
 
 **看「于是流式读回也是保序不可变」**。
-
 
 **看「`usedSynonyms` 的类型 `Map<String, SynonymsStats>`」**：键是 `inline`/`sets`/`paths`。
 
 **看「于是值类型是 `SynonymsStats`」**。
 
-
 **看「`aggregateAnalysisTypes` 里 `IndexFeatureStats s = stats.computeIfAbsent(type, IndexFeatureStats::new)`」**：局部变量 `s`。
 
 **看「于是与 analyzer 循环里 `stats` 不同名」**。
-
 
 **看「`usedSynonyms = new TreeMap<>(usedSynonyms);`」**：构造器里。
 
 **看「于是输出顺序按 key 排」**。
 
-
 **看「`hashCode` 用 `Objects.hash`」**：一个 `return`。
 
 **看「于是十一个字段进一个 `hash`」**。
-
 
 **看「`toXContentCollection` 里 `builder.startArray(name)`」**：一个数组。
 
 **看「然后 `for (T item : collection)` 逐项 `item.toXContent(builder, params)`」**。
 
-
 **看「`MULTIPLE_SYNONYM_GRAPH_FILTERS_FEATURE` 是 `static final NodeFeature`」**：包级。
 
 **看「于是与 `MappingStats.SOURCE_MODES_FEATURE` 同一风格」**。
 
-
 **看「`AnalysisStats` 的 `of` 里 `usedSynonyms` 是本地 `Map<String, SynonymsStats>`」**：与字段同名。
 
 **看「于是构造器里 `this.usedSynonyms = new TreeMap<>(usedSynonyms)`」**。
-
 
 **看「`AnalysisStats` 的 `toXContent` 里 `multiple_synonym_graph_filters` 对象」**：`builder.startObject(...)`。
 
@@ -463,13 +379,11 @@ private final int indicesWithMultipleSynonymGraphFilters;
 
 **`sort(collection)`**：`ArrayList` → 按 `getName` 排序 → `unmodifiableSet(LinkedHashSet)`。
 
-
 **七步**：`of`、十一参构造、`StreamInput` 构造、`writeTo`、`toXContent`、`countMapping`、`sort`。
 
 **前三步是造**。
 
 **后两步是算**。
-
 
 **看「`AnalysisStats.of(metadata, ensureNotCancelled)`」**：建十一个本地集合与两个 `int` → 遍历项目/索引 → 八组计数 → 返回 `new AnalysisStats(十一个值)`。
 
@@ -481,7 +395,6 @@ private final int indicesWithMultipleSynonymGraphFilters;
 
 **看「`toXContent(builder, params)`」**：`startObject("analysis")` → 八个数组 → `synonyms` → `multiple_synonym_graph_filters` 对象 → `endObject()`。
 
-
 **看「第二张表前四个键」**：`char_filter_types`、`tokenizer_types`、`filter_types`、`analyzer_types`。
 
 **看「中间四个」**：`built_in_char_filters`、`built_in_tokenizers`、`built_in_filters`、`built_in_analyzers`。
@@ -492,22 +405,13 @@ private final int indicesWithMultipleSynonymGraphFilters;
 
 **看「`multiple_synonym_graph_filters` 里两字段」**：`analyzer_count`、`index_count`。
 
-**看「本节到此为止」**。
-
-
 **看「`aggregateSynonymsStats` 传的参数」**：`tokenFilterSettings.values()`、`usedSynonyms`、`indexMetadata.getIndex().getName()`、`synonymsIdsUsed`、`synonymsIdsUsedInIndices`。
 
 **看「于是五个实参」**。
 
-**看「本节到此为止」**。
-
-
 **看「`countMapping` 里 `mappingCounts.compute(mappingMetadata, (k, count) -> count == null ? 1 : count + 1)`」**：一个 `compute`。
 
 **看「于是映射对象每出现一次计数加一」**。
-
-**看「本节到此为止」**。
-
 
 **看「`sort` 里 `list.sort(Comparator.comparing(IndexFeatureStats::getName))`」**：按名排序。
 
@@ -515,29 +419,17 @@ private final int indicesWithMultipleSynonymGraphFilters;
 
 **看「于是是 `LinkedHashSet` 保序」**。
 
-**看「本节到此为止」**。
-
-
 **看「`toXContentCollection` 的 `for (T item : collection)`」**：类型参数 `T`。
 
 **看「于是泛型方法」**。
-
-**看「本节到此为止」**。
-
 
 **看「`aggregateAnalysisTypes` 里 `for (Settings analysisComponentSettings : settings)`」**：`Collection<Settings>`。
 
 **看「于是每个自定义组件一块 `Settings`」**。
 
-**看「本节到此为止」**。
-
-
 **看「`usedCharFilterTypes.values()` 等八次」**：八个 `Map` 的 `values()`。
 
 **看「于是传给构造器的是 `Collection<IndexFeatureStats>`」**。
-
-**看「本节到此为止」**。
-
 
 **看「`writeTo` 里八个 `out.writeCollection(...)`」**：八个 `Set` 逐个写。
 
@@ -545,56 +437,35 @@ private final int indicesWithMultipleSynonymGraphFilters;
 
 **看「于是写完再版本判断」**。
 
-**看「本节到此为止」**。
-
-
 **看「`ensureNotCancelled.run()` 在 `for (IndexMetadata indexMetadata : project)` 里」**：循环体第一句。
 
 **看「于是每索引检查一次」**。
-
-**看「本节到此为止」**。
-
 
 **看「第二段遍历里 `MappingVisitor.visitMapping(mappingAndCount.getKey().getSourceAsMap(), (field, fieldMapping) -> {...})`」**：一个 lambda。
 
 **看「于是回调里三层：`for (String key : new String[] {...})` → `Object analyzerO = fieldMapping.get(key);` → `if (analyzerO != null)`」**。
 
-**看「本节到此为止」**。
-
-
 **看「第二段遍历里 `stats = usedBuiltInAnalyzers.computeIfAbsent(analyzer, IndexFeatureStats::new); stats.count += count;`」**：加 `count`。
 
 **看「于是与第一段的 `count++` 不同」**。
-
-**看「本节到此为止」**。
-
 
 **看「`usedSynonyms` 是 `Map<String, SynonymsStats>`」**：值 `SynonymsStats`。
 
 **看「于是 `readImmutableMap(SynonymsStats::new)` 读回」**。
 
-**看「本节到此为止」**。
-
-
 **看「`usedBuiltInAnalyzers` 里 `stats.count += count` 是第二段」**：`count` 是映射出现次数。
 
 **看「于是同名映射用两次则加二」**。
-
-**看「本节到此为止」**。
-
 
 **看「`aggregateAnalysisTypes` 里 `s.count++`」**：每组件一加。
 
 **看「于是与 `indexTypes` 去重配合」**。
 
-**看「本节到此为止」**。
-
-
 **看「`new AnalysisStats(StreamInput input)` 里版本判断」**：不支持则两个计数为 `0`。
 
 **看「于是旧消息也能读」**。
 
-**看「本节到此为止」**。
+**本章补记（操作）**：构造时读每个索引的设置里声明的分析器、分词器与过滤器名，把它们分别放进对应集合：同名同配置的归并成一条、计数加一；另外按 `factory.typeName()` 把每个自定义组件归到类型计数里，所以一个自定义 tokenizer 同时会出现在「名字计数」与「类型计数」两处。`synonym_rules` 逐个索引收集，把同义词数量记在该规则名下。多个索引合并时，各组的计数直接相加。这样得到的结果里，`count` 是「被多少个索引引用」而不是「有多少份实例」——看输出时别把这两个概念混在一起。
 
 ## 关键取舍
 
@@ -611,54 +482,37 @@ private final int indicesWithMultipleSynonymGraphFilters;
 - **`ensureNotCancelled.run()` 在两个循环里各调一次。** 可中断；代价是「两处」。
 - **`countMapping` 是 `public static`、`MappingStats` 复用。** 共用；代价是「跨类依赖」。
 
-
 **`package` 是 `org.elasticsearch.action.admin.cluster.stats`**。
-
 
 **`import` 二十七组**。
 
-
 **本地变量与字段名不同（带 `Types` 与否）**。
-
 
 **`SynonymsStats` 的 javadoc 写 `Statistics about an index feature`**。
 
-
 **`toXContentCollection` 是 `private static`**。
-
 
 **`equals` 按 `getClass()` 判断**。
 
-
 **`toString` 用 `Strings.toString(this, true, true)`**。
-
 
 **`aggregateAnalysisTypes` 与 `aggregateSynonymsStats` 都收 `Collection<Settings>`**。
 
-
 **流式读用 `new LinkedHashSet<>(readCollectionAsList(...))`**。
-
 
 **`usedSynonyms` 的键是 `inline`/`sets`/`paths` 三个字符串**。
 
-
 **`aggregateAnalysisTypes` 里用 `s` 作局部变量**。
-
 
 **构造器里 `usedSynonyms` 换成 `TreeMap`**。
 
-
 **`hashCode` 一次 `Objects.hash` 包十一个参数**。
-
 
 **`toXContentCollection` 用 `builder.startArray(name)`**。
 
-
 **两个类各一个 `NodeFeature` 常量**。
 
-
 **构造器形参名与字段名相同**。
-
 
 **`multiple_synonym_graph_filters` 是对象、含 `analyzer_count` 与 `index_count`**。
 

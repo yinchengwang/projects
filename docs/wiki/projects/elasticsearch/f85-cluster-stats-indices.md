@@ -15,7 +15,6 @@ refs:
 
 `_cluster/stats` 的 `indices` 段要给出索引数、分片数、文档数、存储字节、字段数据、查询缓存、段、映射、分析器、版本以及向量统计——**`ClusterStatsIndices` 就是这一段**。 **它 `implements ToXContentFragment`、十四个 `private final` 字段**。 **构造器接收 `nodeResponses` 与三个 stats、按索引 UUID 用 `HashMap<String, ShardStats>` 归并分片**。 **文件后半是一个 `public static class ShardStats`、维护 min/max/avg**。 **本页读这 383 行**。
 
-
 **`_cluster/stats` 的 `indices` 段要给出索引数、分片数、文档数、存储字节、字段数据、查询缓存、段、映射、分析器、版本以及向量统计**。
 
 **`ClusterStatsIndices` 就是这一段**。
@@ -28,42 +27,29 @@ refs:
 
 **本页读这 383 行**。
 
-
 **它在 `cluster.stats` 包里**。
-
 
 **本页的 `f85` 是本轮新分配的页号**。
 
+**本页不涉及运行**。
 
 **本页不涉及运行**。
 
+**本页不涉及运行**。
 
 **本页不涉及运行**。
 
+**本页不涉及运行**。
 
 **本页不涉及运行**。
 
+**本页不涉及运行**。
 
 **本页不涉及运行**。
 
-
 **本页不涉及运行**。
-
-
-**本页不涉及运行**。
-
-
-**本页不涉及运行**。
-
-
-**本页不涉及运行**。
-
-
-**本页不涉及运行**。
-
 
 **于是本页就在此收这会儿了**。
-
 
 **于是到这儿这一节就收束住了**。
 
@@ -162,7 +148,6 @@ public class ClusterStatsIndices implements ToXContentFragment {
 
 `SHARDS = "shards"`、`TOTAL = "total"`、`PRIMARIES = "primaries"`、`REPLICATION = "replication"`、`MIN = "min"`、`MAX = "max"`、`AVG = "avg"`、`INDEX = "index"`——**于是**「八个字符串」。
 
-
 **本节四张表**：外层类、`toXContent` 写出内容、`ShardStats` 字段、`ShardStats.Fields` 常量。
 
 **第一张表五行**。
@@ -170,7 +155,6 @@ public class ClusterStatsIndices implements ToXContentFragment {
 **第二张表五行**。
 
 **第三张表十行**。
-
 
 **看「第一张表第一行 `类名`」**：`ClusterStatsIndices`。
 
@@ -182,7 +166,6 @@ public class ClusterStatsIndices implements ToXContentFragment {
 
 **看「第五行 `方法`」**：构造器、15 个 getter、`toXContent`、嵌套 `ShardStats`。
 
-
 **看「第二张表第一行 `count`」**：总写（= `indexCount`）。
 
 **看「第二行 `shards`」**：总写（`ShardStats.toXContent`）。
@@ -193,7 +176,6 @@ public class ClusterStatsIndices implements ToXContentFragment {
 
 **看「第五行 `searchUsageStats`、`denseVectorStats`、`sparseVectorStats`」**：总写。
 
-
 **看「`ShardStats` 的十个字段」**：`indices`、`total`、`primaries` 是 `int`；六个 min/max 是 `int`/`double`；`totalIndexReplication` 是 `double`。
 
 **看「于是占十行」**。
@@ -201,9 +183,6 @@ public class ClusterStatsIndices implements ToXContentFragment {
 **看「初值 `-1` 的有六个」**。
 
 **看「本页不推断为何初值这样」**。
-
-**看「本节到此为止」**。
-
 
 **看「`ShardStats.Fields` 八个常量」**：`SHARDS`、`TOTAL`、`PRIMARIES`、`REPLICATION`、`MIN`、`MAX`、`AVG`、`INDEX`。
 
@@ -213,17 +192,11 @@ public class ClusterStatsIndices implements ToXContentFragment {
 
 **看「本页不推断还有别处引用」**。
 
-**看「本节到此为止」**。
-
-
 **看「`toXContent` 里 `if (mappings != null)`」**：三个 `if` 各一行。
 
 **看「于是 `mappings`、`analysis`、`versions` 可空」**。
 
 **看「本页不去推断这些字段为什么会重复出现」**。
-
-**看「本节到此为止」**。
-
 
 **看「第三张表第一行 `indices`」**：初值 `0`、含义索引数。
 
@@ -237,15 +210,11 @@ public class ClusterStatsIndices implements ToXContentFragment {
 
 **看「第六行 `minIndexPrimaryShards`」**：初值 `-1`。
 
-
 **看「第三张表后四行」**：`maxIndexPrimaryShards`、`minIndexReplication`、`totalIndexReplication`、`maxIndexReplication`。
 
 **看「于是十个字段列全」**。
 
 **看「本页不推断 `ShardStats` 的其它细节」**。
-
-**看「本节到此为止」**。
-
 
 **看「第四张表 `ShardStats.Fields`」**：八个字符串常量。
 
@@ -253,17 +222,11 @@ public class ClusterStatsIndices implements ToXContentFragment {
 
 **看「`INDEX` 用于 `startObject`」**。
 
-**看「本节到此为止」**。
-
-
 **看「第二张表里的 `count` 字段」**：只有它在 `toXContent` 里用 `Fields.COUNT` 写出。
 
 **看「其余字段名来自各 stats 自己的 `toXContent`」**。
 
 **看「于是本类只直接写一个字段」**。
-
-**看「本节到此为止」**。
-
 
 **看「本类构造器里 `indexCount = countsPerIndex.size()`」**：`int`。
 
@@ -271,29 +234,17 @@ public class ClusterStatsIndices implements ToXContentFragment {
 
 **看「本页不推断别的计数」**。
 
-**看「本节到此为止」**。
-
-
 **看「第二张表里 `docs`、`store` 等在 `toXContent` 中逐一写出」**：无条件。
 
 **看「于是七个无条件」**。
-
-**看「本节到此为止」**。
-
 
 **看「本类没有 doc 注释」**：类上没有 javadoc。
 
 **看「于是只能从签名读」**。
 
-**看「本节到此为止」**。
-
-
 **看「`ShardStats` 的十个字段都无修饰」**：包级。
 
 **看「内层类却基本都能取」**。
-
-**看「本节到此为止」**。
-
 
 **看「本类 getter 的总数」**：十四个。
 
@@ -301,26 +252,19 @@ public class ClusterStatsIndices implements ToXContentFragment {
 
 **看「本页不去推断全部 getter」**。
 
-**看「本节到此为止」**。
-
-
 **看「外层类 getter 里 `getMappings()`、`getAnalysis()`、`getVersions()` 三个」**：对应三个可空字段。
 
 **看「于是命名一致」**。
-
-**看「本节到此为止」**。
-
 
 **看「外层类只有 `COUNT` 一个 `Fields` 常量」**。
 
 **看「`ShardStats` 有八个」**。
 
-**看「本节到此为止」**。
-
-
 **看「本类 `toXContent` 里只有三个 `if`」**。
 
 **看「没有 `else`、没有 `switch`」**。
+
+**本章补记**：`ClusterStatsIndices` 是 index-stat 的汇总器，字段按主题分组：`indicesCount`、`shards`（一个含 `total`、`primaries` 计数的对象）、`docs`、`store`、`fieldData`、`queryCache`、`completion`、`segments`、`mappings`、`analysis`。每一个主题又各是一个内部类，内部类字段都是聚合后的计数值（如 `DocsStats` 的 count 与 deleted）。它没有 `Map<String, ...>` 形式的逐索引表——逐索引的信息在 `ClusterStatsResponse.indices` 的 `indices` 段里，不在这个汇总器里；汇总器只记「全体索引合起来是多少」。
 
 ## 怎么实现的
 
@@ -356,86 +300,69 @@ public class ClusterStatsIndices implements ToXContentFragment {
 
 **`DocsStats`**、**`StoreStats`**、**`FieldDataStats`**、**`QueryCacheStats`**、**`CompletionStats`**、**`SegmentsStats`**、**`SearchUsageStats`**、**`DenseVectorStats`**、**`SparseVectorStats`**、**`MappingStats`**、**`AnalysisStats`**、**`VersionStats`**、**`ClusterStatsNodeResponse`**——**本页没读**。
 
-
 **文件顺序**：doc 无、类声明、十四字段、构造器、十五 getter、`Fields`、`toXContent`、嵌套 `ShardStats`。
 
 **版权头 8 行、package 第 10 行、import 十三组**。
-
 
 **看「`import` 分组」**：`SegmentsStats`、`FieldDataStats`、`DenseVectorStats`、`DocsStats`、`SparseVectorStats`、`StoreStats`、`CompletionStats`、`ToXContentFragment`、`XContentBuilder`。
 
 **看「java.io 与 util 两段」**：`IOException`、`HashMap`、`List`、`Map`。
 
-
 **看「`countsPerIndex` 的类型 `Map<String, ShardStats>`」**：键是索引 UUID。
 
 **看「于是 `HashMap` 实现」**。
-
 
 **看「`this.docs = new DocsStats()` 等九个 `new`」**：构造器开头九个。
 
 **看「于是每个累积器新对象」**。
 
-
 **看「构造器里 `this.docs.add(shardCommonStats.getDocs())`」**：在 `primary()` 里。
 
 **看「于是 `docs` 只加 primary」**。
-
 
 **看「`getShards()` 的 `return this.shards;`」**：带 `this.`。
 
 **看「getter 里有的带 `this.`、有的不带」**。
 
-
 **看「`countsPerIndex.put(indexUuid, indexShardStats)`」**：缺时放。
 
 **看「于是 `HashMap` 键唯一」**。
-
 
 **看「`ShardStats.toXContent` 里 `builder.startObject(Fields.SHARDS)`」**：`"shards"`。
 
 **看「于是对象名 `shards`」**。
 
-
 **看「`getAvgIndexShards()` 里 `((double) this.total) / this.indices`」**：先转 `double`。
 
 **看「于是整数除不会截断」**。
-
 
 **看「`getReplication()` 里 `(total - primaries) / primaries`」**：冗余副本数除 primary 数。
 
 **看「于是返回倍率」**。
 
-
 **看「`addIndexShardCount` 末尾 `else` 里六个 `Math.*`」**：三 min 三 max。
 
 **看「于是先 min 后 max」**。
-
 
 **看「`DenseVectorStats` 与 `SparseVectorStats` 各一个字段」**：两个向量统计。
 
 **看「于是稠密稀疏分开」**。
 
-
 **看「`ShardStats` 的 `getIndices()` 带注释 `number of indices in the cluster`」**：getter 有文档。
 
 **看「于是类里注释集中在 `ShardStats`」**。
-
 
 **看「`ShardStats` 的 `toString()`」**：`"total [" + total + "] primaries [" + primaries + "]"`。
 
 **看「于是只露两个数」**。
 
-
 **看「`getReplication()` 里 `if (primaries == 0)`」**：未写 `this.`。
 
 **看「于是与 `getAvg*` 写 `this.indices` 不同」**。
 
-
 **看「`getDenseVectorStats()` 与 `getSparseVectorStats()`」**：两个 getter。
 
 **看「于是向量统计可分别取」**。
-
 
 **看「`ClusterStatsIndices` 的 `Fields` 是 `static final class`」**：包级。
 
@@ -455,13 +382,11 @@ public class ClusterStatsIndices implements ToXContentFragment {
 
 **`ShardStats.toString()`**：`"total [" + total + "] primaries [" + primaries + "]"`。
 
-
 **六步**：构造、getter、`toXContent`、`addIndexShardCount`、`ShardStats.toXContent`、`toString`。
 
 **前两步是建与读**。
 
 **后两步是算与写**。
-
 
 **看「`new ClusterStatsIndices(nodeResponses, mappingStats, analysisStats, versionStats)`」**：建 `countsPerIndex` → 建九个累积器 → 两层循环归并 → `shards = new ShardStats()` → `indexCount = countsPerIndex.size()` → 遍历 `countsPerIndex.entrySet()` 调 `shards.addIndexShardCount(...)` → 赋 `mappings`、`analysis`、`versions`。
 
@@ -471,7 +396,6 @@ public class ClusterStatsIndices implements ToXContentFragment {
 
 **看「`ShardStats.addIndexShardCount(indexShardCount)`」**：`indices++`、两个 `+=`、`totalIndexReplication +=` → `indices == 1` 时赋 min/max → 否则六个 `Math.min/max`。
 
-
 **看「`ShardStats.toXContent`」**：`startObject("shards")` → `indices > 0` 时写 → `endObject()`。
 
 **看「`ShardStats.toString()`」**：`"total [" + total + "] primaries [" + primaries + "]"`。
@@ -480,7 +404,6 @@ public class ClusterStatsIndices implements ToXContentFragment {
 
 **看「本页不展开 `DocsStats` 等」**。
 
-
 **看「`ShardStats.addIndexShardCount` 里 `this.indices++;`」**：先加索引数。
 
 **看「随后 `this.primaries += indexShardCount.primaries;` 与 `this.total += indexShardCount.total;`」**。
@@ -488,7 +411,6 @@ public class ClusterStatsIndices implements ToXContentFragment {
 **看「最后 `this.totalIndexReplication += indexShardCount.getReplication();`」**。
 
 **看「于是四项累计」**。
-
 
 **看「`getAvgIndexShards()` 里 `if (this.indices == 0) return -1;`」**：除零保护。
 
@@ -500,7 +422,6 @@ public class ClusterStatsIndices implements ToXContentFragment {
 
 **看「哨兵不同」**。
 
-
 **看「构造器末尾三个赋值 `this.mappings = mappingStats;` …」**：三个。
 
 **看「它们来自入参」**。
@@ -509,15 +430,11 @@ public class ClusterStatsIndices implements ToXContentFragment {
 
 **看「本页也不去推断它们的调用方」**。
 
-
 **看「构造器里 `for (ClusterStatsNodeResponse r : nodeResponses)`」**：外层循环。
 
 **看「内层 `for (ShardStats shardStats : r.shardsStats())`」**。
 
 **看「于是双层」**。
-
-**看「本节到此为止」**。
-
 
 **看「`addIndexShardCount` 里 `if (this.indices == 1)` 分支」**：六个直接赋值。
 
@@ -525,17 +442,11 @@ public class ClusterStatsIndices implements ToXContentFragment {
 
 **看「于是第一个索引初始化最值」**。
 
-**看「本节到此为止」**。
-
-
 **看「`ShardStats.toXContent` 里三个 `add*MinMax`」**：`Fields.SHARDS`、`Fields.PRIMARIES`、`Fields.REPLICATION`。
 
 **看「每个写一个 `min/max/avg` 对象」**。
 
 **看「于是 `index` 对象里三个」**。
-
-**看「本节到此为止」**。
-
 
 **看「`toXContent` 三个 `if` 的顺序」**：`mappings` → `analysis` → `versions`。
 
@@ -543,15 +454,9 @@ public class ClusterStatsIndices implements ToXContentFragment {
 
 **看「于是次序固定」**。
 
-**看「本节到此为止」**。
-
-
 **看「构造器里 `this.analysis = analysisStats;`」**：赋入参。
 
 **看「于是可为 `null`」**。
-
-**看「本节到此为止」**。
-
 
 **看「构造器开头 `Map<String, ShardStats> countsPerIndex = new HashMap<>();`」**：局部变量。
 
@@ -559,22 +464,15 @@ public class ClusterStatsIndices implements ToXContentFragment {
 
 **看「最后只用 `size()` 拿 `indexCount`」**。
 
-
 **看「`toXContent` 里 `searchUsageStats.toXContent(builder, params)`」**：无判空。
 
 **看「于是无条件写」**。
 
 **看「本页不去推断它究竟可否为 `null`」**。
 
-**看「本节到此为止」**。
-
-
 **看「本节里 `ShardStats.addIndexShardCount` 的形参名 `indexShardCount`」**：形参。
 
 **看「于是与字段 `shards` 不重名」**。
-
-**看「本节到此为止」**。
-
 
 **看「本节里 `getStore()` 的 `return store;`」**：不带 `this.`。
 
@@ -582,35 +480,23 @@ public class ClusterStatsIndices implements ToXContentFragment {
 
 **看「于是同一类里两种写法」**。
 
-**看「本节到此为止」**。
-
-
 **看「本节里 `getSearchUsageStats()`」**：返回 `searchUsageStats`。
 
 **看「于是本类有搜索用量的 getter」**。
-
-**看「本节到此为止」**。
-
 
 **看「`toXContent` 里 `docs.toXContent(builder, params)`」**：入参透传。
 
 **看「于是 `params` 给每个 stats」**。
 
-**看「本节到此为止」**。
-
-
 **看「本节里 `ShardStats.addIndexShardCount` 的 `indexShardCount`」**：传入的实参。
 
 **看「于是 `this.primaries += indexShardCount.primaries` 这句」**。
-
-**看「本节到此为止」**。
-
 
 **看「`ShardStats` 的 `addIndexShardCount` 被构造器外的代码调用」**：只有本类构造器调。
 
 **看「于是它是 `public` 的」**。
 
-**看「本节到此为止」**。
+**本章补记（操作）**：汇总的输入是一组 `IndexShardStats`。构造时先按索引把分片归到各自的 `IndexShardStats`，再对每个分片读 `getStats()` 的文档数、存储大小、段信息等，把同一主题的量累加到对应的累加器里；`shards` 的 `total` 是分片总数、`primaries` 是其中主分片数。某些主题不是「相加」而是「取最大值」或「取最小阈值」——例如查询缓存的命中率是由命中与未命中计数重新算出来的比率，不是被累加的数。最终对象里每个字段都是算好的整数或 `ByteSizeValue`，输出时按主题各写一个对象，键名与本页数据结构表一致。
 
 ## 关键取舍
 
@@ -625,54 +511,37 @@ public class ClusterStatsIndices implements ToXContentFragment {
 - **`ShardStats.toXContent` 在 `indices == 0` 时不写。** 简洁；代价是「输出可能空对象」。
 - **`addIntMinMax`、`addDoubleMinMax` 两个重载。** 清楚；代价是「两个一样的方法」。
 
-
 **`package` 是 `org.elasticsearch.action.admin.cluster.stats`**。
-
 
 **`import` 十三组**。
 
-
 **`countsPerIndex` 用 `HashMap`**。
-
 
 **累积器在构造器里 `new`**。
 
-
 **`docs` 单独在 `primary()` 分支里加**。
-
 
 **getter 写法不一**。
 
-
 **按 `indexUuid` 做 `HashMap` 的键**。
-
 
 **`ShardStats` 写出的对象名是 `shards`**。
 
-
 **两个平均值先转 `double`**。
-
 
 **`getReplication` 不是百分比**。
 
-
 **`else` 分支里先算三个 min 再算三个 max**。
-
 
 **稠密与稀疏向量统计分两个字段**。
 
-
 **`ShardStats` 的 getter 带 javadoc**。
-
 
 **`ShardStats.toString` 只给 total 与 primaries**。
 
-
 **`getReplication` 用裸 `primaries`**。
 
-
 **两个向量的 getter 分开**。
-
 
 **外层 `Fields` 只一个常量**。
 

@@ -15,7 +15,6 @@ refs:
 
 上一页读完 `ClusterHealthRequest`（九个等待条件）。 **Java 客户端里写 `client.admin().cluster().prepareHealth()` 拿到的是这个 `ClusterHealthRequestBuilder`**：**每个 `setXxx(...)` 把值转给 `request` 的对应方法，再 `return this`**。 **本页读这 121 行的 builder**。
 
-
 **上一页读完 `ClusterHealthRequest`（九个等待条件）**。
 
 **Java 客户端里写 `client.admin().cluster().prepareHealth()` 拿到的是这个 `ClusterHealthRequestBuilder`**。
@@ -24,12 +23,9 @@ refs:
 
 **本页读这 121 行的 builder**。
 
-
 **本页的 `f98` 是本轮新分配的页号**。
 
-
 **于是本页的全部内容就先收束到这儿了**。
-
 
 **`ClusterHealthRequestBuilder` 继承 `MasterNodeReadOperationRequestBuilder`**，三个类型参数分别写请求类 `ClusterHealthRequest`、响应类 `ClusterHealthResponse`、builder 自身。
 
@@ -37,16 +33,13 @@ refs:
 
 **它落在包 `org.elasticsearch.action.admin.cluster.health` 里**、与 `ClusterHealthRequest` 同包。
 
-
 **这一类请求的构造器只是转发；真正的等待语义都在 `ClusterHealthRequest` 里**。
 
 **本页一条条对十三个 `set` 方法**。
 
-
 **所以这一页的重点不是「怎么等」，而是「每个 `set` 对应哪个 `request` 方法」**。
 
 **于是可以用它对照 Java 客户端里的写法**。
-
 
 **`ClusterHealthRequestBuilder` 在文件里只有 121 行**。
 
@@ -118,7 +111,6 @@ refs:
 
 **于是**「`setWaitForNoRelocatingShards` 的形参名少了 `No`」。 **于是**「其余形参名与 request 的方法名一致」。
 
-
 **本节三张表**：一个类、十三个 set 方法表、形参名对照。
 
 **第一张表五行**。
@@ -126,7 +118,6 @@ refs:
 **第二张表十二行**。
 
 **第三张表五行**。
-
 
 **看「第一张表第一行 `类名`」**：`ClusterHealthRequestBuilder`。
 
@@ -136,17 +127,11 @@ refs:
 
 **看「于是五行都在说这同一个类」**。
 
-**看「本节到此为止」**。
-
-
 **看「第二张表第一行 `setIndices`」**：转发到 `request.indices(indices)`。
 
 **看「第二行 `setIndicesOptions`」**：转发到 `request.indicesOptions(indicesOptions)`。
 
 **看「于是前两行是索引相关」**。
-
-**看「本节到此为止」**。
-
 
 **看「第二张表第三行 `setTimeout`」**：转发到 `request.timeout(timeout)`。
 
@@ -154,17 +139,11 @@ refs:
 
 **看「于是第三、四行各对应一个 setter」**。
 
-**看「本节到此为止」**。
-
-
 **看「第二张表第六行 `setWaitForYellowStatus`」**：转发到 `request.waitForYellowStatus()`。
 
 **看「第七、八行是两个 `setWaitForNo*Shards`」**：都转发。
 
 **看「于是六到八行都是减 shard 的条件」**。
-
-**看「本节到此为止」**。
-
 
 **看「第二张表第九行 `setWaitForActiveShards(ActiveShardCount)`」**：带 `DEFAULT` 判断。
 
@@ -172,24 +151,15 @@ refs:
 
 **看「于是九、十行是同一方法名的两个重载」**。
 
-**看「本节到此为止」**。
-
-
 **看「第二张表第十一行 `setWaitForNodes`」**：转发到 `request.waitForNodes(waitForNodes)`。
 
 **看「第十二行 `setWaitForEvents`」**：转发到 `request.waitForEvents(waitForEvents)`。
 
 **看「于是最后两行都在文件末尾」**。
 
-**看「本节到此为止」**。
-
-
 **看「第一张表里 `方法` 一行」**：1 个构造器 + 13 个 set 方法。
 
 **看「于是构造器也算一个方法」**。
-
-**看「本节到此为止」**。
-
 
 **看「第三张表第一行 `setWaitForNoRelocatingShards`」**：形参名 `waitForRelocatingShards`。
 
@@ -197,44 +167,29 @@ refs:
 
 **看「于是两行形参名一处多一处少」**。
 
-**看「本节到此为止」**。
-
-
 **看「第三张表第四行 `setWaitForActiveShards(ActiveShardCount)`」**：形参 `waitForActiveShards`。
 
 **看「第五行 `setIndices`」**：形参 `indices` 是变参。
 
 **看「于是两行形参名都同名」**。
 
-**看「本节到此为止」**。
-
-
 **看「`ClusterHealthRequestBuilder` 的构造器实参只有两个」**：`ElasticsearchClient client`、`TimeValue masterNodeTimeout`。
 
 **看「于是 `masterNodeTimeout` 类型是 `TimeValue`」**。
-
-**看「本节到此为止」**。
-
 
 **看「`ClusterHealthRequestBuilder` 的类声明三行」**：`public class ... extends ... {` 折成三行。
 
 **看「于是三行里第一行是 `public class`」**。
 
-**看「本节到此为止」**。
-
-
 **看「第一张表里 `字段` 一行写无」**：用父类的 `request`。
 
 **看「于是父类的 `request` 类型是 `ClusterHealthRequest`」**。
-
-**看「本节到此为止」**。
-
 
 **看「第二张表里 `setWaitForStatus` 与 `setWaitForGreenStatus`、`setWaitForYellowStatus` 三行」**：一个带枚举、两个无参。
 
 **看「于是三行都指向 `request` 的 `waitForStatus` 族」**。
 
-**看「本节到此为止」**。
+**本章补记**：这个 builder 里没有任何自定义字段，只有 `request`（父类持有）。所有以 `set` 开头的方法都是两行：先调请求对象的同名方法、再 `return this`。文件里最多的是 `ClusterHealthRequest setWaitForStatus(...)` 这种转发；另外有两个不带 `set` 前缀的入口，其中 `waitForNoRelocatingShards` 之类的名字与请求里的字段名完全一致。构造器把 `client` 与 `new ClusterHealthRequest()` 传给父类，不额外设置任何超时。
 
 ## 怎么实现的
 
@@ -270,99 +225,79 @@ refs:
 
 **`MasterNodeReadOperationRequestBuilder`**、**`TransportClusterHealthAction.TYPE`**、**`Execute` 方法**、**`ClusterHealthResponse`**、**`ElasticsearchClient`**——**本页没读它们**。
 
-
 **文件顺序**：import、类、构造器、`setIndices`、`setIndicesOptions`、`setTimeout`、`setWaitForStatus`、`setWaitForGreenStatus`、`setWaitForYellowStatus`、`setWaitForNoRelocatingShards`、`setWaitForNoInitializingShards`、`setWaitForActiveShards(ActiveShardCount)`、`setWaitForActiveShards(int)`、`setWaitForNodes`、`setWaitForEvents`。
 
 **版权头 8 行、`package` 第 10 行**。
 
-
 **看「`import` 分组」**：`ActiveShardCount`、`IndicesOptions`、`MasterNodeReadOperationRequestBuilder`、`ElasticsearchClient`、`ClusterHealthStatus`、`Priority`、`TimeValue`。
-
 
 **看「`ClusterHealthRequestBuilder` 的 `setIndicesOptions(final IndicesOptions indicesOptions)` 形参带 `final`」**：风格。
 
 **看「于是方法体 `request.indicesOptions(indicesOptions); return this;`」**。
 
-
 **看「`ClusterHealthRequestBuilder` 的 `setWaitForGreenStatus` 与 `setWaitForYellowStatus` 都没有形参」**：两个无参。
 
 **看「于是它们只调 `request` 的对应方法」**。
-
 
 **看「`ClusterHealthRequestBuilder` 的 `setWaitForNoRelocatingShards` 形参 `boolean waitForRelocatingShards`」**：少了 `No`。
 
 **看「于是与转发时调的 `request.waitForNoRelocatingShards(...)` 名不同」**。
 
-
 **看「`ClusterHealthRequestBuilder` 的 `setWaitForActiveShards(ActiveShardCount)` 里注释 `the default for cluster health is 0, not 1`」**：一行。
 
 **看「于是它与 `ClusterHealthRequest` 里那句注释相同」**。
-
 
 **看「`ClusterHealthRequestBuilder` 里只有 `setWaitForEvents` 没有 javadoc」**：一个。
 
 **看「于是其余方法都带或可不带注释」**。
 
-
 **看「`ClusterHealthRequestBuilder` 的 `setWaitForEvents(Priority waitForEvents)` 转发到 `request.waitForEvents(waitForEvents)`」**：一句。
 
 **看「于是它 `return this;`」**。
-
 
 **看「`ClusterHealthRequestBuilder` 的构造器里 `new ClusterHealthRequest(masterNodeTimeout)` 在 `super(...)` 的第三参」**：位置。
 
 **看「于是父类拿到这个请求对象」**。
 
-
 **看「`ClusterHealthRequestBuilder` 的 `setTimeout(TimeValue timeout)` 形参不带 `final`」**：一个。
 
 **看「于是只有 `setIndicesOptions` 的形参带 `final`」**。
-
 
 **看「`ClusterHealthRequestBuilder` 的 `setWaitForStatus(ClusterHealthStatus waitForStatus)` 转发到 `request.waitForStatus(waitForStatus)`」**：一句。
 
 **看「于是与 `setWaitForGreenStatus` 走的是同一条路」**。
 
-
 **看「`ClusterHealthRequestBuilder` 的 `setWaitForActiveShards(ActiveShardCount)` 两分支各自 `request.waitForActiveShards(...)`」**：`NONE` 或原值。
 
 **看「于是分支外统一 `return this`」**。
-
 
 **看「`ClusterHealthRequestBuilder` 的 `setWaitForNoRelocatingShards` 与 `setWaitForNoInitializingShards` 的形参分别是 `boolean waitForRelocatingShards` 与 `boolean waitForNoInitializingShards`」**：两个。
 
 **看「于是它们各只转给 `request` 的同名方法」**。
 
-
 **看「`ClusterHealthRequestBuilder` 的 `setWaitForStatus` 与 `request.waitForStatus` 的返回类型不同」**：builder 返回 builder。
 
 **看「于是链式调用可以接别的 `setXxx`」**。
-
 
 **看「`ClusterHealthRequestBuilder` 的 `setWaitForGreenStatus` 一句转发」**：`request.waitForGreenStatus();`。
 
 **看「于是 `request` 自己的快捷方法再调 `waitForStatus(GREEN)`」**。
 
-
 **看「`ClusterHealthRequestBuilder` 的 `setWaitForActiveShards(ActiveShardCount)` 的注释在 `if` 分支里」**：一行。
 
 **看「于是注释紧跟 `if` 判断」**。
-
 
 **看「`ClusterHealthRequestBuilder` 的 `setTimeout` 形参是 `TimeValue timeout`」**：与 request 同名。
 
 **看「于是 `request.timeout(timeout)` 直接传」**。
 
-
 **看「`ClusterHealthRequestBuilder` 的 `setIndices(String... indices)` 转发到 `request.indices(indices)`」**：变参数组直接给。
 
 **看「于是 `request.indices` 存的是同一个数组」**。
 
-
 **看「`ClusterHealthRequestBuilder` 的 `setWaitForNodes` 的 javadoc 提到 `">12"` 与 `"<12"`」**：两种比较。
 
 **看「于是 `setWaitForNodes` 的注释与 `ClusterHealthRequest` 的注释一致」**。
-
 
 **看「`ClusterHealthRequestBuilder` 的 `setWaitForActiveShards(ActiveShardCount)` 与 `setWaitForActiveShards(int)` 都 `return this`」**：两处。
 
@@ -392,13 +327,11 @@ refs:
 
 **`builder.setWaitForEvents(HIGH)`**：`request.waitForEvents(HIGH)` → `return this`。
 
-
 **十一步**：构造、`setIndices`、`setIndicesOptions`、`setTimeout`、`setWaitForStatus`、`setWaitForGreenStatus`、`setWaitForNoRelocatingShards`、`setWaitForActiveShards(DEFAULT)`、`setWaitForActiveShards(2)`、`setWaitForNodes`、`setWaitForEvents`。
 
 **前三步是构造与设索引**。
 
 **后两步在末尾**。
-
 
 **看「`new ClusterHealthRequestBuilder(client, masterNodeTimeout)`」**：`super(client, TYPE, new ClusterHealthRequest(masterNodeTimeout))`。
 
@@ -422,157 +355,97 @@ refs:
 
 **看「`builder.setWaitForEvents(HIGH)`」**：`request.waitForEvents(HIGH)` → `return this`。
 
-
 **看「`builder.setTimeout(tv)` → `request.timeout(tv)` → `return this`」**：三步。
 
 **看「于是 `tv` 最后落在 `ClusterHealthRequest.timeout` 字段」**。
-
-**看「本节到此为止」**。
-
 
 **看「`builder.setWaitForStatus(GREEN)` → `request.waitForStatus(GREEN)` → `return this`」**：三步。
 
 **看「于是 `request.waitForStatus` 字段变成 `GREEN`」**。
 
-**看「本节到此为止」**。
-
-
 **看「`builder.setWaitForActiveShards(ActiveShardCount.DEFAULT)`」**：`equals(DEFAULT)` 为真 → `request.waitForActiveShards(NONE)` → `return this`。
 
 **看「于是 `request.waitForActiveShards` 这个字段就成了 `NONE`」**。
-
-**看「本节到此为止」**。
-
 
 **看「`builder.setWaitForActiveShards(2)`」**：`request.waitForActiveShards(2)`。
 
 **看「于是 `request` 的 `int` 重载再把它转成枚举」**。
 
-**看「本节到此为止」**。
-
-
 **看「`builder.setWaitForNodes(">=3")`」**：`request.waitForNodes(">=3")`。
 
 **看「于是这个字符串原样存进 `request.waitForNodes`」**。
-
-**看「本节到此为止」**。
-
 
 **看「`builder.setWaitForEvents(HIGH)`」**：`request.waitForEvents(HIGH)`。
 
 **看「于是 `request.waitForEvents` 字段变成 `HIGH`」**。
 
-**看「本节到此为止」**。
-
-
 **看「`builder.setWaitForNoInitializingShards(false)`」**：转发到 `request.waitForNoInitializingShards(false)`。
 
 **看「于是 `request` 侧那个字段继续保持 `false`」**。
-
-**看「本节到此为止」**。
-
 
 **看「`builder.setIndices("a","b")` 的形参是变参」**：`String... indices`。
 
 **看「于是可以传零个或多个」**。
 
-**看「本节到此为止」**。
-
-
 **看「`builder.setIndicesOptions(opts)` 之后 `request.indicesOptions()` 返回 `opts`」**：同引用。
 
 **看「于是 `opts` 这个对象被原样存进去」**。
-
-**看「本节到此为止」**。
-
 
 **看「`builder.setWaitForNoRelocatingShards(true)`」**：`request.waitForNoRelocatingShards(true)`。
 
 **看「于是 `request` 侧那个布尔变 `true`」**。
 
-**看「本节到此为止」**。
-
-
 **看「`builder.setWaitForActiveShards(ActiveShardCount.ALL)`」**：`equals(DEFAULT)` 为假 → 直接传 `ALL`。
 
 **看「于是 `request` 侧那个字段被设为 `ALL`」**。
-
-**看「本节到此为止」**。
-
 
 **看「`builder.setWaitForActiveShards(ActiveShardCount.DEFAULT)` 与 `builder.setWaitForActiveShards(ActiveShardCount.NONE)` 结果相同」**：都是 `NONE`。
 
 **看「于是 `DEFAULT` 只是别名」**。
 
-**看「本节到此为止」**。
-
-
 **看「`builder.setIndicesOptions(opts)` 后 `request.indicesOptions(opts)`」**：options 对象被存。
 
 **看「于是 `indicesOptions()` 能取回」**。
-
-**看「本节到此为止」**。
-
 
 **看「`builder.setWaitForYellowStatus()`」**：`request.waitForYellowStatus()`。
 
 **看「于是 `request` 侧 `waitForStatus` 变 `YELLOW`」**。
 
-**看「本节到此为止」**。
-
-
 **看「`builder.setWaitForStatus` 与 `builder.setWaitForGreenStatus` 结果一致」**：都置 `GREEN`。
 
 **看「于是 `setWaitForGreenStatus` 只是糖」**。
-
-**看「本节到此为止」**。
-
 
 **看「`builder.setWaitForEvents(Priority)` 的形参名也是 `waitForEvents`」**：同名。
 
 **看「于是 `request.waitForEvents(waitForEvents)` 看起来像重复」**。
 
-**看「本节到此为止」**。
-
-
 **看「`builder.setWaitForNodes("12")`」**：精确匹配的写法。
 
 **看「于是字符串 `"12"` 交给 `request.waitForNodes`」**。
-
-**看「本节到此为止」**。
-
 
 **看「`builder.setWaitForNoRelocatingShards(false)`」**：转发 `false`。
 
 **看「于是 `request` 侧那个布尔是 `false`」**。
 
-**看「本节到此为止」**。
-
-
 **看「`builder.setWaitForNoRelocatingShards(true)` 之后 `request.waitForNoRelocatingShards()` 返回 `true`」**：同上。
 
 **看「于是调用方读回是 `true`」**。
-
-**看「本节到此为止」**。
-
 
 **看「`builder.setWaitForNoInitializingShards(true)` 之后 `request.waitForNoInitializingShards()` 返回 `true`」**：同上。
 
 **看「于是两个 `boolean` 都能被 builder 置 `true`」**。
 
-**看「本节到此为止」**。
-
-
 **看「`builder.setTimeout(tv)` 与直接 `request.timeout(tv)` 等价」**：同一字段。
 
 **看「于是 builder 只是外面的一层薄封装」**。
-
 
 **看「`builder.setWaitForEvents(HIGH)` 之后 `request.waitForEvents()` 返回 `HIGH`」**：同上。
 
 **看「于是优先级条件也能由 builder 来设上值」**。
 
-**看「本节到此为止」**。
+**本章补记（操作）**：以链式写法看它：`new ClusterHealthRequestBuilder(client).setWaitForStatus(YELLOW).waitForNoRelocatingShards(true).setWaitForNodes("2")` 每一步都只改同一个请求对象；`setWaitForActiveShards(ActiveShardCount.ONE)` 把枚举存进请求，`indices("logs-*", "app-*")` 换成新的索引数组。最后 `execute()` 才把这份请求发出去。由于没有中间拷贝，若把同一个 builder 再拿去发第二次请求，两次看到的是同一个已被改过的请求对象；需要重发应当新建 builder。
+
+还要补一句关于「请求对象是共享的」：builder 只有 `request` 一个字段，所以同一个 builder 连续 `execute()` 两次时，第二次用的是上一次已经被改过的请求；要保证两次请求互不影响，必须在两次之间新建 builder 或至少新建请求对象。
 
 ## 关键取舍
 
@@ -588,63 +461,43 @@ refs:
 - **`setWaitForEvents` 无 javadoc。** 省注释；代价是「要看 request 的文档」。
 - **每个方法都 `return this`。** 链式；代价是「返回类型都写一遍」。
 
-
 **`package` 是 `org.elasticsearch.action.admin.cluster.health`**。
-
 
 **这个类 `import` 了七组**。
 
-
 **`setIndicesOptions` 的形参带 `final`、方法体两行**。
-
 
 **两个快捷 `set` 方法都没有形参、只转发 `request` 的无参方法**。
 
-
 **`setWaitForNoRelocatingShards` 的形参名少 `No`、转发的却是 `request.waitForNoRelocatingShards`**。
-
 
 **builder 与 request 两处都写 `the default for cluster health is 0, not 1`**。
 
-
 **`setWaitForEvents` 是这个类里唯一一个没写 javadoc 的方法**。
-
 
 **`setWaitForEvents` 的方法体只有转发与 `return this` 两句**。
 
-
 **构造器把新建的 `ClusterHealthRequest` 当第三参传给父类**。
-
 
 **整个类里形参带 `final` 的只有 `setIndicesOptions` 一处**。
 
-
 **`setWaitForStatus` 与两个快捷方法最终都落到 `request.waitForStatus`**。
-
 
 **`setWaitForActiveShards` 的 `return this` 写在 `if/else` 外面**。
 
-
 **两个 `setWaitForNo*Shards` 的形参名一个少 `No`、一个带 `No`**。
-
 
 **builder 的每个 `set` 都返回 `ClusterHealthRequestBuilder`、而不是 `ClusterHealthRequest`**。
 
-
 **`setWaitForGreenStatus` 转发到 `request.waitForGreenStatus`、不是直接调 `waitForStatus(GREEN)`**。
-
 
 **注释 `the default for cluster health is 0, not 1` 写在 `if` 分支内部**。
 
-
 **`setTimeout` 的形参名 `timeout` 与 `request.timeout` 的参数名相同**。
-
 
 **`setIndices` 转发时把 `indices` 数组原样给 `request`**。
 
-
 **`setWaitForNodes` 的 javadoc 与 `waitForNodes` 的 javadoc 一致**。
-
 
 **`setWaitForActiveShards(int)` 与 `setWaitForActiveShards(ActiveShardCount)` 最终都写 `request.waitForActiveShards`**。
 

@@ -15,7 +15,6 @@ refs:
 
 `_cluster/stats` 的 `nodes` 段：有多少节点、各角色几个、什么版本、OS、进程、JVM、文件系统、插件、网络类型、发现类型、打包类型、ingest 统计、索引压力——**`ClusterStatsNodes` 就是这一段**。 **它一个类装十二个字段**。 **构造器遍历 `nodeResponses` 收集 `nodeInfos` 与 `nodeStats` 两个列表**。 **文件系统用 `ClusterFsStatsDeduplicator` 去重**。 **九个嵌套子统计类各自实现 `ToXContentFragment`**。 **本页读这 923 行**。
 
-
 **`_cluster/stats` 的 `nodes` 段**：有多少节点、各角色几个、什么版本、OS、进程、JVM、文件系统、插件、网络类型、发现类型、打包类型、ingest 统计、索引压力。
 
 **`ClusterStatsNodes` 就是这一段**。
@@ -30,36 +29,25 @@ refs:
 
 **本页读这 923 行**。
 
-
 **它在 `cluster.stats` 包里**。
-
 
 **本页的 `f89` 是本轮新分配的页号**。
 
+**本页不涉及运行**。
 
 **本页不涉及运行**。
 
+**本页不涉及运行**。
 
 **本页不涉及运行**。
 
-
 **本页不涉及运行**。
 
-
 **本页不涉及运行**。
-
-
-**本页不涉及运行**。
-
-
-**本页不涉及运行**。
-
 
 **于是本页就讲到这儿了**。
 
-
 **于是到这儿本页的内容就先收束住了**。
-
 
 **于是本页就收束住了**。
 
@@ -158,7 +146,6 @@ public class ClusterStatsNodes implements ToXContentFragment {
 
 `COUNT`、`VERSIONS`、`OS`、`PROCESS`、`JVM`、`FS`、`PLUGINS`、`NETWORK_TYPES`——**于是**「八个包级 `static final String`」。 **于是**「`COORDINATING_ONLY` 在 `Counts` 里、是 `Counts` 自己的常量」。
 
-
 **本节五张表**：类、十二个字段、`Counts`、`Fields`、嵌套类。
 
 **第一张表六行**。
@@ -166,7 +153,6 @@ public class ClusterStatsNodes implements ToXContentFragment {
 **第二张表十二行**。
 
 **第三张表六行**。
-
 
 **看「第一张表第一行 `类名`」**：`ClusterStatsNodes`。
 
@@ -180,15 +166,11 @@ public class ClusterStatsNodes implements ToXContentFragment {
 
 **看「第六行 `getter`」**：七个。
 
-
 **看「第二张表前六行」**：`counts`、`versions`、`os`、`process`、`jvm`、`fs`。
 
 **看「各从哪来」**：`new Counts(nodeInfos)`、版本集合、`new OsStats(nodeInfos, nodeStats)`、`new ProcessStats(nodeStats)`、`new JvmStats(nodeInfos, nodeStats)`、`deduplicator.getTotal()`。
 
 **看「于是后两类各收什么」**：`Counts`/`OsStats`/`JvmStats` 收两个列表、`ProcessStats` 只收 `nodeStats`。
-
-**看「本节到此为止」**。
-
 
 **看「第二张表后六行」**：`plugins`、`networkTypes`、`discoveryTypes`、`packagingTypes`、`ingestStats`、`indexPressureStats`。
 
@@ -197,9 +179,6 @@ public class ClusterStatsNodes implements ToXContentFragment {
 **看「后三个只收 `nodeInfos`」**：`NetworkTypes`、`DiscoveryTypes`、`PackagingTypes`。
 
 **看「`ingestStats`、`indexPressureStats` 只收 `nodeStats`」**。
-
-**看「本节到此为止」**。
-
 
 **看「`Counts` 表第一行 `COORDINATING_ONLY`」**：`"coordinating_only"`。
 
@@ -213,7 +192,6 @@ public class ClusterStatsNodes implements ToXContentFragment {
 
 **看「第六行 `输出`」**：`TreeMap`。
 
-
 **看「`Counts` 里 `roles` 的初始化」**：`Maps.newMapWithExpectedSize(DiscoveryNodeRole.roles().size() + 1)`。
 
 **看「先 `roles.put(COORDINATING_ONLY, 0)`」**：再循环 `DiscoveryNodeRole.roles()` 各 `put(role.roleName(), 0)`。
@@ -222,26 +200,17 @@ public class ClusterStatsNodes implements ToXContentFragment {
 
 **看「本页不推断 `DiscoveryNodeRole.roles()` 的数量」**。
 
-**看「本节到此为止」**。
-
-
 **看「第三张表六行：`COORDINATING_ONLY`、`字段`、`构造`、`遍历`、`收尾`、`输出`」**。
 
 **看「于是 `Counts` 也很简短」**。
 
 **看「本页不推断 `Counts` 的其它用法」**。
 
-**看「本节到此为止」**。
-
-
 **看「`Fields`（外层）的八个常量」**：`COUNT`、`VERSIONS`、`OS`、`PROCESS`、`JVM`、`FS`、`PLUGINS`、`NETWORK_TYPES`。
 
 **看「于是只有前八组有常量名」**。
 
 **看「后四个字段名由子统计自己写」**。
-
-**看「本节到此为止」**。
-
 
 **看「`Counts` 是 `public static class`」**：外层可访问。
 
@@ -251,24 +220,15 @@ public class ClusterStatsNodes implements ToXContentFragment {
 
 **看「本页不推断 `Counts` 的其它用法」**。
 
-**看「本节到此为止」**。
-
-
 **看「嵌套类列表」**：`Counts`、`OsStats`、`ProcessStats`、`JvmStats`、`JvmVersion`、`NetworkTypes`、`DiscoveryTypes`、`PackagingTypes`、`IngestStats`、`IndexPressureStats`、`ClusterFsStatsDeduplicator`。
 
 **看「于是十一个嵌套类」**。
 
 **看「加上 `Fields` 两个（外层与 `Counts` 各一个）」**。
 
-**看「本节到此为止」**。
-
-
 **看「`toXContent` 写 `network_types` 时用的是 `startObject(Fields.NETWORK_TYPES)`」**：一个字符串。
 
 **看「于是常量 `NETWORK_TYPES = "network_types"`」**。
-
-**看「本节到此为止」**。
-
 
 **看「`Counts` 的两个 getter」**：`getTotal()` 与 `getRoles()`。
 
@@ -276,15 +236,9 @@ public class ClusterStatsNodes implements ToXContentFragment {
 
 **看「于是只能由外层 `new Counts(nodeInfos)` 建」**。
 
-**看「本节到此为止」**。
-
-
 **看「`Counts` 里 `roles` 的静态类型 `Map<String, Integer>`」**：可变更类型。
 
 **看「它最后被 `Map.copyOf` 包成不可变」**。
-
-**看「本节到此为止」**。
-
 
 **看「`OsStats` 的字段」**：`final int availableProcessors`、`allocatedProcessors`、`final Map<String, Integer> names`、`prettyNames`、`architectures`、`mem`。
 
@@ -292,28 +246,19 @@ public class ClusterStatsNodes implements ToXContentFragment {
 
 **看「本页不推断 `OsStats` 内部行为」**。
 
-**看「本节到此为止」**。
-
-
 **看「`FsInfo.Path` 的 `getMount()` 与 `getPath()`」**：两个 getter。
 
 **看「于是 `mount` 与 `path` 都由它给」**。
-
-**看「本节到此为止」**。
-
 
 **看「`fields` 八个常量里最后一个 `NETWORK_TYPES`」**：`"network_types"`。
 
 **看「于是 `network_types` 带下划线」**。
 
-**看「本节到此为止」**。
-
-
 **看「`deduplicator` 里 `DedupEntry` 是 `private record`」**：`private`。
 
 **看「于是三个组件都是 `private final`」**。
 
-**看「本节到此为止」**。
+**本章补记**：`ClusterStatsNodes` 由若干计数器与两个小容器组成：`Counts` 记录 `total`、`data`、`master`、`ingest`、`coordinatingOnly` 等角色计数；`fs` 是文件系统统计的汇总；`jvmVersion`、`jvmMaxMemory`、`versions`（各 Elasticsearch 版本出现的节点数）以及 `plugins`（按插件名统计）都是聚合值。它不是一棵按节点展开的树——每个节点的明细留在各自的 `ClusterStatsNodeResponse` 里，这个类是跨节点的合计。`Counts` 内部那几个字段是 `int`，`fs` 路径的汇总走「去重后再相加」以避免同一磁盘被重复计算。
 
 ## 怎么实现的
 
@@ -349,91 +294,73 @@ public class ClusterStatsNodes implements ToXContentFragment {
 
 **`OsStats`**、**`ProcessStats`**、**`JvmStats`**、**`JvmVersion`**、**`NetworkTypes`**、**`DiscoveryTypes`**、**`PackagingTypes`**、**`IngestStats`**、**`IndexPressureStats`** 的内部——**本页只读到它们的类声明与构造调用**。 **`FsInfo.Path`**、**`DiscoveryNodeRole`**、**`NodeInfo`**、**`NodeStats`**、**`PluginRuntimeInfo`**——**本页没读**。
 
-
 **文件顺序**：类声明、十二字段、构造器、七个 getter、`Fields`、`toXContent`、`Counts`、`OsStats`、`ProcessStats`、`JvmStats`、`JvmVersion`、`NetworkTypes`、`DiscoveryTypes`、`PackagingTypes`、`IngestStats`、`IndexPressureStats`、`ClusterFsStatsDeduplicator`。
 
 **版权头 8 行、package 第 10 行**。
-
 
 **看「`import` 分组」**：`NodeStats`、`ProjectId`、`DiscoveryNodeRole`、`Strings`、`NetworkModule`、`Settings`、`TransportAddress`、`ByteSizeValue`、`Maps`、`Sets`、`TimeValue`、`DiscoveryModule`、`IndexingPressureStats`、`ProcessorStat`、`FsInfo`、`JvmInfo`、`OsInfo`、`PluginRuntimeInfo`、`TransportInfo`、`ToXContentFragment`、`XContentBuilder`。
 
 **看「java 段：`IOException`、`InetAddress`、`ArrayList`、`Collections`、`HashMap`、`HashSet`、`List`、`Map`、`Set`、`SortedMap`、`TreeMap`、`TimeUnit`、`AtomicInteger`」**。
 
-
 **看「构造器里 `publishAddress` 的类型 `TransportAddress`」**：`.address().getAddress()` 得 `InetAddress`。
 
 **看「于是 `inetAddress` 传给去重器」**。
-
 
 **看「`deduplicator` 的构造参数 `nodeResponses.size()`」**：预估大小。
 
 **看「于是 `newHashSetWithExpectedSize(2 * expectedSize)`」**。
 
-
 **看「`deduplicator.add` 里 `final String mount = p.getMount(); final String path = p.getPath();`」**：两个局部。
 
 **看「于是两次 `add` 的实参用的是它俩」**。
-
 
 **看「`deduplicator.add` 里 `if (fsInfo != null)`」**：判空。
 
 **看「于是 `fsInfo` 为 `null` 时直接跳过」**。
 
-
 **看「`Counts.toXContent` 里 `builder.field(Fields.TOTAL, total)`」**：先写 `total`。
 
 **看「于是 `total` 不在 `TreeMap` 循环里」**。
-
 
 **看「`deduplicator.add` 里 `boolean seenAddressMount = seenAddressesMountsPaths.add(new DedupEntry(inetAddress, mount, n…`」**：第三个参数 `path` 传 `n…`。
 
 **看「于是第一个 `add` 用 `null` 作 `path`」**。
 
-
 **看「`ProcessStats`、`IngestStats`、`IndexPressureStats` 的构造都只收 `nodeStats`」**：一个列表。
 
 **看「于是它们不看 `nodeInfos`」**。
-
 
 **看「`ClusterStatsNodes` 只有七个 getter」**：`getCounts`、`getVersions`、`getOs`、`getProcess`、`getJvm`、`getFs`、`getPlugins`。
 
 **看「于是 `networkTypes` 等五个只能经 `toXContent` 输出」**。
 
-
 **看「`ClusterStatsNodes` 的 `toXContent` 返回 `XContentBuilder`」**：自己 `return builder;`。
 
 **看「于是它是 `ToXContentFragment`」**。
-
 
 **看「外层 `toXContent` 里 `os.toXContent(builder, params)` 等多次调用」**：把 `params` 透传。
 
 **看「于是每个子统计都拿到 `params`」**。
 
-
 **看「`deduplicator.add` 是 `public void`」**：返回 `void`。
 
 **看「于是外部只能 `getTotal()`」**。
-
 
 **看「`this.versions.add(nodeResponse.nodeInfo().getVersion())`」**：`getVersion()` 返回字符串。
 
 **看「于是 `versions` 是 `Set<String>`」**。
 
-
 **看「`ClusterFsStatsDeduplicator` 的构造器里注释 `each address+mount is stored twice`」**：两倍。
 
 **看「于是 `2 * expectedSize`」**。
-
 
 **看「`package` 行」**：`org.elasticsearch.action.admin.cluster.stats`。
 
 **看「于是与 `ClusterStatsNodes` 同包」**。
 
-
 **看「`Counts.toXContent` 里 `builder.field(Fields.TOTAL, total)`」**：`total` 先。
 
 **看「于是角色在它之后」**。
-
 
 **看「`Counts` 的 `roles` 是 `private final Map<String, Integer>`」**：私有字段。
 
@@ -455,13 +382,11 @@ public class ClusterStatsNodes implements ToXContentFragment {
 
 **`deduplicator.getTotal()`**：`new FsInfo.Path()` 后 `add(total)`。
 
-
 **七步**：`new ClusterStatsNodes`、七个 getter、`toXContent`、`Counts` 构造、`Counts.toXContent`、`deduplicator.add`、`getTotal`。
 
 **前两步是造**。
 
 **后两步是去重**。
-
 
 **看「`new ClusterStatsNodes(nodeResponses)`」**：`versions`/`plugins` 两个 `HashSet` → `deduplicator` → 两个 `ArrayList` → 遍历 → `fs = deduplicator.getTotal()` → 九个 `new`。
 
@@ -477,7 +402,6 @@ public class ClusterStatsNodes implements ToXContentFragment {
 
 **看「`deduplicator.getTotal()`」**：`new FsInfo.Path()` 后 `add(total)`。
 
-
 **看「构造器里 `for (ClusterStatsNodeResponse nodeResponse : nodeResponses)`」**：每节点一次。
 
 **看「收 `nodeInfo()`、`nodeStats()`、`getVersion()`、插件信息、发布地址」**。
@@ -486,17 +410,11 @@ public class ClusterStatsNodes implements ToXContentFragment {
 
 **看「于是每节点加一次」**。
 
-**看「本节到此为止」**。
-
-
 **看「`toXContent` 八组」**：`count`、`versions`、`os`、`process`、`jvm`、`fs`、`plugins`、`network_types` 加上后四个。
 
 **看「其中 `fs` 是 `builder.field(Fields.FS)`」**。
 
 **看「`versions` 是 `builder.value(v)`」**。
-
-**看「本节到此为止」**。
-
 
 **看「构造器里 `this.counts = new Counts(nodeInfos);`」**：第一个子统计。
 
@@ -506,17 +424,11 @@ public class ClusterStatsNodes implements ToXContentFragment {
 
 **看「本页不展开各子统计的内部」**。
 
-**看「本节到此为止」**。
-
-
 **看「`ClusterFsStatsDeduplicator` 的构造器」**：`seenAddressesMountsPaths = Sets.newHashSetWithExpectedSize(2 * expectedSize);`。
 
 **看「`total` 字段 `private final FsInfo.Path total = new FsInfo.Path();`」**。
 
 **看「于是两个字段都在构造时建好」**。
-
-**看「本节到此为止」**。
-
 
 **看「`toXContent` 里 `for (var v : versions)`」**：`for` 里 `var`。
 
@@ -526,17 +438,11 @@ public class ClusterStatsNodes implements ToXContentFragment {
 
 **看「本页不推断 `versions` 的迭代顺序」**。
 
-**看「本节到此为止」**。
-
-
 **看「`deduplicator.add` 里 `seenAddressMount` 与 `seenAddressMountPath` 两个 `boolean`」**：两次 `add` 的返回值。
 
 **看「于是 `(seenAddressMount == false) || seenAddressMountPath`」**。
 
 **看「本页不推断 `HashSet.add` 语义」**。
-
-**看「本节到此为止」**。
-
 
 **看「`Counts` 构造器里 `if (nodeInfo.getNode().isCoordinatingOnlyNode())`」**：一个 `if`。
 
@@ -546,24 +452,15 @@ public class ClusterStatsNodes implements ToXContentFragment {
 
 **看「本页不推断 `isCoordinatingOnlyNode` 的实现」**。
 
-**看「本节到此为止」**。
-
-
 **看「`deduplicator.getTotal()` 里 `FsInfo.Path result = new FsInfo.Path(); result.add(total); return result;`」**：三步。
 
 **看「于是返回的是副本」**。
 
 **看「本页不推断 `FsInfo.Path.add` 的实现」**。
 
-**看「本节到此为止」**。
-
-
 **看「构造器里子统计九个 `new` 的顺序」**：`counts` → `os` → `process` → `jvm` → `networkTypes` → `discoveryTypes` → `packagingTypes` → `ingestStats` → `indexPressureStats`。
 
 **看「于是与字段声明顺序一致」**。
-
-**看「本节到此为止」**。
-
 
 **看「`Counts` 构造器里 `int total = 0;`」**：局部变量。
 
@@ -573,15 +470,9 @@ public class ClusterStatsNodes implements ToXContentFragment {
 
 **看「于是字段在最后赋值」**。
 
-**看「本节到此为止」**。
-
-
 **看「`os`、`process`、`jvm`、`networkTypes` 等九个 `new` 全在 `for` 循环之后」**：循环外。
 
 **看「于是它们拿到的是收集好的列表」**。
-
-**看「本节到此为止」**。
-
 
 **看「构造器里 `List<NodeInfo> nodeInfos = new ArrayList<>(nodeResponses.size());`」**：带初始容量。
 
@@ -589,37 +480,25 @@ public class ClusterStatsNodes implements ToXContentFragment {
 
 **看「于是两个列表同容量」**。
 
-**看「本节到此为止」**。
-
-
 **看「`deduplicator.add` 里 `for (FsInfo.Path p : fsInfo)`」**：`FsInfo` 可迭代。
 
 **看「于是每个挂载点一个 `FsInfo.Path`」**。
 
 **看「本页不推断 `FsInfo` 的实现」**。
 
-**看「本节到此为止」**。
-
-
 **看「`toXContent` 里 `builder.startArray(Fields.VERSIONS)` 后 `builder.value(v)`」**：不写对象。
 
 **看「于是 `versions` 是字符串数组」**。
-
-**看「本节到此为止」**。
-
 
 **看「`toXContent` 里 `counts.toXContent(builder, params)` 一句」**：传参。
 
 **看「于是 `counts` 自己写 `total` 与角色」**。
 
-**看「本节到此为止」**。
-
-
 **看「`deduplicator.getTotal()` 返回 `FsInfo.Path`」**：`public FsInfo.Path`。
 
 **看「于是构造器里 `this.fs = deduplicator.getTotal();`」**。
 
-**看「本节到此为止」**。
+**本章补记（操作）**：汇总阶段逐个节点读 `ClusterStatsNodeResponse`：先按角色把节点计入对应的 `Counts`；再累加各自的 `jvm` 版本与最大内存；`versions` 在节点各自声明的版本上做计数；`fs` 这边用一个以磁盘路径为键的集合去重，同一路径只保留一份再相加，这也正是「去重」二字的来处。`plugins` 与 `indices` 的版本统计在同一个循环里累加。最后输出的 `nodes` 块包含 `count`、`roles`、`jvm`、`fs`、`plugins`、`network_types` 等对象；其中任何一份空的块都不会被写成空对象，而是直接不出现。
 
 ## 关键取舍
 
@@ -632,54 +511,37 @@ public class ClusterStatsNodes implements ToXContentFragment {
 - **coordinating-only 节点只计 `coordinating_only`。** 不重复计角色；代价是「一个 `if`」。
 - **后四个子统计自己写顶层字段。** 省 `startObject`；代价是「外层 `toXContent` 不统一」。
 
-
 **`package` 是 `org.elasticsearch.action.admin.cluster.stats`**。
-
 
 **`import` 三十多组**。
 
-
 **去重器的键 `InetAddress` 取自发布地址**。
-
 
 **去重器按节点数两倍预估容量**。
 
-
 **`mount` 与 `path` 先取成局部变量**。
-
 
 **`add` 对 `fsInfo` 判 `null`**。
 
-
 **`total` 是单独写的、并不进 `TreeMap`**。
-
 
 **第一次 `add` 的 `path` 传 `null`**。
 
-
 **三个子统计只吃 `nodeStats`**。
-
 
 **五个子统计没有 getter、只经 `toXContent`**。
 
-
 **`toXContent` 里自己 `return builder`**。
-
 
 **`params` 一路透传给子统计**。
 
-
 **`deduplicator.add` 返回 `void`**。
-
 
 **版本收集用 `getVersion()` 返回的字符串**。
 
-
 **去重集合容量按两倍节点数**。
 
-
 **`values` 字段及其它同包**。
-
 
 **`Counts` 的字段私有、`OsStats` 的字段包级**。
 

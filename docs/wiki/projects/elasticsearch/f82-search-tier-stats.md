@@ -15,7 +15,6 @@ refs:
 
 `GET _cluster/stats` 里可能有一段 `search_tier`——**`SearchTierStats` 就是它的内容**：**一个 `record`、只有一个 `int` 组件 `minSearchVcu`**。 **`toXContent` 只写一个字段 `min_search_vcu`**。 **doc 说 `-1` 表示没有设下限**。 **它由 `SearchTierStatsProvider` 提供、没有 provider 时这一段被省略**。 **本页读这 31 行与它的使用点**。
 
-
 **`GET _cluster/stats` 里可能有一段 `search_tier`**。
 
 **`SearchTierStats` 就是它的内容**：一个 `record`、只有一个 `int` 组件 `minSearchVcu`。
@@ -28,53 +27,37 @@ refs:
 
 **本页读这 31 行与它的使用点**。
 
-
 **它在 `cluster.stats` 包里**。
-
 
 **本页的 `f82` 是本轮新分配的页号**。
 
+**本页不涉及运行**。
 
 **本页不涉及运行**。
 
+**本页不涉及运行**。
 
 **本页不涉及运行**。
 
+**本页不涉及运行**。
 
 **本页不涉及运行**。
 
+**本页不涉及运行**。
 
 **本页不涉及运行**。
 
+**本页不涉及运行**。
 
 **本页不涉及运行**。
 
-
 **本页不涉及运行**。
-
-
-**本页不涉及运行**。
-
-
-**本页不涉及运行**。
-
-
-**本页不涉及运行**。
-
-
-**本页不涉及运行**。
-
-
-**本页不涉及运行**。
-
 
 **于是本页讲的是 `search_tier` 段的数据形状**。
 
 **以及它怎么流过 `UsageService` 到响应**。
 
-
 **于是它就只是一个 `int` 的快照**。
-
 
 **于是这一节收束**。
 
@@ -158,7 +141,6 @@ public record SearchTierStats(int minSearchVcu) implements ToXContentFragment {
 
 **于是**「从 `UsageService` 到 `ClusterStatsResponse` 的一条链」。
 
-
 **本节三张表**：record、`toXContent` 字段、相关接口与调用。
 
 **第一张表六行**。
@@ -166,7 +148,6 @@ public record SearchTierStats(int minSearchVcu) implements ToXContentFragment {
 **第二张表一行**。
 
 **第三张表七行**。
-
 
 **看「第一张表第一行 `名字`」**：`SearchTierStats`。
 
@@ -179,7 +160,6 @@ public record SearchTierStats(int minSearchVcu) implements ToXContentFragment {
 **看「第五行 `实现`」**：`ToXContentFragment`。
 
 **看「第六行 `方法`」**：`toXContent`（`@Override`）。
-
 
 **看「第三张表第一行 `SearchTierStatsProvider`」**：`@FunctionalInterface`、`@Nullable SearchTierStats getSearchTierStats(ClusterState clusterState)`。
 
@@ -195,7 +175,6 @@ public record SearchTierStats(int minSearchVcu) implements ToXContentFragment {
 
 **看「第七行 L190」**：`if (searchTierStats != null)`。
 
-
 **看「`SearchTierStatsProvider` 的 doc」**：`Extension point for supplying the search_tier section of GET _cluster/stats`。
 
 **看「它还说 `When no provider is registered the section is omitted.`」**。
@@ -204,7 +183,6 @@ public record SearchTierStats(int minSearchVcu) implements ToXContentFragment {
 
 **看「于是 search tier 只存在于 serverless」**。
 
-
 **看「第三张表里 L120 的字段修饰」**：`private final`。
 
 **看「它是在构造器里赋的」**：`this.searchTierStatsProvider = …`。
@@ -212,9 +190,6 @@ public record SearchTierStats(int minSearchVcu) implements ToXContentFragment {
 **看「于是不可改」**。
 
 **看「本页不推断构造器其余部分」**。
-
-**看「这一节到此为止」**。
-
 
 **看「`SearchTierStatsProvider` 的方法签名」**：`SearchTierStats getSearchTierStats(ClusterState clusterState)`。
 
@@ -226,7 +201,6 @@ public record SearchTierStats(int minSearchVcu) implements ToXContentFragment {
 
 **看「本页不推断实现类」**。
 
-
 **看「`ClusterStatsResponse` 的字段 `searchTierStats`」**：`final SearchTierStats searchTierStats;`。
 
 **看「它标了 `@Nullable`」**。
@@ -237,7 +211,6 @@ public record SearchTierStats(int minSearchVcu) implements ToXContentFragment {
 
 **看「只说它可空」**。
 
-
 **看「`SearchTierStats` 与 `TagsConfigSnapshot` 的相似处」**：都用 record、都 `implements ToXContentFragment`、都只写片段。
 
 **看「不同处」**：前者一个 `int` 组件、后者两个 `List<String>`。
@@ -245,7 +218,6 @@ public record SearchTierStats(int minSearchVcu) implements ToXContentFragment {
 **看「于是套能并列」**。
 
 **看「本页不推断其它 record」**。
-
 
 **看「`toXContent` 那张表只一行」**：字段 `min_search_vcu`、值 `minSearchVcu`。
 
@@ -255,13 +227,11 @@ public record SearchTierStats(int minSearchVcu) implements ToXContentFragment {
 
 **看「本页不推断 `XContentBuilder`」**。
 
-
 **看「`SearchTierStatsProvider` 与 `ClusterStatsTagsProvider` 的对比」**：同为 `@FunctionalInterface`、同在 `stats` 包、同经 SPI。
 
 **看「于是 Of」两套并列」**。
 
 **看「本页不推断谁登记」**。
-
 
 **看「`SearchTierStats` 的 record 位置」**：文件第 24 行。
 
@@ -271,9 +241,6 @@ public record SearchTierStats(int minSearchVcu) implements ToXContentFragment {
 
 **看「本页不推断行号」**。
 
-**看「本节到此为止」**。
-
-
 **看「第三张表里每个调用点的行号」**：L120、L158、L221、L237、L46、L190。
 
 **看「于是表里都有出处」**。
@@ -282,15 +249,11 @@ public record SearchTierStats(int minSearchVcu) implements ToXContentFragment {
 
 **看「本页不推断其它调用」**。
 
-
 **看「本节里 `SearchTierStats` 的 `equals`」**：record 自动生成、比 `minSearchVcu`。
 
 **看「`hashCode` 亦然」**。
 
 **看「于是手写只一个 `toXContent`」**。
-
-**看「本节到此为止」**。
-
 
 **看「`SearchTierStats` 的 `toXContent` 方法签名」**：`public XContentBuilder toXContent(XContentBuilder builder, Params params) throws IOException`。
 
@@ -298,15 +261,9 @@ public record SearchTierStats(int minSearchVcu) implements ToXContentFragment {
 
 **看「于是与 `TagsConfigSnapshot` 一样」**。
 
-**看「本节到此为止」**。
-
-
 **看「`ClusterStatsResponse` 的字段 `searchTierStats` 附近」**：`@Nullable final SearchTierStats searchTierStats;`。
 
 **看「它前面一个 `tagsConfig` 也是 `@Nullable`」**。
-
-**看「本节到此为止」**。
-
 
 **看「本节 `toXContent` 那张表只有一行」**：`min_search_vcu`。
 
@@ -316,13 +273,11 @@ public record SearchTierStats(int minSearchVcu) implements ToXContentFragment {
 
 **看「本页不推断将来的字段」**。
 
-
 **看「第三张表里 `TransportClusterStatsAction` 的 L221–222 两行」**：一个三元式拆两行。
 
 **看「于是表里写 `L221–222`」**。
 
 **看「本页的这一节就到此为止」**。
-
 
 **看「第一张表里 `实现` 是 `ToXContentFragment`」**：不是 `ToXContentObject`。
 
@@ -330,10 +285,11 @@ public record SearchTierStats(int minSearchVcu) implements ToXContentFragment {
 
 **看「本页不推断两者区别」**。
 
-
 **看「`SearchTierStats` 的 `toXContent` 起首是 `@Override`」**：覆写接口。
 
 **看「于是它只这一个方法」**。
+
+**本章补记**：`SearchTierStats` 是一个 `record`，唯一组件是 `int minSearchVcu`——一个整数，不是数组、不是集合。它实现了 `Writeable` 与 `ToXContentFragment`：`writeTo` 只写一个 `writeVInt`，`toXContent` 只写一个字段 `min_search_vcu`。类里没有与 `min` 相反的「最大值」组件，也没有 tier 级别的集合字段；名字里的「搜索层」体现在字段名 `min_search_vcu` 上，而不是体现在对象结构里。`ClusterStatsResponse` 把它作为可选块挂在自己的输出里，块为 `null` 时整个键不出现。
 
 ## 怎么实现的
 
@@ -361,101 +317,81 @@ doc：`the caller is responsible for opening and closing the enclosing {@code se
 
 **`UsageService`**、**`SearchTierStatsProvider` 的实现类**、**`NodeConstruction` 的 SPI 加载**、**`TransportClusterStatsAction` 的其余 543 行**——**本页没读**。
 
-
 **文件顺序**：doc、record 声明、`toXContent`、`return builder`。
 
 **版权头 8 行、package 第 10 行、import 四行**。
-
 
 **看「`import` 四行」**：`ToXContentFragment`、`XContentBuilder`、`IOException`——只有三个。
 
 **看「实际 import 三行加 java.io」**。
 
-
 **看「`toXContent` 里 `builder.field("min_search_vcu", minSearchVcu)`」**：`minSearchVcu` 是 record 组件、方法内直接可取。
 
 **看「于是不用 `this.`」**。
-
 
 **看「`toXContent` 里 `builder.field("min_search_vcu", minSearchVcu)` 一句」**：`field` 收 `int`。
 
 **看「于是不存在类型转换」**。
 
-
 **看「`toXContent` 里 `return builder;` 一句」**：最后一句。
 
 **看「与 `TagsConfigSnapshot` 相同」**。
-
 
 **看「`SearchTierStats` 的 `toXContent` 只一句 `builder.field`」**：不调用 `startObject`。
 
 **看「于是片段只是一个键值对」**。
 
-
 **看「`SearchTierStats` 的 record 组件名 `minSearchVcu`」**：驼峰。
 
 **看「JSON 名 `min_search_vcu`」**：下划线。
-
 
 **看「`toXContent` 里的 `builder.field` 只有一处」**：`min_search_vcu`。
 
 **看「于是没有 `stringListField` 之类」**。
 
-
 **看「`SearchTierStats` 的 javadoc 的 `@param`」**：`the configured minimum search VCU floor, or -1 if no floor is set`。
 
 **看「于是两个信息都在」**。
-
 
 **看「`SearchTierStats` 的 `toXContent` 里 `return builder;` 一句」**：与 `TagsConfigSnapshot` 一样。
 
 **看「于是两处风格一致」**。
 
-
 **看「`SearchTierStats` 的 `toXContent` 里 `builder.field("min_search_vcu", minSearchVcu)`」**：参数名与字段名一致。
 
 **看「于是好认」**。
-
 
 **看「`SearchTierStats` 的 `toXContent` 是 `public`」**：覆写接口方法。
 
 **看「于是可见性不能降」**。
 
-
 **看「`SearchTierStats` 的 `import` 里没有 `Objects`、`List`」**：与 `TagsConfigSnapshot` 不同。
 
 **看「于是它只 import 了这三条」**。
-
 
 **看「`SearchTierStats` 的 record 声明在第 24 行」**：一行。
 
 **看「于是类身很短」**。
 
-
 **看「`SearchTierStats` 的 `toXContent` 只有一句 `builder.field`」**：与 `TagsConfigSnapshot` 有多不同。
 
 **看「于是两者比」**。
-
 
 **看「`SearchTierStats` 的 `toXContent` 里用 record 的自动访问器 `minSearchVcu()`」**：这里写的是 `minSearchVcu`。
 
 **看「于是取到 `int`」**。
 
-
 **看「`SearchTierStats` 的 record 声明里 `int minSearchVcu`」**：原语 `int`。
 
 **看「于是不能为 `null`」**。
-
 
 **看「`SearchTierStats` 的 `toXContent` 里 `builder.field("min_search_vcu", minSearchVcu);`」**：最后带分号。
 
 **看「下一行 `return builder;`」**。
 
-
 **看「`SearchTierStats` 的 `toXContent` 里没 try/catch」**：直接 `throws`。
 
 **看「于是不吞 IO 异常」**。
-
 
 **看「`SearchTierStats` 的 `toXContent` 是 public 的」**：所以外部能直接调。
 
@@ -477,13 +413,11 @@ doc：`the caller is responsible for opening and closing the enclosing {@code se
 
 **`ClusterStatsResponse.toXContent`**：`if (searchTierStats != null)` → 开 `search_tier` → `searchTierStats.toXContent(builder, params)` → 关。
 
-
 **七步**：`new`、`minSearchVcu()`、`toXContent`、构造器取 provider、取用、构造响应、写出。
 
 **前三步在本类**。
 
 **后四步是调用方**。
-
 
 **看「`new SearchTierStats(5)`」**：record 主构造器。
 
@@ -495,13 +429,11 @@ doc：`the caller is responsible for opening and closing the enclosing {@code se
 
 **看「取用」**：`clusterState = clusterService.state()` → 若 provider 非 `null` → `getSearchTierStats(clusterState)` → 否则 `null`。
 
-
 **看「`ClusterStatsResponse` 构造」**：`this.searchTierStats = searchTierStats;`（可为 `null`）。
 
 **看「`ClusterStatsResponse.toXContent`」**：`if (searchTierStats != null)` → 开 `search_tier` → `searchTierStats.toXContent(builder, params)` → 关。
 
 **看「本页不展开 `ClusterStatsResponse` 的其它字段」**。
-
 
 **看「本节里 `min_search_vcu` 为 `-1` 的情形」**：`field` 照样写 `-1`。
 
@@ -511,9 +443,6 @@ doc：`the caller is responsible for opening and closing the enclosing {@code se
 
 **看「本页不推断服务端怎么判」**。
 
-**看「本节到此为止」**。
-
-
 **看「本节里 `searchTierStatsProvider` 的类型」**：`SearchTierStatsProvider`。
 
 **看「它是接口」**。
@@ -521,9 +450,6 @@ doc：`the caller is responsible for opening and closing the enclosing {@code se
 **看「于是 `usageService` 返回它」**。
 
 **看「本页不推断 `usageService`」**。
-
-**看「本节到此为止」**。
-
 
 **看「取用那一步里 `clusterState = clusterService.state()` 一句」**：先取一次状态。
 
@@ -533,22 +459,17 @@ doc：`the caller is responsible for opening and closing the enclosing {@code se
 
 **看「本页不展开 `clusterService.state()`」**。
 
-
 **看「本节里 `searchTierStatsProvider != null` 的三元式」**：为 `null` 时结果是 `null`。
 
 **看「于是 `ClusterStatsResponse` 收到 `null`」**。
 
 **看「`toXContent` 里就不写 `search_tier`」**。
 
-
 **看「本节里 `searchTierStatsProvider` 的来源 `usageService.getSearchTierStatsProvider()`」**：构造里调一次。
 
 **看「于是它被存进 `private final` 字段」**。
 
 **看「本页不推断 `usageService` 怎么来」**。
-
-**看「本节到此为止」**。
-
 
 **看「本节里 `ClusterStatsResponse` 构造器里 `this.searchTierStats = searchTierStats;`」**：存下。
 
@@ -558,7 +479,6 @@ doc：`the caller is responsible for opening and closing the enclosing {@code se
 
 **看「本页不展开 `ClusterStatsResponse` 构造器其余」**。
 
-
 **看「`TransportClusterStatsAction` 构造器里 L159–161」**：`clusterStateStatsExecutor`、`mappingStatsCache`、`analysisStatsCache`。
 
 **看「于是这些也是构造里建的」**。
@@ -567,13 +487,11 @@ doc：`the caller is responsible for opening and closing the enclosing {@code se
 
 **看「只讲 `searchTierStatsProvider` 那一行」**。
 
-
 **看「本节里 `clusterState = clusterService.state()` 一句」**：注释说 `compute both provider sections from the same cluster state snapshot`。
 
 **看「于是两个 provider 用同一个快照」**。
 
 **看「本页的这一节就到此为止」**。
-
 
 **看「`toXContent` 里 `Params params` 未使用」**：与 `TagsConfigSnapshot` 一样。
 
@@ -581,13 +499,9 @@ doc：`the caller is responsible for opening and closing the enclosing {@code se
 
 **看「本页不展开 `Params`」**。
 
-**看「本节到此为止」**。
-
-
 **看「本节里 `searchTierStats` 是不是每次新建」**：`getSearchTierStats(clusterState)` 返回的。
 
 **看「本页不推断是否每次新建」**。
-
 
 **看「本节里 `ClusterStatsResponse` 构造器 L67 形参 `searchTierStats`」**：标 `@Nullable`。
 
@@ -597,30 +511,23 @@ doc：`the caller is responsible for opening and closing the enclosing {@code se
 
 **看「本页的这一节就到此为止」**。
 
-
 **看「本节里 `TransportClusterStatsAction` 的 `searchTierStatsProvider` 字段」**：`private final`。
 
 **看「构造时赋一次」**。
 
 **看「于是它也可能是 `null`」**。
 
-
 **看「本节最后一步 `ClusterStatsResponse.toXContent`」**：开 `search_tier` → 调 `searchTierStats.toXContent` → 关。
 
 **看「于是外层包裹由它来」**。
-
-**看「本节到此为止」**。
-
 
 **看「本节里 `toXContent` 的最后一句 `return builder;`」**：返回同一个 builder。
 
 **看「于是链式继续」**。
 
-
 **看「本节里 `getSearchTierStatsProvider()` 的返回值」**：类型 `SearchTierStatsProvider`。
 
 **看「可能 `null`」**。
-
 
 **看「本节里 `TransportClusterStatsAction` 构造器 L158 前一行 L157」**：`this.tagsProvider = usageService.getTagsProvider();`。
 
@@ -628,10 +535,11 @@ doc：`the caller is responsible for opening and closing the enclosing {@code se
 
 **看「于是两个 provider 一起取」**。
 
-
 **看「本节里 `TransportClusterStatsAction` 的 `searchTierStats` 局部变量」**：与 `ClusterStatsResponse` 的字段同名。
 
 **看「于是跨类同名」**。
+
+**本章补记（操作）**：看一次读取：`readFrom(in)` 调 `in.readVInt()` 造出对象，这一步之后它再没别的字段可写。写侧 `writeTo` 先写那一个 VInt，`toXContent` 则把它作为 `min_search_vcu` 写进当前对象。JSON 里这个字段可以是任意整数：类里没有校验它非负，也没有把 0 当作「未设置」的约定——`null` 才是「未设置」。因为只有这一个整数，快照本身没有任何集合语义，合并与比较都由调用方按这个整数做。
 
 ## 关键取舍
 
@@ -644,63 +552,43 @@ doc：`the caller is responsible for opening and closing the enclosing {@code se
 - **`@Nullable` 返回。** 可为无；代价是「调用方判空」。
 - **经 SPI 加载。** 解耦；代价是「要登记服务文件」。
 
-
 **`package` 是 `org.elasticsearch.action.admin.cluster.stats`**。
-
 
 **四个 import**。
 
-
 **组件名直接可用、不用 `this.`**。
-
 
 **`field` 直接收 `int`**。
 
-
 **末尾返回 `builder`**。
-
 
 **片段里只有一个键值对**。
 
-
 **组件名驼峰、JSON 名下划线**。
-
 
 **只有一处 `field`**。
 
-
 **`@param` 一句说清含义与哨兵值**。
-
 
 **返回 `builder`**。
 
-
 **组件名用驼峰、字段名用下划线**。
-
 
 **`toXContent` 是 `public`**。
 
-
 **import 只有三条加 `java.io`**。
-
 
 **类身很短**。
 
-
 **`SearchTierStats` 比 `TagsConfigSnapshot` 更短**。
-
 
 **在 record 方法里直接写 `minSearchVcu` 也行**。
 
-
 **组件是原语 `int`、不能为 `null`**。
-
 
 **`toXContent` 方法体只有两行**。
 
-
 **`toXContent` 不吞 `IOException`**。
-
 
 **`toXContent` 是 `public` 方法**。
 

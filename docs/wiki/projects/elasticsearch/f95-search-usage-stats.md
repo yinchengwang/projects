@@ -19,7 +19,6 @@ refs:
 
 `_cluster/stats` 的 `search` 段要回答：**集群里执行了多少次搜索、各用了哪些 query、rescorer、sections、retrievers**。 **`SearchUsageStats` 就是这份用量快照**：既装单个节点的（进 `ClusterStatsNodeResponse`）、也累加成集群的（进 `ClusterStatsResponse`）。 **它还有一层「扩展」统计** `ExtendedSearchUsageStats`。 **本页读 179 行 + 116 行 + 26 行接口**。
 
-
 **`_cluster/stats` 的 `search` 段要回答**：集群里执行了多少次搜索、各用了哪些 query、rescorer、sections、retrievers。
 
 **`SearchUsageStats` 就是这份用量快照**：既装单个节点的（进 `ClusterStatsNodeResponse`）、也累加成集群的（进 `ClusterStatsResponse`）。
@@ -28,15 +27,11 @@ refs:
 
 **本页读 179 行 + 116 行 + 26 行接口**。
 
-
 **本页的 `f95` 是本轮新分配的页号**。
-
 
 **本页不涉及运行**。
 
-
 **于是本页的全部内容就先收束到这儿了**。
-
 
 **`SearchUsageStats` 既装节点级、也装集群级的用量**，javadoc 里各挂了一个 `{@link}`。
 
@@ -45,7 +40,6 @@ refs:
 **扩展统计单独一个类 `ExtendedSearchUsageStats`，再有一个泛型接口 `ExtendedSearchUsageMetric<T>`**。
 
 **本页从「一次 `GET _cluster/stats` 的 `search` 段怎么被填满」出发**。
-
 
 **于是在节点上它通过 `usageService` 的 holder 取来**，在协调节点上 `ClusterStatsResponse` 里也能取到。
 
@@ -117,7 +111,6 @@ refs:
 
 `getQueryUsage()`、`getRescorerUsage()`、`getSectionsUsage()`、`getRetrieversUsage()` 返回 `Collections.unmodifiableMap(...)`；`getExtendedSearchUsage()` 直接返回字段；`getTotalSearchCount()` 返回 `long`——**于是**「四个 map getter 带 `Usage` 后缀」。 **于是**「`Collections.unmodifiableMap` 只是不可修改视图」。
 
-
 **本节三张表**：两个类、六个字段、`toXContent` 的键。
 
 **第一张表三行**。
@@ -125,7 +118,6 @@ refs:
 **第二张表六行**。
 
 **第三张表八行**。
-
 
 **看「第一张表第一行 `SearchUsageStats`」**：179 行、`public final class`。
 
@@ -135,138 +127,83 @@ refs:
 
 **看「于是三行一行一个类」**。
 
-
 **看「第二张表第一行 `totalSearchCount`」**：`private long`、无 `final`。
 
 **看「于是它可 `+=`」**。
-
-**看「本节到此为止」**。
-
 
 **看「第四张表里 `getQueryUsage()` 返回 `Collections.unmodifiableMap(queries)`」**：视图。
 
 **看「于是外部不能 `put`」**。
 
-**看「本节到此为止」**。
-
-
 **看「第一张表第一行 `SearchUsageStats` 的字段数是 6」**：与第二张表一致。
 
 **看「第二行 `ExtendedSearchUsageStats` 字段数 1」**。
-
-**看「本节到此为止」**。
-
 
 **看「`ExtendedSearchUsageStats` 的 `categorizedExtendedData` 是 `private final`」**：一个字段。
 
 **看「于是它也是 map 的 map」**。
 
-**看「本节到此为止」**。
-
-
 **看「`toXContent` 里第三张表 `queries` 与 `sections` 的顺序」**：`queries` 先。
 
 **看「于是四个 `builder.map` 顺序与读写一致」**。
-
-**看「本节到此为止」**。
-
 
 **看「`ExtendedSearchUsageStats` 的 `EMPTY` 是 `public static final`」**：常量。
 
 **看「于是类加载时 `new ExtendedSearchUsageStats()`」**。
 
-**看「本节到此为止」**。
-
-
 **看「`ExtendedSearchUsageStats` 的 `getCategorizedExtendedData()`」**：`Collections.unmodifiableMap(categorizedExtendedData)`。
 
 **看「于是外面拿到不可修改的视图」**。
-
-**看「本节到此为止」**。
-
 
 **看「`ExtendedSearchUsageStats` 的 `toXContent` 返回 `XContentBuilder`」**：链式。
 
 **看「于是它实现 `ToXContent` 而非 `ToXContentObject`」**。
 
-**看「本节到此为止」**。
-
-
 **看「`SearchUsageStats` 的三参到六参」**：六参构造器形参顺序是 queries、rescorers、sections、retrievers、extended、total。
 
 **看「于是 `totalSearchCount` 是最末形参」**。
-
-**看「本节到此为止」**。
-
 
 **看「`SearchUsageStats` 的四张 Map 全是 `Map<String, Long>`」**：类型一致。
 
 **看「于是 `Long::sum` 可用」**。
 
-**看「本节到此为止」**。
-
-
 **看「第一张表里 `ExtendedSearchUsageStats` 不是 `final`」**：`public class`。
 
 **看「于是 `SearchUsageStats` 是 `public final`」**。
-
-**看「本节到此为止」**。
-
 
 **看「第三张表里 `queries` 与 `retrievers` 都是 `builder.map`」**：四张全用 `map`。
 
 **看「于是没有嵌套对象」**。
 
-**看「本节到此为止」**。
-
-
 **看「`ExtendedSearchUsageMetric` 的接口 `T merge(ExtendedSearchUsageMetric<?> other)`」**：自引用。
 
 **看「于是 `<T extends ExtendedSearchUsageMetric<T>>`」**。
-
-**看「本节到此为止」**。
-
 
 **看「第二张表里 `extendedSearchUsageStats` 是 `ExtendedSearchUsageStats` 类型」**：而非基础类型。
 
 **看「于是它也是 `private final`」**。
 
-**看「本节到此为止」**。
-
-
 **看「`SearchUsageStats` 的四个 getter 名都带 `Usage`」**：`getQueryUsage`、`getRescorerUsage`、`getSectionsUsage`、`getRetrieversUsage`。
 
 **看「于是与 `SearchUsageStats` 类名呼应」**。
-
-**看「本节到此为止」**。
-
 
 **看「`SearchUsageStats` 的 `getExtendedSearchUsage()` 返回 `ExtendedSearchUsageStats`」**：嵌套对象。
 
 **看「于是 `ClusterStatsResponse` 可再取扩展」**。
 
-**看「本节到此为止」**。
-
-
 **看「`SearchUsageStats` 的 `queries` 等四个字段都 `private final`」**：不可重新赋值。
 
 **看「于是 map 内容可改、引用不可换」**。
-
-**看「本节到此为止」**。
-
 
 **看「`SearchUsageStats` 的 `sections` 字段在 `queries` 之后」**：声明顺序。
 
 **看「于是与构造器里的赋值顺序不同」**。
 
-**看「本节到此为止」**。
-
-
 **看「`ExtendedSearchUsageStats` 的 `categorizedExtendedData` 是 `Map<String, Map<String, ExtendedSearchUsageMetric<?>>>`」**：三层泛型。
 
 **看「于是 `?` 通配」**。
 
-**看「本节到此为止」**。
+**本章补记**：`SearchUsageStats` 的字段是一组搜索计数与聚合计数：`queries`、`rescorers`、`sections`、`searchTiers` 各是一个子对象，子对象内部再分「发出的次数」与「命中的次数」这类计数。`ExtendedSearchUsageStats` 在它之上加了更多维度（如按查询类型、按分片数分桶）。两者都是纯计数容器：没有时间戳、没有原始查询文本，也没有任何可变的观测对象；合并时同名字段直接相加。`ClusterStatsResponse` 输出时把它们放在 `search_usage_stats` 键下，具体结构见数据结构表。
 
 ## 怎么实现的
 
@@ -302,116 +239,93 @@ refs:
 
 **`ExtendedSearchUsageLongCounter`**、**`StreamInput.readNamedWriteable`**、**`SearchUsage`**、**`TransportVersion.supports`**——**本页没读它们**。
 
-
 **文件顺序（SearchUsageStats）**：import、类、常量、六字段、三个构造器、`writeTo`、`add`、`toXContent`、六个 getter、`equals`、`hashCode`、`toString`。
 
 **文件顺序（ExtendedSearchUsageStats）**：import、类、字段、`EMPTY`、三个构造器、getter、`writeTo`、`merge`、`toXContent`、`equals`、`hashCode`、`toString`。
-
 
 **看「`SearchUsageStats` 的 `import`」**：`TransportVersion`、`Strings`、`StreamInput`、`StreamOutput`、`Writeable`、`ToXContentFragment`、`XContentBuilder`、`IOException`、`Collections`、`HashMap`、`Map`、`Objects`。
 
 **看「`ExtendedSearchUsageStats` 的 `import`」**：`Strings`、`StreamInput`、`StreamOutput`、`Writeable`、`SearchUsage`、`ToXContent`、`XContentBuilder`、`IOException`、`Collections`、`HashMap`、`Map`、`Objects`。
 
-
 **看「`SearchUsageStats` 的 javadoc 里 `{@link ClusterStatsNodeResponse}` 与 `{@link ClusterStatsResponse}`」**：两个链接。
 
 **看「于是节点级与集群级都用它」**。
-
 
 **看「`SearchUsageStats` 的 `toString` 用 `Strings.toString(this, true, true)`」**：三参。
 
 **看「于是 `ExtendedSearchUsageStats` 同样三参」**。
 
-
 **看「`ExtendedSearchUsageStats` 的 `merge` 里 `Map<String, ExtendedSearchUsageMetric<?>> mergedMap = new HashMap<>(existingMap)`」**：局部变量。
 
 **看「于是返回 `mergedMap`」**。
-
 
 **看「`SearchUsageStats` 的 `getExtendedSearchUsage()` 直接返回字段」**：不加 `unmodifiable`。
 
 **看「于是只有四张 Map 的 getter 包了 `unmodifiableMap`」**。
 
-
 **看「`SearchUsageStats` 的 `equals` 里 `getClass() != o.getClass()`」**：按类比。
 
 **看「于是 `ExtendedSearchUsageStats` 同样」**。
-
 
 **看「`ExtendedSearchUsageStats` 的 `toXContent` 里 `for (String category : categorizedExtendedData.keySet())`」**：遍历键。
 
 **看「于是 `names = categorizedExtendedData.get(category)`」**。
 
-
 **看「`SearchUsageStats` 的 `equals` 里 `return totalSearchCount == that.totalSearchCount && queries.equals(...)`」**：一个 `return` 连六项。
 
 **看「于是 `rescorers`、`sections`、`retrievers`、`extendedSearchUsageStats` 都在这个式子里」**。
-
 
 **看「`SearchUsageStats` 的 `hashCode` 里 `Objects.hash` 六参」**：六项。
 
 **看「于是 `ExtendedSearchUsageStats` 的 `hashCode` 只一参」**。
 
-
 **看「`SearchUsageStats` 的 `writeTo` 里 `if (out.getTransportVersion().supports(EXTENDED_SEARCH_USAGE_TELEMETRY))`」**：写侧门控。
 
 **看「于是读侧用 `in.getTransportVersion().supports(...)`」**。
-
 
 **看「`ExtendedSearchUsageStats` 的 `merge` 里内层 `mergedMap.merge(innerKey, innerValue, (existing, incoming) -> (existing).merge(incoming))`」**：调用 `existing.merge(incoming)`。
 
 **看「于是 `existing` 是 `ExtendedSearchUsageMetric<?>`」**。
 
-
 **看「`SearchUsageStats` 的 `toXContent` 里 `builder.field("queries"); builder.map(queries);`」**：两句一对。
 
 **看「于是 `rescorers`、`sections`、`retrievers` 都是两句一对」**。
-
 
 **看「`SearchUsageStats` 的 `add` 里 `this.extendedSearchUsageStats.merge(...)` 用 `this.`」**：显式。
 
 **看「于是每句都写 `this.`」**。
 
-
 **看「`ExtendedSearchUsageStats` 的 `writeTo` 里 `(o, v) -> o.writeMap(v, StreamOutput::writeString, (p, q) -> out.writeNamedWriteable(q))`」**：两个 lambda 嵌套。
 
 **看「于是 `out` 是外层的 `StreamOutput`」**。
-
 
 **看「`SearchUsageStats` 的 `getTotalSearchCount()` 返回 `long`」**：基本类型。
 
 **看「于是没有装箱」**。
 
-
 **看「`SearchUsageStats` 的 `equals` 里 `SearchUsageStats that = (SearchUsageStats) o;`」**：强转 `that`。
 
 **看「于是 `that.totalSearchCount` 可读」**。
-
 
 **看「`ExtendedSearchUsageStats` 的 `equals` 用 `Objects.equals(categorizedExtendedData, that.categorizedExtendedData)`」**：委托 `Map.equals`。
 
 **看「于是单字段比较」**。
 
-
 **看「`SearchUsageStats` 的 `add` 里 lambda 的 `count` 是 `Long`」**：装箱类型。
 
 **看「于是 `Long::sum` 收 `Long`」**。
-
 
 **看「`SearchUsageStats` 的 `equals` 里最后一项是 `extendedSearchUsageStats.equals(that.extendedSearchUsageStats)`」**：第六项。
 
 **看「于是扩展也参与相等判断」**。
 
-
 **看「`SearchUsageStats` 的 `toString` 里 `Strings.toString(this, true, true)`」**：第二、三参都是 `true`。
 
 **看「于是两个布尔」**。
 
-
 **看「`ExtendedSearchUsageStats` 的 `toString` 用 `Strings.toString(this, true, true)`」**：与 `SearchUsageStats` 一致。
 
 **看「于是两个 `toString` 写法相同」**。
-
 
 **看「`SearchUsageStats` 的 `getExtendedSearchUsage()` 在 `getRetrieversUsage()` 之后」**：顺序。
 
@@ -431,13 +345,11 @@ refs:
 
 **`ExtendedSearchUsageStats.merge(other)`**：外层 `forEach` → 外层 `merge` → 拷贝 → 内层 `forEach` → 内层 `merge` → `existing.merge(incoming)`。
 
-
 **六步**：无参造、流式造、`writeTo`、`add`、`toXContent`、扩展 `merge`。
 
 **前三步做的是构造与读写的序列化**。
 
 **后两步是合与写**。
-
 
 **看「`new SearchUsageStats()`」**：一个 `0L`、四个 `HashMap`、一个 `ExtendedSearchUsageStats()`。
 
@@ -451,145 +363,87 @@ refs:
 
 **看「`ExtendedSearchUsageStats.merge(other)`」**：外层 `forEach` → 外层 `merge` → 拷贝 → 内层 `forEach` → 内层 `merge` → `existing.merge(incoming)`。
 
-
 **看「`SearchUsageStats.add` 里 `stats.queries.forEach((query, count) -> queries.merge(query, count, Long::sum))`」**：一个 `forEach`。
 
 **看「于是四张 Map 都是这种写法」**。
-
-**看「本节到此为止」**。
-
 
 **看「`SearchUsageStats.add` 里 `this.extendedSearchUsageStats.merge(stats.extendedSearchUsageStats)`」**：扩展也合。
 
 **看「然后 `this.totalSearchCount += stats.totalSearchCount`」**。
 
-**看「本节到此为止」**。
-
-
 **看「`ExtendedSearchUsageStats.merge` 里 `categorizedExtendedData.merge(key, otherMap, (existingMap, newMap) -> {...})`」**：外层合并。
 
 **看「于是内层 `newMap.forEach` 逐项合」**。
-
-**看「本节到此为止」**。
-
 
 **看「`writeTo` 里 `out.writeVLong(totalSearchCount)`」**：第三句。
 
 **看「于是 `totalSearchCount` 用 `VLong` 编码、四张 Map 用 `writeLong`」**。
 
-**看「本节到此为止」**。
-
-
 **看「`toXContent` 里 `builder.startObject("search")`」**：外层对象名。
 
 **看「于是 `search` 段嵌在更大的响应里」**。
-
-**看「本节到此为止」**。
-
 
 **看「`ExtendedSearchUsageStats.toXContent` 里三层 `startObject`」**：外层、category、name。
 
 **看「于是 `names.get(name).toXContent(builder, params)` 写 metric」**。
 
-**看「本节到此为止」**。
-
-
 **看「`SearchUsageStats.toXContent` 里 `builder.endObject(); return builder;`」**：收尾。
 
 **看「于是它返回同一个 `builder`」**。
-
-**看「本节到此为止」**。
-
 
 **看「`SearchUsageStats` 的六参构造器里 `this.totalSearchCount = totalSearchCount;`」**：第一句。
 
 **看「于是 `totalSearchCount` 是形参最后一个、赋在第一句」**。
 
-**看「本节到此为止」**。
-
-
 **看「`SearchUsageStats` 的 `equals` 里 `if (this == o) return true;`」**：先自身。
 
 **看「于是 `o == null || getClass() != o.getClass()` 返回 `false`」**。
-
-**看「本节到此为止」**。
-
 
 **看「`SearchUsageStats` 的 `add` 里 `stats.queries.forEach((query, count) -> queries.merge(query, count, Long::sum))`」**：形参名 `query` 与 `count`。
 
 **看「于是四张 Map 的 `forEach` 形参名都一样」**。
 
-**看「本节到此为止」**。
-
-
 **看「`SearchUsageStats` 的 `writeTo` 五句都在 `if` 之前」**：先写基础五项。
 
 **看「于是扩展项在 `if` 里」**。
-
-**看「本节到此为止」**。
-
 
 **看「`ExtendedSearchUsageStats` 的 `getCategorizedExtendedData()` 在类里第 56 行附近」**：一个 getter。
 
 **看「于是它在 `writeTo` 之前」**。
 
-**看「本节到此为止」**。
-
-
 **看「`ExtendedSearchUsageStats` 的 `readMap` 两层：`StreamInput::readString` 与 lambda」**：外层键、内层再读。
 
 **看「于是内层值是 `p.readNamedWriteable(ExtendedSearchUsageMetric.class)`」**。
-
-**看「本节到此为止」**。
-
 
 **看「`SearchUsageStats.EMPTY`」**：没有这个常量。
 
 **看「于是空实例只能 `new SearchUsageStats()`」**。
 
-**看「本节到此为止」**。
-
-
 **看「`ExtendedSearchUsageStats` 的 `merge` 里 `other.categorizedExtendedData.forEach((key, otherMap) -> {...})`」**：`other` 的 map。
 
 **看「于是合并是单向的」**。
-
-**看「本节到此为止」**。
-
 
 **看「`ExtendedSearchUsageStats` 的 `writeTo` 里 `out.writeMap(categorizedExtendedData, StreamOutput::writeString, ...)`」**：外层写。
 
 **看「于是外层键用 `StreamOutput::writeString` 写」**。
 
-**看「本节到此为止」**。
-
-
 **看「`SearchUsageStats` 的 `add` 里 `stats.rescorers.forEach((rescorer, count) -> rescorers.merge(rescorer, count, Long::sum))`」**：第二张 map。
 
 **看「于是 `sections`、`retrievers` 接着两句」**。
-
-**看「本节到此为止」**。
-
 
 **看「`ExtendedSearchUsageStats` 的 `merge` 里 `categorizedExtendedData.merge(key, otherMap, (existingMap, newMap) -> {...})`」**：外层合并函数。
 
 **看「于是 `existingMap` 与 `newMap` 两个形参」**。
 
-**看「本节到此为止」**。
-
-
 **看「`ExtendedSearchUsageStats` 的 `merge` 里 `mergedMap.merge(innerKey, innerValue, (existing, incoming) -> (existing).merge(incoming))`」**：内层指标合并。
 
 **看「于是 `existing.merge(incoming)` 返回合并后的指标」**。
-
-**看「本节到此为止」**。
-
 
 **看「`SearchUsageStats` 的 `writeTo` 里 `out.writeMap(queries, StreamOutput::writeLong)`」**：方法是 `writeLong`。
 
 **看「于是与读的 `StreamInput::readLong` 对称」**。
 
-**看「本节到此为止」**。
+**本章补记（操作）**：每完成一次搜索，动作把这一次的贡献累加到当前节点的 `SearchUsageStats` 里——`queries` 与 `sections` 变动、命中的计数随之增减。到统计请求发出时，`ClusterStatsResponse` 把各节点的这份对象收集起来，按字段相加成全局值。整个过程没有「取平均」的步骤，所有字段都是累计量；因此两次请求之间只要服务还在跑，数字只会增不会减。看输出时若某个子对象的计数很小或为零，不代表功能没被调用过，可能只是它只统计被命中过的那些段。
 
 ## 关键取舍
 
@@ -606,72 +460,49 @@ refs:
 - **内层用 `out.writeNamedWriteable(q)`。** 读用 `readNamedWriteable(ExtendedSearchUsageMetric.class)`；代价是「`NamedWriteable` 需注册」。
 - **`equals` 覆盖六个字段。** 值相等；代价是「手写六项 `&&`」。
 
-
 **`package` 是 `org.elasticsearch.action.admin.cluster.stats`**。
-
 
 **两个类 `import` 的数量都是十二组**。
 
-
 **javadoc 写了两个 `{@link ...}` 指向节点响应与集群响应**。
-
 
 **两个类的 `toString` 都用 `Strings.toString(this, true, true)`**。
 
-
 **扩展 `merge` 里新建 `mergedMap` 并返回**。
-
 
 **`getExtendedSearchUsage()` 直接返回字段、不包 `unmodifiableMap`**。
 
-
 **两个 `equals` 都先 `getClass() != o.getClass()`**。
-
 
 **`toXContent` 按 `keySet()` 遍历、`get(category)` 取值**。
 
-
 **`SearchUsageStats.equals` 一个 `return` 连六个 `&&`**。
-
 
 **两个 `hashCode` 一个六参一个一参**。
 
-
 **读写两侧各自调 `getTransportVersion().supports(EXTENDED_SEARCH_USAGE_TELEMETRY)`**。
-
 
 **内层合并调的是 `existing.merge(incoming)`**。
 
-
 **四张 Map 在 `toXContent` 里都是 `field(name)` 后接 `map(...)` 两句**。
-
 
 **`add` 里 `totalSearchCount` 用 `this.totalSearchCount +=`**。
 
-
 **`writeTo` 里两个 lambda 嵌套、最内层用 `out.writeNamedWriteable(q)`**。
-
 
 **`getTotalSearchCount()` 返回基本类型 `long`**。
 
-
 **`equals` 里强转成局部变量 `that`**。
-
 
 **扩展 `equals` 委托 `Objects.equals` 比较一个 map**。
 
-
 **`forEach` 的 `count` 是 `Long` 而不是 `long`**。
-
 
 **`equals` 最后一项比较的是 `extendedSearchUsageStats`**。
 
-
 **`Strings.toString(this, true, true)` 后两个实参都是 `true`**。
 
-
 **两个 `toString` 写法完全一致**。
-
 
 **六个 getter 的顺序与字段声明顺序不同**。
 

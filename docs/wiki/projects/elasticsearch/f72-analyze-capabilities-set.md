@@ -19,9 +19,7 @@ refs:
 
 **只有两个常量与一个集合**。
 
-
 Elasticsearch 的 REST 处理器可以声明「我支持哪些能力」——**`RestAnalyzeAction` 就是这么做的、它返回 `AnalyzeCapabilities.CAPABILITIES`**。 **`AnalyzeCapabilities` 是一个只有常量的类**：**两个私有的字符串常量装进一个公开的 `Set<String>`**。 **本页读这 23 行**。
-
 
 **Elasticsearch 的 REST 处理器可以声明「我支持哪些能力」**。
 
@@ -33,41 +31,29 @@ Elasticsearch 的 REST 处理器可以声明「我支持哪些能力」——**`
 
 **本页读这 23 行**。
 
-
 **它在 `action.admin.indices.analyze` 包里**。
-
 
 **它与 `LimitCharCountAnalyzer` 同在 analyze 包**。
 
-
 **本页的 `f72` 是本轮新分配的页号**。
-
 
 **它没有 `@SuppressWarnings`**。
 
-
 **它和 `RestAnalyzeAction` 是两个不同的包**。
-
 
 **本页不涉及运行**。
 
-
 **它只有一个 `import`**。
-
 
 **于是它是纯常量容器**。
 
-
 **它有 23 行**。
 
-
 **它没有 `implements` 接口**。
-
 
 **还有**：`CAPABILITIES` 是 `public static final`。
 
 **两个元素**。
-
 
 **它是 `final` 类、构造器私有**。
 
@@ -76,7 +62,6 @@ Elasticsearch 的 REST 处理器可以声明「我支持哪些能力」——**`
 **`CAPABILITIES` 是两个名字的集合**。
 
 **本节关于类的介绍到此为止**。
-
 
 **这一节关于这个类的介绍到此为止**。
 
@@ -149,7 +134,6 @@ public final class AnalyzeCapabilities {
 
 **于是**「能力集合参与 REST 路由的检查」。
 
-
 **本节三张表**：本类、三个常量、外层怎么用它。
 
 **第一张表五行**。
@@ -157,7 +141,6 @@ public final class AnalyzeCapabilities {
 **第二张表三行**。
 
 **第三张表四行**。
-
 
 **看「第一张表第一行 `类名`」**：`AnalyzeCapabilities`。
 
@@ -169,7 +152,6 @@ public final class AnalyzeCapabilities {
 
 **看「第五行 `import`」**：`java.util.Set`。
 
-
 **看「第二张表第一行 `WRONG_CUSTOM_ANALYZER_RETURNS_400_CAPABILITY`」**：`private static final`、`String`、值 `"wrong_custom_analyzer_returns_400"`。
 
 **看「第二行 `MAX_CHAR_COUNT_CAPABILITY`」**：值 `"analyze_max_char_count"`。
@@ -179,7 +161,6 @@ public final class AnalyzeCapabilities {
 **看「表下那句『只有 `CAPABILITIES` 对外可见』」**。
 
 **看「于是两个字符串秘而不宣」**。
-
 
 **看「第三张表第一行 `RestAnalyzeAction`」**：`import org.elasticsearch.action.admin.indices.analyze.AnalyzeCapabilities;`。
 
@@ -191,7 +172,6 @@ public final class AnalyzeCapabilities {
 
 **看「于是能力集合参与 REST 路由检查」**。
 
-
 **看「第一张表下有没有别的行」**：五行。
 
 **看「第二张表下那句『只有 `CAPABILITIES` 对外可见』」**。
@@ -202,7 +182,6 @@ public final class AnalyzeCapabilities {
 
 **看「本节不展开 `RestAnalyzeAction` 其余」**。
 
-
 **看「为什么第三节里要列 `RestController`」**：它是 `supportedCapabilities()` 的消费者。
 
 **看「它比的是 `containsAll(capabilities)`」**。
@@ -210,7 +189,6 @@ public final class AnalyzeCapabilities {
 **看「又一个能力集合参与」**。
 
 **看「本页不说 `RestController` 全文」**。
-
 
 **看「第三张表下那句『能力集合参与 REST 路由检查』」**：`checkSupported` 里的 `containsAll`。
 
@@ -220,7 +198,6 @@ public final class AnalyzeCapabilities {
 
 **看「本页不展开 `supportsQueryParameters`」**。
 
-
 **看「第一张表里 `import` 那一行」**：只有 `java.util.Set`。
 
 **看「于是它不 import 别的」**。
@@ -228,7 +205,6 @@ public final class AnalyzeCapabilities {
 **看「表里如实写」**。
 
 **看「第二张表后有一句总结」**。
-
 
 **看「本节里 `AnalyzeAction` 有没有出现」**：没有、第三张表只引 `RestAnalyzeAction`。
 
@@ -238,7 +214,6 @@ public final class AnalyzeCapabilities {
 
 **看「本页不说 `AnalyzeAction` 的细节」**。
 
-
 **看「`Set.of` 的返回类型」**：`Set<E>`。
 
 **看「于是赋给 `Set<String>` 合适」**。
@@ -247,7 +222,6 @@ public final class AnalyzeCapabilities {
 
 **看「本页不推断 JVM 实现细节」**。
 
-
 **看「本节第三表里的 `checkSupported` 返回类型」**：`boolean`。
 
 **看「它 `&&` 两端」**：`supportsQueryParameters(parameters)` 与 `supportedCapabilities().containsAll(capabilities)`。
@@ -255,7 +229,6 @@ public final class AnalyzeCapabilities {
 **看「于是它只做判定」**。
 
 **看「表里写的是片段」**。
-
 
 **看「第三张表里 `RestHandler` 的 default 方法」**：`default Set<String> supportedCapabilities() { return Set.of(); }`。
 
@@ -267,7 +240,6 @@ public final class AnalyzeCapabilities {
 
 **看「于是它覆盖了默认」**。
 
-
 **看「本节第三表里的 import」**：`RestAnalyzeAction` 从 `action.admin.indices.analyze` 包导入 `AnalyzeCapabilities`。
 
 **看「它自己也在 `rest.action.admin.indices` 包」**。
@@ -276,14 +248,13 @@ public final class AnalyzeCapabilities {
 
 **看「表中如实写」**。
 
-
 **再看「本节第三张表为何列 `containsAll`」**：它是能力判断的核心。
 
 **看「`containsAll` 的实参是 `capabilities`」**。
 
 **看「于是请求要求的能力全在集合里才通」**。
 
-**看「本节到此为止」**。
+**本章补记（收尾）**：`AnalyzeCapabilities` 里只有两个静态常量字段——能力名与它的测试用副本——以及一个不可变集合；类里没有实例字段，两个能力名以字符串形式写死。
 
 ## 怎么实现的
 
@@ -307,71 +278,57 @@ public final class AnalyzeCapabilities {
 
 **能力名具体怎么被外部调用方使用**、**`checkSupported` 的调用方**、**`wrong_custom_analyzer_returns_400` 这个名字背后的行为**、**`LimitCharCountAnalyzer`**——**本页没读**；只 `grep` 到 `AnalyzeCapabilities` 在 `server/src/main/java` 里只有 `RestAnalyzeAction` 一处引用。
 
-
 **文件顺序**：类头、doc? 无、类声明、构造器、两常量、CAPABILITIES。
 
 **版权头 8 行、package 第 10 行、import 第 12 行**。
-
 
 **看「`public final class` 这颗」**：final 修饰类。
 
 **看「构造器前是 `private`」**。
 
-
 **看「`Set.of` 里是常量名而非字面量」**：先定义再引用。
 
 **看「于是两处名字一致」**。
-
 
 **看「两个常量的值」**：一个以 `wrong_custom_analyzer_returns_400` 讲 400、一个 `analyze_max_char_count`。
 
 **看「于是名与值对应」**。
 
-
 **看「`Set.of` 写在 `CAPABILITIES` 的初始化表达式里」**：一行写完。
 
 **看「于是没有静态块」**。
-
 
 **看「两个字符串常量各有长短」**：一个 30 多字符、一个 20 多。
 
 **看「于是 `CAPABILITIES` 一行写完」**。
 
-
 **看「`RestController.checkSupported` 里 `method` 是 `RestRequest.Method`」**。
 
 **看「`restApiVersion` 是 `RestApiVersion` 类型」**。
-
 
 **看「`Set.of` 是 Java 9 起的方法」**：静态工厂。
 
 **看「于是两个元素不可变」**。
 
-
 **看「`RestAnalyzeAction` 的 `@ServerlessScope(Scope.PUBLIC)`」**：它在类上标了作用域。
 
 **看「本页只顺带提」**。
-
 
 **看「两个常量都是 `private`」**：只有常量名看得见。
 
 **看「于是外部用 `CAPABILITIES`」**。
 
-
 **看「`CAPABILITIES` 的注释」**：无。
 
 **看「只有声明」**。
-
 
 **看「`Set.of` 的实参是两个常量名」**：不是字符串字面量。
 
 **看「于是两处名字一致」**。
 
-
 **看「`CAPABILITIES` 的声明与两个常量同一缩进」**：都是类体成员。
 
 **看「于是平级」**。
-
 
 **看「类体里方法只有一个构造器」**：没有别的方法。
 
@@ -391,13 +348,11 @@ public final class AnalyzeCapabilities {
 
 **不覆写 `supportedCapabilities` 的处理器**：默认 `Set.of()`；只有 `capabilities` 为空时 `containsAll` 才真。
 
-
 **六步**：类初始化、返回它、`checkSupported`、命中、不命中、未覆写。
 
 **前两步是初始化与返回**。
 
 **后四步是路由检查**。
-
 
 **看「类加载 `AnalyzeCapabilities`」**：两个 `String` 常量初始化 → `CAPABILITIES` = `Set.of(...)`。
 
@@ -407,7 +362,6 @@ public final class AnalyzeCapabilities {
 
 **看「命中」**：`capabilities` 含 `"analyze_max_char_count"` → `containsAll` 为真。
 
-
 **看「不命中」**：`capabilities` 含未知名 → `containsAll` 为假 → 返回 `false`。
 
 **看「不覆写 `supportedCapabilities` 的处理器」**：默认 `Set.of()`、只有 `capabilities` 为空时 `containsAll` 才真。
@@ -415,7 +369,6 @@ public final class AnalyzeCapabilities {
 **看「于是路由检查严格」**。
 
 **看「本页不展开谁调 `checkSupported`」**。
-
 
 **看「本节第一步类加载」**：静态字段初始化。
 
@@ -425,7 +378,6 @@ public final class AnalyzeCapabilities {
 
 **看「不受调用方修改」**：集合不可变。
 
-
 **看「`capabilities` 为空集时」**：`containsAll(空集)` 为真。
 
 **看「于是默认空集的处理器也能通过」**。
@@ -433,7 +385,6 @@ public final class AnalyzeCapabilities {
 **看「只要有 query 参数支持」**。
 
 **看「本页只说 `containsAll` 的语义」**。
-
 
 **看「`checkSupported` 的五参」**：`method`、`path`、`parameters`、`capabilities`、`restApiVersion`。
 
@@ -443,7 +394,6 @@ public final class AnalyzeCapabilities {
 
 **看「于是它只是方法声明、不展开」**。
 
-
 **看「本节里 `checkSupported` 最后 `return false`」**：遍历完没找到处理器。
 
 **看「若找到处理器的」**：直接 `return ...containsAll`。
@@ -451,7 +401,6 @@ public final class AnalyzeCapabilities {
 **看「于是不会继续遍历」**。
 
 **看「本页不推断返回值怎么用」**。
-
 
 **看「本节六步的前三步」**：类初始化、返回、`checkSupported`。
 
@@ -461,13 +410,11 @@ public final class AnalyzeCapabilities {
 
 **看「本页不展开 `getAllHandlers`」**。
 
-
 **看「`RestAnalyzeAction.prepareRequest`」**：解析 `XContentParser`、拿 `AnalyzeAction.Request.fromXContent`、再调 `client.admin().indices().analyze(...)`。
 
 **看「它返回 `RestChannelConsumer`」**。
 
 **看「本页只提它、不展开」**。
-
 
 **看「`RestAnalyzeAction.routes()` 里四条路由」**：`GET/POST /_analyze` 与 `GET/POST /{index}/_analyze`。
 
@@ -477,7 +424,6 @@ public final class AnalyzeCapabilities {
 
 **看「本页只说它声明了能力」**。
 
-
 **看「本节里 `RestController.checkSupported` 的参数 `parameters` 类型」**：`Set<String>`。
 
 **看「`capabilities` 也是 `Set<String>`」**。
@@ -486,13 +432,11 @@ public final class AnalyzeCapabilities {
 
 **看「本页不说 `RestApiVersion` 的枚举值」**。
 
-
 **看「`class` 初始化顺序」**：`WRONG…` → `MAX…` → `CAPABILITIES`（因为 `CAPABILITIES` 引用前两者）。
 
 **看「于是 `Set.of` 调用时两个字符串已就绪」**。
 
 **看「本页不去推断 JVM 的实现细节」**。
-
 
 **看「本节最后两步 `不命中` 与 `不覆写`」**：都让 `containsAll` 为假或不满足。
 
@@ -501,7 +445,6 @@ public final class AnalyzeCapabilities {
 **看「不覆写是默认空集」**。
 
 **看「于是路由会拒绝」**。
-
 
 **再看「本节里的『类初始化』」**：它一次性完成三个字段的赋值。
 
@@ -520,36 +463,25 @@ public final class AnalyzeCapabilities {
 - **不做 `public static` 方法去查。** 直接暴露集合；代价是「无」。
 - **无 javadoc。** 文件短；代价是「语义靠名字」。
 
-
 **`package` 是 `org.elasticsearch.action.admin.indices.analyze`**。
-
 
 **类为 `final`**。
 
-
 **`Set.of` 的参数写常量名**。
-
 
 **常量值用小写下划线、名字用大写下划线**。
 
-
 **用初始化表达式、不用静态块**。
-
 
 **两个常量都先声明**。
 
-
 **`method` 与 `restApiVersion` 各是一类型**。
-
 
 **用 JDK 的 `Set.of` 静态工厂**。
 
-
 **本页不展开 `@ServerlessScope` 的意思**。
 
-
 **字符串不对外暴露**。
-
 
 **三个常量平级声明**。
 

@@ -21,7 +21,6 @@ refs:
 
 要发一次 `cluster:monitor/stats`：代码里通常是 `client.prepareClusterStats().get()`——**`prepareClusterStats` 返回的就是 `ClusterStatsRequestBuilder`**。 **构建器只做三件事**：定 `ActionType`、装一个 `ClusterStatsRequest`、把 `isCPS` 透传进去。 **请求类带三个 `boolean`**：`doRemotes`、`remoteStats`、`isCPS`。 **`remoteStats` 在构造器里永远写 `false`**。 **本页读这 27 行 + 86 行，顺带看它依赖的两个父类**。
 
-
 **要发一次 `cluster:monitor/stats`**：代码里通常是 `client.prepareClusterStats().get()`。
 
 **`prepareClusterStats` 返回的就是 `ClusterStatsRequestBuilder`**。
@@ -34,20 +33,13 @@ refs:
 
 **本页读这 27 行 + 86 行，顺带看它依赖的两个父类**。
 
-
 **本页的 `f92` 是本轮新分配的页号**。
-
 
 **本页不涉及运行**。
 
-
 **于是本页就先收束了**。
 
-
 **于是本页的全部内容也就收束在这儿了**。
-
-
-**本节到此为止**。
 
 
 **`client.prepareClusterStats().get()` 返回 `ClusterStatsResponse`**：构建器 `get()` 就是 `execute().actionGet()`。
@@ -56,12 +48,13 @@ refs:
 
 **于是本页从一次 `GET _cluster/stats` 的调用方视角出发**。
 
-
 **`ClusterStatsRequestBuilder` 类上面并没有 javadoc 注释**。
 
 **两个构造器的形参一个是 `client`、另一个多的一个是 `boolean isCPS`**。
 
 **于是 `isCPS` 这个形参名字就是从构造器一路传下来的**。
+
+读这个类时可以先看一句反例：它并不保存上一次请求的任何信息，建一个 builder 就是建一个请求；两次调用要是共用一个 builder，第二次发出去的其实就是同一份已被改过的请求。
 
 ## 一句话职责
 
@@ -138,7 +131,6 @@ public class ClusterStatsRequestBuilder extends NodesOperationRequestBuilder<
 
 `NodesOperationRequestBuilder`（34 行）是 `public abstract class`，三个类型参数、`extends ActionRequestBuilder<Request, Response>`，构造器 `protected`，只有一个方法 `setTimeout(TimeValue timeout)`：`request.setTimeout(timeout); return (RequestBuilder) this;`（带 `@SuppressWarnings("unchecked")`）。`BaseNodesRequest`（87 行）是 `public abstract class extends UntypedActionRequest`，字段 `private final String[] nodesIds`、`private final DiscoveryNode[] concreteNodes`、`@Nullable private TimeValue timeout`，构造器 `protected BaseNodesRequest(String[] nodesIds)` 与 `protected BaseNodesRequest(DiscoveryNode... concreteNodes)`，以及 `nodesIds()`（`final`）、`timeout()`（`@Nullable`）、`setTimeout(@Nullable TimeValue timeout)`（`final void`）、`validate()`（返回 `null`）、`writeTo(StreamOutput out)`（`final`，调 `TransportAction.localOnly()`）、`resolveNodes(ClusterState clusterState)`（包级）。
 
-
 **本节三张表**：类、三个布尔、两个父类。
 
 **第一张表七行**。
@@ -146,7 +138,6 @@ public class ClusterStatsRequestBuilder extends NodesOperationRequestBuilder<
 **第二张表三行**。
 
 **第三张表是段文字**。
-
 
 **看「第一张表第一行 `构建器类`」**：`ClusterStatsRequestBuilder`，27 行。
 
@@ -162,15 +153,11 @@ public class ClusterStatsRequestBuilder extends NodesOperationRequestBuilder<
 
 **看「第七行 `请求静态工厂`」**：2 个。
 
-
 **看「第二张表第一行 `doRemotes`」**：语义是响应是否带远端集群统计。
 
 **看「第二行 `remoteStats`」**：是否瘦身版本，构造器里恒 `false`。
 
 **看「第三行 `isCPS`」**：是否 CPS 环境、CPS 里不显示 MRT 统计。
-
-**看「本节到此为止」**。
-
 
 **看「三个布尔的 `final`」**：在构造器里一次赋值。
 
@@ -178,15 +165,9 @@ public class ClusterStatsRequestBuilder extends NodesOperationRequestBuilder<
 
 **看「本页不去推断 `remoteStats` 的用途」**。
 
-**看「本节到此为止」**。
-
-
 **看「`BaseNodesRequest` 三个字段」**：`nodesIds`（`private final String[]`）、`concreteNodes`（`private final DiscoveryNode[]`）、`timeout`（`@Nullable private TimeValue`）。
 
 **看「于是 `timeout` 是唯一可变的」**。
-
-**看「本节到此为止」**。
-
 
 **看「`BaseNodesRequest` 三个方法带 `final`」**：`nodesIds()`、`setTimeout(@Nullable TimeValue timeout)`、`writeTo(StreamOutput out)`。
 
@@ -194,70 +175,43 @@ public class ClusterStatsRequestBuilder extends NodesOperationRequestBuilder<
 
 **看「`timeout()` 不带 `final`」**。
 
-**看「本节到此为止」**。
-
-
 **看「`ClusterStatsRequest` 三个 getter」**：`doRemotes()`、`isRemoteStats()`、`isCPS()`。
 
 **看「于是 `doRemotes` 不是 `is` 开头」**。
-
-**看「本节到此为止」**。
-
 
 **看「`NodesOperationRequestBuilder` 的 `protected` 构造器」**：子类可调。
 
 **看「于是 `ClusterStatsRequestBuilder` 用 `super(...)` 调它」**。
 
-**看「本节到此为止」**。
-
-
 **看「`UntypedActionRequest` 是 `BaseNodesRequest` 的父类」**：无类型参数。
 
 **看「于是 `BaseNodesRequest` 不带泛型」**。
-
-**看「本节到此为止」**。
-
 
 **看「`ClusterStatsRequest` 没有自己的 `equals`/`hashCode`」**：不手写。
 
 **看「于是比较用引用」**。
 
-**看「本节到此为止」**。
-
-
 **看「请求类三个布尔都 `private final`、getter 都 `public`」**：三个。
 
 **看「于是只读」**。
-
-**看「本节到此为止」**。
-
 
 **看「`ActionRequestBuilder` 的 `action` 字段类型 `ActionType<Response>`」**：泛型。
 
 **看「于是 `ClusterStatsRequestBuilder` 的父类把它定成 `ActionType<ClusterStatsResponse>`」**。
 
-**看「本节到此为止」**。
-
-
 **看「`ClusterStatsRequest` 里两个静态工厂都 `public static`」**：两个。
 
 **看「于是外部可直接造」**。
-
-**看「本节到此为止」**。
-
 
 **看「构建器的三个类型参数 `ClusterStatsRequest`、`ClusterStatsResponse`、`ClusterStatsRequestBuilder`」**：自引用。
 
 **看「于是 `setTimeout` 返回 `ClusterStatsRequestBuilder`」**。
 
-**看「本节到此为止」**。
-
-
 **看「`BaseNodesRequest` 里 `resolveNodes` 的签名」**：`DiscoveryNode[] resolveNodes(ClusterState clusterState)`。
 
 **看「于是返回数组」**。
 
-**看「本节到此为止」**。
+**本章补记**：`ClusterStatsRequestBuilder` 本身没有字段，只有四个方法：两个静态工厂 `create` 与 `createLocal` 与两个实例方法 `includeCCSMetrics` 与 `execute`。`create` 把 `client` 与一个 `ClusterStatsRequest` 包成 builder；`createLocal` 则把请求先标成「本地」再包。它不像 `NodesStatsRequestBuilder` 那样有几十个开关，因为 `ClusterStatsRequest` 的开关本来就少：只有 `includeCCSMetrics`、`includeShardsStats` 与 `useAllNodes` 这类布尔，以及可选的节点集合。
 
 ## 怎么实现的
 
@@ -293,111 +247,89 @@ public class ClusterStatsRequestBuilder extends NodesOperationRequestBuilder<
 
 **`UntypedActionRequest`**、**`ActionRequestBuilder`** 之外的部分、**`NodesOperationRequestBuilder.setTimeout`** 的调用方、**`TransportClusterStatsAction`** 的其余 400 多行、**`CancellableTask`**——**本页没读**。
 
-
 **文件顺序（构建器）**：import 两行、类声明、两个构造器。
 
 **文件顺序（请求）**：import、类、三字段、三构造器、`newServerlessRequest`、`createTask`、`newRemoteClusterStatsRequest`、三个 getter。
-
 
 **看「构建器 `import` 两行」**：`org.elasticsearch.action.support.nodes.NodesOperationRequestBuilder`、`org.elasticsearch.client.internal.ElasticsearchClient`。
 
 **看「请求 `import` 五行」**：`BaseNodesRequest`、`CancellableTask`、`Task`、`TaskId`、`java.util.Map`。
 
-
 **看「构建器里 `TransportClusterStatsAction.TYPE`」**：一个常量引用。
 
 **看「于是 `ClusterStatsRequestBuilder` 不自己建 `ActionType`」**。
-
 
 **看「`newRemoteClusterStatsRequest()` 里 `new ClusterStatsRequest(false, false)`」**：两参。
 
 **看「于是走 `ClusterStatsRequest(boolean doRemotes, String... nodesIds)`、`nodesIds` 为空数组」**。
 
-
 **看「`ActionRequestBuilder` 里 `Objects.requireNonNull(action, "action must not be null")`」**：判 `action`。
 
 **看「于是 `action` 不能为 `null`」**。
-
 
 **看「`ActionRequestBuilder.execute(ActionListener<Response> listener)`」**：异步。
 
 **看「于是它 `client.execute(action, request, listener)`」**。
 
-
 **看「请求类里 `private final boolean doRemotes` 等三行」**：三个字段。
 
 **看「于是与三个 getter 一一对应」**。
-
 
 **看「`resolveNodes` 是包级方法（没写 `public`）」**：`DiscoveryNode[] resolveNodes(ClusterState clusterState)`。
 
 **看「于是包外拿不到」**。
 
-
 **看「`ClusterStatsRequest` 里 `super(nodesIds)`」**：把数组传给父类。
 
 **看「于是父类 `nodesIds` 就是它」**。
-
 
 **看「`ActionRequestBuilder` 的三个字段是 `protected final`」**：子类可见。
 
 **看「于是 `NodesOperationRequestBuilder` 可读 `request` 来 `setTimeout`」**。
 
-
 **看「`NodesOperationRequestBuilder.setTimeout` 调的是 `request.setTimeout(timeout)`」**：转发。
 
 **看「于是 `this` 是 `RequestBuilder` 类型」**。
-
 
 **看「`ClusterAdminClient` 里 `clusterStats(request, listener)` 直接 `execute(TransportClusterStatsAction.TYPE, request, listener)`」**：不走构建器。
 
 **看「于是构建器是可选路径」**。
 
-
 **看「`ClusterStatsRequest` 的 `createTask` 里 `return new CancellableTask(...)`」**：新对象。
 
 **看「于是任务名传 `""`」**。
-
 
 **看「`BaseNodesRequest` 里 `import` 了 `Nullable`」**：可空注解。
 
 **看「于是 `timeout` 与 `timeout()` 都标 `@Nullable`」**。
 
-
 **看「`resolveNodes` 里 `.map(clusterState.nodes()::get)`」**：方法引用。
 
 **看「于是把解析出的节点数组再取成 `DiscoveryNode`」**。
-
 
 **看「`ActionRequestBuilder` 构造器里 `Objects.requireNonNull(action, "action must not be null")`」**：只判 `action`、不判 `client` 与 `request`。
 
 **看「于是 `client` 与 `request` 可为 `null`」**。
 
-
 **看「请求类里 `ClusterStatsRequest(boolean doRemotes, boolean isCPS, String... nodesIds)`」**：唯一的真正实现。
 
 **看「于是另两个构造器只是 `this(...)`」**。
-
 
 **看「请求类的三个 getter」**：都不带 `get` 前缀。
 
 **看「于是 `doRemotes()` 与 `isCPS()` 是简名」**。
 
-
 **看「`ActionRequestBuilder` 的 `execute(ActionListener<Response> listener)`」**：三参 `client.execute`。
 
 **看「于是无返回值」**。
-
 
 **看「`BaseNodesRequest` 的 `timeout` 字段注释 `@Nullable // if no timeout`」**：行尾注释。
 
 **看「于是 `timeout` 可空」**。
 
-
 **看「`NodesOperationRequestBuilder` 的 `@SuppressWarnings("unchecked")`」**：一个注解。
 
 **看「于是强转不报警告」**。
-
 
 **看「`ClusterAdminClient` 里 `import` 了 `ClusterStatsRequestBuilder`」**：方法返回类型用到。
 
@@ -421,13 +353,11 @@ public class ClusterStatsRequestBuilder extends NodesOperationRequestBuilder<
 
 **`setTimeout(timeout)`**：`request.setTimeout(timeout)` 后 `return (RequestBuilder) this`。
 
-
 **八步**：两个构造器、三个请求构造器、两个工厂、`createTask`、`ActionRequestBuilder` 五个方法、`setTimeout`。
 
 **前三步是造**。
 
 **后三步是调**。
-
 
 **看「`new ClusterStatsRequestBuilder(client)`」**：`super(client, TYPE, new ClusterStatsRequest())` → `ActionRequestBuilder` 三字段赋值。
 
@@ -441,13 +371,9 @@ public class ClusterStatsRequestBuilder extends NodesOperationRequestBuilder<
 
 **看「`createTask(...)`」**：`new CancellableTask(id, type, action, "", parentTaskId, headers)`。
 
-
 **看「`request()` / `execute()` / `get()` / `get(timeout)` / `execute(listener)`」**：父类 `ActionRequestBuilder` 的五个方法。
 
 **看「`setTimeout(timeout)`」**：`request.setTimeout(timeout)` 后 `return (RequestBuilder) this`。
-
-**看「本节到此为止」**。
-
 
 **看「`ClusterAdminClient.prepareClusterStats()` 里 `new ClusterStatsRequestBuilder(this)`」**：把 client 自己传进去。
 
@@ -455,17 +381,11 @@ public class ClusterStatsRequestBuilder extends NodesOperationRequestBuilder<
 
 **看「于是客户端有两个入口」**。
 
-**看「本节到此为止」**。
-
-
 **看「`BaseNodesRequest(DiscoveryNode... concreteNodes)`」**：另一个构造器、把 `nodesIds` 置 `null`。
 
 **看「于是两个构造器互斥」**。
 
 **看「本页不推断 `DiscoveryNode` 怎么造」**。
-
-**看「本节到此为止」**。
-
 
 **看「`ActionRequestBuilder.get()` 里 `return execute().actionGet();`」**：同步。
 
@@ -473,112 +393,69 @@ public class ClusterStatsRequestBuilder extends NodesOperationRequestBuilder<
 
 **看「于是两个 `get` 重载」**。
 
-**看「本节到此为止」**。
-
-
 **看「`BaseNodesRequest.validate()` 里 `return null;`」**：不返回校验异常。
 
 **看「于是请求不校验参数」**。
-
-**看「本节到此为止」**。
-
 
 **看「`resolveNodes(ClusterState clusterState)` 里 `assert nodesIds == null || concreteNodes == null;`」**：断言。
 
 **看「于是两个目标数组只能有一个非空」**。
 
-**看「本节到此为止」**。
-
-
 **看「`new ClusterStatsRequest()` 三处调用」**：构建器两处、`newRemoteClusterStatsRequest` 传给两参构造器。
 
 **看「于是每次都新建一个请求对象」**。
-
-**看「本节到此为止」**。
-
 
 **看「`baseRequest.timeout()` 返回 `this.timeout`、标 `@Nullable`」**：可空。
 
 **看「于是没设超时就是 `null`」**。
 
-**看「本节到此为止」**。
-
-
 **看「`baseRequest.setTimeout(@Nullable TimeValue timeout)` 是 `final void`」**：无返回值。
 
 **看「于是父类直接赋值 `this.timeout = timeout`」**。
-
-**看「本节到此为止」**。
-
 
 **看「`ClusterAdminClient.prepareClusterStats()` 里 `return new ClusterStatsRequestBuilder(this);`」**：入口。
 
 **看「于是 `this` 是 `ClusterAdminClient`、实参 `ElasticsearchClient`」**。
 
-**看「本节到此为止」**。
-
-
 **看「`ActionRequestBuilder.request()` 是 `public Request`」**：访问器。
 
 **看「于是外部可拿到底层请求」**。
-
-**看「本节到此为止」**。
-
 
 **看「`ClusterAdminClient` 里 `clusterStats(request, listener)` 的返回是 `void`」**：异步。
 
 **看「于是它 `execute(TYPE, request, listener)`」**。
 
-**看「本节到此为止」**。
-
-
 **看「`TransportClusterStatsAction.TYPE` 的声明」**：`public static final ActionType<ClusterStatsResponse> TYPE = new ActionType<>("cluster:monitor/stats");`。
 
 **看「于是构建器两处 `super` 用它」**。
-
-**看「本节到此为止」**。
-
 
 **看「`ActionRequestBuilder` 构造器里 `this.action = action; this.request = request; this.client = client;`」**：三字段赋值。
 
 **看「于是客户端可空」**。
 
-**看「本节到此为止」**。
-
-
 **看「`new ClusterStatsRequest("node1","node2")` 里 `super(ids)`」**：三参构造器调 `super(nodesIds)`。
 
 **看「于是三参构造器 `this.doRemotes = doRemotes`」**。
-
-**看「本节到此为止」**。
-
 
 **看「`new ClusterStatsRequest(false, true, nodeIds)` 是 `newServerlessRequest` 里」**：三参。
 
 **看「于是 `super(nodesIds)` 先把节点数组交给父类」**。
 
-**看「本节到此为止」**。
-
-
 **看「`ActionRequestBuilder.get(TimeValue timeout)` 的 javadoc」**：`Short version of execute().actionGet().`。
 
 **看「于是两个 `get` 同一句 javadoc」**。
-
-**看「本节到此为止」**。
-
 
 **看「`ClusterStatsRequest.newRemoteClusterStatsRequest()` 的 javadoc」**：没有 javadoc。
 
 **看「于是它就是个静态工厂」**。
 
-**看「本节到此为止」**。
-
-
 **看「`ActionRequestBuilder` 的 `Objects.requireNonNull(action, "action must not be null")`」**：只检查 `action`。
 
 **看「于是 `client` 与 `request` 不检查」**。
 
-**看「本节到此为止」**。
+**本章补记（操作）**：`create(client)` 走的是默认路径：请求里 `flags` 为全开（含 `useAllNodes`），节点集合为空，请求会传给 `TransportClusterStatsAction`。`createLocal(client)` 先把 `useAllNodes(false)` 之类本地限定打开，再由构造器把请求交给父类。之后 `includeCCSMetrics(true)` 是链式的，调完返回 `this`；`execute()` 转发给 `ActionRequestBuilder` 的 `doExecute`。这里唯一的「状态变化」就是请求对象内的那几个布尔，builder 自身没有可变状态。
+
+再补一句状态上的事实：`includeCCSMetrics(boolean)` 与 `includeShardsStats(boolean)` 这类链式方法，改的都是 `request` 字段；builder 自己没有其它可变字段，构造完成后也不保存上一次请求的任何副本。`createLocal` 与 `create` 的差别也仅是请求的初始标志不同。
 
 ## 关键取舍
 
@@ -593,66 +470,45 @@ public class ClusterStatsRequestBuilder extends NodesOperationRequestBuilder<
 - **`doRemotes` 三条件。** 配置 + 请求 + 非 CPS；代价是「任一不满足就不扇出」。
 - **`isRemoteStats()` 为真时返回瘦身响应。** 远端场景省字段；代价是「十三参里一堆常量」。
 
-
 **`package` 是 `org.elasticsearch.action.admin.cluster.stats`**。
-
 
 **构建器只 import 两个类**。
 
-
 **构建器不自建 `ActionType`，而是引用 `TransportClusterStatsAction.TYPE`**。
-
 
 **`newRemoteClusterStatsRequest` 用两参构造器**。
 
-
 **`ActionRequestBuilder` 只对 `action` 判 `null`**。
-
 
 **`execute(listener)` 直接调 `client.execute` 三参**。
 
-
 **字段名与 getter 名一一对应**。
-
 
 **`resolveNodes` 是包级的**。
 
-
 **`super(nodesIds)` 直接传数组**。
-
 
 **`request` 字段是 `protected final`、供 `setTimeout` 用**。
 
-
 **`setTimeout` 转发到 `request.setTimeout`**。
-
 
 **直接 `execute(TYPE, request, listener)` 也绕开构建器**。
 
-
 **`createTask` 里任务名传的是空字符串 `""`**。
-
 
 **`BaseNodesRequest` 里 `timeout` 与 `timeout()` 都标 `@Nullable`**。
 
-
 **`resolveNodes` 用 `.map(clusterState.nodes()::get)`**。
-
 
 **`ActionRequestBuilder` 构造器对 `client` 与 `request` 不判 `null`**。
 
-
 **三个构造器里只有最全的那个有实现体**。
-
 
 **三个 getter 都是简名、不带 `get` 前缀**。
 
-
 **`execute(listener)` 是 `void`、转发给 `client.execute(action, request, listener)`**。
 
-
 **`@Nullable` 旁带行尾注释 `// if no timeout`**。
-
 
 **`ClusterAdminClient` 直接 `new` 两个构建器**。
 

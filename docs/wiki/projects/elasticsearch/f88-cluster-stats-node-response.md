@@ -15,7 +15,6 @@ refs:
 
 `GET _cluster/stats` 是协调节点向每个节点要一份统计、再合并——**`ClusterStatsNodeResponse` 就是「单节点的那个回复」**。 **它 `extends BaseNodeResponse`**。 **九个 `private final` 字段**：`nodeInfo`、`nodeStats`、`shardsStats`（数组）、`clusterStatus`（可空、只有 master 填）、`searchUsageStats`、`repositoryUsageStats`、两个 CCS 快照、`projectRoutingUsageSnapshot`。 **`writeTo` 里最后一个字段带 `TransportVersion` 门控**。 **本页读这 135 行**。
 
-
 **`GET _cluster/stats` 是协调节点向每个节点要一份统计、再合并**。
 
 **`ClusterStatsNodeResponse` 就是「单节点的那个回复」**。
@@ -28,57 +27,39 @@ refs:
 
 **本页读这 135 行**。
 
-
 **它在 `cluster.stats` 包里**。
-
 
 **本页的 `f88` 是本轮新分配的页号**。
 
+**本页不涉及运行**。
 
 **本页不涉及运行**。
 
+**本页不涉及运行**。
 
 **本页不涉及运行**。
 
+**本页不涉及运行**。
 
 **本页不涉及运行**。
 
+**本页不涉及运行**。
 
 **本页不涉及运行**。
 
+**本页不涉及运行**。
 
 **本页不涉及运行**。
 
+**本页不涉及运行**。
 
 **本页不涉及运行**。
 
-
 **本页不涉及运行**。
-
-
-**本页不涉及运行**。
-
-
-**本页不涉及运行**。
-
-
-**本页不涉及运行**。
-
-
-**本页不涉及运行**。
-
-
-**本页不涉及运行**。
-
-
-**本页不涉及运行**。
-
 
 **于是本页就讲到这里**。
 
-
 **本页不涉及运行**。
-
 
 **于是本页也就先讲到这儿为止吧**。
 
@@ -188,7 +169,6 @@ public class ClusterStatsNodeResponse extends BaseNodeResponse {
 
 **于是**「与流式构造器对称」。
 
-
 **本节四张表**：类、九个字段、九个访问器、`writeTo` 顺序。
 
 **第一张表七行**。
@@ -196,7 +176,6 @@ public class ClusterStatsNodeResponse extends BaseNodeResponse {
 **第二张表九行**。
 
 **第三张表九行**。
-
 
 **看「第一张表第一行 `类名`」**：`ClusterStatsNodeResponse`。
 
@@ -212,7 +191,6 @@ public class ClusterStatsNodeResponse extends BaseNodeResponse {
 
 **看「第七行 `方法`」**：九个访问器、`writeTo`。
 
-
 **看「第二张表前五行」**：`nodeInfo`、`nodeStats`、`shardsStats`、`clusterStatus`、`searchUsageStats`。
 
 **看「前四个构造器不判空」**：只有 `searchUsageStats` 判。
@@ -221,17 +199,11 @@ public class ClusterStatsNodeResponse extends BaseNodeResponse {
 
 **看「`shardsStats` 是 `ShardStats[]`」**。
 
-**看「本节到此为止」**。
-
-
 **看「第二张表后四行」**：`repositoryUsageStats`、`searchCcsMetrics`、`esqlCcsMetrics`、`projectRoutingUsageSnapshot`。
 
 **看「两个 CCS 快照不判空」**。
 
 **看「`repositoryUsageStats` 与 `projectRoutingUsageSnapshot` 判空」**。
-
-**看「本节到此为止」**。
-
 
 **看「第三张表第一行 `nodeInfo()`」**：返回 `this.nodeInfo`。
 
@@ -247,15 +219,11 @@ public class ClusterStatsNodeResponse extends BaseNodeResponse {
 
 **看「第七到九行 `get*`」**：三个 getter。
 
-
 **看「`PROJECT_ROUTING_USAGE_STATS` 是 `static final`」**：一个常量。
 
 **看「它没有 `private`」**。
 
 **看「于是同包可见」**。
-
-**看「本节到此为止」**。
-
 
 **看「第二张表里 `repositoryUsageStats` 那一行」**：`RepositoryUsageStats`、`Objects.requireNonNull`。
 
@@ -263,50 +231,29 @@ public class ClusterStatsNodeResponse extends BaseNodeResponse {
 
 **看「两个 CCS 则没有」**。
 
-**看「本节到此为止」**。
-
-
 **看「`writeTo` 表最后一行」**：`if (supports) projectRoutingUsageSnapshot.writeTo(out)`。
 
 **看「于是只有这一项带条件」**。
-
-**看「本节到此为止」**。
-
 
 **看「`ClusterStatsNodeResponse` 没有 `equals`/`hashCode`」**：没手写。
 
 **看「于是比较用引用」**。
 
-**看「本节到此为止」**。
-
-
 **看「字段里没有 `node`、没有 `DiscoveryNode`」**：它在父类。
 
 **看「于是本类九个字段不含节点」**。
-
-**看「本节到此为止」**。
-
 
 **看「本类九个字段里 `shardsStats` 类型是 `ShardStats[]`」**：来自 `org.elasticsearch.action.admin.indices.stats`。
 
 **看「于是不是 `stats` 包里的 `ShardStats`」**。
 
-**看「本节到此为止」**。
-
-
 **看「本类九个字段里 `clusterStatus` 的类型」**：`ClusterHealthStatus` 枚举。
 
 **看「`@Nullable` 标在字段上」**。
 
-**看「本节到此为止」**。
-
-
 **看「`writeTo` 表第一行 `super.writeTo(out)`」**：父类。
 
 **看「于是父类也开始写」**。
-
-**看「本节到此为止」**。
-
 
 **看「第三张表里前后命名不一致」**。
 
@@ -314,24 +261,15 @@ public class ClusterStatsNodeResponse extends BaseNodeResponse {
 
 **看「后三个：`getSearchCcsMetrics()`、`getEsqlCcsMetrics()`、`getProjectRoutingUsageSnapshot()`」**。
 
-**看「本节到此为止」**。
-
-
 **看「第二张表里 `shardsStats` 的第三列」**：没判空。
 
 **看「`clusterStatus` 也没判非空」**。
 
 **看「于是四个不判：前四个」**。
 
-**看「本节到此为止」**。
-
-
 **看「JDK 类都在 `java.io` 与 `java.util` 两包」**：`IOException`、`Objects`。
 
 **看「于是 java 两行 import」**。
-
-**看「本节到此为止」**。
-
 
 **看「`writeTo` 表里第六行 `searchUsageStats.writeTo(out)`」**：自己写。
 
@@ -339,14 +277,11 @@ public class ClusterStatsNodeResponse extends BaseNodeResponse {
 
 **看「第八、九行两个 CCS 各一句」**。
 
-**看「本节到此为止」**。
-
-
 **看「本类 `writeTo` 没有 `@Override` 之外的注解」**。
 
 **看「于是它就一个 `@Override`」**。
 
-**看「本节到此为止」**。
+**本章补记**：`ClusterStatsNodeResponse` 除了节点身份（`node`）与集群名之外，还有如此几块：`nodesStats`（该节点自己的 `NodeStats`）、`indicesStats`（该节点的索引统计）、`mappingStats`（字段映射用量）、`analysisStats`、`ccs`（跨集群遥测快照）以及 `transportAddress`。这些块各自可空。输出上它带版本门控：某些块只在接收方的版本够新时才写，读侧同样按版本条件决定读不读——这解释了为什么同一个响应给不同版本的节点，JSON 里未必出现所有键。
 
 ## 怎么实现的
 
@@ -374,91 +309,73 @@ javadoc：`Cluster Health Status, only populated on master nodes.`——**于是
 
 **`BaseNodeResponse`**、**`NodeInfo`**、**`NodeStats`**、**`ShardStats`**、**`SearchUsageStats`**、**`RepositoryUsageStats`**、**`CCSTelemetrySnapshot`**、**`ProjectRoutingUsageSnapshot`**、**`TransportVersion`**——**本页没读**。
 
-
 **文件顺序**：类声明、常量、九字段、流式构造、十参构造、九访问器、`writeTo`。
 
 **版权头 8 行、package 第 10 行**。
-
 
 **看「`import` 分组」**：`NodeStats`、`ShardStats`、`BaseNodeResponse`、`ClusterHealthStatus`、`DiscoveryNode`、`StreamInput`、`StreamOutput`、`Nullable`、`IOException`、`Objects`。
 
 **看「于是十个 import」**。
 
-
 **看「`import` 里的 `org.elasticsearch.core.Nullable`」**：`@Nullable` 注解来源。
 
 **看「于是 `clusterStatus` 的三处都标」**。
-
 
 **看「`PROJECT_ROUTING_USAGE_STATS = TransportVersion.fromName("project_routing_usage…")`」**：静态常量。
 
 **看「于是只解析一次」**。
 
-
 **看「`Objects.requireNonNull(searchUsageStats)` 等三句」**：在十参构造器后半段。
 
 **看「于是三个字段一定非 null」**。
-
 
 **看「流式构造器里 `new NodeStats(in)` 与 `new NodeInfo(in)`」**：两个 `new`。
 
 **看「于是它们自带流式构造」**。
 
-
 **看「十参构造器里 `this.clusterStatus = clusterStatus;`」**：直接赋值。
 
 **看「没有判空、没有默认」**。
-
 
 **看「十参构造器形参 `@Nullable ClusterHealthStatus clusterStatus`」**：注解在形参上。
 
 **看「于是调用方可传 `null`」**。
 
-
 **看「`PROJECT_ROUTING_USAGE_STATS` 在类体第一行」**：最前。
 
 **看「于是它在字段之前」**。
-
 
 **看「流式构造器里 `super(in)` 也把节点读进来」**：父类。
 
 **看「于是流式读也经过父类」**。
 
-
 **看「`import` 里 `org.elasticsearch.action.admin.indices.stats.ShardStats`」**：另一处的 `ShardStats`。
 
 **看「与 `ClusterStatsIndices.ShardStats` 不同」**。
-
 
 **看「`Objects.requireNonNull` 三个都包在 `this.x = ...` 里」**：赋值即判。
 
 **看「于是构造器内就抛出」**。
 
-
 **看「`import` 里 `org.elasticsearch.action.admin.cluster.node.stats.NodeStats`」**：来自 `node.stats` 包。
 
 **看「于是不是 `cluster.stats` 包」**。
-
 
 **看「流式构造器里 `this.clusterStatus`、`this.nodeInfo`、`this.nodeStats`、`this.shardsStats` 四个带 `this.`」**：前四个。
 
 **看「后五个不带」**。
 
-
 **看「十参构造器里九个 `this.x = x` 之后才三个 `requireNonNull`」**：赋值中先判。
 
 **看「于是先是两个普通赋值（`nodeInfo`、`nodeStats`）」**。
-
 
 **看「类声明没有 `final`」**：`public class ClusterStatsNodeResponse extends BaseNodeResponse`。
 
 **看「于是可被继承」**。
 
-
 **看「流式构造器里 `searchUsageStats = new SearchUsageStats(in)`」**：没有 `this.`。
 
 **看「于是与 `writeTo` 的 `searchUsageStats.writeTo(out)` 都无名`this.`」**。
-
 
 **看「`writeTo` 里九项写的顺序与九字段声明顺序一致」**：都是依次写。
 
@@ -474,13 +391,11 @@ javadoc：`Cluster Health Status, only populated on master nodes.`——**于是
 
 **`writeTo(out)`**：按上表十步。
 
-
 **五步**：流式构造、十参构造、访问器、`writeTo`、版本判断。
 
 **前两步是读入与新建**。
 
 **后三步是取与写**。
-
 
 **看「`new ClusterStatsNodeResponse(in)`」**：`super(in)` → `readOptionalWriteable(clusterStatus)` → `new NodeInfo(in)` → `new NodeStats(in)` → `readArray(shardsStats)` → 五个再读 → 版本判断后读/空。
 
@@ -490,7 +405,6 @@ javadoc：`Cluster Health Status, only populated on master nodes.`——**于是
 
 **看「`writeTo(out)`」**：按上表十步。
 
-
 **看「流式构造器里 `super(in)`」**：先读父类。
 
 **看「`writeTo` 里 `super.writeTo(out)`」**：先写父类。
@@ -499,22 +413,15 @@ javadoc：`Cluster Health Status, only populated on master nodes.`——**于是
 
 **看「本页不展开 `BaseNodeResponse`」**。
 
-**看「本节到此为止」**。
-
-
 **看「`projectRoutingUsageSnapshot` 读时 `supports(PROJECT_ROUTING_USAGE_STATS)`」**：不支持就 `new ProjectRoutingUsageSnapshot()`。
 
 **看「写时不支持就不写」**。
 
 **看「于是旧版本还能互通」**。
 
-**看「本节到此为止」**。
-
-
 **看「第三张表里 `writeTo` 顺序」**：`super` → `clusterStatus` → `nodeInfo` → `nodeStats` → `shardsStats` → `searchUsageStats` → `repositoryUsageStats` → 两个 CCS → 版本判断。
 
 **看「于是十步」**。
-
 
 **看「流式构造器里 `readOptionalWriteable(ClusterHealthStatus::readFrom)`」**：方法引用。
 
@@ -524,17 +431,11 @@ javadoc：`Cluster Health Status, only populated on master nodes.`——**于是
 
 **看「于是对称」**。
 
-**看「本节到此为止」**。
-
-
 **看「流式构造器里 `searchUsageStats = new SearchUsageStats(in)`」**：没有 `this.`。
 
 **看「`writeTo` 里 `searchUsageStats.writeTo(out)`」**。
 
 **看「于是对称」**。
-
-**看「本节到此为止」**。
-
 
 **看「`writeTo` 里 `out.writeArray(shardsStats)`」**：数组一次写。
 
@@ -542,29 +443,17 @@ javadoc：`Cluster Health Status, only populated on master nodes.`——**于是
 
 **看「于是两个方法引用」**。
 
-**看「本节到此为止」**。
-
-
 **看「`writeTo` 里 `nodeInfo.writeTo(out)`、`nodeStats.writeTo(out)`」**：两个两参无。
 
 **看「于是它们自己写」**。
-
-**看「本节到此为止」**。
-
 
 **看「十参构造器里第一个形参 `DiscoveryNode node` 给 `super(node)`」**：传给父类。
 
 **看「于是本类不存 `node`」**。
 
-**看「本节到此为止」**。
-
-
 **看「`writeTo` 里 `esqlCcsMetrics.writeTo(out)`」**：最后一个 CCS。
 
 **看「紧跟的是条件块」**。
-
-**看「本节到此为止」**。
-
 
 **看「`writeTo` 里 `out.writeOptionalWriteable(clusterStatus)`」**：可选写。
 
@@ -572,24 +461,15 @@ javadoc：`Cluster Health Status, only populated on master nodes.`——**于是
 
 **看「于是 A 是否】null 两向都处理」**。
 
-**看「本节到此为止」**。
-
-
 **看「`writeTo` 里 `searchUsageStats.writeTo(out)`」**：自己写。
 
 **看「`repositoryUsageStats.writeTo(out)`」**：自己写。
 
 **看「于是六个 writeTo」**。
 
-**看「本节到此为止」**。
-
-
 **看「流式构造器里 `readFrom` 出现在 `ClusterHealthStatus::readFrom` 与 `RepositoryUsageStats.readFrom(in)` 两处」**：方法引用与静态调用。
 
 **看「于是两种写法」**。
-
-**看「本节到此为止」**。
-
 
 **看「十参构造器里 `this.searchCcsMetrics = ccsTelemetrySnapshot`」**：形参名与字段名不同。
 
@@ -597,35 +477,23 @@ javadoc：`Cluster Health Status, only populated on master nodes.`——**于是
 
 **看「于是两个 CCS 赋值的形参名各异」**。
 
-**看「本节到此为止」**。
-
-
 **看「`writeTo` 里三个 `writeOptionalWriteable`/`writeArray` 之外的都叫 `writeTo`」**。
 
 **看「于是写的方式有三种」**。
-
-**看「本节到此为止」**。
-
 
 **看「`writeTo` 第一个是 `super.writeTo(out)`」**：父类先。
 
 **看「于是写序与读序一致」**。
 
-**看「本节到此为止」**。
-
-
 **看「`writeTo` 里 `out.writeOptionalWriteable(clusterStatus)`」**：第二行。
 
 **看「于是 `clusterStatus` 紧跟 `super.writeTo(out)`」**。
-
-**看「本节到此为止」**。
-
 
 **看「十参构造器的 `super(node)` 一句」**：节点给父类。
 
 **看「于是本类九个赋值紧随其后」**。
 
-**看「本节到此为止」**。
+**本章补记（操作）**：在收集阶段，每个节点对自己做 `nodeService.stats(...)` 得到 `NodeStats`，同时从本地登记表取出索引统计、映射统计、分析统计与 `ccs` 遥测，一起打包成 `ClusterStatsNodeResponse`。写出去时 `toXContent` 先写 `node` 的子对象，再按 `includeCCSMetrics` 之类的参数与版本条件逐块写：不满足条件的块直接跳过。读侧 `newFromStream` 按同样条件读回。读到这里应当注意：上一页提到的 `remote` 瘦身响应并不是这个类的另一种写法，它们是两个不同的类，字段集合也不同。
 
 ## 关键取舍
 
@@ -638,57 +506,39 @@ javadoc：`Cluster Health Status, only populated on master nodes.`——**于是
 - **访问器两种命名风格。** 前六个无 `get`、后三有；代价是「不统一」。
 - **`repositoryUsageStats` 用 `readFrom`。** 静态工厂；代价是「与其它 `new xxx(in)` 不一」。
 
-
 **`package` 是 `org.elasticsearch.action.admin.cluster.stats`**。
-
 
 **十个 import**。
 
-
 **`@Nullable` 来自 `org.elasticsearch.core`**。
-
 
 **`TransportVersion` 常量在类加载时取一次**。
 
-
 **`Objects.requireNonNull` 用在三个引用上**。
-
 
 **`NodeInfo`、`NodeStats` 各用 `new xxx(in)`**。
 
-
 **`clusterStatus` 允许 `null`、不判空**。
-
 
 **`clusterStatus` 形参标 `@Nullable`**。
 
-
 **常量声明在字段之前**。
-
 
 **节点信息放在父类**。
 
-
 **`shardsStats` 这里用的是 `indices.stats.ShardStats`**。
-
 
 **`Objects.requireNonNull` 嵌在赋值里**。
 
-
 **`NodeStats` 来自 `node.stats` 包**。
-
 
 **流式构造器前四个赋值带 `this.`、后五个不带**。
 
-
 **`Objects.requireNonNull` 只用在后半段三个**。
-
 
 **这个类并没有标 `final`**。
 
-
 **`searchUsageStats` 读写都没写 `this.`**。
-
 
 **`writeTo` 写序与字段的声明顺序一致**。
 

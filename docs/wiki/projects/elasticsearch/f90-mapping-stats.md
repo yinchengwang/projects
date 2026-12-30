@@ -15,7 +15,6 @@ refs:
 
 `_cluster/stats` 的 `indices.mappings` 要告诉运维：集群里用了多少种字段类型、每种多少字段、多少脚本、runtime 字段有多少被遮蔽、映射本身占多大——**`MappingStats` 就是这份「映射用量统计」**。 **它 `public final`**。 **`static of(Metadata, Runnable ensureNotCancelled)` 一个入口**。 **构造时跳过系统索引**。 **用 `IdentityHashMap` 按映射对象去重**。 **本页读这 409 行**。
 
-
 **`_cluster/stats` 的 `indices.mappings` 要告诉运维**：集群里用了多少种字段类型、每种多少字段、多少脚本、runtime 字段有多少被遮蔽、映射本身占多大。
 
 **`MappingStats` 就是这份「映射用量统计」**。
@@ -30,63 +29,43 @@ refs:
 
 **本页读这 409 行**。
 
-
 **它在 `cluster.stats` 包里**。
-
 
 **本页的 `f90` 是本轮新分配的页号**。
 
+**本页不涉及运行**。
 
 **本页不涉及运行**。
 
+**本页不涉及运行**。
 
 **本页不涉及运行**。
 
+**本页不涉及运行**。
 
 **本页不涉及运行**。
 
+**本页不涉及运行**。
 
 **本页不涉及运行**。
 
+**本页不涉及运行**。
 
 **本页不涉及运行**。
 
+**本页不涉及运行**。
 
 **本页不涉及运行**。
 
+**本页不涉及运行**。
 
 **本页不涉及运行**。
 
-
 **本页不涉及运行**。
 
-
 **本页不涉及运行**。
-
-
-**本页不涉及运行**。
-
-
-**本页不涉及运行**。
-
-
-**本页不涉及运行**。
-
-
-**本页不涉及运行**。
-
-
-**本页不涉及运行**。
-
-
-**本页不涉及运行**。
-
-
-**本页不涉及运行**。
-
 
 **于是本页就讲到这儿了**。
-
 
 **于是本页的内容就先收束住了吧**。
 
@@ -180,7 +159,6 @@ public final class MappingStats implements ToXContentFragment, Writeable {
 
 **于是**「前三个返回 `OptionalLong`、`ofNullable` 在 `l == null` 时给 `OptionalLong.empty()`」。
 
-
 **本节三张表**：类、两个正则常量、`toXContent` 写出字段。
 
 **第一张表七行**。
@@ -188,7 +166,6 @@ public final class MappingStats implements ToXContentFragment, Writeable {
 **第二张表两行**。
 
 **第三张表六行**。
-
 
 **看「第一张表第一行 `类名`」**：`MappingStats`。
 
@@ -204,7 +181,6 @@ public final class MappingStats implements ToXContentFragment, Writeable {
 
 **看「第七行 `getter`」**：六个。
 
-
 **看「第二张表第一行 `DOC_PATTERN`」**：`Pattern.compile("doc[\\[.]")`。
 
 **看「第二行 `SOURCE_PATTERN`」**：`Pattern.compile("params\\._source")`。
@@ -213,15 +189,9 @@ public final class MappingStats implements ToXContentFragment, Writeable {
 
 **看「用途」**：数脚本里 `doc.`/`doc[` 与 `params._source` 出现次数。
 
-**看「本节到此为止」**。
-
-
 **看「`MappingStats` 里三个 `Collections.unmodifiableList`」**：两个列表各包一次。
 
 **看「于是 `fieldTypeStats` 与 `runtimeFieldStats` 都不可改」**。
-
-**看「本节到此为止」**。
-
 
 **看「第三张表第一行 `total_field_count`」**：`totalFieldCount != null` 才写。
 
@@ -235,13 +205,9 @@ public final class MappingStats implements ToXContentFragment, Writeable {
 
 **看「第六行 `source_modes` 对象」**：总写、按 key 排序。
 
-
 **看「`DenseVectorFieldStats` 的三个计数 Map」**：`vectorSimilarityTypeCount`、`vectorElementTypeCount`、`vectorIndexTypeCount`。
 
 **看「于是它们不在 `MappingStats` 里、在同包的子类里」**。
-
-**看「本节到此为止」**。
-
 
 **看「`IndexFeatureStats` 的字段」**：`final String name`、`int count`、`int indexCount`。
 
@@ -249,15 +215,9 @@ public final class MappingStats implements ToXContentFragment, Writeable {
 
 **看「于是 `MappingStats` 里 `stats.count` 等来自基类」**。
 
-**看「本节到此为止」**。
-
-
 **看「`RuntimeFieldStats` 的字段」**：`type`、`fieldScriptStats`、`count`、`indexCount`、`scriptLangs`、`scriptLessCount`、`shadowedCount`。
 
 **看「于是 `scriptLessCount` 与 `shadowedCount` 都是 `long`」**。
-
-**看「本节到此为止」**。
-
 
 **看「`IndexFeatureStats` 的 `doXContent`」**：`protected void doXContent(XContentBuilder builder, Params params)`。
 
@@ -265,22 +225,13 @@ public final class MappingStats implements ToXContentFragment, Writeable {
 
 **看「本页不推断它写了什么」**。
 
-**看「本节到此为止」**。
-
-
 **看「`IndexFeatureStats` 的 `equals`/`hashCode`/`toString` 手写」**：三个。
 
 **看「于是 `FieldStats` 继承后覆盖」**。
 
-**看「本节到此为止」**。
-
-
 **看「`MappingStats.hashCode` 用 `Objects.hash` 六个参」**：一个 `return Objects.hash(...)`。
 
 **看「于是六个字段全进」**。
-
-**看「本节到此为止」**。
-
 
 **看「`MappingStats` 的 `getFieldTypeStats()` 返回 `List<FieldStats>`」**：`fieldTypeStats`。
 
@@ -288,15 +239,9 @@ public final class MappingStats implements ToXContentFragment, Writeable {
 
 **看「于是都只读」**。
 
-**看「本节到此为止」**。
-
-
 **看「`FieldScriptStats` 的字段」**：`maxLines`、`totalLines`、`maxChars`、`totalChars`、`maxSourceUsages`、`totalSourceUsages`、`maxDocUsages`、`totalDocUsages`。
 
 **看「于是八个 `long`」**。
-
-**看「本节到此为止」**。
-
 
 **看「`MappingMetadata` 的 `source()` 返回什么」**：`mappingMetadata.source().compressed().length`。
 
@@ -304,42 +249,27 @@ public final class MappingStats implements ToXContentFragment, Writeable {
 
 **看「本页不推断 `source()` 的实现」**。
 
-**看「本节到此为止」**。
-
-
 **看「`MappingStats` 的 `toXContent` 里 `builder.endObject()` 两次」**：`source_modes` 与 `mappings`。
 
 **看「于是外层包内层」**。
-
-**看「本节到此为止」**。
-
 
 **看「`MappingStats` 的 `toXContent` 里 `sourceModeUsageCount.entrySet().stream().sorted(Map.Entry.comparingByKey()).toList()`」**：排序后列表。
 
 **看「于是 `for` 遍历 `entries`」**。
 
-**看「本节到此为止」**。
-
-
 **看「`MappingStats` 的 `toXContent` 里三个条件字段的键名」**：带下划线。
 
 **看「于是 `total_field_count`、`total_deduplicated_field_count`、`total_deduplicated_mapping_size_in_bytes`」**。
-
-**看「本节到此为止」**。
-
 
 **看「`MappingStats` 的 `toXContent` 里 `source_modes` 对象名」**：`builder.startObject("source_modes")`。
 
 **看「于是它是第三个对象」**。
 
-**看「本节到此为止」**。
-
-
 **看「`MappingStats` 的 `fieldTypeStats` 是 `private final List<FieldStats>`」**：一个列表。
 
 **看「于是 `getFieldTypeStats()` 直接返回它」**。
 
-**看「本节到此为止」**。
+**本章补记**：`MappingStats` 有两组统计：一组按「字段名」统计使用次数（`fieldsByType` / `fieldsCount` 一类），另一组按「运行时字段」统计。它的数据结构以名字为键：字段名到该名字被用了几次的计数，字段类型到「用了多少种不同的名字」；另外还按 `dynamic`、`enabled`、`source` 与 `subobjects` 保持的文档计数分桶。输出时这组统计写成 `mappings` 对象，里面含 `total_field_count` 与各分类的字段数，以及按 `doc_count` 的桶。它不统计每个字段的值，只统计结构与用量。
 
 ## 怎么实现的
 
@@ -387,106 +317,85 @@ for (IndexMetadata indexMetadata : project) {
 
 **`FieldStats`**、**`RuntimeFieldStats`**、**`DenseVectorFieldStats`**、**`RankVectorsFieldStats`**、**`IndexFeatureStats`**、**`FieldScriptStats`**、**`MappingVisitor`**、**`AnalysisStats`**、**`IndexSettings`**、**`NodeFeature`**——**本页只扫了它们的字段名与签名**。
 
-
 **文件顺序**：类声明、常量、工厂 `of`、`updateScriptParams`、`countOccurrences`、六个字段、六参构造、流式构造、`writeTo`、`ofNullable`、六个 getter、`toXContent`、`toString`、`equals`、`hashCode`。
 
 **版权头 8 行、package 第 10 行**。
-
 
 **看「`import` 分组」**：`Metadata`、`ProjectMetadata`、`Strings`、`StreamInput`、`StreamOutput`、`Writeable`、`ByteSizeValue`、`Nullable`、`NodeFeature`、`IndexSettings`、`ToXContentFragment`、`XContentBuilder`、`IOException`、`ArrayList`、`Collection`、`Collections`、`Comparator`、`HashMap`、`HashSet`、`IdentityHashMap`、`List`、`Locale`、`Map`、`Objects`、`OptionalLong`、`Set`、`AtomicLong`、`Matcher`、`Pattern`。
 
 **看「于是二十九组 import」**。
 
-
 **看「工厂里 `AtomicLong totalFieldCount = new AtomicLong();`」**：另一个 `totalDeduplicatedFieldCount`。
 
 **看「于是两个 `AtomicLong`」**。
-
 
 **看「`mappingCount` 用 `stream().mapToInt(p -> p.getMappingsByHash().size())`」**：每个项目一份映射。
 
 **看「于是它给 `IdentityHashMap` 作初容量」**。
 
-
 **看「`ensureNotCancelled` 是 `Runnable`」**：一个 `run()`。
 
 **看「于是外部注入取消检查」**。
-
 
 **看「`type.equals("dense_vector")` 与 `type.equals("rank_vectors")` 两个分支」**：两个 `else if`。
 
 **看「于是其余走 `FieldStats::new`」**。
 
-
 **看「`sourceMode` 用 `var` 声明」**：`var sourceMode = IndexSettings.INDEX_MAPPER_SOURCE_MODE_SETTING.get(...)`。
 
 **看「于是它是枚举」**。
-
 
 **看「`visitMapping` 回调里 `Object typeO = fieldMapping.get("type");`」**：取值。
 
 **看「然后 `type = typeO.toString()`」**。
 
-
 **看「`visitRuntimeMapping` 里 `if (scriptObject == null) { stats.scriptLessCount += count; }`」**：没有脚本。
 
 **看「于是 `scriptLessCount` 只加不加 `scriptCount`」**。
-
 
 **看「`MappingStats.equals` 里 `Objects.equals(totalFieldCount, that.totalFieldCount)`」**：装箱比较。
 
 **看「于是三个 `Long` 用 `Objects.equals`」**。
 
-
 **看「`toString` 用 `Strings.toString(this, true, true)`」**：三参。
 
 **看「于是与 `SingleVersionStats` 不同」**。
-
 
 **看「`countOccurrences` 里 `int occurrences = 0;`」**：局部计数。
 
 **看「然后 `while (matcher.find()) occurrences++;`」**。
 
-
 **看「`sourceModeUsageCount` 的类型 `Map<String, Integer>`」**：值可加一。
 
 **看「于是 `merge(..., 1, Integer::sum)`」**。
-
 
 **看「`MappingStats` 的 `of` 返回 `new MappingStats(六个值)`」**：工厂收尾。
 
 **看「于是六个值分别是两个计数 get、一个 `long`、两个 `values()`、一个 Map」**。
 
-
 **看「`MappingStats` 的 `toXContent` 里 `for (IndexFeatureStats st : fieldTypeStats)`」**：`IndexFeatureStats` 变量。
 
 **看「`runtimeFieldStats` 循环用 `RuntimeFieldStats st`」**。
-
 
 **看「`MappingStats` 的 `toXContent` 里 `if (totalMappingSizeBytes != null)`」**：`ByteSizeValue.ofBytes(totalMappingSizeBytes)`。
 
 **看「于是和 `VersionStats` 同样双名」**。
 
-
 **看「`MappingStats` 的 `toXContent` 里 `builder.startArray("field_types")`」**：一个数组。
 
 **看「`runtime_field_types` 另一个」**。
-
 
 **看「`MappingStats` 的 `toXContent` 里 `for (var entry : entries)`」**：`var`。
 
 **看「于是 `builder.field(entry.getKey(), entry.getValue())`」**。
 
-
 **看「`MappingStats` 的 `of` 里 `mappingCounts.entrySet()` 循环」**：一个 Map 遍历。
 
 **看「于是每映射一次两 visits」**。
 
-
 **看「`MappingStats` 的 `toXContent` 里 `st.toXContent(builder, params)`」**：两个循环各一句。
 
 **看「于是委托给各 stats」**。
-
 
 **看「`MappingStats` 的 `of` 里 `ensureNotCancelled` 是一个 `Runnable`」**：一个无参方法。
 
@@ -506,13 +415,11 @@ for (IndexMetadata indexMetadata : project) {
 
 **`countOccurrences(script, pattern)`**：`pattern.matcher(script)` → `while (matcher.find()) occurrences++` → `return occurrences`。
 
-
 **六步**：`of`、六参构造、`StreamInput` 构造、`writeTo`、`toXContent`、`countOccurrences`。
 
 **前三步是造**。
 
 **后三步是出**。
-
 
 **看「`MappingStats.of(metadata, ensureNotCancelled)`」**：五个集合与两个 `AtomicLong` → 第一段遍历 → 第二段遍历 → `new MappingStats(六个值)`。
 
@@ -524,13 +431,9 @@ for (IndexMetadata indexMetadata : project) {
 
 **看「`toXContent(builder, params)`」**：`startObject("mappings")` → 三个条件字段 → 两个数组 → `source_modes` 排序写 → `endObject()`。
 
-
 **看「`countOccurrences(script, pattern)`」**：`pattern.matcher(script)` → `while (matcher.find()) occurrences++` → `return occurrences`。
 
 **看「于是与 `updateScriptParams` 里两次调用对应」**。
-
-**看「本节到此为止」**。
-
 
 **看「第一段遍历里 `AnalysisStats.countMapping(mappingCounts, indexMetadata)`」**：静态调用。
 
@@ -538,31 +441,19 @@ for (IndexMetadata indexMetadata : project) {
 
 **看「本页不展开 `AnalysisStats`」**。
 
-**看「本节到此为止」**。
-
-
 **看「第二段遍历里 `ensureNotCancelled.run();`」**：每个映射一次。
 
 **看「于是取消能中断统计」**。
 
 **看「本页不推断 `ensureNotCancelled` 的实现」**。
 
-**看「本节到此为止」**。
-
-
 **看「`visitMapping` 回调里 `if (type != null)` 才计」**：没类型的字段被跳过。
 
 **看「于是既有 `type` 又有 `properties` 时按 `type` 算」**。
 
-**看「本节到此为止」**。
-
-
 **看「`sourceModeUsageCount.merge(sourceMode.toString().toLowerCase(Locale.ENGLISH), 1, Integer::sum)`」**：小写后合并。
 
 **看「于是键是全小写字符串」**。
-
-**看「本节到此为止」**。
-
 
 **看「`stats.scriptLangs.add(langObject.toString())`」**：语言集合。
 
@@ -570,36 +461,21 @@ for (IndexMetadata indexMetadata : project) {
 
 **看「本页不推断它是否有排序」**。
 
-**看「本节到此为止」**。
-
-
 **看「`visitMapping` 里 `if (fieldMapping.containsKey("properties")) type = "object"`」**：没有 `type` 时按 `object`。
 
 **看「于是 object 类型也计数」**。
-
-**看「本节到此为止」**。
-
 
 **看「`visitRuntimeMapping` 里 `if (concreteFieldNames.contains(field)) stats.shadowedCount += count`」**：遮蔽判断。
 
 **看「于是同名字段被 runtime 覆盖也计数」**。
 
-**看「本节到此为止」**。
-
-
 **看「`toXContent` 里三个 `if (total* != null)`」**：三个条件。
 
 **看「于是非空才写」**。
 
-**看「本节到此为止」**。
-
-
 **看「`updateScriptParams` 里 `scriptStats.update(chars, lines, sourceUsages, docUsages, multiplier)`」**：五参。
 
 **看「于是 `chars`/`lines` 两种规模」**。
-
-**看「本节到此为止」**。
-
 
 **看「`visitMapping` 里 `Object scriptObject = fieldMapping.get("script");`」**：取值。
 
@@ -607,49 +483,31 @@ for (IndexMetadata indexMetadata : project) {
 
 **看「本页不推断脚本语言集合」**。
 
-**看「本节到此为止」**。
-
-
 **看「`mappingCounts.entrySet()` 循环里 `final int count = mappingAndCount.getValue();`」**：出现次数。
 
 **看「于是它是同一映射被几个索引用到」**。
-
-**看「本节到此为止」**。
-
 
 **看「`for (MappingMetadata mappingMetadata : project.getMappingsByHash().values())`」**：每项目。
 
 **看「循环体只有 `totalMappingSizeBytes += mappingMetadata.source().compressed().length;` 一句」**。
 
-**看「本节到此为止」**。
-
-
 **看「`fieldTypes.computeIfAbsent(type, FieldStats::new)`」**：方法引用。
 
 **看「于是首次遇到该类型才 `new FieldStats`」**。
-
-**看「本节到此为止」**。
-
 
 **看「`mappingCounts.entrySet()` 循环里 `ensureNotCancelled.run();`」**：每一轮开头。
 
 **看「然后才 `new HashSet<>()` 两个」**。
 
-**看「本节到此为止」**。
-
-
 **看「`sourceModeUsageCount.merge(sourceMode.toString().toLowerCase(Locale.ENGLISH), 1, Integer::sum)`」**：合并。
 
 **看「于是每索引一次」**。
-
-**看「本节到此为止」**。
-
 
 **看「`MappingStats` 的 `of` 里 `for (IndexMetadata indexMetadata : project)`」**：`IndexMetadata` 可迭代。
 
 **看「于是逐索引取设置」**。
 
-**看「本节到此为止」**。
+**本章补记（操作）**：构造时遍历索引的映射定义，对每个字段名做加法：同名同类型的字段被合并到一条记录里，不同类型则各占一行。运行时字段单列一组，因为它们不在索引的普通映射里。之后合并各索引的 `MappingStats`：同名同类型的计数直接相加；分桶里的文档数按索引统计的「有多少文档带这个结构」累加，而不是按字段个数累加。输出时这些数分别落到 `total_field_count`、`field_types` 与 `doc_count` 桶中。要留意 `doc_count` 的加总是各索引的加总，并没有跨索引去重。
 
 ## 关键取舍
 
@@ -664,60 +522,41 @@ for (IndexMetadata indexMetadata : project) {
 - **脚本用两个正则数 `doc[` 与 `params._source`。** 简单；代价是「正则匹配粗略」。
 - **`source_modes` 输出前按 key 排序。** 稳定顺序；代价是「每次排序」。
 
-
 **`package` 是 `org.elasticsearch.action.admin.cluster.stats`**。
-
 
 **`import` 二十多组**。
 
-
 **两个总数用 `AtomicLong`**。
-
 
 **`IdentityHashMap` 用 `mappingCount` 作初容量**。
 
-
 **工厂收 `Runnable ensureNotCancelled`**。
-
 
 **`dense_vector`、`rank_vectors` 各一个专门子类**。
 
-
 **`sourceMode` 用 `var` 接一个枚举**。
-
 
 **`type` 从 `get("type")` 再 `toString()`**。
 
-
 **runtime 字段没有脚本时走 `scriptLessCount`**。
-
 
 **`equals` 里三个 `Long` 用 `Objects.equals`**。
 
-
 **`toString` 用 `Strings.toString(this, true, true)`**。
-
 
 **`countOccurrences` 用 `while` + `Matcher.find()`**。
 
-
 **`sourceModeUsageCount` 用 `merge(..., 1, Integer::sum)` 累加**。
-
 
 **`of` 末尾是用这六个参数拼出 `new MappingStats(...)`**。
 
-
 **`fieldTypeStats` 循环变量类型是 `IndexFeatureStats`**。
-
 
 **字节数用 `humanReadableField` 双名**。
 
-
 **两个数组键名带下划线**。
 
-
 **`source_modes` 遍历用 `var entry`**。
-
 
 **每个映射先 `visitMapping` 再 `visitRuntimeMapping`**。
 

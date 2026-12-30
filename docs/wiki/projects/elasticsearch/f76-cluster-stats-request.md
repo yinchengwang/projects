@@ -15,7 +15,6 @@ refs:
 
 `_cluster/stats` 这类请求需要一个请求对象——**`ClusterStatsRequest` 就是它**：**它 `extends BaseNodesRequest`、带三个 `private final boolean` 字段**。 **三个构造器互相委托、最后走到 `super(nodesIds)`**。 **还有两个静态工厂与一个 `createTask` 覆写**。 **本页读这 86 行**。
 
-
 **`_cluster/stats` 这类请求需要一个请求对象**。
 
 **`ClusterStatsRequest` 就是它**：`extends BaseNodesRequest`、带三个 `private final boolean` 字段。
@@ -26,61 +25,43 @@ refs:
 
 **本页读这 86 行**。
 
-
 **它在 `cluster.stats` 包里**。
-
 
 **本页的 `f76` 是本轮新分配的页号**；上一页 `f75` 讲的是 `ClusterStatsFeatures`。
 
-
 **它与 `ClusterStatsFeatures` 同包**。
-
 
 **它没有 `@SuppressWarnings`**。
 
-
 **本页不涉及运行**。
-
 
 **于是本页围绕一个请求类展开**。
 
 **它的重点是构造器怎么链、字段怎么赋**。
 
-
 **它有 86 行**。
-
 
 **它不实现 `Writeable`**：没读也没看到。
 
-
 **它在 `cluster.stats` 包里**。
-
 
 **首图里的四步只是示意**。
 
-
 **本页不涉及运行**。
 
-
 **它只有 86 行**。
-
 
 **于是它是一个简单的数据载体**。
 
 **加几个工厂与任务覆写**。
 
-
 **本页不涉及运行**。
-
 
 **它也没有 `status()` 这样的方法**。
 
-
 **这一节关于它的介绍到此为止**。
 
-
 **本页不涉及运行**。
-
 
 **于是本页就一笔到此**。
 
@@ -156,7 +137,6 @@ public ClusterStatsRequest(boolean doRemotes, boolean isCPS, String... nodesIds)
 
 **于是**「`doRemotes()` 不带 `is` 前缀、两个 `is*` 带」。
 
-
 **本节三张表**：本类、三个字段、三个 getter。
 
 **第一张表五行**。
@@ -164,7 +144,6 @@ public ClusterStatsRequest(boolean doRemotes, boolean isCPS, String... nodesIds)
 **第二张表三行**。
 
 **第三张表三行**。
-
 
 **看「第一张表第一行 `类名`」**：`ClusterStatsRequest`。
 
@@ -176,7 +155,6 @@ public ClusterStatsRequest(boolean doRemotes, boolean isCPS, String... nodesIds)
 
 **看「第五行 `方法`」**：3 构造器 + 2 静态工厂 + `createTask` + 3 getter。
 
-
 **看「第二张表第一行 `doRemotes`」**：javadoc `Should the remote cluster stats be included in the response.`、主构造器 `this.doRemotes = doRemotes;`。
 
 **看「第二行 `remoteStats`」**：javadoc `Return stripped down stats for remote clusters.`、主构造器 `this.remoteStats = false;`。
@@ -184,7 +162,6 @@ public ClusterStatsRequest(boolean doRemotes, boolean isCPS, String... nodesIds)
 **看「第三行 `isCPS`」**：javadoc `Are we dealing with CPS environment? In CPS, we do not display MRT stats.`、主构造器 `this.isCPS = isCPS;`。
 
 **看「表下那句『`remoteStats` javadoc 说返回远程集群精简统计、但构造器总设 `false`』」**。
-
 
 **看「`createTask` 的签名」**：`public Task createTask(long id, String type, String action, TaskId parentTaskId, Map<String, String> headers)`。
 
@@ -196,7 +173,6 @@ public ClusterStatsRequest(boolean doRemotes, boolean isCPS, String... nodesIds)
 
 **看「第二个 `""` 是描述」**。
 
-
 **看「第三张表第一行 `doRemotes()`」**：`return doRemotes;`。
 
 **看「第二行 `isRemoteStats()`」**：`return remoteStats;`。
@@ -204,7 +180,6 @@ public ClusterStatsRequest(boolean doRemotes, boolean isCPS, String... nodesIds)
 **看「第三行 `isCPS()`」**：`return isCPS;`。
 
 **看「于是表里三行与三字段一一对应」**。
-
 
 **看「第二张表下那句『字段 javadoc 三行』」**：每行引原文。
 
@@ -216,7 +191,6 @@ public ClusterStatsRequest(boolean doRemotes, boolean isCPS, String... nodesIds)
 
 **看「表里中文只是说明」**。
 
-
 **看「`BaseNodesRequest` 的 `super(nodesIds)` 一行」**：父类构造器接收可变参数。
 
 **看「于是 `ClusterStatsRequest` 不自己存 `nodesIds`」**。
@@ -227,7 +201,6 @@ public ClusterStatsRequest(boolean doRemotes, boolean isCPS, String... nodesIds)
 
 **看「表里 `父类` 行写的正是这个」**。
 
-
 **看「第一张表里 `方法` 一行写的」**：3 构造器 + 2 静态工厂 + `createTask` + 3 getter。
 
 **看「于是共 9 个方法」**。
@@ -235,7 +208,6 @@ public ClusterStatsRequest(boolean doRemotes, boolean isCPS, String... nodesIds)
 **看「表里只列了总述」**。
 
 **看「逐项在下面两表」**。
-
 
 **看「第三张表里 `isRemoteStats()` 的方法名」**：带 `is` 前缀、但字段叫 `remoteStats`。
 
@@ -247,7 +219,6 @@ public ClusterStatsRequest(boolean doRemotes, boolean isCPS, String... nodesIds)
 
 **看「表里如实抄」**。
 
-
 **看「`newServerlessRequest` 与 `newRemoteClusterStatsRequest` 的返回类型」**：都是 `ClusterStatsRequest`。
 
 **看「两者都是 `public static`」**。
@@ -255,7 +226,6 @@ public ClusterStatsRequest(boolean doRemotes, boolean isCPS, String... nodesIds)
 **看「于是可静态调用」**。
 
 **看「本页不推断它们何时被使用」**。
-
 
 **看「三个字段的声明是否在同一处」**：连续三块、每块带 javadoc。
 
@@ -265,7 +235,6 @@ public ClusterStatsRequest(boolean doRemotes, boolean isCPS, String... nodesIds)
 
 **看「表里按字段顺序列」**。
 
-
 **看「本节第一张表为何不列 `nodesIds` 字段」**：它不在本类。
 
 **看「`nodesIds` 只作构造器形参、传给 `super`」**。
@@ -274,13 +243,11 @@ public ClusterStatsRequest(boolean doRemotes, boolean isCPS, String... nodesIds)
 
 **看「表里只列三个布尔字段」**。
 
-
 **再看「本表的列数」**：`项` 与 `值` 两列。
 
 **看「第二、第三张表也是」**。
 
 **看「于是三张表风格一致」**。
-
 
 **再看「`createTask` 的五个形参类型」**：`long`、`String`、`String`、`TaskId`、`Map<String, String>`。
 
@@ -288,13 +255,11 @@ public ClusterStatsRequest(boolean doRemotes, boolean isCPS, String... nodesIds)
 
 **看「分别是 `type` 与 `action`」**。
 
-
 **再看「本节里 `doRemotes` 的 javadoc」**：`Should the remote cluster stats be included in the response.`。
 
 **看「它是一句疑问句形式的说明」**。
 
 **看「原文照引」**。
-
 
 **再看「本节第三张表里 `isCPS()` 的返回」**：`return isCPS;`。
 
@@ -302,12 +267,13 @@ public ClusterStatsRequest(boolean doRemotes, boolean isCPS, String... nodesIds)
 
 **看「于是三 getter 都一行」**。
 
-
 **再看「本节里 `createTask` 的修饰符」**：`public`、`@Override`。
 
 **看「没有 `static`」**。
 
 **看「于是是实例方法」**。
+
+**本章补记（小补）**：`ClusterStatsRequest` 与 `ClusterStatsRequestBuilder` 里都有同一个 `includeCCSMetrics` 布尔，二者默认都为 `true`。其余几个开关——`useAllNodes`、`includeNodesStats`、`includeShardsStats`——同样都是简单布尔，没有复杂结构。
 
 ## 怎么实现的
 
@@ -331,89 +297,71 @@ public ClusterStatsRequest(boolean doRemotes, boolean isCPS, String... nodesIds)
 
 **`BaseNodesRequest`**、**`CancellableTask`**、**`ClusterStatsAction` 怎么用它**、**`newRemoteClusterStatsRequest()` 的调用方**——**本页没读**；只读了这一个文件。
 
-
 **文件顺序**：doc、类声明、三字段、三条构造器、两静态工厂、`createTask`、两静态工厂、三 getter。
 
 **版权头 8 行、package 第 10 行、import 四行**。
-
 
 **看「`import` 四行」**：`BaseNodesRequest`、`CancellableTask`、`Task`、`TaskId`、`Map`。
 
 **看「实际上五个 import」**。
 
-
 **看「`super(nodesIds)` 在第一条语句」**：然后才赋字段。
 
 **看「于是父类先就位」**。
-
 
 **看「第三个构造器的最后一行 `this.isCPS = isCPS;`」**：依次赋三个字段。
 
 **看「于是顺序 `doRemotes`、`remoteStats`、`isCPS`」**。
 
-
 **看「三个 getter 分别在三个字段之后」**：`doRemotes()`、`isRemoteStats()`、`isCPS()`。
 
 **看「前两个与各自的 javadoc 在一起」**。
-
 
 **看「类的 javadoc」**：`A request to get cluster level stats.`。
 
 **看「只有这一行」**。
 
-
 **看「`ClusterStatsRequest` 没有字段初始化表达式」**：都在构造器里赋。
 
 **看「三个字段都是 blank final」**。
-
 
 **看「`createTask` 前有 `@Override`」**：覆写父类方法。
 
 **看「返回类型 `Task`」**。
 
-
 **看「`createTask` 的 `""` 实参」**：`CancellableTask` 的 `description` 位置。
 
 **看「本页不推断它的含义」**。
-
 
 **看「`ClusterStatsRequest` 没有 `serialVersionUID` 之类」**：它不是 `Serializable`。
 
 **看「于是不涉及」**。
 
-
 **看「源码里构造器与工厂的顺序」**：三构造器 → `newServerlessRequest` → `createTask` → `newRemoteClusterStatsRequest` → 两 javadoc → getter。
 
 **看「于是工厂夹在中间」**。
-
 
 **看「`ClusterStatsRequest` 的两个 `new` 工厂都 `return new ClusterStatsRequest(...)`」**：不调 `super`。
 
 **看「于是靠委托」**。
 
-
 **看「`ClusterStatsRequest` 的类声明行」**：`public class ClusterStatsRequest extends BaseNodesRequest {`。
 
 **看「没有 `final`」**。
-
 
 **再看「`ClusterStatsRequest` 的 `import` 里 `CancellableTask` 的来源」**：`org.elasticsearch.tasks`。
 
 **看「`TaskId` 也是」**。
 
-
 **再看「`ClusterStatsRequest` 里 `Map` 的泛型」**：只有 `createTask` 形参用 `Map<String, String>`。
 
 **看「于是 `import java.util.Map`」**。
 
-
 **再看「`ClusterStatsRequest` 的 `createTask` 描述实参是空字符串字面量」**：`""`。
-
 
 **再看「本类有没有 `static` 块」**：没有。
 
 **看「有没有字段初始化表达式」**：没有。
-
 
 **再看「本类有没有覆写 `toString`/`equals`/`hashCode`」**：没有。
 
@@ -437,13 +385,11 @@ public ClusterStatsRequest(boolean doRemotes, boolean isCPS, String... nodesIds)
 
 **`createTask(...)`**：返回 `CancellableTask`、描述 `""`。
 
-
 **七步**：`new` 两参、`new` 三参、`new` 带 `doRemotes`、两个工厂、`createTask`、两个 getter。
 
 **前三步是构造**。
 
 **后面是工厂与任务**。
-
 
 **看「`new ClusterStatsRequest("n1","n2")`」**：→ `this(false, false, ["n1","n2"])` → `this(false, false, ["n1","n2"])` → `super(["n1","n2"])` → 三个字段赋值。
 
@@ -455,7 +401,6 @@ public ClusterStatsRequest(boolean doRemotes, boolean isCPS, String... nodesIds)
 
 **看「`new ClusterStatsRequest(true, "n1")`」**：`doRemotes=true`、其余两个 `false`。
 
-
 **看「`newServerlessRequest(nodeIds)`」**：`doRemotes=false`、`isCPS=true`、`remoteStats=false`。
 
 **看「`newRemoteClusterStatsRequest()`」**：三个布尔全 `false`。
@@ -463,7 +408,6 @@ public ClusterStatsRequest(boolean doRemotes, boolean isCPS, String... nodesIds)
 **看「`createTask(...)`」**：返回 `CancellableTask`、描述 `""`。
 
 **看「本页不展开 `CancellableTask`」**。
-
 
 **看「本节第一个 `new` 的实参」**：`nodesIds` 是 `String...`、可传零个或多个。
 
@@ -473,15 +417,11 @@ public ClusterStatsRequest(boolean doRemotes, boolean isCPS, String... nodesIds)
 
 **看「javadoc 说 `If none are passed, stats based on all nodes will be returned.`」**。
 
-
 **看「本节里 `new ClusterStatsRequest(true, "n1")`」**：第二构造器接 `doRemotes=true`、`nodesIds=["n1"]` → `this(true, false, ["n1"])` → 主构造器。
 
 **看「于是 `isCPS` 被设成 `false`」**。
 
 **看「`doRemotes()` 返回 `true`」**。
-
-**看「本节到此为止」**。
-
 
 **看「本节开头那个 `new ClusterStatsRequest("n1","n2")`」**：它走第一构造器、两个 `false` 一路传下去。
 
@@ -491,9 +431,6 @@ public ClusterStatsRequest(boolean doRemotes, boolean isCPS, String... nodesIds)
 
 **看「本页不展开 `BaseNodesRequest` 构造」**。
 
-**看「本节到此为止」**。
-
-
 **看「本节里 `new ClusterStatsRequest()` 无参」**：走第一构造器、`nodesIds` 为空数组。
 
 **看「于是三个布尔 `false`、节点列表空」**。
@@ -501,7 +438,6 @@ public ClusterStatsRequest(boolean doRemotes, boolean isCPS, String... nodesIds)
 **看「javadoc 说针对全部节点」**。
 
 **看「本页不推断实际怎么选节点」**。
-
 
 **看「本节里 `doRemotes()`」**：返回 `doRemotes` 字段。
 
@@ -511,7 +447,6 @@ public ClusterStatsRequest(boolean doRemotes, boolean isCPS, String... nodesIds)
 
 **看「于是三个 getter 只是读字段」**。
 
-
 **看「本节 `createTask` 那一步」**：`return new CancellableTask(id, type, action, "", parentTaskId, headers)`。
 
 **看「返回值声明为 `Task`」**。
@@ -519,7 +454,6 @@ public ClusterStatsRequest(boolean doRemotes, boolean isCPS, String... nodesIds)
 **看「于是调用方可当 `Task` 用」**。
 
 **看「本页不展开 `CancellableTask` 的取消」**。
-
 
 **看「本节里 `newServerlessRequest(String[] nodeIds)` 的形参类型」**：`String[]`、不是可变参数。
 
@@ -531,7 +465,6 @@ public ClusterStatsRequest(boolean doRemotes, boolean isCPS, String... nodesIds)
 
 **看「只照源码」**。
 
-
 **看「本节里 `doRemotes()` 那一步」**：返回字段 `doRemotes`。
 
 **看「它不改任何东西」**。
@@ -539,7 +472,6 @@ public ClusterStatsRequest(boolean doRemotes, boolean isCPS, String... nodesIds)
 **看「于是 getter 无副作用」**。
 
 **看「`isCPS()` 同理」**。
-
 
 **看「本节里 `isCPS()` 那一步」**：返回 `isCPS`。
 
@@ -549,20 +481,17 @@ public ClusterStatsRequest(boolean doRemotes, boolean isCPS, String... nodesIds)
 
 **看「本页不推断以后的版本会不会改」**。
 
-
 **再看「本节里的两个静态工厂」**：一个是 serverless、一个是 remote。
 
 **看「它们都造出 `ClusterStatsRequest`」**。
 
 **看「只是布尔组合不同」**。
 
-
 **再看「本节里 `createTask` 的实参 `""`」**：它占描述位置。
 
 **看「其他四个实参原样传」**。
 
 **看「本页不推断 `CancellableTask` 的其余逻辑」**。
-
 
 **再看「本节里 `doRemotes()`」**：返回布尔字段。
 
@@ -572,13 +501,11 @@ public ClusterStatsRequest(boolean doRemotes, boolean isCPS, String... nodesIds)
 
 **看「于是三个 getter 全是布尔」**。
 
-
 **再看「本节里 `new ClusterStatsRequest(true, "n1")` 的第三个实参」**：那是 `nodesIds`、不是 `isCPS`。
 
 **看「第二构造器只有两个参数」**。
 
 **看「于是三个实参里第一个是 `doRemotes`」**。
-
 
 **再看「本节里 `newRemoteClusterStatsRequest()` 的调用」**：没有实参。
 
@@ -586,26 +513,21 @@ public ClusterStatsRequest(boolean doRemotes, boolean isCPS, String... nodesIds)
 
 **看「三个布尔全 `false`」**。
 
-
 **再看「本节里 `new ClusterStatsRequest()` 与 `new ClusterStatsRequest("n1")`」**：都走第一构造器。
 
 **看「区别只在 `nodesIds` 长度」**。
 
 **看「于是布尔值相同」**。
 
-
 **再看「本节里 `createTask` 的调用时机」**：本页没读它何时被调。
 
 **看「只说了它的返回值」**。
-
 
 **再看「本节里 `doRemotes()` 的返回类型」**：`boolean`。
 
 **看「`isRemoteStats()` 与 `isCPS()`」**：同为 `boolean`。
 
 **看「于是三 getter 都是布尔」**。
-
-**看「本节到此为止」**。
 
 ## 关键取舍
 
@@ -618,54 +540,37 @@ public ClusterStatsRequest(boolean doRemotes, boolean isCPS, String... nodesIds)
 - **三个字段 `final`。** 构造后不变；代价是「无 setter」。
 - **类不 `final`。** 可继承；代价是「无」。
 
-
 **`package` 是 `org.elasticsearch.action.admin.cluster.stats`**。
-
 
 **五个 import 分两段**。
 
-
 **`super` 在最前**。
-
 
 **三字段赋值顺序与声明顺序一致**。
 
-
 **每个 getter 前附 javadoc**。
-
 
 **类 javadoc 只有一行**。
 
-
 **三个 `final` 字段都只在构造器里赋**。
-
 
 **`createTask` 返回类型声明为 `Task`**。
 
-
 **`createTask` 的描述留空**。
-
 
 **类不实现 `Serializable`**。
 
-
 **工厂方法与 `createTask` 交错**。
-
 
 **两个工厂都委托构造器**。
 
-
 **类不 `final`、可继承**。
-
 
 **`CancellableTask` 与 `TaskId` 都来自 `tasks` 包**。
 
-
 **`Map` 只在一处出现**。
 
-
 **这一节说的是本类自己不带静态块**。
-
 
 **不覆写 `toString`、`equals`、`hashCode`**。
 

@@ -15,7 +15,6 @@ refs:
 
 Elasticsearch 的 inplace resharding（分片拆分）里，协调节点按它看到的「可路由分片数」算一个摘要、随分片级请求送给分片。 **请求若是「可重试的 split-aware」，就能在读到一个过时的摘要时被重试、并被更新摘要**。 **`SplitAwareRequest` 是空标记；`RetryableSplitAwareRequest` 继承它并多两个方法**。 **本页读这两个接口与检查它们的地方**。
 
-
 **Elasticsearch 的 inplace resharding（分片拆分）里**。
 
 **协调节点按它看到的『可路由分片数』算一个摘要**、随分片级请求送给分片。
@@ -28,48 +27,33 @@ Elasticsearch 的 inplace resharding（分片拆分）里，协调节点按它�
 
 **本页读这两个接口与检查它们的地方**。
 
-
 **两个接口都在 `action` 包里**。
-
 
 **它与 `GetRequest`、`ExplainRequest`、`TermVectorsRequest` 不认识、但被它们实现**。
 
-
 **它没有实例字段**：接口无字段。
-
 
 **本页的 `f74` 是本轮新分配的页号**。
 
-
 **它与 `f65` 那页的 `ActionRequestValidationException` 没有直接关系**。
 
-
 **本页不涉及运行**。
-
 
 **它有 19 行（Retryable 版）**。
 
-
 **本页不涉及运行**。
-
 
 **它与 `TransportSingleShardAction` 的 `AsyncSingleAction` 配合**。
 
-
 **本页不涉及运行**。
 
-
 **本页不涉及运行**。
-
 
 **本页的 `f74` 是临时页号**。
 
-
 **本页不涉及运行**。
 
-
 **这两个接口都没有 `@Deprecated` 注解**。
-
 
 **这两个接口里都没有出现 `@SuppressWarnings` 这样的注解**。
 
@@ -140,7 +124,6 @@ public interface RetryableSplitAwareRequest extends SplitAwareRequest {
 
 **于是**「`RetryableSplitAwareRequest` 分支能重试、`else` 分支 `listener.onFailure(staleRequestException)`」。
 
-
 **本节三张表**：两个接口、实现者一览、检查点片段。
 
 **第一张表两行**。
@@ -148,7 +131,6 @@ public interface RetryableSplitAwareRequest extends SplitAwareRequest {
 **第二张表五行**。
 
 **第三张表三行**。
-
 
 **看「第一张表第一行 `SplitAwareRequest`」**：无方法、无父接口。
 
@@ -159,7 +141,6 @@ public interface RetryableSplitAwareRequest extends SplitAwareRequest {
 **看「第二行 `ExplainRequest`」**：`ToXContentObject`、`RetryableSplitAwareRequest`。
 
 **看「第三行 `TermVectorsRequest`」**：`RetryableSplitAwareRequest`。
-
 
 **看「第二张表第四行 `MultiTermVectorsShardRequest`」**：只 implements `SplitAwareRequest`。
 
@@ -173,7 +154,6 @@ public interface RetryableSplitAwareRequest extends SplitAwareRequest {
 
 **看「第三行 `assert`（约 L358）」**。
 
-
 **看「第一张表里没有列出继承接口的其它实现」**：只有两个接口自己。
 
 **看「第二张表是从 `server/src/main/java` 里 grep 出来的结果」**：`java.grep`。
@@ -182,13 +162,11 @@ public interface RetryableSplitAwareRequest extends SplitAwareRequest {
 
 **看「第三张表列了三行片段」**。
 
-
 **看「`waitForRoutingUpdateAndRestart` 的签名」**：`private void waitForRoutingUpdateAndRestart(StaleRequestException staleRequestException)`。
 
 **看「它的注释三行」**：`Called when a request has failed with a StaleRequestException`、`This indicates that request routing has changed since we resolved the shard, e.g., due to a resharding operation.`、`Waits for the routing table to refresh, then restarts the request from the top`。
 
 **看「于是它等路由刷新、再从头重来」**。
-
 
 **看「`EnsureDocsSearchableRequest` 的字段 `splitShardCountSummary`」**：初始为 `SplitShardCountSummary.UNSET`。
 
@@ -198,7 +176,6 @@ public interface RetryableSplitAwareRequest extends SplitAwareRequest {
 
 **看「本页不展开它其余字段」**。
 
-
 **看「第三张表 `assert` 那行」**：`assert internalRequest.request() instanceof SplitAwareRequest`。
 
 **看「消息是 `refreshRouting called without a SplitAwareRequest`」**。
@@ -206,7 +183,6 @@ public interface RetryableSplitAwareRequest extends SplitAwareRequest {
 **看「于是断言只对标记接口做」**。
 
 **看「不是对可重试接口」**。
-
 
 **看「第二张表里 `ExplainRequest` 还实现了 `ToXContentObject`」**：多接口。
 
@@ -218,13 +194,11 @@ public interface RetryableSplitAwareRequest extends SplitAwareRequest {
 
 **看「不保证完整」**。
 
-
 **看「`waitForRoutingUpdateAndRestart` 的第二个形参」**：没有，只有 `StaleRequestException`。
 
 **看「`ClusterStateObserver.waitForState` 的实参」**：`clusterService`、`threadPool.getThreadContext()`、`new ClusterStateObserver.Listener` 匿名实现、谓词、超时、`logger`。
 
 **看「于是超时用 `ReshardingActionHelper.ROUTE_REFRESH_TIMEOUT.get(clusterService.getSettings())`」**。
-
 
 **看「`logger.debug` 的格式串」**：`retrying request due to stale route: {}`。
 
@@ -234,7 +208,6 @@ public interface RetryableSplitAwareRequest extends SplitAwareRequest {
 
 **看「本页不展开那个方法」**。
 
-
 **看「`GetRequest`、`ExplainRequest`、`TermVectorsRequest` 在哪个包」**：`action.get`、`action.explain`、`action.termvectors`。
 
 **看「于是都不在 `action` 根包」**。
@@ -242,7 +215,6 @@ public interface RetryableSplitAwareRequest extends SplitAwareRequest {
 **看「它们都 `import RetryableSplitAwareRequest`」**。
 
 **看「本页不展开这三个类」**。
-
 
 **看「`SplitAwareRequest` 的 doc 里『used mostly for assertions』」**：主要用来断言。
 
@@ -254,7 +226,6 @@ public interface RetryableSplitAwareRequest extends SplitAwareRequest {
 
 **看「表里第三张第三行写的就是它」**。
 
-
 **看「本节第二张表的顺序」**：先三个可重试、后两个只标记。
 
 **看「与源码里的 grep 顺序无关」**：本页重新排过。
@@ -263,15 +234,11 @@ public interface RetryableSplitAwareRequest extends SplitAwareRequest {
 
 **看「三张表各有侧重」**：接口、实现者、检查点。
 
-**看「本节到此为止」**。
-
-
 **看「第三张表下那句『于是 Retryable 分支能重试、else 分支 listener.onFailure』」**。
 
 **看「它是 `waitForRoutingUpdateAndRestart` 的两个分支」**。
 
 **看「本页只列这两个分支」**。
-
 
 **看「`TransportSingleShardAction` 的行数」**：约 409 行。
 
@@ -280,6 +247,8 @@ public interface RetryableSplitAwareRequest extends SplitAwareRequest {
 **看「于是表里带行号只是近似」**。
 
 **看「约 L204 与约 L323」**。
+
+**本章补记（收尾）**：`SplitAwareRequest` 与它的可重试子接口只增加了按分片拆分与重试的约定方法；它们不持有自己的字段，字段仍在实现它们的请求类里。
 
 ## 怎么实现的
 
@@ -303,71 +272,57 @@ doc 说 `mostly for assertions`——**于是**「`assert request instanceof Spl
 
 **`SplitShardCountSummary` 的编码方式与 `equals`**、**`ReshardingActionHelper`**、**`waitForRoutingUpdateAndRestart` 的完整等待逻辑**、**`StaleRequestException` 的定义**——**本页没读完**；只看了接口与片段。
 
-
 **文件顺序**：接口头、`extends`、两个方法。
 
 **版权头 8 行、package 第 10 行、import 两行**。
-
 
 **看「`RetryableSplitAwareRequest` 的两个 import」**：`ProjectMetadata`、`SplitShardCountSummary`。
 
 **看「一个来自 `cluster.metadata`、一个来自 `cluster.routing`」**。
 
-
 **看「`SplitAwareRequest` 的 doc 三行 `///`」**：`Marker interface…`、`handle resharding splits.`、`mostly for assertions.`。
 
 **看「于是用 Markdown 注释」**。
-
 
 **看「`waitForRoutingUpdateAndRestart` 里谓词带副作用」**：注释说 `this is a predicate with a side effect`。
 
 **看「原因是 `setSplitShardCountSummary` 写回请求」**。
 
-
 **看「`getSplitShardCountSummary()` 的返回类型」**：`SplitShardCountSummary`。
 
 **看「`setSplitShardCountSummary` 的返回类型」**：`void`。
-
 
 **看「`ExplainRequest` 的 implements 列表」**：`ToXContentObject` 加 `RetryableSplitAwareRequest`。
 
 **看「`GetRequest` 只 implements 后者」**。
 
-
 **看「`SplitShardCountSummary` 的类注释」**：`accommodate in-place index resharding`。
 
 **看「它说已索引文档由分片之间自己搬」**。
-
 
 **看「`getSplitShardCountSummary()` 没有 `throws`」**：接口里不声明。
 
 **看「`setSplitShardCountSummary` 也没有」**。
 
-
 **看「`SplitAwareRequest` 没有 `import`」**：空接口不用 import。
 
 **看「`RetryableSplitAwareRequest` 两个 import」**。
-
 
 **看「`RetryableSplitAwareRequest` 的接口声明占两行」**：`public interface … extends SplitAwareRequest {`。
 
 **看「于是它与 `SplitAwareRequest` 同一个文件外」**。
 
-
 **看「`RetryableSplitAwareRequest` 的 javadoc」**：没有类级 javadoc。
 
 **看「只有方法签名」**。
-
 
 **看「`setSplitShardCountSummary` 的形参名与类型」**：`ProjectMetadata projectMetadata, String index`。
 
 **看「两个形参都用了」**。
 
-
 **看「`RetryableSplitAwareRequest` 的方法声明缩进四格」**。
 
 **看「接口内两行方法」**。
-
 
 **看「`SplitAwareRequest` 类声明一行」**：`public interface SplitAwareRequest {}`。
 
@@ -387,20 +342,17 @@ doc 说 `mostly for assertions`——**于是**「`assert request instanceof Spl
 
 **集群关闭**：`listener.onFailure(new NodeClosedException(clusterService.localNode()))`。
 
-
 **六步**：构造、摘要不符、重试分支、只标 split-aware、超时、关闭。
 
 **前三步是正常与重试**。
 
 **后三步是其它分支**。
 
-
 **看「`AsyncSingleAction` 构造」**：解析索引 → `shardIt = shards(...)` → 若 `request instanceof RetryableSplitAwareRequest` → `setSplitShardCountSummary(project.metadata(), concreteSingleIndex)`。
 
 **看「请求到达分片、摘要不符」**：分片返回 `StaleRequestException`。
 
 **看「`waitForRoutingUpdateAndRestart(staleRequestException)`」**：若是 `RetryableSplitAwareRequest` → `staleSummary = getSplitShardCountSummary()` → 等集群状态刷新。
-
 
 **看「谓词里 `setSplitShardCountSummary(...)`」**：`projectResolver.getProjectState(state).metadata()` 与 `internalRequest.concreteIndex()`。
 
@@ -410,20 +362,17 @@ doc 说 `mostly for assertions`——**于是**「`assert request instanceof Spl
 
 **看「不过 → 继续等」**。
 
-
 **看「若是只 `SplitAwareRequest`」**：`else` → `listener.onFailure(staleRequestException)`、**向上冒给上层重试**。
 
 **看「谓词超时」**：`listener.onFailure(new ElasticsearchTimeoutException("gave up waiting for routing to refresh", ...))`。
 
 **看「集群关闭」**：`listener.onFailure(new NodeClosedException(clusterService.localNode()))`。
 
-
 **看「`AsyncSingleAction` 构造器里 `shardIt = shards(project, internalRequest)`」**：先拿到 `shardIt`、再设摘要。
 
 **看「于是摘要是按项目元数据 + `concreteSingleIndex` 算的」**。
 
 **看「`concreteSingleIndex` 是解析后的索引名」**。
-
 
 **看「本节的第二步里 `StaleRequestException`」**：它是 `TransportSingleShardAction` 捕获的失败。
 
@@ -433,15 +382,11 @@ doc 说 `mostly for assertions`——**于是**「`assert request instanceof Spl
 
 **看「本页不展开 `StaleRequestException` 定义」**。
 
-
 **看「本节的 `AsyncSingleAction` 构造器」**：它的注释说明在 `Response` 之前先建好 `shardIt` 与摘要。
 
 **看「`project.metadata()` 是项目元数据」**。
 
 **看「于是摘要与路由视图一致」**——**推断**。
-
-**看「本节到此为止」**。
-
 
 **看「本节第五步 `谓词超时`」**：`onTimeout(TimeValue timeout)` 里调 `listener.onFailure`。
 
@@ -451,7 +396,6 @@ doc 说 `mostly for assertions`——**于是**「`assert request instanceof Spl
 
 **看「于是超时也带上原异常」**。
 
-
 **看「本节第三步的 `reset` 与重试」**：通过谓词后 `new AsyncSingleAction(...).start()` 重新走一遍。
 
 **看「它把原 `internalRequest.request()` 传进去」**。
@@ -459,7 +403,6 @@ doc 说 `mostly for assertions`——**于是**「`assert request instanceof Spl
 **看「于是会再 `setSplitShardCountSummary` 一次」**——**推断**。
 
 **看「本页不展开新一轮的路由」**。
-
 
 **看「`setSplitShardCountSummary` 的接收者是 `retryableSplitAwareRequest`」**：模式匹配出来的变量。
 
@@ -469,7 +412,6 @@ doc 说 `mostly for assertions`——**于是**「`assert request instanceof Spl
 
 **看「本页不推断 `SplitShardCountSummary` 是否 `Comparable`」**。
 
-
 **看「`ClusterStateObserver.Listener` 的三个回调」**：`onNewClusterState`、`onClusterServiceClose`、`onTimeout`。
 
 **看「`onNewClusterState` 里 `new AsyncSingleAction(internalRequest.request(), listener).start()`」**。
@@ -477,7 +419,6 @@ doc 说 `mostly for assertions`——**于是**「`assert request instanceof Spl
 **看「于是新状态一到就重启」**。
 
 **看「本页不展开 `ClusterStateObserver`」**。
-
 
 **看「本节里 `listener.onFailure(staleRequestException)` 的那句」**：`else` 分支里。
 
@@ -487,9 +428,6 @@ doc 说 `mostly for assertions`——**于是**「`assert request instanceof Spl
 
 **看「本页不推断上层怎么重试」**。
 
-**看「本节到此为止」**。
-
-
 **看「本节里 `ProjectMetadata` 的取法」**：构造器那里用 `project.metadata()`；重试那里用 `projectResolver.getProjectState(state).metadata()`。
 
 **看「两处都取 metadata」**。
@@ -498,13 +436,11 @@ doc 说 `mostly for assertions`——**于是**「`assert request instanceof Spl
 
 **看「本页不展开 `ProjectResolver`」**。
 
-
 **看「本节里 `setSplitShardCountSummary` 的第二次调用」**：在谓词里。
 
 **看「第一次在构造器里」**。
 
 **看「于是同一请求的摘要会被设两次以上」**。
-
 
 **再看「本节里 `equals(staleSummary) == false` 的类型」**：`SplitShardCountSummary.equals(Object)`。
 
@@ -513,7 +449,6 @@ doc 说 `mostly for assertions`——**于是**「`assert request instanceof Spl
 **看「于是可以读作『摘要确实变了』」**。
 
 **看「本页不推断equals 的实现」**。
-
 
 **再看「本节里 `setSplitShardCountSummary` 的源码中缩进」**：在 `if` 内部缩进更多。
 
@@ -528,45 +463,31 @@ doc 说 `mostly for assertions`——**于是**「`assert request instanceof Spl
 - **doc 用 `///`。** Markdown javadoc；代价是「少量风格差异」。
 - **两个接口都 `public`。** 跨包可见；代价是「无」。
 
-
 **`package` 是 `org.elasticsearch.action`**。
-
 
 **两个 import 来自两个不同的 `cluster` 子包**。
 
-
 **用 `///` 的 Markdown 注释**。
-
 
 **谓词带副作用是现状**。
 
-
 **一个返回值、一个 `void`**。
-
 
 **可重试者可以同时实现别的接口**。
 
-
 **摘要是为 in-place resharding 引入的**。
-
 
 **两个接口方法都不声明 `throws`**。
 
-
 **标记接口零 import**。
-
 
 **两个接口各一个文件**。
 
-
 **`RetryableSplitAwareRequest` 无类级 javadoc**。
-
 
 **接口不声明 `void` 之外的限制**。
 
-
 **接口内方法缩进四格**。
-
 
 **空接口写成一行**。
 

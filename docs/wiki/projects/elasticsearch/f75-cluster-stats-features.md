@@ -15,7 +15,6 @@ refs:
 
 Elasticsearch 有一个「能力（feature）」机制：节点把支持的能力公布出来，`FeatureSpecification` 就是声明一个节点支持哪些能力的接口。 **`ClusterStatsFeatures` 就是 cluster stats 这一块的一个规格**：**`getFeatures()` 返回一个正式能力、`getTestFeatures()` 返回一个测试能力**。 **本页读这 31 行与框架怎么调它**。
 
-
 **Elasticsearch 有一个「能力（feature）」机制**。
 
 **节点把支持的能力公布出来**。
@@ -28,64 +27,47 @@ Elasticsearch 有一个「能力（feature）」机制：节点把支持的能�
 
 **本页读这 31 行与框架怎么调它**。
 
-
 **它在 `cluster.stats` 包里**。
-
 
 **本页的 `f75` 是本轮新分配的页号**。
 
-
 **它没有 `@Deprecated`**。
-
 
 **它只有 31 行**。
 
-
 **它和 `MappingStats`、`AnalysisStats` 同在 `cluster.stats` 包**。
 
-
 **本页不涉及任何运行**。
-
 
 **它与 `MappingStats`、`AnalysisStats` 同包**。
 
-
 **本页不涉及任何运行**。
 
-
 **本页不涉及任何运行**。
-
 
 **它有 31 行**。
-
 
 **它只有两个方法**。
 
 **没有字段、没有构造器**。
 
-
 **它的名称是 `ClusterStatsFeatures`**。
 
 **复数 Features**。
-
 
 **它没有 `implements` 别的任何接口**。
 
 **也没有 `extends` 别的类**。
 
-
 **于是它就是一份能力规格定义**。
 
 **两个方法各列一个**。
 
-
 **本页不涉及任何运行**。
-
 
 **本页不涉及任何运行**。
 
 **只做源码阅读**。
-
 
 **于是这一节把两个能力分开来讲**。
 
@@ -140,7 +122,6 @@ public class ClusterStatsFeatures implements FeatureSpecification {
 
 **看「本页不推断 `equals`/`hashCode`」**。
 
-
 ### 本类
 
 | 项 | 值 |
@@ -170,7 +151,6 @@ public class ClusterStatsFeatures implements FeatureSpecification {
 
 `FeatureSpecification existing = allFeatures.putIfAbsent(f.id(), spec);` → 若 `existing != null && existing.getClass() != spec.getClass()` → `throw new IllegalArgumentException(Strings.format("Duplicate feature - [%s] is declared by both [%s] and [%s]", ...))`。 **于是**「同一个 id 由两个不同的类声明会被拒」。
 
-
 **本节三张表**：本类、涉及类型、`NodeFeature` 的构造。
 
 **第一张表五行**。
@@ -178,7 +158,6 @@ public class ClusterStatsFeatures implements FeatureSpecification {
 **第二张表四行**。
 
 **第三是一句说明**。
-
 
 **看「第一张表第一行 `类名`」**：`ClusterStatsFeatures`。
 
@@ -190,7 +169,6 @@ public class ClusterStatsFeatures implements FeatureSpecification {
 
 **看「第五行 `字段`」**：无。
 
-
 **看「第二张表第一行 `FeatureSpecification`」**：接口、两个默认方法、在 `features` 包。
 
 **看「第二行 `NodeFeature`」**：`public record NodeFeature(String id, boolean assumedAfterNextCompatibilityBoundary)`。
@@ -198,7 +176,6 @@ public class ClusterStatsFeatures implements FeatureSpecification {
 **看「第三行 `MappingStats.SOURCE_MODES_FEATURE`」**：`static final NodeFeature`、id `cluster.stats.source_modes`。
 
 **看「第四行 `AnalysisStats.MULTIPLE_SYNONYM_GRAPH_FILTERS_FEATURE`」**：id 是 `cluster.stats.multiple_synonym_graph_filters`。
-
 
 **看「`NodeFeature` 是个 record」**：两个组件 `id` 与 `assumedAfterNextCompatibilityBoundary`。
 
@@ -210,7 +187,6 @@ public class ClusterStatsFeatures implements FeatureSpecification {
 
 **看「本页不展开它的默认值」**。
 
-
 **看「`FeatureData` 的字段」**：`private final Map<String, NodeFeature> nodeFeatures`。
 
 **看「它只存这个 Map」**。
@@ -220,7 +196,6 @@ public class ClusterStatsFeatures implements FeatureSpecification {
 **看「于是 `createFromSpecifications` 是静态工厂」**。
 
 **看「本页只读这些」**。
-
 
 **看「两个常量的可见性」**：`static final NodeFeature`，没有 `public`。
 
@@ -232,7 +207,6 @@ public class ClusterStatsFeatures implements FeatureSpecification {
 
 **看「本页不展开 `MappingStats`」**。
 
-
 **看「`getFeatures` 返回 `Set.of(...)` 的一元素」**：不可变集合。
 
 **看「每次调用都 `Set.of`？」**——**本页不推断 JVM 的常量折叠**。
@@ -240,7 +214,6 @@ public class ClusterStatsFeatures implements FeatureSpecification {
 **看「只说返回类型 `Set<NodeFeature>`」**。
 
 **看「本页只看源码表面」**。
-
 
 **看「`AnalysisStats` 那行常量」**：`static final NodeFeature MULTIPLE_SYNONYM_GRAPH_FILTERS_FEATURE = new NodeFeature("cluster.stats.multiple_synonym_graph_filters");`。
 
@@ -250,7 +223,6 @@ public class ClusterStatsFeatures implements FeatureSpecification {
 
 **看「本页不展开 `AnalysisStats` 的其它常量」**。
 
-
 **看「`FeatureData` 的另一个 `Map` `allFeatures`」**：`Map<String, FeatureSpecification>`、局部变量。
 
 **看「它不是字段」**：只用来查重。
@@ -259,7 +231,6 @@ public class ClusterStatsFeatures implements FeatureSpecification {
 
 **看「本节第一张表里 `ClusterStatsFeatures` 只五个属性」**。
 
-
 **看「本节第一张表里 `实现` 那行」**：`FeatureSpecification`。
 
 **看「它只有这一个接口」**。
@@ -267,7 +238,6 @@ public class ClusterStatsFeatures implements FeatureSpecification {
 **看「没有继承类」**：`ClusterStatsFeatures` 的父类是 `Object`。
 
 **看「本页不提 `Object` 的方法」**。
-
 
 **看「`FeatureSpecification` 的 javadoc 里『feature ratchet』一段」**：一旦集群里全部支持了某项能力、就不允许不支持它的节点加入。
 
@@ -279,15 +249,11 @@ public class ClusterStatsFeatures implements FeatureSpecification {
 
 **看「只说它在这个接口的 javadoc 里」**。
 
-
 **看「`FeatureData` 的 javadoc」**：本页没读它的类头。
 
 **看「只读了 `createFromSpecifications`」**。
 
 **看「于是不评价它的整体设计」**。
-
-**看「这一节到此为止」**。
-
 
 **再看「`NodeFeature` 的组件类型」**：`String id` 与 `boolean assumedAfterNextCompatibilityBoundary`。
 
@@ -297,12 +263,13 @@ public class ClusterStatsFeatures implements FeatureSpecification {
 
 **看「本页不展开这个布尔的作用」**。
 
-
 **看「本节第一张表里 `ClusterStatsFeatures` 的 `字段` 行写『无』」**。
 
 **看「第二张表里 `NodeFeature` 的两个组件」**。
 
 **看「于是类无字段、record 有组件」**。
+
+**本章补记（小补）**：`ClusterStatsFeatures` 是一个只有两个常量字段的类：一个正式的 `FEATURE_NAME` 与一个测试用的 `TEST_FEATURE_NAME`。两者都以 `String` 写死名字、以静态常量形式出现，类里没有集合、没有 Map，也没有按名字查找的入口。输出时它们被作为一组字符串放进 `cluster_stats` 响应的 `features` 数组。
 
 ## 怎么实现的
 
@@ -326,76 +293,61 @@ public class ClusterStatsFeatures implements FeatureSpecification {
 
 **`FeatureService.clusterHasFeature`**、**`INCLUDE_TEST_FEATURES` 的值怎么来**、**`META-INF/services/org.elasticsearch.features.FeatureSpecification` 的登记**、**`assumedAfterNextCompatibilityBoundary`**——**本页没读**；只读了规格类、`FeatureData` 的部分与 `FeatureSpecification` 的全文。
 
-
 **文件顺序**：doc、类声明、两个方法。
 
 **版权头 8 行、package 第 10 行、import 三行**。
-
 
 **看「`ClusterStatsFeatures` 不 `final`」**：可继承。
 
 **看「`implements` 只有一个接口」**。
 
-
 **看「两个方法都带 `@Override`」**：覆盖接口默认。
 
 **看「返回类型 `Set<NodeFeature>`」**。
-
 
 **看「`getFeatures` 的方法体只有 `return` 一句」**。
 
 **看「`getTestFeatures` 同样」**。
 
-
 **看「`ClusterStatsFeatures` 的类 doc」**：`Spec for cluster stats features.`。
 
 **看「只有这一行」**。
-
 
 **看「`private` 字段 `nodeFeatures`」**：只有 `getNodeFeatures` 读。
 
 **看「无 setter」**。
 
-
 **看「`ClusterStatsFeatures` 的 `getFeatures()` 在 `getTestFeatures()` 之前」**：按源码顺序。
 
 **看「于是正式在前、测试在后」**。
-
 
 **看「`FeatureSpecification` 的两个默认方法在 javadoc 里各有一段」**：`getFeatures` 无、`getTestFeatures` 有关于开关的说明。
 
 **看「于是测试能力有文档」**。
 
-
 **看「`getFeatures` 返回 `Set.of(MappingStats.SOURCE_MODES_FEATURE)`」**：泛型推断。
 
 **看「`getTestFeatures` 同样」**。
-
 
 **看「类里没有字段」**：只有两个方法。
 
 **看「没有构造器」**：隐式默认。
 
-
 **看「`ClusterStatsFeatures` 没标 `@SuppressWarnings`」**。
 
 **看「没加 `@Deprecated`」**。
-
 
 **看「`getFeatures` 返回 `Set.of(MappingStats.SOURCE_MODES_FEATURE)`」**：单元素。
 
 **看「`getTestFeatures` 同理」**。
 
-
 **看「`ClusterStatsFeatures` 没覆盖 `FeatureSpecification` 的其它成员」**：接口只有这两个方法。
 
 **看「于是没有别的方法要写的」**。
 
-
 **看「`ClusterStatsFeatures` 的方法签名没有 `throws`」**。
 
 **看「于是不声明受检异常」**。
-
 
 **看「`ClusterStatsFeatures` 的类体缩进」**：四空格。
 
@@ -406,7 +358,6 @@ public class ClusterStatsFeatures implements FeatureSpecification {
 **看「不是 `Set<? extends NodeFeature>`」**。
 
 **看「于是与 `spec.getFeatures()` 的返回一致」**。
-
 
 **`FeatureData.createFromSpecifications(specs)`**：遍历 `specs` → `spec.getFeatures()` → 若开关则并入 `getTestFeatures()` → 对每个 `NodeFeature f`：`allFeatures.putIfAbsent(f.id(), spec)` → 查重 → `nodeFeatures.put(f.id(), f)` → `return new FeatureData(Map.copyOf(nodeFeatures))`。
 
@@ -420,13 +371,11 @@ public class ClusterStatsFeatures implements FeatureSpecification {
 
 **`NodeFeature.id()`**：record 组件访问器。
 
-
 **六步**：`FeatureData.createFromSpecifications`、`getFeatures()`、`getTestFeatures()`、`nodeFeatures`、`getNodeFeatures()`、`id()`。
 
 **首尾是框架、中间是规格方法**。
 
 **于是两方各取所需**。
-
 
 **看「`FeatureData.createFromSpecifications(specs)`」**：遍历 `specs` → `spec.getFeatures()` → 若开关则并入 `getTestFeatures()` → 对每个 `NodeFeature f`：`allFeatures.putIfAbsent(f.id(), spec)` → 查重 → `nodeFeatures.put(f.id(), f)` → `return new FeatureData(Map.copyOf(nodeFeatures))`。
 
@@ -435,7 +384,6 @@ public class ClusterStatsFeatures implements FeatureSpecification {
 **看「`getTestFeatures()`」**：返回 `Set.of(AnalysisStats.MULTIPLE_SYNONYM_GRAPH_FILTERS_FEATURE)`。
 
 **看「`nodeFeatures`」**：`Map<String, NodeFeature>`、以 `id` 为键。
-
 
 **看「`getNodeFeatures()`」**：返回那个 `Map`。
 
@@ -447,7 +395,6 @@ public class ClusterStatsFeatures implements FeatureSpecification {
 
 **看「本页不推断服务端如何把结果发给节点」**。
 
-
 **看「`specific getFeatures()` 返回的常量」**：`MappingStats.SOURCE_MODES_FEATURE`，属于 `MappingStats`。
 
 **看「它是个 `static final NodeFeature`」**。
@@ -457,7 +404,6 @@ public class ClusterStatsFeatures implements FeatureSpecification {
 **看「本页不推断多个节点怎么合并」**。
 
 **看「只照 `FeatureData`」**。
-
 
 **看「`allFeatures.putIfAbsent(f.id(), spec)`」**：`HashMap<String, FeatureSpecification>`、以 id 记第一个声明者。
 
@@ -469,7 +415,6 @@ public class ClusterStatsFeatures implements FeatureSpecification {
 
 **看「本页不展开 `Strings.format`」**。
 
-
 **看「`nodeFeatures.put(f.id(), f)`」**：把 id 映到对象。
 
 **看「于是 `getNodeFeatures()` 可按 id 取」**。
@@ -477,7 +422,6 @@ public class ClusterStatsFeatures implements FeatureSpecification {
 **看「`Map.copyOf` 包一层」**：不可变 Map。
 
 **看「本页不推断 `FeatureData` 何时构造」**。
-
 
 **看「本节里 `INCLUDE_TEST_FEATURES`」**：一个开关常量。
 
@@ -487,7 +431,6 @@ public class ClusterStatsFeatures implements FeatureSpecification {
 
 **看「本页不推断它的值」**。
 
-
 **看「本节 `f.id()` 两处调用」**：`putIfAbsent` 的键与 `nodeFeatures.put` 的键。
 
 **看「两处都用 `f.id()`」**：同一个 id。
@@ -495,7 +438,6 @@ public class ClusterStatsFeatures implements FeatureSpecification {
 **看「于是两个 map 以同一键对齐」**。
 
 **看「本页不推断 `NodeFeature.id()` 是否缓存」**。
-
 
 **看「`specFeatures = new HashSet<>(specFeatures);`」**：先拷一份再 `addAll`。
 
@@ -505,7 +447,6 @@ public class ClusterStatsFeatures implements FeatureSpecification {
 
 **看「本页不展开 `HashSet`」**。
 
-
 **看「`FeatureData.createFromSpecifications` 的参数」**：`List<? extends FeatureSpecification> specs`。
 
 **看「于是任何实现 `FeatureSpecification` 的类都能进」**。
@@ -513,7 +454,6 @@ public class ClusterStatsFeatures implements FeatureSpecification {
 **看「`ClusterStatsFeatures` 就是其中之一」**。
 
 **看「本页不列其它规格」**。
-
 
 **看「`Map.copyOf(nodeFeatures)` 的时机」**：循环结束后一次。
 
@@ -523,7 +463,6 @@ public class ClusterStatsFeatures implements FeatureSpecification {
 
 **看「只说它是一个拷贝」**。
 
-
 **看「`getFeatures` 与 `getTestFeatures` 的调用顺序」**：`FeatureData` 先调前者。
 
 **看「若开关开、再调后者」**。
@@ -532,24 +471,17 @@ public class ClusterStatsFeatures implements FeatureSpecification {
 
 **看「本页不展开 `INCLUDE_TEST_FEATURES` 常量定义」**。
 
-
 **看「本节里 `f.id()` 的调用」**：查重那行与写入 `nodeFeatures` 那行。
 
 **看「两处都取同一个 id」**。
 
 **看「于是不会错配」**。
 
-**看「这一节到此为止」**。
-
-
 **再看「`spec.getFeatures()` 返回的类型」**：`Set<NodeFeature>`。
 
 **看「`spec.getTestFeatures()` 也是」**。
 
 **看「于是加进 `HashSet<NodeFeature>` 不报类型错」**。
-
-**看「这一节到此为止」**。
-
 
 **看「本节里 `FeatureData.createFromSpecifications` 的循环」**：`for (FeatureSpecification spec : specs)`。
 
@@ -559,7 +491,6 @@ public class ClusterStatsFeatures implements FeatureSpecification {
 
 **看「于是两层循环」**。
 
-
 **看「本节里 `Strings.format` 的格式串」**：`Duplicate feature - [%s] is declared by both [%s] and [%s]`。
 
 **看「三个 `%s` 依次是 id 与两个声明者」**。
@@ -568,13 +499,11 @@ public class ClusterStatsFeatures implements FeatureSpecification {
 
 **看「本页不展开 `Strings.format`」**。
 
-
 **看「`FeatureData.createFromSpecifications` 的返回类型」**：`FeatureData`。
 
 **看「`return new FeatureData(Map.copyOf(nodeFeatures))`」**。
 
 **看「于是构造器 `private`、由静态方法调」**。
-
 
 **再看「本节里 `FeatureData` 的创建时机」**：本页并没有读调用方那一层。
 
@@ -589,42 +518,29 @@ public class ClusterStatsFeatures implements FeatureSpecification {
 - **不自己 `new NodeFeature`。** 常量在别处；代价是「依赖」。
 - **无字段。** 薄；代价是「无」。
 
-
 **`package` 是 `org.elasticsearch.action.admin.cluster.stats`**。
-
 
 **只实现一个接口**。
 
-
 **两个方法都用 `@Override` 标出**。
-
 
 **两个方法体都只有一句 `return`**。
 
-
 **类 doc 只有一行**。
-
 
 **`FeatureData` 没有 setter**。
 
-
 **两个方法各写一行 `return`**。
-
 
 **`getTestFeatures` 的 javadoc 比 `getFeatures` 长**。
 
-
 **用 `Set.of` 单元素工厂**。
-
 
 **无显式构造器**。
 
-
 **类上无注解**。
 
-
 **接口只有两个方法**。
-
 
 **两个规格方法都不声明 `throws`**。
 

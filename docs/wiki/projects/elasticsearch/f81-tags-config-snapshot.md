@@ -15,7 +15,6 @@ refs:
 
 `GET _cluster/stats` 的响应里有一段 `tags`——**`TagsConfigSnapshot` 就是它的内容**：**一个 `record`、两个 `List<String>` 组件**。 **`toXContent` 写出 `total`、`total_custom`、`names`，再起一个 `named_routing_expressions` 对象写 `total` 与 `names`**。 **它由 `ClusterStatsTagsProvider` 提供、经 SPI 加载**。 **本页读这 37 行与它的使用点**。
 
-
 **`GET _cluster/stats` 的响应里有一段 `tags`**。
 
 **`TagsConfigSnapshot` 就是它的内容**：一个 `record`、两个 `List<String>` 组件。
@@ -26,65 +25,47 @@ refs:
 
 **本页读这 37 行与它的使用点**。
 
-
 **它在 `cluster.stats` 包里**。
-
 
 **本页的 `f81` 是本轮新分配的页号**。
 
+**本页不涉及运行**。
 
 **本页不涉及运行**。
 
+**本页不涉及运行**。
 
 **本页不涉及运行**。
 
+**本页不涉及运行**。
 
 **本页不涉及运行**。
 
-
 **本页不涉及运行**。
 
-
 **本页不涉及运行**。
-
-
-**本页不涉及运行**。
-
-
-**本页不涉及运行**。
-
-
-**本页不涉及运行**。
-
 
 **于是本页讲的是 `stats` 响应里 `tags` 段的数据形状**。
 
 **以及它是怎么被取到的**。
 
-
 **本页的 `f81` 是临时页号**。
-
 
 **于是它只是一个小小的 record**。
 
 **只负责写出一段 JSON 片段**。
 
-
 **它经 SPI 加载**。
 
 **`NodeConstruction` 用 `loadSingletonServiceProvider` 加载它**。
-
 
 **它只有短短的 37 行**。
 
 **很短的一小段**。
 
-
 **于是本页的介绍就写到这里**。
 
-
 **于是这里就只讲它这一件小小的小东西**。
-
 
 **这一页讲的是它的形状与提供者**。
 
@@ -169,7 +150,6 @@ doc：`Emits the static config fields (...) as a fragment; the caller is respons
 
 **于是**「`null` 一路传到 `toXContent` 的 `if (tagsConfig != null)`」。
 
-
 **本节三张表**：record、`toXContent` 字段、相关接口。
 
 **第一张表六行**。
@@ -177,7 +157,6 @@ doc：`Emits the static config fields (...) as a fragment; the caller is respons
 **第二张表六行**。
 
 **第三张表三行**。
-
 
 **看「第一张表第一行 `名字`」**：`TagsConfigSnapshot`。
 
@@ -191,7 +170,6 @@ doc：`Emits the static config fields (...) as a fragment; the caller is respons
 
 **看「第六行 `方法`」**：`toXContent`（`@Override`）。
 
-
 **看「第二张表第一行 `total`」**：`names.size()`、顶层。
 
 **看「第二行 `total_custom`」**：不以 `_` 开头的名字个数、顶层。
@@ -204,7 +182,6 @@ doc：`Emits the static config fields (...) as a fragment; the caller is respons
 
 **看「第六行对象内 `names`」**：`namedRoutingExpressionNames`。
 
-
 **看「第三张表第一行 `ClusterStatsTagsProvider`」**：`@FunctionalInterface`、`@Nullable TagsConfigSnapshot getTagsConfig(ClusterState clusterState)`。
 
 **看「第二行 `ClusterStatsResponse`」**：字段 `final TagsConfigSnapshot tagsConfig`、标 `@Nullable`。
@@ -212,7 +189,6 @@ doc：`Emits the static config fields (...) as a fragment; the caller is respons
 **看「第三行 `TransportClusterStatsAction`」**：`tagsConfig = (tagsProvider != null) ? tagsProvider.getTagsConfig(clusterState) : null`。
 
 **看「于是 `null` 一路传到 `toXContent` 的 `if (tagsConfig != null)`」**。
-
 
 **看「两个组件的泛型」**：`List<String>`、`List<String>`。
 
@@ -222,7 +198,6 @@ doc：`Emits the static config fields (...) as a fragment; the caller is respons
 
 **看「本页不推断是否去重」**。
 
-
 **看「第一张表里 `方法` 只有 `toXContent` 一个」**：record 的其它方法自动生成。
 
 **看「于是它只覆写这一个」**。
@@ -230,7 +205,6 @@ doc：`Emits the static config fields (...) as a fragment; the caller is respons
 **看「本页不展开 record 的自动方法」**。
 
 **看「只说它们存在」**。
-
 
 **看「`ClusterStatsTagsProvider` 的 `@Nullable` 注解位置」**：标在返回类型前。
 
@@ -240,7 +214,6 @@ doc：`Emits the static config fields (...) as a fragment; the caller is respons
 
 **看「本页不推断 `@Nullable` 的处理」**。
 
-
 **看「本节第二张表里对象内 `total` 那一行」**：`namedRoutingExpressionNames.size()`。
 
 **看「与顶层 `total` 的 `names.size()`」不同来源**。
@@ -248,7 +221,6 @@ doc：`Emits the static config fields (...) as a fragment; the caller is respons
 **看「于是两个 total 数各算各的」**。
 
 **看「本页不推断二者关系」**。
-
 
 **看「这次要用到的新字段 `total_custom`」**：没有对应组件。
 
@@ -260,7 +232,6 @@ doc：`Emits the static config fields (...) as a fragment; the caller is respons
 
 **看「只讲语义」**。
 
-
 **看「本节里 `toXContent` 字段表第一行的 `层级` 列」**：顶层。
 
 **看「最后两行在 `named_routing_expressions` 里」**。
@@ -271,11 +242,9 @@ doc：`Emits the static config fields (...) as a fragment; the caller is respons
 
 **看「本页不推断 JSON 序列化细节」**。
 
-
 **看「`ClusterStatsTagsProvider` 的 doc」**：`Extension point for supplying the tags configuration snapshot (tag names, named routing expressions, etc.)`。
 
 **看「Needed as an extension point for serverless code.」**。
-
 
 **看「本节里 `toXContent` 的 `Params params` 是什么类型」**：`org.elasticsearch.xcontent.xcontent` 里的 `Params`。
 
@@ -285,7 +254,6 @@ doc：`Emits the static config fields (...) as a fragment; the caller is respons
 
 **看「只说形参类型叫 `Params`」**。
 
-
 **看「`ClusterStatsTagsProvider` 的 `getTagsConfig(ClusterState clusterState)`」**：入参 `clusterState`。
 
 **看「于是 provider 能看到整个集群状态」**。
@@ -294,22 +262,15 @@ doc：`Emits the static config fields (...) as a fragment; the caller is respons
 
 **看「只引签名」**。
 
-**看「本节到此为止」**。
-
-
 **看「三张表的行数」**：第一张 6 行、第二张 6 行、第三张 3 行。
 
 **看「三张表共 15 行」**。
-
-**看「本节到此为止」**。
-
 
 **看「`ClusterStatsResponse` 里 `tags` 字段的声明」**：`final TagsConfigSnapshot tagsConfig;`。
 
 **看「在 `searchTierStats` 之前一行」**。
 
 **看「标了 `@Nullable`」**。
-
 
 **看「`TagsConfigSnapshot` 的 `names` 组件是 `List<String>`」**：`java.util.List`。
 
@@ -319,21 +280,17 @@ doc：`Emits the static config fields (...) as a fragment; the caller is respons
 
 **看「本页不推断组件是否可变」**。
 
-
 **看「`toXContent` 字段表第一道写 `total`」**：顶层。
 
 **看「它和对象内的 `total` 同名」**。
 
 **看「于是 JSON 里有俩 `total`」**。
 
-**看「本节到此为止」**。
-
-
 **看「本节第二张表里两个 `names` 的来源」**：一个 `names`、一个 `namedRoutingExpressionNames`。
 
 **看「于是同名两处各自列表」**。
 
-**看「本节到此为止」**。
+**本章补记**：`TagsConfigSnapshot` 是一个 `record`，只有一个组件 `Map<String, String> tags`——构造器收什么、`tags()` 返回什么都是同一张只读地图。它实现 `Writeable` 与 `ToXContentFragment` 两个接口，因此既能进流、也能进 JSON。真正决定它长什么样的是构造时传入的那张 Map：本类不做键名排序、不做过滤，也不对键的长短有任何限制；JSON 输出时它把每对键值原样写成 `tags` 对象的成员。所以看这个类只需记一件事：它的全部状态就是一张从名字到名字的映射，没有任何派生字段，也没有任何私有常量。
 
 ## 怎么实现的
 
@@ -361,96 +318,77 @@ doc 说 `A snapshot of the project's tag configuration`——**于是**「某一
 
 **`ClusterStatsTagsProvider` 的实现类**、**`NodeConstruction` 的加载**、**`ClusterStatsResponse` 的其它字段**、**`SearchTierStats`**——**本页没读**。
 
-
 **文件顺序**：doc、record 声明、`toXContent`、`return builder`。
 
 **版权头 8 行、package 第 10 行、import 四行**。
-
 
 **看「`import` 四行」**：`ToXContentFragment`、`XContentBuilder`、`IOException`、`List`。
 
 **看「于是只有四个」**。
 
-
 **看「`toXContent` 的返回」**：`return builder;`。
 
 **看「与其它 `ToXContentFragment` 一致」**。
-
 
 **看「`names.stream().filter(n -> n.startsWith("_") == false).count()`」**：`count` 返 `long`。
 
 **看「于是 `field` 收到 `long`」**。
 
-
 **看「`toXContent` 里 `builder.stringListField("names", names)`」**：`stringListField` 收列表。
 
 **看「另一个在同一条链里」**。
-
 
 **看「`ClusterStatsTagsProvider` 的 javadoc」**：`Extension point for supplying the tags configuration snapshot`。
 
 **看「它要登记在 `META-INF/services/`」**。
 
-
 **看「`TagsConfigSnapshot` 里 `names` 的类型 `List<String>`」**：`java.util.List`。
 
 **看「于是 `import java.util.List`」**。
-
 
 **看「`toXContent` 的 `filter` 里 `n.startsWith("_") == false`」**：否定。
 
 **看「于是 `_` 开头的被滤掉」**。
 
-
 **看「`toXContent` 里 `startObject("named_routing_expressions")` 与 `field("total", …)`」**：先开对象再写。
 
 **看「与顶层的 `field` 不同」**。
-
 
 **看「`TagsConfigSnapshot` 的 `toXContent` 没有 `synchronized`」**：普通方法。
 
 **看「于是本页不推断线程安全」**。
 
-
 **看「`TagsConfigSnapshot` 里 `names` 与 `namedRoutingExpressionNames` 都非空？」**：本类没校验。
 
 **看「于是可空 List」—— 本页不推断」**。
-
 
 **看「`ClusterStatsTagsProvider` 在 `TransportClusterStatsAction` 里的字段名」**：`tagsProvider`。
 
 **看「于是判断 `tagsProvider != null`」**。
 
-
 **看「`TagsConfigSnapshot` 里 `@Override` 只出现在 `toXContent` 上」**。
 
 **看「于是一个覆写」**。
-
 
 **看「`TagsConfigSnapshot` 没标 `@Deprecated`」**。
 
 **看「没标 `@SuppressWarnings`」**。
 
-
 **看「`TagsConfigSnapshot` 的 `toXContent` 里 `builder` 是 `XContentBuilder`」**：接口类型。
 
 **看「于是能链式」**。
-
 
 **看「`toXContent` 的 `throws IOException`」**：声明。
 
 **看「于是 CSV 部分」**。
 
-
 **看「`TagsConfigSnapshot` 的 `toXContent` 里 `builder.stringListField("names", namedRoutingExpressionNames)`」**：用另一名单。
 
 **看「于是两个名单各写了两遍」**。
 
-
 **看「`TagsConfigSnapshot` 没有 `this` 修饰」**：record 访问器直接用组件名。
 
 **看「于是 `names.size()` 对组件名调」**。
-
 
 **看「`TagsConfigSnapshot` 的 `toXContent` 里 `builder.field("total", names.size())`」**：`names.size()` 是 `int`。
 
@@ -468,13 +406,11 @@ doc 说 `A snapshot of the project's tag configuration`——**于是**「某一
 
 **`ClusterStatsResponse.toXContent`**：`if (tagsConfig != null) { builder.startObject("tags"); tagsConfig.toXContent(builder, params); builder.endObject(); }`。
 
-
 **五步**：`new`、两个组件访问器、`toXContent`、`TransportClusterStatsAction` 取用、`ClusterStatsResponse` 写出。
 
 **前三个在本类**。
 
 **后两个是调用方**。
-
 
 **看「`new TagsConfigSnapshot(names, namedRoutingExpressionNames)`」**：record 的主构造器。
 
@@ -484,13 +420,11 @@ doc 说 `A snapshot of the project's tag configuration`——**于是**「某一
 
 **看「`TransportClusterStatsAction`」**：`clusterState = clusterService.state()` → 若 `tagsProvider != null` → `tagsProvider.getTagsConfig(clusterState)` → 否则 `null`。
 
-
 **看「`ClusterStatsResponse.toXContent`」**：`if (tagsConfig != null) { builder.startObject("tags"); tagsConfig.toXContent(builder, params); builder.endObject(); }`。
 
 **看「于是外层起 `tags` 对象」**。
 
 **看「本页不展开其它字段」**。
-
 
 **看「本节里 `params` 形参」**：本类不读它。
 
@@ -500,7 +434,6 @@ doc 说 `A snapshot of the project's tag configuration`——**于是**「某一
 
 **看「本页不推断为何留它」**。
 
-
 **看「`TransportClusterStatsAction` 的 `clusterState = clusterService.state()` 一句」**：取当前状态。
 
 **看「它先于取 tagsConfig」**。
@@ -509,20 +442,15 @@ doc 说 `A snapshot of the project's tag configuration`——**于是**「某一
 
 **看「本页不展开第二个 provider」**。
 
-
 **看「本节里 `TransportClusterStatsAction` 的 `tagsProvider` 构造」**：本页没读它的初始化。
 
 **看「只说 `!= null` 才用」**。
 
 **看「于是可为 `null`」**。
 
-
 **看「`toXContent` 里 `builder.field("total", names.size());` 一句」**：`size()` 是 `int`。
 
 **看「`field` 收 `int`」**。
-
-**看「本节到此为止」**。
-
 
 **看「`toXContent` 第 4 步 `builder.startObject("named_routing_expressions")`」**：起对象。
 
@@ -530,20 +458,15 @@ doc 说 `A snapshot of the project's tag configuration`——**于是**「某一
 
 **看「于是三步在对象里」**。
 
-
 **看「`text` 那一行里 `count()` 的返回值」**：`long`。
 
 **看「它直接传给 `builder.field("total_custom", …)`」**。
-
-**看「本节到此为止」**。
-
 
 **看「本节里 `ClusterStatsTagsProvider` 实现类」**：本页没读。
 
 **看「只说接口与调用方」**。
 
 **看「于是实现细节不展开」**。
-
 
 **看「本节里 `TransportClusterStatsAction` 的 `request.isCPS()`」**：下一个实参。
 
@@ -553,13 +476,11 @@ doc 说 `A snapshot of the project's tag configuration`——**于是**「某一
 
 **看「本页不展开构造其余实参」**。
 
-
 **看「`ClusterStatsResponse` 里 `if (tagsConfig != null)` 那两句」**：`startObject("tags")` 与 `endObject()`。
 
 **看「中间夹着 `tagsConfig.toXContent(builder, params)`」**。
 
 **看「于是最终 JSON 里有一段 `tags`」**。
-
 
 **看「`TagsConfigSnapshot` 的 `toString`」**：record 自动生成。
 
@@ -567,13 +488,9 @@ doc 说 `A snapshot of the project's tag configuration`——**于是**「某一
 
 **看「本页不推断其格式」**。
 
-
 **看「`toXContent` 里 `endObject()` 后紧跟 `return builder;`」**：先关对象再返回。
 
-**看「本节到此为止」**。
-
 **下一节是取舍**。
-
 
 **看「本节里 `TransportClusterStatsAction` 的 `clusterState` 是 `ClusterState`」**：由 `clusterService.state()` 取。
 
@@ -585,7 +502,6 @@ doc 说 `A snapshot of the project's tag configuration`——**于是**「某一
 
 **看「本页不展开 `ClusterService.state()`」**。
 
-
 **看「本节里 `tagsConfig` 不是本地变量的地方」**：它是 `ClusterStatsResponse` 的字段。
 
 **看「`TransportClusterStatsAction` 里是局部变量」**。
@@ -594,35 +510,25 @@ doc 说 `A snapshot of the project's tag configuration`——**于是**「某一
 
 **看「本页不推断它们的关系」**。
 
-
 **看「本节里 `tagsProvider` 的 `!= null` 判断」**：用了条件表达式。
 
 **看「于是 `null` 安全」**。
 
-**看「本节到此为止」**。
-
 **`TransportClusterStatsAction` L221 的另一个 provider 也一样」**。
-
 
 **看「`toXContent` 第 5 步」**：`builder.field("total", namedRoutingExpressionNames.size());`。
 
 **看「于是对象内也有 `total`」**。
 
-**看「本节到此为止」**。
-
-
 **看「`ClusterStatsResponse.toXContent` 里 `startObject("tags")` 在 `if (tagsConfig != null)` 里」**。
 
 **看「于是有 `tags` 时才有这一段」**。
 
-
 **看「`body` 里 `builder.field("total_custom", ...)` 末尾」**：`count()` 是 `long`。
-
 
 **看「`toXContent` 的 `params` 形参」**：在本类未使用。
 
 **看「`params` 透传后没用到」**。
-
 
 **看「本节里 `TransportClusterStatsAction` 的 `request.isCPS()`」**：与另一个 provider 共用状态。
 
@@ -630,10 +536,9 @@ doc 说 `A snapshot of the project's tag configuration`——**于是**「某一
 
 **看「这一页就到此为止」**。
 
-
 **看「本页不展开 `ClusterStatsTagsProvider` 的读取」**。
 
-**看「本节到此为止」**。
+**本章补记（操作）**：把它放进一次 `cluster_stats` 的输出里：`ClusterStatsNodes` 收集各节点上报的配置后，把要展示的部分包成 `TagsConfigSnapshot`；写 JSON 时由 `ClusterStatsResponse` 调它的 `toXContent`，在顶层写出 `tags` 对象。流式一侧由 `writeTo` 先写 `tags` 的大小、再逐对写键与值；读侧 `new TypedTagger(TagsConfigSnapshot::new, ...)` 从流里还原同一张 Map。因为 record 本身没有可变状态，一次读入之后的快照不会再变，后续任何修改都只能造一份新的。
 
 ## 关键取舍
 
@@ -646,57 +551,39 @@ doc 说 `A snapshot of the project's tag configuration`——**于是**「某一
 - **`@FunctionalInterface`。** 可 lambda；代价是「只有一个方法」。
 - **经 SPI 加载。** 解耦；代价是「要登记服务文件」。
 
-
 **`package` 是 `org.elasticsearch.action.admin.cluster.stats`**。
-
 
 **四个 import**。
 
-
 **末尾返回 `builder`**。
-
 
 **`total_custom` 用 `count()` 得 `long`**。
 
-
 **用 `stringListField` 写两个名单**。
-
 
 **扩展点在 `serverless` 代码里**。
 
-
 **组件类型是 `java.util.List`**。
-
 
 **`startsWith("_") == false` 用 `== false` 而不是 `!`**。
 
-
 **两个层级各写一份 `total`/`names`**。
-
 
 **`toXContent` 不是 `synchronized`**。
 
-
 **本类不校验组件非空**。
-
 
 **字段名 `tagsProvider`**。
 
-
 **只有一个 `@Override`**。
-
 
 **类上无注解**。
 
-
 **`builder` 形参是 `XContentBuilder`**。
-
 
 **`toXContent` 声明 `throws IOException`**。
 
-
 **组件名在方法里直接可用**。
-
 
 **`total` 用 `int`、`total_custom` 用 `long`**。
 

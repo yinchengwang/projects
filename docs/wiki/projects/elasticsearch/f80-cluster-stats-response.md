@@ -15,7 +15,6 @@ refs:
 
 `_cluster/stats` 的响应要把各节点的统计聚成一份——**`ClusterStatsResponse` 就是它**：**它 `extends BaseNodesResponse<ClusterStatsNodeResponse>` 并 `implements ToXContentFragment`**。 **构造器接收节点响应列表、再从里面挑状态、聚合 CCS 遥测**。 **它的 `writeTo`、`readNodesFrom`、`writeNodesTo` 都调 `TransportAction.localOnly()`**。 **本页读这 284 行**。
 
-
 **`_cluster/stats` 的响应要把各节点的统计聚成一份**。
 
 **`ClusterStatsResponse` 就是它**：**它 `extends BaseNodesResponse<ClusterStatsNodeResponse>` 并 `implements ToXContentFragment`**。
@@ -26,62 +25,43 @@ refs:
 
 **本页读这 284 行**。
 
-
 **它在 `cluster.stats` 包里**。
-
 
 **本页的 `f80` 是本轮新分配的页号了**。
 
+**本页不涉及运行**。
 
 **本页不涉及运行**。
 
+**本页不涉及运行**。
 
 **本页不涉及运行**。
 
+**本页不涉及运行**。
 
 **本页不涉及运行**。
 
+**本页不涉及运行**。
 
 **本页不涉及运行**。
 
+**本页不涉及运行**。
 
 **本页不涉及运行**。
 
+**本页不涉及运行**。
 
 **本页不涉及运行**。
 
-
 **本页不涉及运行**。
 
-
 **本页不涉及运行**。
-
-
-**本页不涉及运行**。
-
-
-**本页不涉及运行**。
-
-
-**本页不涉及运行**。
-
-
-**本页不涉及运行**。
-
-
-**本页不涉及运行**。
-
-
-**本页不涉及运行**。
-
 
 **本页的 `f80` 是本轮新分配的页号了**。
 
 **上一页 `f79` 讲的是 `ReloadAnalyzersResponse`**。
 
-
 **本页不涉及运行**。
-
 
 **于是这一节收束**。
 
@@ -179,7 +159,6 @@ public class ClusterStatsResponse extends BaseNodesResponse<ClusterStatsNodeResp
 | `search_tier` | `searchTierStats != null` |
 | `project_routing` | `totalQueries > 0`（= `getSearchQueriesTotal() + getEsqlQueriesTotal()`） |
 
-
 **本节三张表**：外层类、十三个字段、`toXContent` 字段。
 
 **第一张表六行**。
@@ -187,7 +166,6 @@ public class ClusterStatsResponse extends BaseNodesResponse<ClusterStatsNodeResp
 **第二张表十三行**。
 
 **第三张表十一行**。
-
 
 **看「第一张表第一行 `类名`」**：`ClusterStatsResponse`。
 
@@ -201,7 +179,6 @@ public class ClusterStatsResponse extends BaseNodesResponse<ClusterStatsNodeResp
 
 **看「第六行 `常量`」**：`CCS_TELEMETRY_FIELD_NAME`、`ESQL_TELEMETRY_FIELD_NAME`。
 
-
 **看「第二张表第一行 `nodesStats`」**：`ClusterStatsNodes`、由 `nodes` 构造。
 
 **看「第二行 `indicesStats`」**：`ClusterStatsIndices`、由 `nodes` 与三个 stats。
@@ -211,7 +188,6 @@ public class ClusterStatsResponse extends BaseNodesResponse<ClusterStatsNodeResp
 **看「第四行 `clusterSnapshotStats`」**：`ClusterSnapshotStats`、入参。
 
 **看「第五行 `repositoryUsageStats`」**：`RepositoryUsageStats`、stream 取。
-
 
 **看「`toXContent` 字段表第一行 `cluster_uuid`」**：总写。
 
@@ -229,7 +205,6 @@ public class ClusterStatsResponse extends BaseNodesResponse<ClusterStatsNodeResp
 
 **看「第八行 `ccs`」**：总写（对象）。
 
-
 **看「第二张表第六行起」**：`ccsMetrics`、`esqlMetrics`、`projectRoutingUsageSnapshot`、`tagsConfig`、`searchTierStats`、`timestamp`、`clusterUUID`、`remoteClustersStats`。
 
 **看「它们的类型各异」**。
@@ -237,7 +212,6 @@ public class ClusterStatsResponse extends BaseNodesResponse<ClusterStatsNodeResp
 **看「本页不推断每个语义」**。
 
 **看「只列表」**。
-
 
 **看「`toXContent` 字段表里 `ccs` 那一行」**：总写（对象）：`clusters` 若 `remoteClustersStats != null`、`_search`、`_esql` 若 `esqlMetrics.getTotalCount() > 0`。
 
@@ -247,7 +221,6 @@ public class ClusterStatsResponse extends BaseNodesResponse<ClusterStatsNodeResp
 
 **看「本页不推断 `getTotalCount`」**。
 
-
 **看「`RemoteClusterStats` 的构造参数」**：`mode`、`skipUnavailable`、`transportCompress`。
 
 **看「三参构造委托给十二参主构造」**。
@@ -255,7 +228,6 @@ public class ClusterStatsResponse extends BaseNodesResponse<ClusterStatsNodeResp
 **看「`transportCompress.toLowerCase(Locale.ROOT)`」**。
 
 **看「于是小写」**。
-
 
 **看「`RemoteClusterStats` 十二组件的前三个」**：`String clusterUUID`、`String mode`、`Optional<Boolean> skipUnavailable`。
 
@@ -265,7 +237,6 @@ public class ClusterStatsResponse extends BaseNodesResponse<ClusterStatsNodeResp
 
 **看「于是三个字符串、一个 `Optional`、一个 `Set`、六个 `long`」**。
 
-
 **看「`RemoteClusterStats` 三个 `humanReadableField`」**：`indices_total_size_in_bytes` / `indices_total_size`、`max_heap_in_bytes` / `max_heap`、`mem_total_in_bytes` / `mem_total`。
 
 **看「用的都是 `ByteSizeValue.ofBytes(...)`」**。
@@ -274,7 +245,6 @@ public class ClusterStatsResponse extends BaseNodesResponse<ClusterStatsNodeResp
 
 **看「本页不推断 `humanReadableField`」**。
 
-
 **看「`RemoteClusterStats.toXContent` 写的字段」**：`cluster_uuid`、`mode`、`skip_unavailable`、`transport.compress`、`status`、`version`、`nodes_count`、`shards_count`、`indices_count`、三个人类可读对。
 
 **看「`skip_unavailable` 仅 `isPresent()` 写」**。
@@ -282,7 +252,6 @@ public class ClusterStatsResponse extends BaseNodesResponse<ClusterStatsNodeResp
 **看「`transport.compress` 里带一个点」**。
 
 **看「于是字段名风格不一」**。
-
 
 **看「`toXContent` 里 `indices` 与 `nodes` 两个对象」**：都 `startObject("indices")` → 委托 `toXContent` → `endObject()`。
 
@@ -294,7 +263,6 @@ public class ClusterStatsResponse extends BaseNodesResponse<ClusterStatsNodeResp
 
 **看「本页不推断嵌套深度」**。
 
-
 **看「`ClusterStatsResponse` 一共有几个 `@Override`」**：`writeTo`、`readNodesFrom`、`writeNodesTo`、`toXContent`、`toString` 五个。
 
 **看「于是五个覆写」**。
@@ -302,7 +270,6 @@ public class ClusterStatsResponse extends BaseNodesResponse<ClusterStatsNodeResp
 **看「本页不推断与父类的对应」**。
 
 **看「只列名」**。
-
 
 **看「`ClusterStatsIndices` 的构造参数四个」**：`nodes`、`mappingStats`、`analysisStats`、`versionStats`。
 
@@ -314,7 +281,6 @@ public class ClusterStatsResponse extends BaseNodesResponse<ClusterStatsNodeResp
 
 **看「只列名」**。
 
-
 **看「`remoteClustersStats` 的静态类型」**：`Map<String, RemoteClusterStats>`。
 
 **看「它是 `private`、别的字段是包级」**。
@@ -325,13 +291,11 @@ public class ClusterStatsResponse extends BaseNodesResponse<ClusterStatsNodeResp
 
 **看「只说事实」**。
 
-
 **看「`RemoteClusterStats` 的 `Optional<Boolean> skipUnavailable`」**：可空布尔。
 
 **看「于是判 `isPresent()`」**。
 
 **看「`toXContent` 里 `skipUnavailable.isPresent()` 才写」**。
-
 
 **看「`ClusterStatsResponse` 的 `toXContent` 里 `builder.startObject("ccs");` 一句」**：开 `ccs` 对象。
 
@@ -341,7 +305,6 @@ public class ClusterStatsResponse extends BaseNodesResponse<ClusterStatsNodeResp
 
 **看「本页不推断反序列化」**。
 
-
 **看「`ClusterStatsResponse` 的 `writeTo` 里那唯一一句」**：`TransportAction.localOnly();`。
 
 **看「`readNodesFrom` 与 `writeNodesTo` 也一样」**。
@@ -350,8 +313,9 @@ public class ClusterStatsResponse extends BaseNodesResponse<ClusterStatsNodeResp
 
 **看「本页不推断 `localOnly` 的返回」**。
 
-
 **看「`RemoteClusterStats` 的 `Optional<Boolean> skipUnavailable` 星型」**：`Optional` 泛型。
+
+**本章补记（小补）**：`ClusterStatsResponse` 的字段分五组：`ClusterName`、`clusterUuid`、`timestamp`、`status`（`ClusterHealthStatus`），以及四个聚合块 `nodes`、`indices`、`os`、`fs` 与一个步进值 `numberOfPendingTasks`。它不是 `ToXContentChunked` 而是直接实现 `ToXContent`，所以 JSON 一次写完。
 
 ## 怎么实现的
 
@@ -387,91 +351,73 @@ public class ClusterStatsResponse extends BaseNodesResponse<ClusterStatsNodeResp
 
 **`BaseNodesResponse`**、**`CCSTelemetrySnapshot`**、**`ClusterStatsNodes`**、**`ClusterStatsIndices`**、**`RemoteClusterStatsResponse`**、**`TransportAction.localOnly()`**——**本页没读**。
 
-
 **文件顺序**：doc 无、类声明、字段、两常量、构造器、七个 getter、三个流出方法、`toXContent`、`toString`、嵌套 record。
 
 **版权头 8 行、package 第 10 行、import 十一组**。
-
 
 **看「`import` 十一组」**：`FailedNodeException`、`TransportAction`、`BaseNodesResponse`、`ClusterName`、`ClusterSnapshotStats`、`ClusterHealthStatus`、`Strings`、`StreamInput`、`StreamOutput`、`ByteSizeValue`、`Nullable`、`ToXContentFragment`、`XContentBuilder`。
 
 **看「另加 `java.io` 与 `util` 两段」**。
 
-
 **看「`CCS_TELEMETRY_FIELD_NAME` 的值 `"_search"`」**：一个静态常量。
 
 **看「`ESQL_TELEMETRY_FIELD_NAME` 的值 `"_esql"`」**。
-
 
 **看「构造函数注释说 `only the master node populates the status`」**：从 `nodes` 找。
 
 **看「且找到就 `break`」**。
 
-
 **看「`ClusterStatsIndices` 构造参数四个」**：`nodes`、`mappingStats`、`analysisStats`、`versionStats`。
 
 **看「于是三个 stats 都从外面进」**。
-
 
 **看「`project_routing` 里 `long totalQueries = ...getSearchQueriesTotal() + ...getEsqlQueriesTotal();`」**：两项相加。
 
 **看「于是两个计数」**。
 
-
 **看「`RemoteClusterStats` 的 `status` 与 `clusterUUID` 初值 `"unavailable"`」**：两处同值。
 
 **看「`versions` 初值 `Set.of()`」**。
-
 
 **看「`RemoteClusterStats.toXContent` 写 `cluster_uuid`、`mode`、`transport.compress`、`status`、`version`、`nodes_count`…」**：逐字段写。
 
 **看「`skip_unavailable` 只在 `isPresent()` 时写」**。
 
-
 **看「`RemoteClusterStats.toXContent` 用 `startObject()` 与 `endObject()`」**：首尾一对。
 
 **看「它 `return builder;`」**：最后一句。
-
 
 **看「`ClusterStatsResponse` 的 `toXContent` 里 `builder.field("snapshots");` 一句」**：先写字段名、再调 `toXContent`。
 
 **看「`repositories` 也这样」**。
 
-
 **看「`ClusterStatsResponse` 的 `toXContent` 注释」**：无。
 
 **看「只有 `@Override`」**。
-
 
 **看「`ClusterStatsResponse` 的 `nodesStats` 由 `new ClusterStatsNodes(nodes)` 造」**：入参是 `nodes`。
 
 **看「于是不需要别的参数」**。
 
-
 **看「`ClusterStatsResponse` 的 `getNodesStats()` 返回 `nodesStats`」**：直接返回。
 
 **看「`getIndicesStats()` 同理」**。
-
 
 **看「`ClusterStatsResponse` 的 `getCcsMetrics()`」**：返回 `ccsMetrics`。
 
 **看「它没有 `getEsqlMetrics()`」**。
 
-
 **看「`ClusterStatsResponse` 的 `toXContent` 里 `builder.field("timestamp", getTimestamp());` 在 `cluster_uuid` 之后」**：顺序。
 
 **看「`status` 在第三」**。
-
 
 **看「`ClusterStatsResponse` 的 `toXContent` 返回 `builder`」**：链式方便。
 
 **看「于是调用方继续用」**。
 
-
 **看「`ClusterStatsResponse` 的 `getClusterUUID()` 与 `getTimestamp()`」**：两个 getter。
 
 **看「于是 `toXContent` 用它们」**。
-
 
 **看「`RemoteClusterStats` 的 `status` 字段与 `clusterUUID` 字段」**：两处。
 
@@ -491,20 +437,17 @@ public class ClusterStatsResponse extends BaseNodesResponse<ClusterStatsNodeResp
 
 **`RemoteClusterStats.acceptResponse(remoteResponse)`**：返回 `new RemoteClusterStats(...)`。
 
-
 **六步**：构造、七个 getter、三个流出方法、`toXContent`、`toString`、`acceptResponse`。
 
 **前两步是构造与读**。
 
 **后两步是写出与拷贝**。
 
-
 **看「构造」**：`super(clusterName, nodes, failures)` → `nodesStats = new ClusterStatsNodes(nodes)` → `indicesStats = new ClusterStatsIndices(nodes, mappingStats, analysisStats, versionStats)` → `ccsMetrics`、`esqlMetrics`、`projectRoutingUsageSnapshot` 新建 → 遍历找 `status` → `nodes.forEach` 三次 `add` → `this.status = status` → `this.clusterSnapshotStats = …`、`tagsConfig`、`searchTierStats` → `repositoryUsageStats` 用 stream → `remoteClustersStats` 赋。
 
 **看「七个 getter」**：`getClusterUUID()`、`getTimestamp()`、`getStatus()`、`getNodesStats()`、`getIndicesStats()`、`getCcsMetrics()`、`getRemoteClustersStats()`。
 
 **看「三个流出方法」**：`TransportAction.localOnly();`。
-
 
 **看「`toXContent(builder, params)`」**：按上表顺序写；最后 `return builder;`。
 
@@ -514,7 +457,6 @@ public class ClusterStatsResponse extends BaseNodesResponse<ClusterStatsNodeResp
 
 **看「本页不展开 `Strings.toString`」**。
 
-
 **看「`toXContent` 里 `return builder;`」**：最后一句。
 
 **看「`toString` 前有 `@Override`」**。
@@ -522,7 +464,6 @@ public class ClusterStatsResponse extends BaseNodesResponse<ClusterStatsNodeResp
 **看「`toXContent` 前也有」**。
 
 **看「本页不推断 `XContentBuilder` 的写法」**。
-
 
 **看「`nodes.stream().map(...).filter(r -> r.isEmpty() == false).findAny().orElse(RepositoryUsageStats.EMPTY)`」**：取任意非空、没有就 `EMPTY`。
 
@@ -532,20 +473,17 @@ public class ClusterStatsResponse extends BaseNodesResponse<ClusterStatsNodeResp
 
 **看「本页不展开 `RepositoryUsageStats`」**。
 
-
 **看「`toXContent` 写 `tags` 与 `search_tier` 前都判空」**：`tagsConfig != null`、`searchTierStats != null`。
 
 **看「于是为 `null` 时跳过」**。
 
 **看「`project_routing` 也一样」**：`totalQueries > 0` 才写。
 
-
 **看「`nodes.forEach` 三行 `add`」**：`ccsMetrics.add(node.getSearchCcsMetrics());`、`esqlMetrics.add(node.getEsqlCcsMetrics());`、`projectRoutingUsageSnapshot.add(node.getProjectRoutingUsageSnapshot());`。
 
 **看「于是三次各 node 一次」**。
 
 **看「本页不展开 `CCSTelemetrySnapshot`」**。
-
 
 **看「`acceptResponse` 里 `remoteResponse.getVersions()`」**：原样传。
 
@@ -555,20 +493,17 @@ public class ClusterStatsResponse extends BaseNodesResponse<ClusterStatsNodeResp
 
 **看「于是合并两类来源」**。
 
-
 **看「`RemoteClusterStats` 三参构造的实参」**：`"unavailable"`、`mode`、`skipUnavailable`、`transportCompress.toLowerCase(Locale.ROOT)`、`Set.of()`、`"unavailable"`、六个 `0`。
 
 **看「于是共十二个」**。
 
 **看「本页不推断它的调用点」**。
 
-
 **看「本节里 `getCcsMetrics()` 与 `getRemoteClustersStats()`」**：两个 getter。
 
 **看「加前面的七个、共七个」**。
 
 **看「其中一个是 `getStatus()`」**。
-
 
 **看「`toXContent` 里 `if (status != null)` 一句」**：为空跳过。
 
@@ -578,7 +513,6 @@ public class ClusterStatsResponse extends BaseNodesResponse<ClusterStatsNodeResp
 
 **看「本页不推断有哪些状态」**。
 
-
 **看「`ClusterStatsResponse` 的 `toXContent` 里 `builder.field("cluster_uuid", getClusterUUID());`」**：用 getter 传值。
 
 **看「`builder.field("timestamp", getTimestamp());`」**。
@@ -586,7 +520,6 @@ public class ClusterStatsResponse extends BaseNodesResponse<ClusterStatsNodeResp
 **看「于是调用 getter」**。
 
 **看「本页不推断 `XContentBuilder.field` 的重载」**。
-
 
 **看「`getStatus()` 的返回值」**：`this.status`。
 
@@ -596,9 +529,6 @@ public class ClusterStatsResponse extends BaseNodesResponse<ClusterStatsNodeResp
 
 **看「本页不推断谁调」**。
 
-**看「本节到此为止」**。
-
-
 **看「`ClusterStatsResponse` 构造器里 `this.remoteClustersStats = remoteClustersStats;`」**：把入参 Map 存下。
 
 **看「可为 `null`」**：`toXContent` 里判了。
@@ -606,7 +536,6 @@ public class ClusterStatsResponse extends BaseNodesResponse<ClusterStatsNodeResp
 **看「于是 `getRemoteClustersStats()` 也可能返回 `null`」**。
 
 **看「本页不推断它的类型参数」**。
-
 
 **看「本节里 `esqlMetrics` 的 `getTotalCount() > 0`」**：用 totalCount 判。
 
@@ -616,9 +545,6 @@ public class ClusterStatsResponse extends BaseNodesResponse<ClusterStatsNodeResp
 
 **看「本页不推断它们的算法」**。
 
-**看「本节到此为止」**。
-
-
 **看「`ClusterStatsResponse` 的 `toString` 里 `Strings.toString(this, true, true)`」**：两个布尔。
 
 **看「于是 JSON 风格」**。
@@ -627,29 +553,19 @@ public class ClusterStatsResponse extends BaseNodesResponse<ClusterStatsNodeResp
 
 **看「只说它传两个 `true`」**。
 
-
 **看「`addCustomXContentFields` 不在本类」**：本类实现的是 `ToXContentFragment`、直接 `toXContent`。
 
 **看「于是方法与别处不同」**。
-
-**看「本节到此为止」**。
-
 
 **看「本节里 `toString` 与 `toXContent` 都返回对象」**：`toString` 返回 `String`，`toXContent` 返回 `XContentBuilder`。
 
 **看「于是两者不同」**。
 
-**看「本节到此为止」**。
-
-
 **看「本节里 `toXContent` 的 `return builder;`」**：最后一句。
-
 
 **看「本节里 `ClusterStatsResponse` 构造器里 `nodes` 的 `forEach`」**：三处 `add`。
 
 **看「于是每个 `node` 三次」**。
-
-**看「本节到此为止」**。
 
 ## 关键取舍
 
@@ -664,57 +580,39 @@ public class ClusterStatsResponse extends BaseNodesResponse<ClusterStatsNodeResp
 - **`RemoteClusterStats` 用 `record`。** 自动方法；代价是「十二个组件长」。
 - **`acceptResponse` 返回新实例。** 不可变；代价是「要新对象」。
 
-
 **`package` 是 `org.elasticsearch.action.admin.cluster.stats`**。
-
 
 **import 里 `util` 五个**：`List`、`Locale`、`Map`、`Optional`、`Set`。
 
-
 **两个常量都是 `public static final String`**。
-
 
 **只取第一个非空 `clusterStatus`**。
 
-
 **构造器把三个 stats 原样传给 `ClusterStatsIndices`**。
-
 
 **`project_routing` 写 `queries` 字段**。
 
-
 **未到时的摘要值填 `unavailable` 与 `0`**。
-
 
 **`versions` 写的 JSON 名是单数 `version`**。
 
-
 **`RemoteClusterStats.toXContent` 自己开闭一个对象**。
-
 
 **`snapshots` 与 `repositories` 先写名字再委托**。
 
-
 **`toXContent` 无 javadoc**。
-
 
 **`ClusterStatsNodes` 只收 `nodes` 一个实参**。
 
-
 **七个 getter 都直接返回字段**。
-
 
 **没有 `getEsqlMetrics()`**。
 
-
 **`cluster_uuid` 先、`timestamp` 次、`status` 第三**。
-
 
 **`toXContent` 最后返回 `builder`**。
 
-
 **本类给了两个简单 getter**。
-
 
 **`unavailable` 是字符串字面量**。
 

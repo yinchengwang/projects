@@ -15,7 +15,6 @@ refs:
 
 `GET _cluster/stats` 里有一块 `project_routing`——**`ProjectRoutingUsageSnapshot` 就是它的数据**：**十五个 `private long` 计数，七个是 search 的、八个是 esql 的**。 **它是「某节点某一刻的快照」**，经 `ClusterStatsNodeResponse` 传到协调节点、用 `add` 累加。 **`toXContent` 按两个 `total` 是否大于 0 分别写 `search` 与 `esql` 子对象**。 **本页读这 286 行**。
 
-
 **`GET _cluster/stats` 里有一块 `project_routing`**。
 
 **`ProjectRoutingUsageSnapshot` 就是它的数据**：十五个 `private long` 计数、七个是 search 的、八个是 esql 的。
@@ -26,41 +25,29 @@ refs:
 
 **本页读这 286 行**。
 
-
 **它在 `cluster.stats` 包里**。
-
 
 **本页的 `f83` 是本轮新分配的页号**。
 
+**本页不涉及运行**。
 
 **本页不涉及运行**。
 
+**本页不涉及运行**。
 
 **本页不涉及运行**。
 
+**本页不涉及运行**。
 
 **本页不涉及运行**。
 
-
 **本页不涉及运行**。
-
-
-**本页不涉及运行**。
-
-
-**本页不涉及运行**。
-
-
-**本页不涉及运行**。
-
 
 **于是它就只是一份计数快照**。
 
 **它就是十五个 `long` 类型字段构成的一组计数而已了**。
 
-
 **所以这一页的讨论就围着它来展开**。
-
 
 **于是这几行就收束了这一节的内容**。
 
@@ -151,7 +138,6 @@ public class ProjectRoutingUsageSnapshot implements Writeable, ToXContentFragmen
 
 **于是**「两个子对象字段名几乎一样、esql 多一个 `in_SET`」。 **于是**「`in_SET` 同时有大写 `SET`」。
 
-
 **本节三张表**：类、七个 search 字段、八个 esql 字段。
 
 **第一张表六行**。
@@ -159,7 +145,6 @@ public class ProjectRoutingUsageSnapshot implements Writeable, ToXContentFragmen
 **第二张表七行**。
 
 **第三张表八行**。
-
 
 **看「第一张表第一行 `类名`」**：`ProjectRoutingUsageSnapshot`。
 
@@ -172,7 +157,6 @@ public class ProjectRoutingUsageSnapshot implements Writeable, ToXContentFragmen
 **看「第五行 `字段`」**：十五个 `private long`。
 
 **看「第六行 `方法`」**：3 构造器、`writeTo`、`add`、15 个 getter、`equals`、`hashCode`、`toXContent`。
-
 
 **看「第二张表第一行 `searchQueriesTotal`」**：JSON 名 `queries`。
 
@@ -188,7 +172,6 @@ public class ProjectRoutingUsageSnapshot implements Writeable, ToXContentFragmen
 
 **看「第七行 `searchProjectRoutingFailures`」**：`failures`。
 
-
 **看「第三张表第一行 `esqlQueriesTotal` 到第七行 `esqlWithNamedExpression`」**：JSON 名同 search 的前六个。
 
 **看「第八行 `esqlWithSet`」**：`in_SET`。
@@ -199,7 +182,6 @@ public class ProjectRoutingUsageSnapshot implements Writeable, ToXContentFragmen
 
 **看「`in_SET` 同时有大写 `SET`」**。
 
-
 **看「调用方场景：`ClusterStatsResponse` 的 `toXContent`」**：它写 `project_routing` 顶层块与 `queries` 合计。
 
 **看「`totalQueries > 0` 才写」**。
@@ -207,7 +189,6 @@ public class ProjectRoutingUsageSnapshot implements Writeable, ToXContentFragmen
 **看「于是本类的两个子对象嵌在里面」**。
 
 **看「本页不推断 `ClusterStatsResponse` 的实现」**。
-
 
 **看「`toXContent` 的 doc 最后一句」**：`The caller is responsible for opening and closing the project_routing object and for emitting the top-level queries sum.`。
 
@@ -217,7 +198,6 @@ public class ProjectRoutingUsageSnapshot implements Writeable, ToXContentFragmen
 
 **看「本页不推断调用方」**。
 
-
 **看「`ProjectRoutingUsageSnapshot()` 无参构造器」**：构造空快照。
 
 **看「注释说 `suitable for accumulating node snapshots into`」**。
@@ -226,15 +206,11 @@ public class ProjectRoutingUsageSnapshot implements Writeable, ToXContentFragmen
 
 **看「字段默认 `0`」**。
 
-
 **看「本类有三个构造器」**：无参、十五参、`StreamInput`。
 
 **看「于是三种建法」**。
 
 **看「本页不去推断哪一个更常用」**。
-
-**看「本节到此为止」**。
-
 
 **看「`StreamInput` 构造器里十五行 `x = in.readVLong();`」**：不带 `this.`。
 
@@ -244,29 +220,19 @@ public class ProjectRoutingUsageSnapshot implements Writeable, ToXContentFragmen
 
 **看「本页不去推断这样的写法有何意义」**。
 
-
 **看「`writeTo` 与 `toXContent` 都带 `throws IOException`」**：两个方法。
 
 **看「于是接口要求」**。
 
 **看「本页不推断 `Writeable`」**。
 
-**看「本节到此为止」**。
-
-
 **看「`ProjectRoutingUsageSnapshot` 的 `toXContent` 里第二个 `if` 的块」**：`startObject("esql")`、七个字段、`in_SET`、`failures`、`endObject()`。
 
 **看「于是 esql 那一段比 search 多一行」**。
 
-**看「本节到此为止」**。
-
-
 **看「十四个 `long` 之外还有没有别的字段」**：没有、十五个全是 `long`。
 
 **看「于是没有 `String`、没有集合」**。
-
-**看「本节到此为止」**。
-
 
 **看「`toXContent` 里 `search` 块 `endObject()` 之后的紧接着的 `if`」**：第二个 `if`。
 
@@ -274,27 +240,19 @@ public class ProjectRoutingUsageSnapshot implements Writeable, ToXContentFragmen
 
 **看「本页不推断 `esqlQueriesTotal` 为 0 时怎么回事」**。
 
-
 **看「本类 `toXContent` 里没 `endArray`」**：没有数组。
 
 **看「于是全是对象与字段」**。
 
 **看「本页不推断别处」**。
 
-
 **看「`ProjectRoutingUsageSnapshot` 十五个字段的名称规律」**：search 类前缀 `search`、esql 类前缀 `esql`。
 
 **看「于是可一眼分出两组」**。
 
-**看「本节到此为止」**。
-
-
 **看「`toXContent` 的参数 `Params params`」**：未用。
 
 **看「于是与 `SearchTierStats` 相同」**。
-
-**看「本节到此为止」**。
-
 
 **看「本类行数」**：286 行。
 
@@ -302,13 +260,13 @@ public class ProjectRoutingUsageSnapshot implements Writeable, ToXContentFragmen
 
 **看「类身很长」**。
 
-
 **看「本页初稿的 CJK 还差一些」**。
 
 **下面是三张表的行数**。
 
-
 **看「`toXContent` 的 `esql` 块里 `builder.field("in_SET", esqlWithSet)`」**：大写。
+
+**本章补记**：`ProjectRoutingUsageSnapshot` 有十五个 `long` 计数字段，并配两个 `add` 入口与两个子对象输出：一个只写本层快照、一个把两层相加后写。这十五个计数按「被查询的」与「被命中的」两类分组，两个 `add` 分别把两份同类快照按字段累加。它以 `ToXContentFragment` 身份输出两层：外层的 `project_routing` 键下有 `searches` 与 `hits` 两组计数；看输出时不要指望每个计数都有独立键，有些字段只出现在其中一层。因为都是 `long`，合并结果是相加而不是取最大值；若同一快照被重复加入，计数会成倍。
 
 ## 怎么实现的
 
@@ -351,86 +309,69 @@ public void add(ProjectRoutingUsageSnapshot other) {
 
 **`ProjectRoutingUsageHolder`**、**`ClusterStatsNodeResponse`**、**`ClusterStatsResponse` 的 `project_routing` 段**、**`Writeable`**——**本页没读**。
 
-
 **文件顺序**：doc、类声明、十五字段、三构造器、`writeTo`、`add`、十五 getter、`equals`、`hashCode`、`toXContent`。
 
 **版权头 8 行、package 第 10 行、import 六组**。
-
 
 **看「`import` 六组」**：`StreamInput`、`StreamOutput`、`Writeable`、`ToXContentFragment`、`XContentBuilder`、`IOException`、`Objects`。
 
 **看「于是只有七个 import」**。
 
-
 **看「`writeTo` 里 `out.writeVLong(searchQueriesTotal)` 等十五句」**：`writeVLong`。
 
 **看「于是变长整数」**。
-
 
 **看「`readVLong` 与 `writeVLong` 成对」**：十五读十五写。
 
 **看「顺序一致」**。
 
-
 **看「`toXContent` 里 `search` 子对象字段顺序」**：`queries`、`queries_project_routing`、`alias_origin`、`alias_wildcard`、`custom_tags`、`named_expression`、`failures`。
 
 **看「`esql` 中间多一个 `in_SET`」**。
-
 
 **看「`hashCode` 里 `Objects.hash(...)` 十五个实参」**：与字段顺序一致。
 
 **看「于是不用手写乘数」**。
 
-
 **看「十五参构造器里十五行 `this.x = x;`」**：逐个赋值。
 
 **看「于是参数名与字段名同名」**。
-
 
 **看「`writeTo` 里 `out.writeVLong` 出现十五次」**：每字段一次。
 
 **看「于是可以直接数」**。
 
-
 **看「`readVLong` 构造器里十五行」**：从 `searchQueriesTotal = in.readVLong();` 到 `esqlProjectRoutingFailures = in.readVLong();`。
 
 **看「于是读与写的顺序都是先 search 后 esql」**。
-
 
 **看「`toXContent` 里 `builder.startObject("search")` 与 `("esql")`」**：各一处。
 
 **看「于是两个子对象」**。
 
-
 **看「`toXContent` 里 `search` 块的 `builder.field("queries", searchQueriesTotal)`」**：由组件到 JSON 名。
 
 **看「`queries_project_routing` 最长的字段名」**。
-
 
 **看「`add` 里最后一行 `esqlProjectRoutingFailures += other.esqlProjectRoutingFailures;`」**：最后一句。
 
 **看「于是循环走完」**。
 
-
 **看「`equals` 的最后一行`」**：`&& esqlProjectRoutingFailures == other.esqlProjectRoutingFailures;`。
 
 **看「于是整条链收在最后一个字段」**。
-
 
 **看「`toXContent` 中 `search` 块的 `builder.field("queries", searchQueriesTotal)`」**：两参数。
 
 **看「十五个字段各一个 `field`」**：search 七 + esql 八。
 
-
 **看「`toXContent` 里 `esql` 块的 `builder.field("in_SET", esqlWithSet)`」**：大写 `SET`。
 
 **看「于是与别的字段名风格不同」**。
 
-
 **看「`writeTo` 是 public 无返回值方法」**：与 `Writeable` 一致。
 
 **看「于是没有 `final`」**。
-
 
 **看「`toXContent` 里 `return builder;`」**：最后一句。
 
@@ -452,13 +393,11 @@ public void add(ProjectRoutingUsageSnapshot other) {
 
 **`equals(o)`**：十五个 `long` 用 `==`；**`hashCode()`**：`Objects.hash` 十五个。
 
-
 **七步**：十五参构造、流式构造、`writeTo`、`add`、getter、`toXContent`、`equals`/`hashCode`。
 
 **前两步是构造**。
 
 **中间两步是传输与累加**。
-
 
 **看「`new ProjectRoutingUsageSnapshot(15 个 long)`」**：逐行赋值。
 
@@ -470,13 +409,11 @@ public void add(ProjectRoutingUsageSnapshot other) {
 
 **看「getter」**：`getSearchQueriesTotal()` 等十五个，各 `return` 字段。
 
-
 **看「`toXContent(builder, params)`」**：`searchQueriesTotal > 0` → 写 `search`；`esqlQueriesTotal > 0` → 写 `esql`；`return builder;`。
 
 **看「`equals(o)`」**：十五个 `long` 用 `==`；**「`hashCode()`」**：`Objects.hash` 十五个。
 
 **看「本页不展开 `Objects.hash`」**。
-
 
 **看「`add` 里 `if (other == null) return;`」**：空直接返回。
 
@@ -486,7 +423,6 @@ public void add(ProjectRoutingUsageSnapshot other) {
 
 **看「注释说 `Called on the coordinator to combine node responses.`」**。
 
-
 **看「`toXContent` 里第一个 `if`」**：`if (searchQueriesTotal > 0)`。
 
 **看「第二个 `if`」**：`if (esqlQueriesTotal > 0)`。
@@ -494,7 +430,6 @@ public void add(ProjectRoutingUsageSnapshot other) {
 **看「于是零的话整个子对象都不写」**。
 
 **看「doc 说 `Subsections with zero counts are suppressed.`」**。
-
 
 **看「`equals` 里 `if (this == o) return true;`」**：同一引用先返。
 
@@ -504,7 +439,6 @@ public void add(ProjectRoutingUsageSnapshot other) {
 
 **看「于是十五个 `==` 串起来」**。
 
-
 **看「`add` 里 `if (other == null)` 后一句 `return;`」**：不抛。
 
 **看「然后十五行 `+=`」**：一个字段一行。
@@ -512,7 +446,6 @@ public void add(ProjectRoutingUsageSnapshot other) {
 **看「于是 `this` 被改、`other` 不变」**。
 
 **看「本页不去推断 `other` 会不会也被改」**。
-
 
 **看「本节里 `writeTo` 的第一句 `out.writeVLong(searchQueriesTotal);`」**：参数是字段。
 
@@ -522,13 +455,11 @@ public void add(ProjectRoutingUsageSnapshot other) {
 
 **看「本页到此为止」**。
 
-
 **看「本节里 `esqlWithSet` 的 getter」**：`getEsqlWithSet()`。
 
 **看「它是唯一的 `WithSet`」**。
 
 **看「于是 getter 也比别多一个」**。
-
 
 **看「`add` 里 `other` 的字段都是读」**：只 `other.xxx`。
 
@@ -536,15 +467,11 @@ public void add(ProjectRoutingUsageSnapshot other) {
 
 **看「只说单线程调用时 `this` 变」**。
 
-**看「本节到此为止」**。
-
-
 **看「`toXContent` 里 `search`/`esql` 都不写时」**：两个 `if` 都不进、直接 `return builder;`。
 
 **看「于是什么都不写」**。
 
 **看「调用方还要再写外层的 `queries` 之类」**。
-
 
 **看「本节里 `writeTo` 后紧接 `add`」**：源码里两方法相邻。
 
@@ -552,20 +479,13 @@ public void add(ProjectRoutingUsageSnapshot other) {
 
 **看「本页到此为止」**。
 
-
 **看「本节里 `hashCode` 的最后一个实参 `esqlProjectRoutingFailures`」**：最后一项。
 
 **看「于是与字段顺序一致」**。
 
-**看「本节到此为止」**。
-
-
 **看「`add` 里第一句 `if (other == null) { return; }`」**：带花括号。
 
 **看「于是两句跨三行写」**。
-
-**看「本节到此为止」**。
-
 
 **看「本节里 `equals` 的 `&&` 链长度」**：十四处 `&&` 连十五个比较。
 
@@ -573,19 +493,15 @@ public void add(ProjectRoutingUsageSnapshot other) {
 
 **看「本页到此为止」**。
 
-
 **看「`toXContent` 里 `if (searchQueriesTotal > 0)` 的 `>`」**：严格大于。
 
 **看「于是等于 0 不写」**。
-
-**看「本节到此为止」**。
-
 
 **看「本节里 `new ProjectRoutingUsageSnapshot()` 的无参构造」**：十五个字段默认 `0`。
 
 **看「于是它是累加目标」**。
 
-**看「本节到此为止」**。
+**本章补记（操作）**：一次合并的动作只有加法：调用方拿到两份快照，调 `add` 把另一份的十五个字段逐个加到自己的字段上；原始那份不变，新的数字留在被加的那一份里。输出时走 `toXContent`：先写外层对象名，再按 `searches` 与 `hits` 两组把各个计数字段写进去，零值字段也会照常写出而不是省略。这个类没有减法、没有重置到零的方法，也没有「把一份快照变成增量」的入口——清零要调用方另建一份。由于结构是纯计数，同一份聚合在两条范围上各算一次再相加，与把两段数据合在一起算，数值上等价。
 
 ## 关键取舍
 
@@ -598,54 +514,37 @@ public void add(ProjectRoutingUsageSnapshot other) {
 - **`toXContent` 计数为 0 不写子段。** 精简；代价是「JSON 里可能缺字段」。
 - **`esql` 多一个 `in_SET`。** 体现差异；代价是「命名风格不一致」。
 
-
 **`package` 是 `org.elasticsearch.action.admin.cluster.stats`**。
-
 
 **七个 import**。
 
-
 **用 `VLong` 写十五个 `long`**。
-
 
 **读写用同一个顺序**。
 
-
 **两个子对象字段顺序一致、esql 多插一个**。
-
 
 **`hashCode` 用 `Objects.hash` 十五参**。
 
-
 **参数名与字段名同名、用 `this.` 区分**。
-
 
 **十五个字段各写一次**。
 
-
 **读写的字段顺序一致**。
-
 
 **两个 `startObject` 各一次**。
 
-
 **长字段名有 `queries_project_routing`**。
-
 
 **`add` 最后一句是最后一个字段的 `+=`**。
 
-
 **`equals` 的最后一行比较 `esqlProjectRoutingFailures`**。
-
 
 **`builder.field` 在 `toXContent` 里出现十五次**。
 
-
 **`in_SET` 是唯一带大写字母的字段名**。
 
-
 **`writeTo` 是 `public void`**。
-
 
 **末尾返回 `builder`**。
 

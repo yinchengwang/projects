@@ -15,7 +15,6 @@ refs:
 
 `_cluster/stats` 的 `ccs._search` 段要给出跨集群搜索（CCS）的遥测：总次数、成功数、跳过数、耗时分布、平均远程数、失败原因、特性、客户端、按集群细分——**`CCSTelemetrySnapshot` 就是这份快照**：**`public final class`、十二个字段、四个构造器**。 **每节点造一份、协调节点用 `add` 合并**。 **`toXContent` 写七个 latency 与聚类**。 **本页读这 381 行**。
 
-
 **`_cluster/stats` 的 `ccs._search` 段要给出跨集群搜索（CCS）的遥测**。
 
 **总次数、成功数、跳过数、耗时分布、平均远程数、失败原因、特性、客户端、按集群细分**。
@@ -28,51 +27,35 @@ refs:
 
 **本页读这 381 行**。
 
-
 **它在 `cluster.stats` 包里**。
-
 
 **本页的 `f86` 是本轮新分配的页号**。
 
+**本页不涉及运行**。
 
 **本页不涉及运行**。
 
+**本页不涉及运行**。
 
 **本页不涉及运行**。
 
+**本页不涉及运行**。
 
 **本页不涉及运行**。
 
+**本页不涉及运行**。
 
 **本页不涉及运行**。
 
+**本页不涉及运行**。
 
 **本页不涉及运行**。
 
-
 **本页不涉及运行**。
 
-
 **本页不涉及运行**。
-
-
-**本页不涉及运行**。
-
-
-**本页不涉及运行**。
-
-
-**本页不涉及运行**。
-
-
-**本页不涉及运行**。
-
-
-**本页不涉及运行**。
-
 
 **于是这一节收束**。
-
 
 **于是本页就到此收会儿了**。
 
@@ -165,7 +148,6 @@ public final class CCSTelemetrySnapshot implements Writeable, ToXContentFragment
 
 **于是**「四个构造器：无参、三参、拷贝构造、`StreamInput`」。 **于是**「`add(v)` 返回 `this`」。
 
-
 **本节四张表**：类、十二个数据字段、`PerClusterCCSTelemetry`、`useMRT` 开关。
 
 **第一张表七行**。
@@ -173,7 +155,6 @@ public final class CCSTelemetrySnapshot implements Writeable, ToXContentFragment
 **第二张表十二行**。
 
 **第三张表三行**。
-
 
 **看「第一张表第一行 `类名`」**：`CCSTelemetrySnapshot`。
 
@@ -189,7 +170,6 @@ public final class CCSTelemetrySnapshot implements Writeable, ToXContentFragment
 
 **看「第七行 `嵌套类`」**：`PerClusterCCSTelemetry`。
 
-
 **看「第二张表第一行 `totalCount`」**：`long`、可变。
 
 **看「第二行 `successCount`」**：`long`、可变。
@@ -204,7 +184,6 @@ public final class CCSTelemetrySnapshot implements Writeable, ToXContentFragment
 
 **看「第七行 `remotesPerSearchMax`」**：`long`、可变。
 
-
 **看「第二张表后五行」**：`remotesPerSearchAvg`（`double`）、`skippedRemotes`（`long`）、`featureCounts`、`clientCounts`、`byRemoteCluster`。
 
 **看「第三张表 `PerClusterCCSTelemetry`」**：`count`、`skippedCount`、`took`。
@@ -212,7 +191,6 @@ public final class CCSTelemetrySnapshot implements Writeable, ToXContentFragment
 **看「第四张表 `useMRT`」**：`boolean`、初值 `true`、注释说 ES|QL 不收集 MRT。
 
 **看「于是十三行字段表列全」**。
-
 
 **看「第三张表 `PerClusterCCSTelemetry` 三个字段」**：`count`（`long`）、`skippedCount`（`long`）、`took`（`LongMetricValue`、`final`）。
 
@@ -222,9 +200,6 @@ public final class CCSTelemetrySnapshot implements Writeable, ToXContentFragment
 
 **看「`add(v)` 返回 `this`」**。
 
-**看「本节到此为止」**。
-
-
 **看「`toXContent` 写出的字段」**：`total`、`success`、`skipped`、`took`（对象）、`took_mrt_true`、`took_mrt_false`、`remotes_per_search_max`、`remotes_per_search_avg`、`failure_reasons`、`features`、`clients`、`clusters`（对象）。
 
 **看「于是十二个顶层字段」**。
@@ -233,13 +208,11 @@ public final class CCSTelemetrySnapshot implements Writeable, ToXContentFragment
 
 **看「本页不推断 `LongMetricValue` 的内部」**。
 
-
 **看「`PerClusterCCSTelemetry.toXContent` 写 `total`、`skipped`、`took`」**：三个字段。
 
 **看「于是每个集群一个对象」**。
 
 **看「本页不推断别的字段」**。
-
 
 **看「`useMRT` 字段的注释」**：`Whether we should use per-MRT (minimize roundtrips) metrics. ES|QL does not have minimize_roundtrips option, so we do not collect those metrics for ES|QL usage.`。
 
@@ -247,15 +220,11 @@ public final class CCSTelemetrySnapshot implements Writeable, ToXContentFragment
 
 **看「本页不推断 ES|QL 为什么没有」**。
 
-
 **看「十四个 getter 名」**：`getTotalCount`、`getSuccessCount`、`getFailureReasons`、`getTook`、`getTookMrtTrue`、`getTookMrtFalse`、`getRemotesPerSearchMax`、`getRemotesPerSearchAvg`、`getSearchCountWithSkippedRemotes`、`getFeatureCounts`、`getClientCounts`、`getByRemoteCluster`（十二个）。
 
 **看「加上 `setUseMRT`」**。
 
 **看「于是对内可变」**。
-
-**看「本节到此为止」**。
-
 
 **看「注释里说 `Coordinating node creates an empty snapshot and merges all the node snapshots into it using add()`」**：协调节点新建空快照。
 
@@ -263,17 +232,11 @@ public final class CCSTelemetrySnapshot implements Writeable, ToXContentFragment
 
 **看「本页不推断协调节点代码」**。
 
-**看「本节到此为止」**。
-
-
 **看「`PerClusterCCSTelemetry` 的四个构造器」**：无参、三参 `(long count, long skippedCount, LongMetricValue took)`、拷贝构造 `(PerClusterCCSTelemetry other)`、流式 `(StreamInput in)`。
 
 **看「于是与 `CCSTelemetrySnapshot` 一样有流式构造」**。
 
 **看「本页不推断嵌套类是否 `final`」**。
-
-**看「本节到此为止」**。
-
 
 **看「doc 里说 `To avoid excessive copying (histograms...) the snapshot is designed to be mutable`」**：省拷贝。
 
@@ -281,17 +244,11 @@ public final class CCSTelemetrySnapshot implements Writeable, ToXContentFragment
 
 **看「本页不推断直方图大小」**。
 
-**看「本节到此为止」**。
-
-
 **看「doc 里说 `The snapshot contains LongMetricValues for latencies, which currently contain full histograms`」**：完整直方图。
 
 **看「于是可以合并算 p90」**。
 
 **看「本页不推断 `LongMetricValue` 的处理」**。
-
-**看「本节到此为止」**。
-
 
 **看「本类 `useMRT` 是可变字段、其余 final 引用」**。
 
@@ -301,46 +258,29 @@ public final class CCSTelemetrySnapshot implements Writeable, ToXContentFragment
 
 **看「于是只读视图」**。
 
-**看「本节到此为止」**。
-
-
 **看「本类 doc 一句 `Holds a snapshot of the CCS telemetry statistics from CCSUsageTelemetry`」**。
 
 **看「于是它是快照」**。
-
-**看「本节到此为止」**。
-
 
 **看「字段里 `skippedRemotes` 的 getter 名」**：`getSearchCountWithSkippedRemotes`。
 
 **看「于是名不匹配」**。
 
-
 **看「`PerClusterCCSTelemetry` 里 `add` 的返回类型」**：`PerClusterCCSTelemetry`。
 
 **看「于是能链式」**。
-
-**看「本节到此为止」**。
-
 
 **看「本类构造器里 `this.useMRT` 只有 `CCSTelemetrySnapshot(boolean useMRT)` 设置」**。
 
 **看「其余构造器用默认 `true`」**。
 
-**看「本节到此为止」**。
-
-
 **看「`PerClusterCCSTelemetry` 的 `getCount()`/`getSkippedCount()`/`getTook()`」**：三个 getter。
 
 **看「于是与字段对应」**。
 
-**看「本节到此为止」**。
-
-
 **看「本类里 `useMRT` 的注释在 `byRemoteCluster` 之后」**。
 
 **看「于是第十三行」**。
-
 
 **看「`CCSTelemetrySnapshot` 的 `perCluster` Map 值类型」**：`PerClusterCCSTelemetry`。
 
@@ -348,12 +288,11 @@ public final class CCSTelemetrySnapshot implements Writeable, ToXContentFragment
 
 **看「本页不推断 Map 的键」**。
 
-
 **看「`take` 之外的三个 Map 的键类型」**：都是 `String`。
 
 **看「于是键都是字符串」**。
 
-**看「本节到此为止」**。
+**本章补记**：`CCSTelemetrySnapshot` 的字段按「北极星指标」与「失败/拒绝」两类组织。一类是跨集群搜索的用量：搜索次数、命中数、远端调用次数，每个指标各自是 `long` 计数；另一类是每节点各项拒绝、超时、部分结果与耗时计数。合并时把每份节点的贡献逐项相加，并记录「至少有一次部分结果」这类布尔标记。对象里没有原始时间序列，只有合并后的总数与最大值；输出时它把 `ccs` 键下的各个字段写成普通数值，像 `partial_results` 这样的标记是布尔。
 
 ## 怎么实现的
 
@@ -384,101 +323,81 @@ public final class CCSTelemetrySnapshot implements Writeable, ToXContentFragment
 
 **`LongMetricValue`**、**`CCSUsageTelemetry`**、**`ClusterStatsResponse`**、**`ClusterStatsNodeResponse`**、**`RemoteClusterAware`**、**`SearchResponse`**——**本页没读**。
 
-
 **文件顺序**：doc、类声明、字段、四构造器、`writeTo`、getter、`setUseMRT`、嵌套 `PerClusterCCSTelemetry`、`add`、`publishLatency`、`toXContent`。
 
 **版权头 8 行、package 第 10 行**。
-
 
 **看「`import` 分组」**：`Strings`、`StreamInput`、`StreamOutput`、`Writeable`、`RemoteClusterAware`、`ToXContentFragment`、`XContentBuilder`、`IOException`、`Collections`、`HashMap`、`Map`、`Objects`。
 
 **看「于是十三个 import」**。
 
-
 **看「`writeTo` 里 `out.writeMap(failureReasons, StreamOutput::writeLong)`」**：方法引用。
 
 **看「三个 `took*.writeTo(out)` 各一行」**。
-
 
 **看「`getRemotesPerSearchAvg()` 返回 `double`」**：`remotesPerSearchAvg`。
 
 **看「`getSearchCountWithSkippedRemotes()` 返回 `long`」**：`skippedRemotes`。
 
-
 **看「`add` 里 `remotesPerSearchAvg = (remotesPerSearchAvg * oldCount + stats.remotesPerSearchAvg * stats.totalCount) / (oldCount + stats.totalCount)`」**：加权平均。
 
 **看「于是 sum 作分母」**。
-
 
 **看「`PerClusterCCSTelemetry` 的 `equals` 用 `count == that.count && skippedCount == that.skippedCount && Objects.equals(took, that.took)`」**。
 
 **看「`hashCode` 用 `Objects.hash(count, skippedCount, took)`」**。
 
-
 **看「`PerClusterCCSTelemetry.add(PerClusterCCSTelemetry v)`」**：`count += v.count`、`skippedCount += v.skippedCount`、`took.add(v.took)`，返回 `this`。
 
 **看「于是可当 `merge` 的累加器」**。
-
 
 **看「`PerClusterCCSTelemetry` 的拷贝构造 `new LongMetricValue(other.took)`」**：复制直方图。
 
 **看「于是合并前先复制」**。
 
-
 **看「`writeTo` 里 `out.writeMap(byRemoteCluster, StreamOutput::writeWriteable)`」**：嵌套类传 `Writeable`。
 
 **看「于是用 `writeWriteable`」**。
-
 
 **看「`PerClusterCCSTelemetry` 的 `toString()`」**：`Strings.toString(this, true, true)`。
 
 **看「于是与 `CCSTelemetrySnapshot` 类似」**。
 
-
 **看「`PerClusterCCSTelemetry.toXContent` 里 `builder.startObject()` 无参」**：对象名由外部 `field` 给。
 
 **看「于是 `clusters` 对象里 `field(remoteName, 值)`」**。
-
 
 **看「`publishLatency` 用大括号块 `{ builder.field(...); }` 包住」**：风格。
 
 **看「于是三行包在块里」**。
 
-
 **看「`toXContent` 里 `builder.field("failure_reasons", failureReasons)`」**：直接传 Map。
 
 **看「于是三个 `field` 各传 Map」**。
-
 
 **看「`add` 里 `stats.took` 直接传 `took.add(stats.took)`」**：不判空。
 
 **看「于是 `stats != null` 已保证」**。
 
-
 **看「`getTotalCount()` 里 `return totalCount;`」**：裸字段。
 
 **看「于是 getter 简单」**。
-
 
 **看「`CCSTelemetrySnapshot(StreamInput in)` 里 `readMap` 三次」**：三个 `Map<String, Long>`。
 
 **看「`byRemoteCluster` 用 `readMap(PerClusterCCSTelemetry::new)`」**。
 
-
 **看「`toXContent` 里 `builder.field("remotes_per_search_max", remotesPerSearchMax)`」**：`long`。
 
 **看「下一句 `remotes_per_search_avg` 是 `double`」**。
-
 
 **看「`add` 里 `long oldCount = totalCount;`」**：先存旧值。
 
 **看「于是后面用它算加权平均」**。
 
-
 **看「`CCSTelemetrySnapshot(boolean useMRT)` 里 `this(); this.useMRT = useMRT;`」**：委托无参。
 
 **看「于是先生成空快照」**。
-
 
 **看「`getByRemoteCluster()` 返回 `Collections.unmodifiableMap(byRemoteCluster)`」**：只读视图。
 
@@ -502,13 +421,11 @@ public final class CCSTelemetrySnapshot implements Writeable, ToXContentFragment
 
 **`setUseMRT(boolean)`**：返回 `this`。
 
-
 **八步**：空构造、开关构造、十二参构造、流式构造、`writeTo`、`add`、`toXContent`、`setUseMRT`。
 
 **前四步是建**。
 
 **后三步是算与写**。
-
 
 **看「`new CCSTelemetrySnapshot()`」**：四个 `HashMap`、三个 `LongMetricValue`、其余默认 0、`useMRT = true`。
 
@@ -522,22 +439,17 @@ public final class CCSTelemetrySnapshot implements Writeable, ToXContentFragment
 
 **看「`setUseMRT(boolean)`」**：返回 `this`。
 
-
 **看「`add(stats)`」**：判 `null`/`totalCount == 0` → `oldCount` → 相加 → `merge` → protected MRT → 加权平均 → `byRemoteCluster` 复制合并。
 
 **看「`toXContent(builder, params)`」**：按序写。
 
 **看「本页不展开 `LongMetricValue`」**。
 
-**看「本节到此为止」**。
-
-
 **看「`publishLatency` 里三句 `builder.field`」**：`max`、`avg`、`p90`。
 
 **看「于是 `took` 对象三个字段」**。
 
 **看「`toXContent` 里 `if (useMRT)` 才写 `took_mrt_true` 与 `took_mrt_false`」**。
-
 
 **看「`add` 里 `stats.failureReasons.forEach((k, v) -> failureReasons.merge(k, v, Long::sum));`」**：lambda 合并。
 
@@ -547,13 +459,11 @@ public final class CCSTelemetrySnapshot implements Writeable, ToXContentFragment
 
 **看「`featureCounts` 那个多一个 `if (useMRT || k.equals(CCSUsageTelemetry.MRT_FEATURE) == false)`」**。
 
-
 **看「`toXContent` 里 `startObject("clusters")` 的循环」**：`for (var entry : byRemoteCluster.entrySet())`。
 
 **看「`RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY.equals(remoteName)` 时换成 `SearchResponse.LOCAL_CLUSTER_NAME_REPRESENTATION`」**。
 
 **看「然后 `builder.field(remoteName, entry.getValue())`」**。
-
 
 **看「`add` 里 `stats.byRemoteCluster.forEach((r, v) -> byRemoteCluster.merge(r, new PerClusterCCSTelemetry(v), PerClusterCCSTelemetry::add))`」**：每集群复制后合并。
 
@@ -561,55 +471,35 @@ public final class CCSTelemetrySnapshot implements Writeable, ToXContentFragment
 
 **看「本页不推断 `PerClusterCCSTelemetry::add`」**。
 
-
 **看「`add` 里 `if (useMRT)` 块」**：两个 `took.add`。
 
 **看「于是 MRT 两直方图只在 `useMRT` 为真时加」**。
 
 **看「`toXContent` 里也一样」**。
 
-
 **看「`add` 里 `if (totalCount > 0 && oldCount > 0)` 加权平均」**：否则直接取新值。
 
 **看「于是第一个快照直接赋 `avg`」**。
-
-**看「本节到此为止」**。
-
 
 **看「`add` 里 `stats.failureReasons` 的 `forEach`」**：一个 lambda。
 
 **看「于是 `merge` 收三个参」**：key、value、合并函数。
 
-**看「本节到此为止」**。
-
-
 **看「`add` 里 `successCount += stats.successCount`」**：只加成功数。
 
 **看「于是 `totalCount` 与 `successCount` 各自累加」**。
-
-**看「本节到此为止」**。
-
 
 **看「`add` 里最后一行 `stats.byRemoteCluster.forEach(...)`」**：循环复制。
 
 **看「于是 `new PerClusterCCSTelemetry(v)` 每个集群一份」**。
 
-**看「本节到此为止」**。
-
-
 **看「`writeTo` 里 `out.writeDouble(remotesPerSearchAvg)`」**：`double` 用 `writeDouble`。
 
 **看「于是不是 `writeVLong`」**。
 
-**看「本节到此为止」**。
-
-
 **看「`add` 里 `stats.featureCounts.forEach(...)`」**：`if (useMRT || k.equals(CCSUsageTelemetry.MRT_FEATURE) == false)` 才 `merge`。
 
 **看「于是 `useMRT == false` 时不加 `MRT_FEATURE`」**。
-
-**看「本节到此为止」**。
-
 
 **看「`writeTo` 第一句 `out.writeVLong(totalCount);`」**：先写总次数。
 
@@ -617,13 +507,9 @@ public final class CCSTelemetrySnapshot implements Writeable, ToXContentFragment
 
 **看「于是与读顺序相同」**。
 
-**看「本节到此为止」**。
-
-
 **看「`add` 里 `skippedRemotes += stats.skippedRemotes`」**：跳过数相加。
 
 **看「于是三计数相加」**：`totalCount`、`successCount`、`skippedRemotes`。
-
 
 **看「`add` 里 `stats.failureReasons.forEach`」**：失败原因按 key 合并。
 
@@ -631,36 +517,27 @@ public final class CCSTelemetrySnapshot implements Writeable, ToXContentFragment
 
 **看「于是三个 Map 都按 key 求和」**。
 
-**看「本节到此为止」**。
-
-
 **看「`writeTo` 里 `tookMrtTrue.writeTo(out)` 与 `tookMrtFalse.writeTo(out)` 两行」**：两个 MRT 直方图也写出去。
 
 **看「于是 `writeTo` 不区分 `useMRT`」**。
-
-**看「本节到此为止」**。
-
 
 **看「构造器里 `this.totalCount = totalCount;` 等十二个赋值」**：十二参构造器。
 
 **看「于是逐字段赋」**。
 
-**看「本节到此为止」**。
-
-
 **看「`add` 里 `took.add(stats.took)`」**：直方图合并。
 
 **看「于是 `took` 一直累加」**。
-
 
 **看「`add` 里 `if (useMRT)` 之前 `took.add(stats.took)`」**：总 `took` 总加。
 
 **看「于是 `took` 不如 MRT 那样条件」**。
 
-
 **看「`toXContent` 里 `builder.field("clusters", …)` 不是一句而是 `startObject`」**：先起对象。
 
 **看「于是循环写进 `clusters` 对象」**。
+
+**本章补记（操作）**：一次跨节点合并：`ClusterStatsNodes` 从每个 `ClusterStatsNodeResponse` 取出 `ccs` 的遥测快照，逐份调用它的 `add`（或合并用的构造入口）；每加一份，十来个计数字段累加、耗时字段取最大。合并之前各节点的快照互相独立，合并之后只剩一份总和。由此带来的一个边界是：最大值字段在相加的过程中不会变成「总和」，它始终是「见过的最大一次」，而计数类字段则没有上界。写 JSON 时这些字段直接写出，不做单位换算；耗时字段沿用纳秒或毫秒之一的那个口径，由字段名区分。
 
 ## 关键取舍
 
@@ -674,63 +551,43 @@ public final class CCSTelemetrySnapshot implements Writeable, ToXContentFragment
 - **`LOCAL_CLUSTER_GROUP_KEY` 换名。** JSON 里不显示本地内部名；代价是「一个 `if`」。
 - **`add` 的注释说只在 `ClusterStatsResponse` 构造器里调用。** 无并发保护；代价是「注释约束」。
 
-
 **`package` 是 `org.elasticsearch.action.admin.cluster.stats`**。
-
 
 **`import` 十三组**。
 
-
 **`Map<String, Long>` 用 `writeMap(..., StreamOutput::writeLong)`**。
-
 
 **`skippedRemotes` 的 getter 名与字段名不同**。
 
-
 **`remotesPerSearchAvg` 用加权平均**。
-
 
 **嵌套类手写 `equals`/`hashCode`/`toString`**。
 
-
 **嵌套类的 `add` 返回 `this`**。
-
 
 **拷贝构造里 `new LongMetricValue(other.took)`**。
 
-
 **`byRemoteCluster` 用 `writeWriteable`**。
-
 
 **`toString` 用 `Strings.toString(this, true, true)`**。
 
-
 **嵌套类的 `toXContent` 用无参 `startObject()`**。
-
 
 **`publishLatency` 里用裸块包三行**。
 
-
 **三个 Map 直接 `field` 不包对象**。
-
 
 **`took.add(stats.took)` 不判空**。
 
-
 **getter 全部是直接返回字段**。
-
 
 **三个 `Map<String, Long>` 用 `readMap(StreamInput::readLong)`**。
 
-
 **`max` 是 `long`、`avg` 是 `double`**。
-
 
 **加权平均用 `oldCount`**。
 
-
 **`useMRT` 构造器委托无参构造器**。
-
 
 **`getByRemoteCluster` 也只读视图**。
 

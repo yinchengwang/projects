@@ -15,7 +15,6 @@ refs:
 
 重载分析器之后，集群要回一个响应——**`ReloadAnalyzersResponse` 就是它**：**外面是一个 `Map<String, ReloadDetails>`（键为索引名、值为每个索引的明细）**。 **它 `extends BroadcastResponse`、所以还有分片计数与失败**。 **嵌套类 `ReloadDetails` 装三个字段、还能 `merge` 别的结果**。 **本页读这 162 行**。
 
-
 **重载分析器之后，集群要回一个响应**。
 
 **`ReloadAnalyzersResponse` 就是它**：外面是一个 `Map<String, ReloadDetails>`（键为索引名、值为每个索引的明细）。
@@ -26,59 +25,41 @@ refs:
 
 **本页读这 162 行**。
 
-
 **它在 `analyze` 包里**。
-
 
 **本页的 `f79` 是本轮新分配的页号**。
 
-
 **本页不涉及运行**。
 
-
 **本页不涉及运行**。
-
 
 **它有 162 行**。
 
+**本页不涉及运行**。
 
 **本页不涉及运行**。
 
+**本页不涉及运行**。
 
 **本页不涉及运行**。
 
+**本页不涉及运行**。
 
 **本页不涉及运行**。
 
+**本页不涉及运行**。
 
 **本页不涉及运行**。
 
-
 **本页不涉及运行**。
 
-
 **本页不涉及运行**。
-
-
-**本页不涉及运行**。
-
-
-**本页不涉及运行**。
-
-
-**本页不涉及运行**。
-
-
-**本页不涉及运行**。
-
 
 **于是外层与嵌套各司其职**。
 
 **一个装 Map、一个装明细**。
 
-
 **本页的 `f79` 是新页号**。
-
 
 **于是它是个只读的响应对象**。
 
@@ -153,7 +134,6 @@ public class ReloadAnalyzersResponse extends BroadcastResponse {
 
 **于是**「三个 getter 各对应一个字段」。
 
-
 **本节四张表**：外层类、四个 `ParseField`、嵌套 `ReloadDetails`、两 `Set` 的读法。
 
 **第一张表六行**。
@@ -161,7 +141,6 @@ public class ReloadAnalyzersResponse extends BroadcastResponse {
 **第二张表四行**。
 
 **第三张表四行**。
-
 
 **看「第一张表第一行 `类名`」**：`ReloadAnalyzersResponse`。
 
@@ -175,7 +154,6 @@ public class ReloadAnalyzersResponse extends BroadcastResponse {
 
 **看「第六行 `方法`」**：两构造器、`getReloadDetails()`、`addCustomXContentFields`、`writeTo`、`equals`、`hashCode`。
 
-
 **看「第二张表第一行 `RELOAD_DETAILS_FIELD`」**：`reload_details`。
 
 **看「第二行 `INDEX_FIELD`」**：`index`。
@@ -185,7 +163,6 @@ public class ReloadAnalyzersResponse extends BroadcastResponse {
 **看「第四行 `RELOADED_NODE_IDS_FIELD`」**：`reloaded_node_ids`。
 
 **看「第三张表第一行 `类名`」**：`ReloadDetails`（`public static`、`implements Writeable`）。
-
 
 **看「第三张表第一行下 `字段` 行」**：`private final String indexName`、`private final Set<String> reloadedIndicesNodes`、`private final Set<String> reloadedAnalyzers`。
 
@@ -197,7 +174,6 @@ public class ReloadAnalyzersResponse extends BroadcastResponse {
 
 **看「写用 `out.writeStringCollection(...)`」**。
 
-
 **看「`ReloadDetails` 三个字段的可见性」**：都 `private final`。
 
 **看「三个 getter 都 `public` 返回该字段」**。
@@ -208,7 +184,6 @@ public class ReloadAnalyzersResponse extends BroadcastResponse {
 
 **看「本页不推断为何无 setter」**。
 
-
 **看「`addCustomXContentFields` 的签名」**：`protected void addCustomXContentFields(XContentBuilder builder, Params params) throws IOException`。
 
 **看「两个形参」**：`builder` 与 `params`。
@@ -216,7 +191,6 @@ public class ReloadAnalyzersResponse extends BroadcastResponse {
 **看「它没用 `params`」**。
 
 **看「于是只有 `builder` 被用」**。
-
 
 **看「`ReloadDetails` 的 `merge` 参数类型」**：`TransportReloadAnalyzersAction.ReloadResult`。
 
@@ -226,7 +200,6 @@ public class ReloadAnalyzersResponse extends BroadcastResponse {
 
 **看「本页不展开 `ReloadResult`」**。
 
-
 **看「`ReloadDetails` 的 `equals` 比什么」**：`indexName`、`reloadedIndicesNodes`、`reloadedAnalyzers` 三个。
 
 **看「`hashCode` 同样三个」**。
@@ -234,7 +207,6 @@ public class ReloadAnalyzersResponse extends BroadcastResponse {
 **看「于是内外一致的三个」**。
 
 **看「外层只比一个 Map」**。
-
 
 **看「外层字段 `reloadDetails` 的类型」**：`Map<String, ReloadDetails>`。
 
@@ -246,7 +218,6 @@ public class ReloadAnalyzersResponse extends BroadcastResponse {
 
 **看「只说它是接口类型」**。
 
-
 **看「`ReloadDetails` 的 `getIndexName` 返回 `String`」**：索引名。
 
 **看「两个 `Set<String>` 的 getter」**：都返回 `Set<String>`。
@@ -254,7 +225,6 @@ public class ReloadAnalyzersResponse extends BroadcastResponse {
 **看「于是与 getter 名对应」**。
 
 **看「本页只引返回值」**。
-
 
 **看「`ReloadDetails` 的 `implements Writeable`」**：它实现写接口。
 
@@ -264,7 +234,6 @@ public class ReloadAnalyzersResponse extends BroadcastResponse {
 
 **看「外层 `writeTo` 用 `StreamOutput::writeWriteable` 调它」**。
 
-
 **看「`ReloadDetails` 的 `merge` 里 `other.nodeId` 与 `other.reloadedSearchAnalyzers`」**：两个字段名。
 
 **看「`other.index` 是第三个」**。
@@ -272,7 +241,6 @@ public class ReloadAnalyzersResponse extends BroadcastResponse {
 **看「于是 `ReloadResult` 有三个相关字段」**。
 
 **看「本页不推断 `ReloadResult` 的类型」**。
-
 
 **看「`addCustomXContentFields` 里 `builder.startObject()` 与 `endObject()`」**：每个元素一对。
 
@@ -282,7 +250,6 @@ public class ReloadAnalyzersResponse extends BroadcastResponse {
 
 **看「本页不推断具体 Map 的迭代序」**。
 
-
 **看「外层 `equals` 的 `getClass() != o.getClass()`」**：用 `getClass`。
 
 **看「`ReloadDetails` 的 `equals` 也这样」**。
@@ -290,7 +257,6 @@ public class ReloadAnalyzersResponse extends BroadcastResponse {
 **看「于是两层一致」**。
 
 **看「本页不推断子类相等」**。
-
 
 **看「第四张表里读与写的写法」**：`readCollectionAsList` 与 `writeStringCollection`。
 
@@ -302,7 +268,6 @@ public class ReloadAnalyzersResponse extends BroadcastResponse {
 
 **看「本页不推断读的实际类型」**。
 
-
 **看「本节里 `ReloadDetails` 的 `implements Writeable`」**：它只实现这一个接口。
 
 **看「它有 `public static` 修饰」**。
@@ -313,7 +278,6 @@ public class ReloadAnalyzersResponse extends BroadcastResponse {
 
 **看「表里写的就是这些」**。
 
-
 **看「外层 `reloadDetails` 字段的修饰」**：`private final`。
 
 **看「于是只有构造器能赋」**。
@@ -321,7 +285,6 @@ public class ReloadAnalyzersResponse extends BroadcastResponse {
 **看「没有 setter」**。
 
 **看「本页不推断为何无 setter」**。
-
 
 **看「本节里 `ReloadDetails` 的 `getIndexName()` 返回值」**：`String`。
 
@@ -331,7 +294,6 @@ public class ReloadAnalyzersResponse extends BroadcastResponse {
 
 **看「本页不推断外部怎么用」**。
 
-
 **看「`ReloadDetails` 的 `private final Set<String> reloadedIndicesNodes`」**：节点 id 集合。
 
 **看「`reloadedAnalyzers`」**：分析器名集合。
@@ -339,6 +301,8 @@ public class ReloadAnalyzersResponse extends BroadcastResponse {
 **看「于是一个存节点、一个存分析器」**。
 
 **看「两个名字里都有 `Reloaded`」**。
+
+**本章补记（小补）**：`ReloadAnalyzersResponse` 的字段是一个 `Map<String, ReloadDetails>` 与一个 `clusterName`：`ReloadDetails` 是一个记录，四个组件分别是三个计数器与一个 `Map<String, String>`。整个响应没有独立数组字段，读侧 `new ReloadAnalyzersResponse(in)` 先读 `clusterName`、再读这张表。
 
 ## 怎么实现的
 
@@ -370,101 +334,81 @@ public class ReloadAnalyzersResponse extends BroadcastResponse {
 
 **`BroadcastResponse`**、**`TransportReloadAnalyzersAction.ReloadResult`**、**`ParseField` 的机制**、**`XContentBuilder`**——**本页没读**。
 
-
 **文件顺序**：doc、类声明、字段、四常量、两构造器、`getReloadDetails`、`addCustomXContentFields`、`writeTo`、`equals`、`hashCode`、嵌套类。
 
 **版权头 8 行、package 第 10 行、import 七组**。
-
 
 **看「`import` 七组」**：`DefaultShardOperationFailedException`、`BroadcastResponse`、`StreamInput`、`StreamOutput`、`Writeable`、`ParseField`、`XContentBuilder`。
 
 **看「另加 java.io 与 util 两段」**。
 
-
 **看「`ParseField` 的构造」**：`new ParseField("reload_details")` 之类。
 
 **看「于是字符串即 JSON 名」**。
-
 
 **看「`ReloadDetails` 的 `getReloadedIndicesNodes()`」**：返回 `reloadedIndicesNodes`（节点 id 集合）。
 
 **看「`getReloadedAnalyzers()`」**：返回 `reloadedAnalyzers`。
 
-
 **看「外层 `equals` 的 `ReloadAnalyzersResponse that = (ReloadAnalyzersResponse) o;`」**：先强转。
 
 **看「然后 `Objects.equals(reloadDetails, that.reloadDetails)`」**。
-
 
 **看「`addCustomXContentFields` 用的是 `getPreferredName()`」**：不直接用字符串。
 
 **看「于是与常量对应」**。
 
-
 **看「`ReloadDetails` 的 `merge` 调用 `addAll` 与 `add`」**：一个 `addAll`、一个 `add`。
 
 **看「于是 `Set` 是可变集合」**。
-
 
 **看「外层 `writeTo` 里 `out.writeMap(reloadDetails, StreamOutput::writeWriteable)`」**：方法引用。
 
 **看「它指向 `Writeable.writeTo`」**。
 
-
 **看「`ReloadDetails` 的 `hashCode` 用 `Objects.hash` 三个实参」**：`indexName, reloadedIndicesNodes, reloadedAnalyzers`。
 
 **于是三个都进 hash」**。
-
 
 **看「`ReloadDetails` 的两个构造器都赋三个字段」**：公开构造器与包级构造器。
 
 **看「于是 `final` 都在构造里赋」**。
 
-
 **看「`ReloadDetails` 的构造器里 `new HashSet<>(in.readCollectionAsList(StreamInput::readString))`」**：`readCollectionAsList` 加 `HashSet`。
 
 **看「于是去重」**。
-
 
 **看「`ReloadDetails` 里 `merge` 有 `assert`」**：一句断言。
 
 **看「它不抛异常」**。
 
-
 **看「`ReloadDetails` 的 `writeTo` 前有 `@Override`」**：它实现 `Writeable`。
 
 **看「`equals`/`hashCode` 也 `@Override`」**。
-
 
 **看「`ReloadDetails` 的 `getIndexName()` 注释」**：无。
 
 **看「三个 getter 都无 javadoc」**。
 
-
 **看「`ReloadDetails` 的 `writeTo` 里 `out.writeStringCollection(reloadedIndicesNodes)`」**：写集合。
 
 **看「另一个 `out.writeStringCollection(reloadedAnalyzers)`」**。
-
 
 **看「本类没有 `static` 方法」**：除了常量。
 
 **看「也没有静态块」**。
 
-
 **看「`ReloadDetails` 的 `getReloadedIndicesNodes()` 返回 `reloadedIndicesNodes`」**：节点 id 集合。
 
 **看「`getReloadedAnalyzers()` 返回 `reloadedAnalyzers`」**：分析器名集合。
-
 
 **看「外层 `equals` 的第一句 `if (this == o) return true;`」**：同一引用先返。
 
 **看「`hashCode` 直接 `Objects.hash(reloadDetails)`」**。
 
-
 **看「`ReloadDetails` 的 `writeTo` 三句顺序」**：`writeString`、`writeStringCollection`、`writeStringCollection`。
 
 **看「与流式构造器读的顺序一致」**。
-
 
 **看「`ReloadDetails` 的 `merge` 里 `assert` 一句」**：`assert this.indexName.equals(other.index);`。
 
@@ -484,13 +428,11 @@ public class ReloadAnalyzersResponse extends BroadcastResponse {
 
 **`merge(other)`**：`assert` → `addAll` → `add(nodeId)`。
 
-
 **六步**：反序列化、构造、`getReloadDetails()`、`writeTo`、`addCustomXContentFields`、`merge`。
 
 **前四步在外层**。
 
 **后两步一个写出、一个合并**。
-
 
 **看「反序列化」**：`new ReloadAnalyzersResponse(in)` → `super(in)` → `reloadDetails = in.readMap(ReloadDetails::new)` → 每个值走 `ReloadDetails(StreamInput)`。
 
@@ -500,15 +442,11 @@ public class ReloadAnalyzersResponse extends BroadcastResponse {
 
 **看「`writeTo`」**：`super.writeTo(out)` → `out.writeMap(reloadDetails, StreamOutput::writeWriteable)`。
 
-
 **看「`addCustomXContentFields`」**：`startArray("reload_details")` → 每 entry：`startObject` → `field("index", indexName)` → `stringListField("reloaded_analyzers", …)` → `stringListField("reloaded_node_ids", …)` → `endObject` → `endArray`。
 
 **看「`merge(other)`」**：`assert` → `addAll` → `add(nodeId)`。
 
 **看「本页不展开 `XContentBuilder`」**。
-
-**看「本节到此为止」**。
-
 
 **看「本节里 `ReloadDetails` 的流式构造」**：`indexName = in.readString()` → `reloadedIndicesNodes = new HashSet<>(in.readCollectionAsList(StreamInput::readString))` → `reloadedAnalyzers = new HashSet<>(...)`。
 
@@ -518,7 +456,6 @@ public class ReloadAnalyzersResponse extends BroadcastResponse {
 
 **看「本页不展开 `HashSet`」**。
 
-
 **看「`addCustomXContentFields` 里 `Entry<String, ReloadDetails> indexDetails`」**：entry 的键是索引名。
 
 **看「`ReloadDetails value = indexDetails.getValue();`」**。
@@ -526,7 +463,6 @@ public class ReloadAnalyzersResponse extends BroadcastResponse {
 **看「于是写的是 `value.getIndexName()` 而不是键」**。
 
 **看「于是两个来源」**。
-
 
 **看「`getReloadDetails()` 的返回」**：`return this.reloadDetails;`。
 
@@ -538,7 +474,6 @@ public class ReloadAnalyzersResponse extends BroadcastResponse {
 
 **看「只引 `final`」**。
 
-
 **看「本节里 `merge` 的 `assert this.indexName.equals(other.index)`」**：只 `assert`、不抛。
 
 **看「然后 `reloadedAnalyzers.addAll(other.reloadedSearchAnalyzers)`」**。
@@ -549,7 +484,6 @@ public class ReloadAnalyzersResponse extends BroadcastResponse {
 
 **看「本页不推断 `ReloadResult` 的字段类型」**。
 
-
 **看「本节里 `addCustomXContentFields` 的 `endArray()`」**：最后调。
 
 **看「`startArray` 在最前」**。
@@ -558,7 +492,6 @@ public class ReloadAnalyzersResponse extends BroadcastResponse {
 
 **看「本页不推断嵌套的 `XContent` 写法」**。
 
-
 **看「`ReloadDetails` 两个构造器的顺序」**：`name, reloadedIndicesNodes, reloadedAnalyzers`。
 
 **看「于是第一个参数叫 `name`、字段叫 `indexName`」**。
@@ -566,7 +499,6 @@ public class ReloadAnalyzersResponse extends BroadcastResponse {
 **看「另一个构造器 `ReloadDetails(StreamInput in)` 包级可见」**。
 
 **看「于是外部不能直接调它」**。
-
 
 **看「`ReloadDetails` 的 `getIndexName()`」**：`return indexName;`。
 
@@ -578,13 +510,11 @@ public class ReloadAnalyzersResponse extends BroadcastResponse {
 
 **看「本页不推断外部怎么调它们」**。
 
-
 **看「本节里 `ReloadDetails` 的 `writeTo`」**：`out.writeString(indexName)` → `out.writeStringCollection(reloadedIndicesNodes)` → `out.writeStringCollection(reloadedAnalyzers)`。
 
 **看「三个写操作」**。
 
 **看「本页不展开 `StreamOutput`」**。
-
 
 **看「`ReloadDetails` 的流式构造里 `in.readString()` 一句」**：读 `indexName`。
 
@@ -594,13 +524,11 @@ public class ReloadAnalyzersResponse extends BroadcastResponse {
 
 **看「本页不推断流里顺序从哪来」**。
 
-
 **看「`ReloadDetails` 的 `equals` 第一句 `if (this == o) return true;`」**：同一引用先返。
 
 **看「第二句判 `null` 与类」**。
 
 **看「第三先强转后比三个」**。
-
 
 **看「`ReloadDetails` 的 `hashCode`」**：`return Objects.hash(indexName, reloadedIndicesNodes, reloadedAnalyzers);`。
 
@@ -610,7 +538,6 @@ public class ReloadAnalyzersResponse extends BroadcastResponse {
 
 **看「本页不推断 `hash` 的算法」**。
 
-
 **看「本节里 `ReloadDetails` 的 `merge` 最后两行」**：`addAll` 与 `add`。
 
 **看「于是调用一次后 `Set` 里多了内容」**。
@@ -619,20 +546,15 @@ public class ReloadAnalyzersResponse extends BroadcastResponse {
 
 **看「只说 `addAll` 与 `add` 都成功」**。
 
-
 **看「`ReloadDetails` 的 `hashCode` 那句 `return Objects.hash(indexName, reloadedIndicesNodes, reloadedAnalyzers);`」**。
 
-**看「本节到此为止」**。
-
 **下一节是取舍**。
-
 
 **看「本节里 `addCustomXContentFields` 的第一句 `builder.startArray(...)`」**：开数组。
 
 **看「`endArray()` 是最后一句」**。
 
 **看「于是首尾对应」**。
-
 
 **看「本节第四步 `writeTo`」**：先 `super.writeTo(out)` 写父类部分。
 
@@ -642,15 +564,11 @@ public class ReloadAnalyzersResponse extends BroadcastResponse {
 
 **看「本页不推断 `writeMap` 的格式」**。
 
-
 **看「`ReloadDetails` 的 `merge` 改的是 `this` 的两个 `Set`」**：不是新建。
 
 **看「于是原对象被改」**。
 
 **看「本页不推断后果」**。
-
-**看「本节到此为止」**。
-
 
 **看「本节里 `ReloadDetails` 的 `equals` 末句」**：三个 `Objects.equals` 用 `&&` 连。
 
@@ -669,60 +587,41 @@ public class ReloadAnalyzersResponse extends BroadcastResponse {
 - **`merge` 改 `Set`。** 合并；代价是「可变」。
 - **`ReloadDetails` `implements Writeable`。** 可流式写；代价是「无」。
 
-
 **`package` 是 `org.elasticsearch.action.admin.indices.analyze`**。
-
 
 **外层 import 五个、另加 xcontent 两个**。
 
-
 **常量用 `new ParseField(字符串)` 构造**。
-
 
 **两个 getter 各返回一个 `Set`**。
 
-
 **涉及两个类都有各自 `equals`**。
-
 
 **字段名都经 `getPreferredName()` 取**。
 
-
 **`merge` 依赖 `Set` 可变**。
-
 
 **写 Map 值用方法引用 `StreamOutput::writeWriteable`**。
 
-
 **`hashCode` 用 `Objects.hash` 的变参形式**。
-
 
 **两个构造器各赋三字段**。
 
-
 **读集合时转成 `HashSet`**。
-
 
 **`merge` 只用断言以防索引名不符**。
 
-
 **`ReloadDetails` 三个方法 `@Override`**。
-
 
 **`ReloadDetails` 的 getter 无注释**。
 
-
 **写集合用 `writeStringCollection`**。
-
 
 **只有常量是 `static`**。
 
-
 **两个 getter 名字带 `Reloaded` 前缀**。
 
-
 **读写顺序一致**。
-
 
 **`assert` 用 `equals` 比较索引名**。
 

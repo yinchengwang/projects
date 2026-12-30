@@ -15,7 +15,6 @@ refs:
 
 Elasticsearch 客户端做请求时通常拿一个 **builder**——它有一个 `request()`、一个 `execute()`（返回 `ActionFuture`）、两个 `get`、还有一个带监听器的 `execute`。 **这些方法都声明在 `RequestBuilder` 接口里**。 **它有两个泛型参数、`Response` 上界是 `RefCounted`**。 **本页读这 29 行**。
 
-
 **Elasticsearch 客户端做请求时通常拿一个 builder**。
 
 **它有一个 `request()`、一个 `execute()`（返回 `ActionFuture`）、两个 `get`、还有一个带监听器的 `execute`**。
@@ -26,39 +25,27 @@ Elasticsearch 客户端做请求时通常拿一个 **builder**——它有一个
 
 **本页读这 29 行**。
 
-
 **它在 `action` 包里**。
-
 
 **它与 `ActionRequestBuilder`、`ActionRequestLazyBuilder` 同包**。
 
-
 **它没有 `extends` 别的接口**。
-
 
 **本页的 `f73` 是本轮新分配的页号**。
 
-
 **它没有 `@FunctionalInterface`**。
-
 
 **它在 `action` 包里、与 `ActionRequestBuilder` 并列**。
 
-
 **它由 `ActionRequestBuilder` 与 `ActionRequestLazyBuilder` 实现**。
-
 
 **本页不涉及运行**。
 
-
 **于是它是抽象的请求构建接口**。
-
 
 **它与 `RequestBuilder` 接口同名在方法名上**。
 
-
 **首图里的四步只是示意**。
-
 
 **这个接口名与「构建器」的传统含义略有不同。**
 
@@ -66,24 +53,19 @@ Elasticsearch 客户端做请求时通常拿一个 **builder**——它有一个
 
 **于是 `execute` 与 `get` 都在这里。**
 
-
 **它没有 `@Deprecated`**。
-
 
 **它没有 `@SuppressWarnings`**。
 
 **也没有 `final` 在接口上**。
 
-
 **它只声明方法、不写方法体**。
 
 **于是它就是一个纯接口定义**。
 
-
 **它两个方法有 javadoc 的长句说明**。
 
 **其余只有签名**。
-
 
 **它没有继承任何接口**。
 
@@ -168,7 +150,6 @@ public interface RequestBuilder<Request, Response extends RefCounted> {
 
 **于是**「两者只差 `request` 从哪来」。
 
-
 **本节三张表**：接口本体、两个实现类字段对比、方法体对比。
 
 **第一张表四行**。
@@ -176,7 +157,6 @@ public interface RequestBuilder<Request, Response extends RefCounted> {
 **第二张表两行**。
 
 **第三张表五行**。
-
 
 **看「第一张表第一行 `名字`」**：`RequestBuilder`。
 
@@ -188,7 +168,6 @@ public interface RequestBuilder<Request, Response extends RefCounted> {
 
 **看「第二张表里两个实现类的字段」**：前者三个、后者两个。
 
-
 **看「第二张表第一行 `ActionRequestBuilder`」**：`action`、`request`、`client`（都 `protected final`）。
 
 **看「第二行 `ActionRequestLazyBuilder`」**：`action`、`client`（都 `protected final`）。
@@ -198,7 +177,6 @@ public interface RequestBuilder<Request, Response extends RefCounted> {
 **看「两张表的差就是这样来的」**。
 
 **看「第三张表里五个方法」**。
-
 
 **看「第三张表里 `get()` 两行」**：`ActionRequestBuilder` 与 Lazy 都是 `execute().actionGet()`。
 
@@ -210,7 +188,6 @@ public interface RequestBuilder<Request, Response extends RefCounted> {
 
 **看「表里也照此写」**。
 
-
 **看「第三张表第一行 `request()`」**：前者返回 `this.request`、后者抽象。
 
 **看「第二行 `execute()`」**：前者用字段 `request`、后者调 `request()`。
@@ -221,7 +198,6 @@ public interface RequestBuilder<Request, Response extends RefCounted> {
 
 **看「于是表里只有三行不同」**。
 
-
 **看「三张表的列数」**：第一张两列、第二张两列、第三张三列。
 
 **看「第三张列是方法、`ActionRequestBuilder`、`ActionRequestLazyBuilder`」**。
@@ -229,7 +205,6 @@ public interface RequestBuilder<Request, Response extends RefCounted> {
 **看「于是能对照两实现」**。
 
 **看「本页只列了五行方法》**。
-
 
 **看「第一张表里没有 `serialVersionUID`」**：它是接口。
 
@@ -241,7 +216,6 @@ public interface RequestBuilder<Request, Response extends RefCounted> {
 
 **看「表里没列父接口」**。
 
-
 **看「第二节里 `ActionRequestBuilder` 的三个字段」**：`action`、`request`、`client`。
 
 **看「`ActionRequestLazyBuilder` 的两个」**：`action`、`client`。
@@ -249,7 +223,6 @@ public interface RequestBuilder<Request, Response extends RefCounted> {
 **看「于是后者的 `execute` 只能每调现建」**。
 
 **看「本页不展开这两个类其余方法」**。
-
 
 **看「第二节中 `execute` 两版的方法签名」**：`ActionFuture<Response> execute()` 与 `void execute(ActionListener<Response> listener)`。
 
@@ -259,7 +232,6 @@ public interface RequestBuilder<Request, Response extends RefCounted> {
 
 **看「本页不推断同名的语义差异由谁定义」**。
 
-
 **看「本节的第三张表为何没有列 `request` 字段」**：它是实现类的事。
 
 **看「接口里只列方法」**。
@@ -267,9 +239,6 @@ public interface RequestBuilder<Request, Response extends RefCounted> {
 **看「于是表表对照是额外信息」**。
 
 **看「第一张表只有接口自己的东西」**。
-
-**看「本节到此为止」**。
-
 
 **看「第一张表下那句『有 javadoc 只给 `request()`』」**：接口里。
 
@@ -279,7 +248,6 @@ public interface RequestBuilder<Request, Response extends RefCounted> {
 
 **看「本节到此」**。
 
-
 **看「本节第一张表为何没有行名叫 `可见性`」**：接口是 `public`、没单列。
 
 **看「第二张表列了字段的可见性 `protected final`」**。
@@ -287,7 +255,6 @@ public interface RequestBuilder<Request, Response extends RefCounted> {
 **看「第三张表没列可见性」**：方法都继承接口的 `public`。
 
 **看「于是表各有侧重」**。
-
 
 **看「第三张表里 `get(TimeValue)` 那一行」**：两实现都写 `execute().actionGet(timeout)`。
 
@@ -297,7 +264,6 @@ public interface RequestBuilder<Request, Response extends RefCounted> {
 
 **看「于是表里只写方法名」**。
 
-
 **看「第二节的 `protected final` 修饰体现在哪」**：字段都 `protected final`。
 
 **看「于是子类可见、不可重赋值」**。
@@ -306,12 +272,13 @@ public interface RequestBuilder<Request, Response extends RefCounted> {
 
 **看「于是表里只列方法数」**。
 
-
 **再看「第二张表里 `action` 的类型」**：`ActionType<Response>`。
 
 **看「`client` 的类型」**：`ElasticsearchClient`。
 
 **看「`request` 的类型」**：`Request` 泛型。
+
+**本章补记（收尾）**：`RequestBuilder` 是接口而非类，它声明了请求、动作、若干执行入口与监听器重载；真正的状态在 `ActionRequestBuilder` 这个父类里，也就是被包住的那个 `request`。
 
 ## 怎么实现的
 
@@ -335,66 +302,53 @@ public interface RequestBuilder<Request, Response extends RefCounted> {
 
 **`ActionType`、`ActionFuture`、`ActionListener`、`ElasticsearchClient` 的定义**、**`ActionResponse` 与 `RefCounted` 的关系**、**`ActionRequestLazyBuilder` 的具体子类**——**本页没读**；只读了接口与两个实现类。
 
-
 **文件顺序**：类头? 是接口头、import、接口声明。
 
 **版权头 8 行、package 第 10 行、import 两行**。
-
 
 **看「`import` 两行」**：`RefCounted`、`TimeValue`。
 
 **看「它们都在 `org.elasticsearch.core`」**。
 
-
 **看「接口没有字段」**：interface 不能有实例字段。
 
 **看「于是字段都在实现类里」**。
-
 
 **看「javadoc 只有 `request()` 一个方法有」**：其余四方法无注释。
 
 **看「于是 docs 稀疏」**。
 
-
 **看「接口没有 `default` 方法」**：五个都是抽象。
 
 **看「于是实现类要逐个写」**。
-
 
 **看「方法声明没有 `default`」**：全抽象。
 
 **看「没有 `static` 方法」**。
 
-
 **看「`Response extends RefCounted` 这个上界」**：写在泛型参数里。
 
 **看「`Request` 没上界」**。
-
 
 **看「`Request` 的 javadoc 说每次可能新的或同一个」**：`Depending on the implementation`。
 
 **看「于是接口不承诺」**。
 
-
 **看「`ActionRequestBuilder` 的 `request()` 上没有 `synchronized`」**：普通方法。
 
 **看「于是本页不推断线程安全」**。
-
 
 **看「`ActionRequestBuilder.request()` 的注释是空白的」**：没有专门 javadoc。
 
 **看「接口那个有」**。
 
-
 **看「`ActionRequestBuilder` 的 `execute` 里 `client.execute` 三次调用」**：一个拿 `ActionFuture`、一个 `actionGet`、一个给监听器。
 
 **看「于是都委托给 `client`」**。
 
-
 **看「`ActionRequestBuilder` 里 `get()` 的注释是 `Short version of execute().actionGet().`」**。
 
 **看「`get(TimeValue)` 同理」**。
-
 
 **看「`ActionRequestBuilder.execute(listener)` 里 `listener` 的类型是 `ActionListener<Response>`」**。
 
@@ -414,13 +368,11 @@ public interface RequestBuilder<Request, Response extends RefCounted> {
 
 **`ActionRequestLazyBuilder.execute()`**：`client.execute(action, request())`——**每次现调 `request()`**。
 
-
 **六步**：`ActionRequestBuilder` 的五个方法 + `ActionRequestLazyBuilder.execute`。
 
 **前五个是前者的**。
 
 **最后一个是后者的**。
-
 
 **看「`ActionRequestBuilder.request()`」**：返回 `this.request`（构造时传入）。
 
@@ -434,13 +386,11 @@ public interface RequestBuilder<Request, Response extends RefCounted> {
 
 **看「`ActionRequestLazyBuilder.execute()`」**：`client.execute(action, request())`——每次现调 `request()`。
 
-
 **看「`ActionRequestBuilder` 的构造器」**：`Objects.requireNonNull(action, "action must not be null")` → `this.action = action` → `this.request = request` → `this.client = client`。
 
 **看「`ActionRequestLazyBuilder` 的构造器」**：只接 `action` 与 `client`。
 
 **看「于是它构造时不要 `request`」**。
-
 
 **看「`get()` 的链式」**：`execute()` 拿到未来 → `actionGet()` 阻塞取。
 
@@ -450,7 +400,6 @@ public interface RequestBuilder<Request, Response extends RefCounted> {
 
 **看「本页不展开 `ActionFuture`」**。
 
-
 **看「`ActionRequestLazyBuilder.execute(listener)` 的体」**：`client.execute(action, request(), listener)`。
 
 **看「它同样每次现调 `request()`」**。
@@ -458,7 +407,6 @@ public interface RequestBuilder<Request, Response extends RefCounted> {
 **看「于是回调版也每次新建请求」**。
 
 **看「本页不推断 `request()` 具体怎么建」**。
-
 
 **看「`ActionRequestBuilder` 的 `request()`」**：`return this.request;`。
 
@@ -468,7 +416,6 @@ public interface RequestBuilder<Request, Response extends RefCounted> {
 
 **看「本 realizes 不展开 `request` 的可变性」**。
 
-
 **再看「本节第三步 `get()`」**：`execute().actionGet()` 先得 `ActionFuture` 再阻塞。
 
 **看「它在 `ActionRequestBuilder` 与 Lazy 无权同」**。
@@ -476,7 +423,6 @@ public interface RequestBuilder<Request, Response extends RefCounted> {
 **看「于是两实现共用一套」**。
 
 **看「本节不展开 `ActionFuture.actionGet`」**。
-
 
 **看「`ActionRequestLazyBuilder` 的 `request()` 注释」**：`The caller of this method is responsible for calling Request#decRef.`。
 
@@ -486,7 +432,6 @@ public interface RequestBuilder<Request, Response extends RefCounted> {
 
 **看「本页只照注释引用」**。
 
-
 **看「`ActionRequestBuilder` 的构造器」**：只有一句非空检查 `Objects.requireNonNull(action, "action must not be null")`。
 
 **看「`request` 与 `client` 没检查」**。
@@ -494,7 +439,6 @@ public interface RequestBuilder<Request, Response extends RefCounted> {
 **看「于是只对 `action` 做了非空检查」**。
 
 **看「本页只说源码这样写」**。
-
 
 **看「`ActionRequestBuilder.execute()` 的返回值」**：`ActionFuture<Response>`。
 
@@ -504,7 +448,6 @@ public interface RequestBuilder<Request, Response extends RefCounted> {
 
 **看「本页不推断调用方偏好」**。
 
-
 **看「`ActionRequestLazyBuilder` 的 `request()` 声明」**：`public abstract Request request();`。
 
 **看「它带 javadoc：`A newly-built Request, fully initialized by this builder.`」**。
@@ -512,7 +455,6 @@ public interface RequestBuilder<Request, Response extends RefCounted> {
 **看「于是每次都是新的」**。
 
 **看「与 `ActionRequestBuilder` 相反」**。
-
 
 **看「本节第二步 `ActionRequestBuilder.execute()`」**：调 `client.execute(action, request)`。
 
@@ -522,7 +464,6 @@ public interface RequestBuilder<Request, Response extends RefCounted> {
 
 **看「本页不评价」**。
 
-
 **看「本节里没有 `throws`」**：五个方法都不声明 `throws`。
 
 **看「于是调用方不需要处理受检异常」**。
@@ -530,7 +471,6 @@ public interface RequestBuilder<Request, Response extends RefCounted> {
 **看「本页只说声明里没有」**。
 
 **看「不推断运行时会不会抛非受检」**。
-
 
 **看「本节开头那句 `六步`」**：前五步在 `ActionRequestBuilder`、末一步在 Lazy。
 
@@ -540,15 +480,11 @@ public interface RequestBuilder<Request, Response extends RefCounted> {
 
 **看「只说它委托」**。
 
-
 **再看「本节第一步里 `ActionRequestBuilder.request()` 返回的是 `this.request` 字段」**。
 
 **看「不是 `new`」**。
 
 **看「于是同一 builder 反复调总是同一个引用」**。
-
-**看「本节到此为止」**。
-
 
 **再看「`ActionRequestBuilder.get()` 里 `actionGet()` 的返回值就是 `Response`」**。
 
@@ -567,42 +503,29 @@ public interface RequestBuilder<Request, Response extends RefCounted> {
 - **`ActionRequestLazyBuilder` 不存 `request`。** 延迟构建；代价是「每次 `request()` 都是新的」。
 - **`protected` 字段。** 子类可见；代价是「`RequestBuilder` 接口无字段」。
 
-
 **`package` 是 `org.elasticsearch.action`**。
-
 
 **两个 import 都来自 `core` 包**。
 
-
 **接口无字段、字段在实现类**。
-
 
 **只给 `request()` 写 javadoc**。
 
-
 **接口五个方法都抽象**。
-
 
 **接口无 `static` 方法**。
 
-
 **`Request` 与 `Response` 约束不同**。
-
 
 **`request()` 的实现承诺留给 javadoc**。
 
-
 **方法未标 `synchronized`**。
-
 
 **接口 `request()` 有 javadoc、实现类没有**。
 
-
 **所有 `execute` 都经 `client.execute`**。
 
-
 **`get` 两个方法有简短注释**。
-
 
 **`listener` 泛型绑定到 `Response`**。
 

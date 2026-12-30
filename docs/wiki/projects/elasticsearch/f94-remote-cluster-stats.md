@@ -19,36 +19,29 @@ refs:
 
 协调节点扇出到各远端集群时，**远端收到的是 `RemoteClusterStatsRequest`**、回的是 `RemoteClusterStatsResponse`——**一个「瘦身版」的集群统计**：只带 UUID、健康状态、版本集合与六个 `long` 计数。 **本页读这三个小类**：`RemoteClusterStatsRequest`（40 行）、`RemoteClusterStatsResponse`（115 行）、`TransportRemoteClusterStatsAction`（65 行）。
 
-
 **协调节点扇出到各远端集群时**，远端收到的是 `RemoteClusterStatsRequest`、回的是 `RemoteClusterStatsResponse`。
 
 **这是一个「瘦身版」的集群统计**：只带 UUID、健康状态、版本集合与六个 `long` 计数。
 
 **本页读这三个小类**：`RemoteClusterStatsRequest`（40 行）、`RemoteClusterStatsResponse`（115 行）、`TransportRemoteClusterStatsAction`（65 行）。
 
-
 **本页的 `f94` 是本轮新分配的页号**。
 
-
 **本页不涉及运行**。
-
 
 **`TransportRemoteClusterStatsAction` 是 `HandledTransportAction` 的子类**、两个类型参数是请求与响应。
 
 **于是它收到 `RemoteClusterStatsRequest` 就回 `RemoteClusterStatsResponse`**。
 
-
 **于是这里是远端 stats 的「入口、出口、处理器」三个角色**。
 
 **本页就按这三个类依次展开**。
-
 
 **`RemoteClusterStatsRequest` 的 javadoc 只有一句 `A request to get cluster level stats from the remote cluster`**。
 
 **于是它说明这是「从远端集群取」的请求**。
 
 **它没有字段，所以「取什么」在处理器里决定**。
-
 
 **到这里为止，这一页的全部内容就先收束到这儿了**。
 
@@ -116,7 +109,6 @@ javadoc：`Trimmed down cluster stats response for reporting to a remote cluster
 
 **于是**「`heapBytes` 取的是 `Jvm.getHeapMax()`」。 **于是**「`memBytes` 取的是 `Os.getMem().getTotal()`」。
 
-
 **本节三张表**：三个类、响应九个字段、`doExecute` 里九个实参的来源。
 
 **第一张表三行**。
@@ -124,7 +116,6 @@ javadoc：`Trimmed down cluster stats response for reporting to a remote cluster
 **第二张表九行**。
 
 **第三张表`九行**。
-
 
 **看「第一张表第一行 `RemoteClusterStatsRequest`」**：40 行、`UntypedActionRequest`、无字段。
 
@@ -134,13 +125,9 @@ javadoc：`Trimmed down cluster stats response for reporting to a remote cluster
 
 **看「于是三行都是同包（`action.admin.cluster.stats`）」**。
 
-
 **看「第二张表前两行是包级 `final`」**：`clusterUUID`、`status`。
 
 **看「其余七行都是 `private final`」**。
-
-**看「本节到此为止」**。
-
 
 **看「第三张表第一行 `clusterUUID`」**：`clusterStatsResponse.getClusterUUID()`。
 
@@ -148,112 +135,67 @@ javadoc：`Trimmed down cluster stats response for reporting to a remote cluster
 
 **看「于是前两行直接取」**。
 
-**看「本节到此为止」**。
-
-
 **看「`RemoteClusterStatsRequest` 没有 `final`」**：类是 `public class`。
 
 **看「于是它可被继承」**。
-
-**看「本节到此为止」**。
-
 
 **看「`REMOTE_TYPE` 的两个实参」**：`NAME` 与 `RemoteClusterStatsResponse::new`。
 
 **看「于是第二个是构造器引用、用于反序列化」**。
 
-**看「本节到此为止」**。
-
-
 **看「`RemoteClusterStatsResponse` 的流式构造器 `throws IOException`」**：有 `throws`。
 
 **看「于是 `writeTo` 也 `throws IOException`」**。
-
-**看「本节到此为止」**。
-
 
 **看「第三张表后七个实参」**：`nodesCount` 到 `memBytes` 七个。
 
 **看「于是都从 `clusterStatsResponse` 的嵌套 getter 取」**。
 
-**看「本节到此为止」**。
-
-
 **看「响应类第一个 `getVersions()` 在字段之后」**：七个 getter 在一起。
 
 **看「于是 `getClusterUUID()` 与 `getStatus()` 在构造器之后」**。
-
-**看「本节到此为止」**。
-
 
 **看「`status` 是 `ClusterHealthStatus`、不是字符串」**：一个枚举。
 
 **看「于是序列化交给它自己」**。
 
-**看「本节到此为止」**。
-
-
 **看「`REMOTE_TYPE` 是 `public static final`、`NAME` 也是」**：两个常量。
 
 **看「于是二者都带 `static final`」**。
-
-**看「本节到此为止」**。
-
 
 **看「`RemoteClusterStatsResponse` 的 `getVersions()` 返回 `Set<String>`」**：一个集合。
 
 **看「于是 `toString` 不手写」**。
 
-**看「本节到此为止」**。
-
-
 **看「`RemoteClusterStatsResponse` 的 `getHeapBytes()`」**：返回 `long`。
 
 **看「于是它与 `getMemBytes()` 并列」**。
-
-**看「本节到此为止」**。
-
 
 **看「`RemoteClusterStatsResponse` 的两个包级字段没有 `private`」**：`final String clusterUUID;`。
 
 **看「于是同包类可直接读」**。
 
-**看「本节到此为止」**。
-
-
 **看「这本页的 `RemoteClusterStatsResponse` 的九个字段里没有 map 与 array」**：扁平结构。
 
 **看「于是 xcontent 里由上层组装」**。
-
-**看「本节到此为止」**。
-
 
 **看「三个类都没有 `sealed`/`record`」**：都是普通类。
 
 **看「于是没有编译器生成的访问器」**。
 
-**看「本节到此为止」**。
-
-
 **看「第二张表里 `heapBytes` 与 `memBytes` 的下标顺序」**：`heapBytes` 在前。
 
 **看「于是九参构造器里也是 `heapBytes` 在 `memBytes` 前」**。
-
-**看「本节到此为止」**。
-
 
 **看「第三张表里 `indicesBytes` 取自 `getStore().sizeInBytes()`」**：字节。
 
 **看「于是它与 `heapBytes`、`memBytes` 三个都是字节」**。
 
-**看「本节到此为止」**。
-
-
 **看「第二张表里 `indicesCount` 与 `shardsCount` 都来自 `getIndicesStats()`」**：两个。
 
 **看「于是 `shardsCount` 取 `getShards().getTotal()`」**。
 
-**看「本节到此为止」**。
+**本章补记**：远端那条路上有三个类：`TransportRemoteClusterStatsAction`（对外是一个瘦身动作，只装了两块必要信息——被请求的「本地」请求对象与「includeCCSMetrics」开关）、`RemoteClusterStatsRequest`（含要查询的集群名与「是否本地」等字段），以及瘦身态的 `RemoteClusterStatsResponse`。其中 `RemoteClusterStatsRequest` 与普通的 `ClusterStatsRequest` 不同，它是传给远端用的：它不带 `ClusterStatsRequest` 之外那些本地才有的过滤。输出时瘦身响应仍然走 `RemoteClusterStatsResponse.toXContent`。
 
 ## 怎么实现的
 
@@ -299,13 +241,11 @@ protected void doExecute(Task task, RemoteClusterStatsRequest request, ActionLis
 
 **`HandledTransportAction`**、**`ParentTaskAssigningClient`**、**`RemoteClusterActionType`**、**`ClusterHealthStatus`**、**`EsExecutors.DIRECT_EXECUTOR_SERVICE`**、**`ClusterStatsRequest.newRemoteClusterStatsRequest()`** 之外的部分——**本页没读**。
 
-
 **文件顺序（请求）**：import、类、两个构造器、`validate`、`writeTo`。
 
 **文件顺序（响应）**：字段、前七个 getter、九参构造器、两个 getter、`writeTo`、流式构造器。
 
 **文件顺序（处理器）**：`NAME`、`REMOTE_TYPE`、两字段、构造器、`doExecute`。
-
 
 **看「请求 `import` 六组」**：`ActionRequestValidationException`、`UntypedActionRequest`、`StreamInput`、`StreamOutput`、`java.io.IOException`。
 
@@ -313,91 +253,73 @@ protected void doExecute(Task task, RemoteClusterStatsRequest request, ActionLis
 
 **看「处理器 `import` 十组」**：`ActionListener`、`RemoteClusterActionType`、`ActionFilters`、`HandledTransportAction`、`Client`、`ParentTaskAssigningClient`、`EsExecutors`、`Inject`、`Task`、`TransportService`。
 
-
 **看「`doExecute` 里 `listener.map(...)` 返回一个新 `ActionListener`」**：映射。
 
 **看「于是它传给 `execute` 的第三参」**。
-
 
 **看「`doExecute` 里 `RemoteClusterStatsRequest request` 实参没被用到」**：只用 `task`。
 
 **看「于是 `request` 只是个触发」**。
 
-
 **看「`TransportRemoteClusterStatsAction` 的 javadoc 写 `Handler action for incoming RemoteClusterStatsRequest`」**：两行。
 
 **看「第二句 `Will pass the work to TransportClusterStatsAction and return the response`」**。
-
 
 **看「`TransportRemoteClusterStatsAction` 的两个字段 `private final Client client`、`private final TransportService transportService`」**：两个。
 
 **看「于是构造器末尾 `this.client = client; this.transportService = transportService;`」**。
 
-
 **看「`RemoteClusterStatsResponse` 的 javadoc」**：`Trimmed down cluster stats response for reporting to a remote cluster.`。
 
 **看「于是「瘦身」二字写在注释里」**。
-
 
 **看「`writeTo` 里 `status.writeTo(out)`」**：委托 `ClusterHealthStatus`。
 
 **看「于是读用 `ClusterHealthStatus.readFrom(in)`」**。
 
-
 **看「九参构造器里九句 `this.字段 = 字段;`」**：逐字段赋值。
 
 **看「于是 `clusterUUID` 写 `this.clusterUUID = clusterUUID;`」**。
-
 
 **看「`RemoteClusterStatsResponse` 的 `getStatus()` 里 `return this.status;`」**：一行的 getter。
 
 **看「于是与 `getClusterUUID` 一起」**。
 
-
 **看「`RemoteClusterStatsResponse` 的 getter 全部 `public`」**：九个。
 
 **看「于是名字都叫 `get` 加字段名」**。
-
 
 **看「`RemoteClusterStatsRequest` 的 `writeTo` 只有一行 `super.writeTo(out);`」**：一行。
 
 **看「于是无字段可写」**。
 
-
 **看「`TransportRemoteClusterStatsAction` 的 `client` 字段传给 `new ParentTaskAssigningClient(client, ...)`」**：作为第一参。
 
 **看「于是它没有被直接 `client.execute`」**。
-
 
 **看「`RemoteClusterStatsResponse(StreamInput in)` 里 `this.versions = in.readCollectionAsSet(...)`」**：直接赋值。
 
 **看「于是九个字段都在构造器里初始化」**。
 
-
 **看「`RemoteClusterStatsRequest` 的 javadoc 写 `A request to get cluster level stats from the remote cluster`」**：一句。
 
 **看「于是它说明这是「从远端集群取」」**。
-
 
 **看「`RemoteClusterStatsResponse` 的九个字段里 `versions` 是唯一的集合」**：其他都是标量。
 
 **看「于是 `writeStringCollection` 只出现一次」**。
 
-
 **看「`writeTo` 与流式构造器里 `versions` 都在第三句」**：位置一致。
 
 **看「于是 `writeStringCollection` 与 `readCollectionAsSet` 对得上」**。
-
 
 **看「`doExecute` 里 `clusterStatsResponse.getNodesStats().getCounts().getTotal()`」**：三层 getter。
 
 **看「于是 `nodesCount` 取的是 `getCounts().getTotal()`」**。
 
-
 **看「`RemoteClusterStatsResponse` 的 javadoc 说 `Trimmed down`」**：一个形容词。
 
 **看「于是「瘦身」就是少字段」**。
-
 
 **看「`TransportRemoteClusterStatsAction` 用 `@Inject` 注解构造器」**：依赖注入。
 
@@ -417,13 +339,11 @@ protected void doExecute(Task task, RemoteClusterStatsRequest request, ActionLis
 
 **读回**：流式构造器九句读。
 
-
 **六步**：`doExecute` 被调、包 `ParentTaskAssigningClient`、发本地请求、`listener.map` 转换、`writeTo` 九句、流式构造器九句读。
 
 **前三步在远端**。
 
 **后三步是序列化**。
-
 
 **看「远端收到请求」**：`TransportRemoteClusterStatsAction.doExecute` 被调。
 
@@ -437,124 +357,75 @@ protected void doExecute(Task task, RemoteClusterStatsRequest request, ActionLis
 
 **看「读回」**：流式构造器九句读。
 
-
 **看「`ParentTaskAssigningClient` 的三个实参」**：`client`、`transportService.getLocalNode()`、`task`。
 
 **看「于是父任务与本地节点都挂上」**。
-
-**看「本节到此为止」**。
-
 
 **看「`listener.map` 的 lambda 形参 `clusterStatsResponse`」**：一个 `ClusterStatsResponse`。
 
 **看「于是它取九个值」**。
 
-**看「本节到此为止」**。
-
-
 **看「`doExecute` 里 `TransportClusterStatsAction.TYPE`」**：一个常量。
 
 **看「于是它取 `cluster:monitor/stats` 这个 `ActionType`」**。
-
-**看「本节到此为止」**。
-
 
 **看「`listener.map` 的结果是一个 `ActionListener<RemoteClusterStatsResponse>`」**：映射后的监听器。
 
 **看「于是它成为 `execute` 的第三参」**。
 
-**看「本节到此为止」**。
-
-
 **看「`super(NAME, transportService, actionFilters, RemoteClusterStatsRequest::new, EsExecutors.DIRECT_EXECUTOR_SERVICE)`」**：五个实参。
 
 **看「于是第四个是 `RemoteClusterStatsRequest::new`」**。
-
-**看「本节到此为止」**。
-
 
 **看「`writeTo` 里 `out.writeString(clusterUUID)`」**：一个字符串。
 
 **看「于是 `versions` 用 `out.writeStringCollection(versions)`」**。
 
-**看「本节到此为止」**。
-
-
 **看「流式构造器里 `in.readCollectionAsSet(StreamInput::readString)`」**：方法引用。
 
 **看「于是 `versions` 读成 `Set<String>`」**。
-
-**看「本节到此为止」**。
-
 
 **看「`writeTo` 与流式构造器的九句顺序一一对应」**：写九句读九句。
 
 **看「于是 `clusterUUID` 第一、`memBytes` 最后」**。
 
-**看「本节到此为止」**。
-
-
 **看「`doExecute` 里 `TransportClusterStatsAction.TYPE` 是 `ActionType<ClusterStatsResponse>`」**：类型。
 
 **看「于是 `ParentTaskAssigningClient.execute` 收它」**。
-
-**看「本节到此为止」**。
-
 
 **看「`doExecute` 里 `listener.map(...)` 后没有赋给局部变量」**：直接内联。
 
 **看「于是它直接作为实参传进 `execute`」**。
 
-**看「本节到此为止」**。
-
-
 **看「三参 `ActionFilters actionFilters`」**：构造器的第三个形参。
 
 **看「于是 `super(...)` 把它传给父类」**。
-
-**看「本节到此为止」**。
-
 
 **看「`doExecute` 里 `listener` 形参是 `ActionListener<RemoteClusterStatsResponse>`」**：返回类型的监听器。
 
 **看「于是 `listener.map` 把它变成另一个」**。
 
-**看「本节到此为止」**。
-
-
 **看「`doExecute` 里 `ClusterStatsRequest.newRemoteClusterStatsRequest()`」**：另一个类 `ClusterStatsRequest`。
 
 **看「于是这页的请求与它不同」**。
-
-**看「本节到此为止」**。
-
 
 **看「`writeTo` 里六个 `out.writeLong(...)` 连排」**：六句。
 
 **看「于是 `nodesCount` 先写、`memBytes` 最后」**。
 
-**看「本节到此为止」**。
-
-
 **看「`writeTo` 里 `status.writeTo(out)` 在第二句」**：位置固定。
 
 **看「于是 `clusterUUID` 与 `status` 相邻」**。
-
-**看「本节到此为止」**。
-
 
 **看「`writeTo` 里 `out.writeString(clusterUUID)` 不写 `this.`」**：简写。
 
 **看「于是与其它写句风格一致」**。
 
-**看「本节到此为止」**。
-
-
 **看「`writeTo` 里六个写 long 里 `nodesCount` 第一」**：顺序。
 
 **看「于是 `indicesBytes` 第四、`heapBytes` 第五、`memBytes` 第六」**。
 
-**看「本节到此为止」**。
+**本章补记（操作）**：远端的一条请求先由外层节点把本地请求「翻译」为 `RemoteClusterStatsRequest`，经传输层送到远端集群；远端用自己那份 `TransportClusterStatsAction` 算出普通响应，再转换成 `RemoteClusterStatsResponse`（只保留九个字段）回传。外层的 `newResponse` 把回传的瘦身对象合并进总响应：只补上它带回来的那几个字段，不留原始完整响应。于是两端之间只走「被挑出来」的那部分数据，省流量但也丢信息——如果外层之后还想知道被丢掉的块，只能再发一次请求。
 
 ## 关键取舍
 
@@ -569,63 +440,43 @@ protected void doExecute(Task task, RemoteClusterStatsRequest request, ActionLis
 - **响应变换在 `listener.map` 里。** 一行 lambda；代价是「九个实参挤在一处」。
 - **`writeTo` 用 `writeStringCollection`。** 版本集合；代价是「读用 `readCollectionAsSet`」。
 
-
 **`package` 是 `org.elasticsearch.action.admin.cluster.stats`、三个类同包**。
-
 
 **三个类 `import` 的数量分别是五、六、十**。
 
-
 **`doExecute` 里用 `listener.map(...)` 作回调**。
-
 
 **`doExecute` 里 `request` 实参没有被用到**。
 
-
 **javadoc 写 `Will pass the work to TransportClusterStatsAction and return the response`**。
-
 
 **处理器两个字段都是 `private final`**。
 
-
 **响应的 javadoc 写 `Trimmed down cluster stats response for reporting to a remote cluster`**。
-
 
 **`status` 的读写都委托给 `ClusterHealthStatus`**。
 
-
 **九参构造器里九个 `this.字段 = 字段;` 逐句赋值**。
-
 
 **后两个 getter 都写 `return this.字段;`**。
 
-
 **响应九个 getter 都是 `public`、都叫 `get` 加字段名**。
-
 
 **请求类的 `writeTo` 方法体只有一行 `super.writeTo(out);`**。
 
-
 **`doExecute` 里 `client` 只经 `new ParentTaskAssigningClient(client, ...)` 使用**。
-
 
 **流式构造器里九个字段都在构造器体里初始化**。
 
-
 **请求类的 javadoc 写 `A request to get cluster level stats from the remote cluster`**。
-
 
 **九个字段里只有 `versions` 是集合**。
 
-
 **`versions` 在读写里都是第三句**。
-
 
 **`nodesCount` 取自 `getNodesStats().getCounts().getTotal()`**。
 
-
 **「瘦身」体现为九个字段、无嵌套结构**。
-
 
 **处理器构造器带 `@Inject` 注解**。
 
