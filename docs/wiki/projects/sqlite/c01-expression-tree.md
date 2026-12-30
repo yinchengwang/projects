@@ -2,7 +2,7 @@
 project: sqlite
 feature: expression-tree
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/expr.c
     symbols: [sqlite3ExprCodeTarget, sqlite3ExprAffinity, sqlite3ExprAnalyzeAggregates]
@@ -10,9 +10,100 @@ refs:
 
 # 表达式树
 
+<figure class="wiki-viz" data-viz="sqlite-c01-expression-tree" data-kind="flow-chart" data-title="SQLite 表达式树：Expr 节点、两种构造方式与遍历器"></figure>
+
 ## 一句话职责
 
 表达式树是 SQLite 内部表示 SQL 表达式（WHERE 条件、列值、函数调用、聚合调用）的树形数据结构 `Expr`，配套 `Walker` 遍历器提供统一的树遍历入口，供名称解析、亲和性判定、聚合分析与字节码生成共用。
+
+## 先讲个场景
+
+一条 SELECT 查询的 WHERE 子句里，后面那一串不是文本，而是一棵 Expr 树：最外层是一个 TK_AND 节点，左子节点是 TK_GT（左 TK_PLUS，左 a 右 b，右是常量 10），右子节点是 TK_NOTNULL（左是列 c）。每个节点都只有一个字段 op 在说「我在干什么」，其余字段按 op 取用 —— 同一个 Expr 可能是列名、函数调用、子查询、常量或 CASE。
+
+这一页讲这棵树的形状（Expr）、它的构造（解析期 sqlite3PExpr 等，与叶子文本）、多个用途如何复用同一棵树（亲和性、聚合分析、常量判定）、以及统一的遍历接口 Walker 是怎么把遍历与判定分开的。
+
+同一棵树会被好几种分析反复读：`sqlite3ExprAffinity` 沿树往下找亲和性，`sqlite3ExprAnalyzeAggregates` 找出其中的聚合函数并登记，常量判定则问它能不能在编译期折叠。这些工作都不改动树本身，只靠 `Walker` 这个遍历器把「怎么走」与「遇到节点做什么」分开 —— 这就是为什么同一个 `sqlite3WalkExpr` 能服务那么多用途。
+
+## 数据结构长什么样
+
+这棵树的节点是 struct Expr（src/sqliteInt.h），它有几个「按 op 取用」的联合体：
+
+- **基本字段**：`op`（TK_* 操作类型）、`op2`（次操作，按 op 语义不同）、`affExpr`（亲和性）、`flags`（EP_* 位标志）、`pLeft`/`pRight`（左右子树）。
+- **`u` 联合体**：`u.zToken` 是零结尾且已去引号的记号值；`u.iValue` 在 `EP_IntValue` 置位时是整数值。
+- **`x` 联合体**：`x.pList` 用于 IN/EXISTS/SELECT/CASE/FUNCTION/BETWEEN 的子节点列表；`x.pSelect` 在 `EP_xIsSelect` 置位时是子查询。
+- **`y` 联合体**：`y.pTab` 是列所属的 Table；`y.pWin` 是窗口定义；`y.sub.iAddr`/`regReturn` 是子程序入口与返回寄存器号。
+- **定位字段**：`iTable`（游标号或寄存器号，多义）、`iColumn`（列号，-1 表示 rowid）、`iAgg` 与 `pAggInfo`（聚合项）、`nHeight`（树高，SQLITE_MAX_EXPR_DEPTH>0 时才存在）。
+
+它还有两个「截断形态」：`EP_Reduced` 时只分配 EXPR_REDUCEDSIZE 字节、`EP_TokenOnly` 时只分配 EXPR_TOKENONLYSIZE 字节，访问被截掉的字段会直接崩；读哪个字段由 ExprUseUToken/ExprUseXList/ExprUseXSelect/ExprUseYTab 一组宏判断。
+
+### ExprList 与 Select 的关联
+
+`Expr` 借用 `x.pList` 兜住一组子表达式：函数实参、`IN` 的右侧列表、`CASE` 的 WHEN/THEN 对都在这里。若是子查询，则 `x.pSelect` 指向一个 `Select`，由 `EP_xIsSelect` 判断当前有效的是哪一个 —— 两者共用同一块联合体内存，永远不会同时存在。
+
+### 两个截断形态
+
+`Expr` 是变长结构：`EP_Reduced` 时只分配到 `EXPR_REDUCEDSIZE`（到 `iTable` 为止），`EP_TokenOnly` 时更短（到 `pLeft` 为止）。常量、列名这类「只用得到记号」的节点可以压成这两种形态，省内存；代价是访问被截掉的字段会崩。`ExprUseUToken` 这类宏成立的前提就是知道当前是哪一种形态。
+
+### 节点类型的分布
+
+按 `op` 分，节点粗分几类：列引用（`TK_COLUMN`、`TK_AGG_COLUMN`）、常量与变量（`TK_INTEGER`、`TK_VARIABLE`、`TK_NULL`）、运算符（`TK_PLUS`、`TK_AND`、`TK_EQ` 等）、函数与聚合（`TK_FUNCTION`、`TK_AGG_FUNCTION`）、子查询（`TK_SELECT`、`TK_IN`、`TK_EXISTS`）、表达式列表（`TK_VECTOR`）。`sqlite3ExprCodeTarget` 的大 `switch` 就是按这个分布写的。
+
+### Walker 的字段
+
+`struct Walker` 带三个回调指针：`xExprCallback(Walker*, Expr*)`（每遇一个表达式节点调一次）、`xSelectCallback(Walker*, Select*)`（进入 Select 时调用，可返回 `WRC_Prune`/`WRC_Abort` 剪枝或中止）、`xSelectCallback2(Walker*, Select*)`（离开 Select 时调用）。另有 `walkerDepth`（子查询嵌套深度）、`eCode`（一个小处理码，多个判定函数靠它区分「要找哪种常量」）、`mWFlags` 与上下文联合体 `u`（21 个成员，如 `u.pNC` 存 `NameContext`）。
+
+### 其他几个联合体成员
+
+`u.iValue` 与 `u.zToken` 共用同一块内存：`EP_IntValue` 置位时有效的是整数，否则是字符串。`iTable` 在不同 `op` 下分别表示表游标号、寄存器号或 new/old 标志；`iColumn` 为 -1 表示 rowid。`nHeight` 只有在 `SQLITE_MAX_EXPR_DEPTH>0` 时编译进去，用来在构造时就拦住过深的树。
+
+### 常量判定里的 eCode 约定
+
+源码注释列出 `Walker.eCode` 的取值约定：1 对应 `sqlite3ExprIsConstant`，2 对应 `sqlite3ExprIsConstantNotJoin`，3 对应 `sqlite3ExprIsConstantOrFunction` 系列的表常量判定，4 与 5 对应 `sqlite3ExprIsConstantOrFunction`，1 或 6 对应 `sqlite3ExprListIsConstant`。回调把 `eCode` 置 0 就表示「不是常量」，整个遍历据此提前中止。
+
+## 一次操作里数据怎么变
+
+以 a + b > 10 在解析期的构造为例：
+
+① a、b 各是一个叶子节点：tokenExpr 分配 sizeof(Expr)+len+1 字节，把文本接在结构体后面、op 取 TK_ID、flags 置 EP_Leaf、w.iOfst 记偏移、首字符是引号就去引号；② 遇到加号时 expr ::= expr PLUS expr 归约成 sqlite3PExpr(pParse, TK_PLUS, pLeft=a, pRight=b)，得到一个 TK_PLUS 内部节点；③ 常量 10 是另一个叶子（u.iValue 在 EP_IntValue 置位时有效）；④ 遇到大于号再归约成 sqlite3PExpr(pParse, TK_GT, plus, const)；⑤ 之后这棵树在多个 walker 里被读：sqlite3ExprAffinity 沿树取亲和性、sqlite3ExprAnalyzeAggregates 找出其中的聚合函数并登记进 AggInfo、exprNodeIsConstant 判定它是否可折叠；⑥ 最后 sqlite3ExprCodeTarget 把它变成 VDBE 指令，若结果不在 target 寄存器则由 sqlite3ExprCode 补一条 OP_Copy/OP_SCopy 搬过去。
+
+### 遍历时 walker 怎么走
+
+`sqlite3WalkExpr` 先判 `pExpr` 为 NULL（返回 `WRC_Continue`），否则进 `sqlite3WalkExprNN`：先调 `xExprCallback`，再按 `EP_TokenOnly`/`EP_Leaf` 决定要不要下钻 `pLeft`、`pRight`、`x.pSelect`、`x.pList` 与窗口定义。回调返回 `WRC_Prune` 就剪掉这个子树、`WRC_Abort` 就整体中止。进入子查询时 `walkerDepth` 加一、离开时减一 —— 聚合分析正是靠这个深度值区分「顶层聚合」与嵌套聚合。
+
+### 亲和性沿树往下走的时候
+
+`sqlite3ExprAffinity` 是一个 `while(1)` 循环：遇到 `TK_COLUMN` 取表列亲和性、`TK_SELECT` 取子查询第一列的亲和性、`TK_CAST` 由类型串推出亲和性、`TK_VECTOR` 取第一个元素，遇到 `EP_Skip`/`EP_IfNullRow` 就换成左子节点继续。都不匹配时返回节点自带的 `affExpr`。
+
+### 一遍遍历里的回调次序
+
+`sqlite3WalkExprNN` 先调 `xExprCallback` 处理当前节点：若回调返回 `WRC_Prune` 就跳过下钻；否则按 `EP_TokenOnly`/`EP_Leaf` 判断是否继续；再依次下钻 `pLeft`、`pRight`、`x.pSelect`、`x.pList` 与窗口定义。进入子查询时 `sqlite3WalkSelect` 会先调 `xSelectCallback`（`sqlite3WalkerDepthIncrease` 使 `walkerDepth++`），走完 `sqlite3WalkSelectExpr` 与 `sqlite3WalkSelectFrom` 再调 `xSelectCallback2` 减一。
+
+### 聚合分析怎样登记一个聚合函数
+
+`analyzeAggregate` 遇到 `TK_AGG_FUNCTION` 时，先在 `pAggInfo->aFunc[]` 里用 `sqlite3ExprCompare` 查重（上界是 `SQLITE_LIMIT_COLUMN`），没找到就 `addAggInfoFunc` 新建一项并填 `pFExpr`、`pFunc` 等字段，最后把 `pExpr->iAgg` 与 `pAggInfo` 指回记录项，返回 `WRC_Prune` 不再下钻。
+
+### 代码生成时结果寄存器怎么搬
+
+`sqlite3ExprCodeTarget` 返回的是「结果实际落在哪个寄存器」，不保证等于传入的 `target`；调用方 `sqlite3ExprCode` 拿到之后若两者不同，就补一条 `OP_Copy`（表达式带 `EP_Subquery` 或 `op==TK_REGISTER` 时）或 `OP_SCopy` 把它搬到 `target`。入口处还断言 `target>0 && target<=pParse->nMem`，`pExpr` 为 0 时按 `TK_NULL` 处理。
+
+### 表达式被遍历的代价
+
+遍历是纯递归、无共享状态：每个 walker 自带上下文（`u.pNC` 等），回调只改 walker 的 `eCode`/`mWFlags` 与 `AggInfo`，不会改 `Expr` 本身。所以同一棵树可以被多个分析按任意顺序复用，而不会互相污染。
+
+
+## 边界与常见误解
+
+- **以为表达式就是 SELECT 产生式的非终结符**：那是语法层（B02）；Expr 是运行在编译器里的一棵树，解析后由解析器构造出来，此后一直活到代码生成。
+- **以为每个节点都可能带子查询与列表**：EP_Reduced/EP_TokenOnly 截断过的节点只保留部分字段，访问没分配的部分是未定义行为 —— 这正是 ExprUse* 宏存在的理由。
+- **以为 x.pList 与 x.pSelect 可以同时在**：两者是联合体的同一块内存，靠 EP_xIsSelect 区分当前有效的是哪一个。
+- **以为 iTable 只有一个含义**：对 TK_COLUMN 它是表游标号，对 TK_REGISTER 是寄存器号，对 TK_TRIGGER 是 new/old 标志 —— 含义由 op 决定。
+- **以为树高可以无限深**：SQLITE_MAX_EXPR_DEPTH 默认 1000，超过会在 sqlite3ExprCheckHeight 里报 Expression tree is too large。
+- **以为同一棵树每次分析都会被重建**：分析类工作都共用 sqlite3WalkExpr 这一个入口，通过 Walker 的回调与 eCode 区分目的，树本身只读。
+
+- **以为 `Walker` 只能遍历 `Expr`**：它还有 `xSelectCallback`/`xSelectCallback2` 处理进入、离开 `Select`，`sqlite3WalkSelect` 会遍历结果列、WHERE、GROUP BY、ORDER BY、LIMIT 与 FROM 子句里的子查询。
+
+- **以为 `sqlite3ExprCompare` 只比较指针**：它做结构比较：先比 `op` 与左右子树，再比 `u.zToken` 文本，被聚合分析的查重逻辑用来判断两个聚合项是否同一个。
+- **以为 `TK_COLLATE` 只是一个空节点**：它参与亲和性与代码生成，代码生成里遇到它会换成左子节点走 `goto expr_code_doover`，避免深递归。
 
 ## 机制是什么
 
