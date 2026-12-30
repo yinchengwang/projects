@@ -2,7 +2,7 @@
 project: sqlite
 feature: rollback-journal
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/pager.c
     symbols: [sqlite3PagerWrite, sqlite3PagerRollback, sqlite3PagerCommitPhaseOne, sqlite3PagerCommitPhaseTwo]
@@ -10,9 +10,123 @@ refs:
 
 # 回滚日志写入
 
+<figure class="wiki-viz" data-viz="sqlite-g03-rollback-journal" data-kind="flow-chart" data-title="SQLite 回滚日志：Pager.eState 五阶段与日志文件布局"></figure>
+
 ## 一句话职责
 
+在非 WAL 模式下，SQLite 靠一份回滚日志保证事务原子性。写一页之前，先把这一页的原始内容写进日志；提交时先把日志同步、再把改过的页写回数据库文件、最后删掉日志。任何时候崩溃，重启时都能从日志把原始页读回来 —— 这就是「崩溃回滚」。
+
+场景一：UPDATE 改了一页。sqlite3PagerWrite 先把这一页的旧内容写进日志，再把它在缓存里标记为可写。
+
+场景二：提交。sqlite3PagerCommitPhaseOne 把日志同步（syncJournal）、把脏页写回主库、把主库同步；然后 CommitPhaseTwo 终结日志。
+
+场景三：崩溃。日志还在 → 打开库时发现日志 → 逐条读页记录写回 → 删日志。这就是「崩溃恢复」。
+
+这一页讲三件事：不变式与状态机（机制）、日志文件布局（实现）、以及崩溃点与提交点的边界（取舍）。
+
 `sqlite3PagerWrite` 负责在页被改写之前把**修改前的原始页镜像**写进回滚日志并把该页标记为可写；`sqlite3PagerCommitPhaseOne` 负责把「日志已同步 + 脏页已落库 + 数据库文件已同步」这一串动作做完，使事务达到「日志仍可用于回滚、数据已进主库」的临界点；`sqlite3PagerCommitPhaseTwo` 负责终结日志文件（删除 / 截断 / 清零头部），宣告事务不可逆提交；`sqlite3PagerRollback` 负责在事务被撤销时从日志读回原像，把数据库文件与页缓存恢复到事务开始前的状态。
+
+## 先讲个场景
+
+### 为什么日志要在改页之前写
+
+如果先把页改掉再写日志，那么在两者之间崩溃，数据就坏了却拿不到原像。反过来，先写日志再改页：即便改页后崩溃，日志里有原像可以恢复。这条「先日志后数据」的次序是原子性的全部秘密 —— 日志里必须有原像，而且必须已经同步到磁盘。
+
+### 崩溃恢复由谁触发
+
+打开一个数据库文件时，pager 先检查有没有遗留的日志文件；有就进入恢复流程：校验日志头、逐页回滚、删日志。所以恢复不是某个显式调用，而是「打开数据库时发现日志还在」的自动行为。
+
+### 场景四：改了一页就崩溃
+
+UPDATE 改了一页之后断电 —— 重启打开数据库时日志还在，pager 逐条把页记录写回主库、删日志，数据库回到 UPDATE 之前的样子。这就是为什么校验和与魔数对崩溃恢复这么重要：它们决定哪些记录可信。
+
+## 数据结构长什么样
+
+回滚日志的文件布局由三个宏固定：JOURNAL_PG_SZ = pageSize + 8（一条页记录 = 4 字节页号 + 页数据 + 4 字节校验和）；JOURNAL_HDR_SZ = sectorSize（日志头占一个扇区）；aJournalMagic 是 8 字节魔数 0xd9 0xd5 0x05 0xf9 0x20 0xa1 0x63 0xd7。
+
+日志头里的字段：魔数、页数、nonce、salt、校验和。页记录里的校验和用来判断某条记录是否完整写入 —— 崩溃时日志可能只写了一半。
+
+Pager 上的状态：eState（五阶段状态机）、dbSize（数据库页数）、dbOrigSize（原大小）、nRec（日志里已写页记录数）、journalMode、journalOff（日志写入偏移）。
+
+边界（与页面清单的 boundary 一致）：本页讲回滚日志这条路径；WAL 模式的帧截断在 H 组（H05），不在此页。
+
+### Pager 上的日志字段
+
+journalOff（日志当前写偏移）、nRec（日志里已有的页记录数）、journalMode（DELETE/TRUNCATE/PERSIST/MEMORY/OFF）、dbOrigSize（事务开始时的数据库页数）、dbSize（当前页数）、pInJournal（每页是否已写进日志的位图 bitvec）、aJrnlRecords 之类计数；还有 uUid（日志名后缀的随机数，用于 sqlite3PagerSharedLock 的共享锁定与防旧日志误用）。
+
+### PgHdr 上的日志标志
+
+PgHdr（页描述符）上有 pgno（页号）、pData（页数据）、flags（PGHDR_DIRTY 脏、PGHDR_NEED_SYNC 需要同步等）、nRef。sqlite3PagerWrite 往往是先把页标为脏，然后在 pager_write_pagelist 里判断它是否已在日志中（pInJournal 位图），没在就补写一条页记录。
+
+### 日志头的 28 字节
+
+日志头由 aJournalMagic（8 字节魔数）、nRec（4 字节，记录数，初始为 0 表示「还没写数据」）、cksum 与 salt（防撞、防 CSR 用）。PERSIST 模式下终结就是把头部的魔数改为全零 —— 不用删除文件。因为魔数不匹配，打开库时就不会误认作有效日志。
+
+### 页记录与校验和
+
+一条页记录：4 字节页号 + pageSize 字节页数据 + 4 字节校验和。校验和的算法在 pager_cksum 里 —— 它依赖页号、salt 与页内容，并缓存了上次结果（nCksum）以省算力。恢复时校验和不匹配的记录会被忽略：这处理了「日志只写了一半」的崩溃场景。
+
+### 日志文件头与页记录的关系
+
+日志文件 = 一个头（1 扇区大小，JOURNAL_HDR_SZ）+ 若干页记录。头的 nRec 字段记录后面有多少条记录（初始为 0）；每条记录是 4 字节页号 + pageSize 字节数据 + 4 字节校验和（JOURNAL_PG_SZ = pageSize+8）。如果页大小不是扇区的倍数，头后的偏移按扇区对齐。
+
+### salt：防旧日志误认
+
+日志头里的 salt 随机数同时写进每条页记录的校验和计算中。恢复时用日志头里的 salt 去验每条记录 —— 若某条记录来自更早的日志（同一日志文件地址、不同事务），salt 对不上就会被丢弃。这防的是「一个陈旧的日志残留被当成有效日志」。
+
+## 一次操作里数据怎么变
+
+一次 sqlite3PagerWrite(pPg) 的步骤：① 检查该页是否已在日志里写过（页上有 PGHDR_WRITTEN 之类标志的话可以做 pager_write 的脏页判断）；② 没写过就调用 pager_write_pagelist 把原像写一条页记录到日志，并把这页标成「已写日志」；③ 随后该页的页数据可以被随意改 —— 因为旧内容已安全在日志里。
+
+一次 CommitPhaseOne：① 把所有脏页写进主库（sqlite3PagerWrite 之后页），过程中如果失败还有机会把日志留下来；② 调 syncJournal 让日志的条目落盘；③ 调 sqlite3OsSync 同步数据库文件；④ 返回 SQLITE_OK，进入 FINISHED。
+
+一次 CommitPhaseTwo：删掉日志文件（DELETE 模式）或清空日志头（PERSIST 模式，只清 28 字节），或把日志截断到 0（TRUNCATE）。做到这一步，事务就「不可逆」了 —— 之后再崩溃也无法回滚。
+
+一次 sqlite3PagerRollback：读日志头，如果魔数对得上，就逐条读页记录：每条的页号在范围内、校验和匹配就用它覆盖数据库文件；最后删日志。
+
+每条页记录里带有校验和：页号 + 页数据经过 pager_cksum 计算。崩溃时日志尾部可能不完整，校验和不对的页不采用 —— 这保证恢复只应用到完整的记录。
+
+### 一次 pager_write 的完整过程
+
+sqlite3PagerWrite 只是 API 入口；实际动作在 pager_write：① 如果该页还没进日志，先把原始内容写进日志（pager_write_pagelist 以页为单位收集后批量写）；② 置该页的 PGHDR_DIRTY；③ 如果日志还没开，pager_open_journal 会创建日志文件、写头。
+
+### 一次热日志（hot journal）的恢复
+
+打开数据库时若发现存在日志文件且日志头有效（魔数对、salt 匹配），就把数据库置为需要恢复：读出日志里每条页记录写回主库、最后删掉日志。恢复完成后才能正常读。热日志的判断基于文件头的魔数 —— 这就是为什么终结日志只要清掉头部。
+
+### 一次提交的 fsync 次序
+
+CommitPhaseOne 里次序很重要：先 syncJournal（日志内容落盘）→ 然后把脏页写进数据库文件 → 再 sqlite3OsSync 同步数据库文件。先日志后数据，即使中途崩溃也能用日志把主库恢复。反过来（先数据后日志）就不行 —— 只改一页也会部分损坏。
+
+### 一次大事务的日志写入方式
+
+大事务的日志可能很大（每页一条记录）。SQLite 边写边按块刷到日志，而不是全部缓存在内存。journalOff 记录当前位置，nRec 记录条数。回滚、提交都要用这两个计数决定恢复从哪读。
+
+## 边界与常见误解
+
+不负责 WAL 模式下的帧截断（H05）、不负责页缓存的淘汰（I 组）。
+
+边界：日志里同一页可能被改过多次，最后一条才是最新；恢复时按「先出现者先写」的顺序处理即可（后写的覆盖先写的）。
+
+- 边界：WAL 模式与页缓存
+
+WAL 模式走的是另一条事务路径（H 组）：帧截断、shm 索引、checkpoint —— 本页不覆盖。页缓存的淘汰策略是 I 组。
+
+- 日志的模式不是日志格式
+
+journal_mode 的 DELETE/TRUNCATE/PERSIST/MEMORY/OFF 决定的是「事务结束后怎么清日志」：删掉、截短、只清头、还是留在内存里。格式与恢复流程不变。
+
+- 不存在的日志与损坏的日志
+
+打开库时若日志头魔数对不上，就当作没有日志 —— 数据本身可能已经损坏，但那不是 pager 能修的。若是有效日志但恢复中断，下次打开会再次恢复。
+
+- 多库事务的日志编号
+
+ATTACH 多个库时每个库各有一份 journal，名字带后缀。主日志文件是其中唯一被标记的那份；恢复时按主日志里的引用把各库的日志一起回滚。
+
+- 读事务不需要日志
+
+只有写才会建日志。所以 PAGER_READER 状态下没有 journal 文件；多个读可以同时进行（共享锁）。
 
 ## 机制是什么
 
