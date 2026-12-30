@@ -2,7 +2,7 @@
 project: sqlite
 feature: common-table-expression
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/build.c
     symbols: [sqlite3CteDelete]
@@ -12,9 +12,177 @@ refs:
 
 # 公用表表达式
 
+<figure class="wiki-viz" data-viz="sqlite-c05-common-table-expression" data-kind="flow-chart" data-title="SQLite 公用表表达式：Cte、With、CteUse 三个结构与物化"></figure>
+
 ## 一句话职责
 
+WITH 子句里用 AS 声明的临时命名空间就是公用表表达式（CTE）。它把「一个查询」起个名，后面可以像表一样引用。三个结构记账：Cte 是单个 CTE 的定义，With 是一组 WITH 的命名空间，CteUse 是使用态（被引用几次、物化的游标等）。
+
+场景一：WITH x AS (SELECT a FROM t) SELECT * FROM x —— 一次引用：可能走协程不物化。
+
+场景二：FROM x 出现两次 —— 要物化成临时表，算一次供两次共享（eM10d 决定物不物化）。
+
+场景三：WITH RECURSIVE —— 递归 CTE：队列/临时表加递归步骤。
+
+这一页讲三件事：三个结构与 eM10d（机制）、展开与命名空间（实现）、以及执行形态与边界（取舍）。
+
 公用表表达式（CTE）负责把 `WITH` 子句里声明的临时命名空间落到可执行形态：解析期建出 `Cte`/`With` 对象，名称解析期把 FROM 项匹配到 CTE 并造出临时 `Table`，代码生成期再决定这个 CTE 是走协程、就地物化成临时表、还是共享一份物化结果。
+
+## 先讲个场景
+
+### 为什么 CTE 是一个「临时命名空间」
+
+在 SQL 里，WITH x AS (...) 给一个子查询起了名字。之后 FROM x 就像查一张表。实现上：名字属于这一条语句，它不是真正的表 —— 没有页、没有索引（除非物化）。所以它在编译期就被「展开」成子查询。
+
+### 递归 CTE 的特殊性
+
+WITH RECURSIVE 允许 CTE 引用自己。它不是无限展开 —— 而是「基础项 + 递归项」：基础项产出的行先放进临时表，之后递归项读临时表、产出新行再追加，直到一轮没有新行。
+
+### 场景四：一个 CTE 被引用两次
+
+WITH x AS (SELECT ...) SELECT * FROM x, x —— 如果规划器决定物化，一次算出的行放进临时表供两次读。若 MATERIALIZED 则必物化；NOT MATERIALIZED 则展开为两个子查询。
+
+### 场景五：带列名的 CTE
+
+WITH c(a,b) AS (SELECT 1, 2) —— 列名被显式指定，引用时用 c.a。没有列名的 CTE，列名来自查询体的结果列。
+
+### 场景六：循环引用要报错
+
+WITH c AS (SELECT * FROM c) —— 没有 RECURSIVE 关键字却引用自己，编译期报循环引用错误。zCteErr 存的就是那条消息；在 RECURSIVE 下，自引用才是合法的。
+
+## 数据结构长什么样
+
+Cte：zName（名字）、pCols（显式列名表）、pSelect（查询体）、zCteErr（循环引用错误串）、pUse（使用信息）、eM10d（物化标志）。With：nCte（CTE 数）、bView、pOuter（外层 WITH）、a[]（数组式存 nCte 个 Cte）。CteUse：nUse（被引用几次数）、addrM9e（物化子程序地址）、regRtn、iCur（物化临时表游标）、nRowEst、eM10d。
+
+With 的容量用宏 SZ_WITH(N) 算（offsetof(With,a) + N*sizeof(Cte)）—— a 是 FLEXARRAY，对象按需扩容。
+
+物化标志 eM10d 三个值：M10d_Yes=0（AS MATERIALIZED）、M10d_Any=1（未指定，规划器决定）、M10d_No=2（AS NOT MATERIALIZED）。
+
+边界（条目 boundary）：负责 WITH 子句定义的临时命名空间、递归 CTE 展开与 CTE 表的生命周期；不负责子查询的一般表达式路径（C04）、不负责物化执行（D 组）。
+
+### Cte 的字段明细
+
+Cte 结构：zName（名字）、pCols（显式列名列表，可空）、pSelect（查询体，Select 指针）、zCteErr（错误消息，用于循环引用报错）、pUse（CteUse 指针）、eM10d（物化标志）。
+
+### With 的布局
+
+With：nCte（CTE 数）、bView（该 WITH 是视图的最外层 SELECT 里的？）、pOuter（外层 With 链）、a[]（Cte 数组）。With.pOuter 形成命名空间栈 —— 解析名字时沿它往上找。
+
+### CteUse 的字段
+
+CteUse：nUse（被引用次数）、addrM9e（CTE 物化子程序地址）、regRtn（返回地址寄存器）、iCur（物化临时表游标号）、nRowEst（行数估计）、eM10d（物化标志）。它在第一次使用 CTE 时分配。
+
+### SZ_WITH 与 a[] 的弹性布局
+
+SZ_WITH(N) = offsetof(With, a) + N*sizeof(Cte)。a 是一个 FLEXARRAY（柔性数组）—— With 对象按需扩容，一次只装属于这个 WITH 的 CTE。
+
+### 与 NameContext 的耦合
+
+查询当中的上下文（NameContext）指向当前 WITH（pWith）—— 这就是「名字查找先看 WITH 再看外层」的接线。递归 CTE 时，内层的名字解析会看到自己（Recursive 允许）。
+
+### pCols：显式列名列表
+
+WITH c(a, b) AS (SELECT 1, 2)：pCols 记录列名。缺省时列名从查询体的结果列继承（像一张无列名的临时表）。列名也是引用它的别名（c.a）。
+
+### zCteErr：循环引用错误
+
+若某个 CTE 直接或间接引用自己（WITH RECURSIVE 时合法，否则报错）→ zCteErr 存错误信息，递归检测时用它。检查靠一个「正在解析的 CTE」集合。
+
+### 递归 CTE 的队列
+
+递归执行里用的是一个队列（SRT_Queue 或临时表）：基础项插进去；每一轮「取出一个、按条件放进新队列」。表的插入读回用行级控制，递归深度受 SQLITE_MAX_RECURSION（默认 1000）限制。
+
+### 物化的临时表与游标
+
+CteUse 的 iCur 是物化临时表的游标号；CteUse 的 eM10d 记录「这个使用点的物化标志」。同一个 CTE 在不同使用点可以有不同的（被显式写死）。
+
+### 递归标志：bRecursive 与 SQLITE_RecTriggers
+
+解析发生了递归后，WITH 上的标志（如 SQLITE_RecTriggers / bRecursive）表示「这个 WITH 里有递归 CTE」—— 语法错误检查要它（非 RECURSIVE 时出现自引用要报错）。
+
+### 临时 Table：CTE 被展开后的替身
+
+展开时 sqlite3ExpandSubquery 造的那张临时 Table 有 pSelect（查询体）与列的默认值 —— 它没有真正的存储；名字引用都经过它中转到子查询。
+
+## 一次操作里数据怎么变
+
+一次展开（sqlite3SelectExpand）：把 WITH 的每个 CTE 登记到 With.a[] 里，并把当前 With 挂到 pOuter 链上——这样 FROM 里遇到这个名字就到链上找。
+
+一次匹配（sqlite3ExpandSubquery）：FROM 项的名字等于某 Cte 的 zName → 造一个临时 Table 并让它的 pSelect 指向该 CTE 的查询体（也就是「当成一个子查询来用」）。
+
+一次使用计数：每引用一次就在 CteUse.nUse 上加一——「被引用多次 → 物化」的判据就是它。
+
+一次递归 CTE：分成「基础项」与「递归项」两段：基础项的结果插进一个临时表；然后循环执行递归项读回临时表，直到无新行。
+
+### 一次 WITH 的解析
+
+语法上的 with_clause 建出 With 对象（pErr、nCte 等），每个 CTE 项填 zName、pCols、pSelect；随后 sqlite3Select 在编译 SELECT 时把这个 With 挂到上下文的 pWith 上。
+
+### 一次 CTE 名的查找
+
+名称解析遇到 FROM 里的表名时：先在 With 链上找 —— 按钮 pOuter 从内到外，找到 zName 相同的 Cte，就 sqlite3ExpandSubquery 把它变成一个临时 Table（pSelect 指向其查询体）。
+
+### 一次「被多次引用」的物化
+
+同一个 CTE 在 FROM 里出现多次：只有当 eM10d 允许时才物化（M10d_No 则不物化而展开两次）；物化后建一个临时表（iCur 是它的游标），第一次引用算出来填进表，后续引用直接从表读。
+
+### 一次递归 CTE 的执行
+
+WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<10)：先插基础项 1；循环执行递归项 —— 读上一轮的新行、算 x+1、若 x<10 就追加到队列，直到整体为空。
+
+### 一次「查看它是否被递归使用」
+
+递归 CTE 还要检查递归项里引用自身的次数（只允许一个递归引用）、以及是否在递归项里带了 LIMIT/DISTINCT 等限制 —— 这些检查在 sqlite3Select 的 WITH 处理里。
+
+### 一次 eM10d 的判定（规划器）
+
+规划器判断一个 CTE 是否物化：被引用多次、是否带 DISTINCT/GROUP BY、是否有递归——这些都会影响；AS MATERIALIZED/NOT MATERIALIZED 直接覆盖。
+
+### 一次「CTE 名称在解析中的登记」
+
+sqlite3SelectExpand 遍历 WITH：每个 CTE 的名字登记进名字解析上下文的 CTE 命名空间（pWith），于是随后 FROM 里的名字能查到 c。这一步不生成代码，只搭结构。
+
+### 一次「一个 CTE 用到两次」的物化
+
+WITH x AS (SELECT ...) SELECT * FROM x, x —— 两个 x 引用同一 CTE。若规划器决定物化：第一次算出来的行插进临时表（iCur），第二次直接读它 —— 省一次计算。
+
+## 边界与常见误解
+
+不负责子查询的一般表达式路径（C04），不负责物化执行（D 组）。
+
+边界：CTE 的作用域就是那一个 SELECT，不能跨语句用。WITH 里名字的解析是「就近优先」——内层 WITH 可以先于外层。
+
+- 本页不负责什么
+
+子查询的一般表达式路径（C04）、物化执行（D 组）不在本页。
+
+- CTE 不是表
+
+CTE 是编译期的名字（展开成子查询）；除非物化，否则没有实体表。在 CTE 上建索引是不行的（它没有可建索引的表对象）。
+
+- 物化标志的标志位
+
+eM10d_Any 交给规划器 —— 它会看引用次数、是否递归、是否带 WHERE/ORDER 等决定物不物化。显式 AS MATERIALIZED 或 NOT MATERIALIZED 可以覆盖这个选择。
+
+- WITH 的嵌套与作用域
+
+WITH 可以嵌套（WITH 里再有 WITH）；作用域是那个 SELECT。内层名字优先于外层。
+
+### CTE 与子查询的性能
+
+如果 CTE 只用一次、没有 MATERIALIZED：它会展开成一个子查询（与直接写子查询一样）。多次引用却不物化，则是重复计算两次 —— 这正是要 MATERIALIZED 的原因。
+
+### 递归 CTE 的拆分
+
+递归 CTE 必须写成 <基础项> UNION [ALL] <递归项>：两半由 UNION 连接。SQLite 只用 UNION ALL 的递归更常见（UNION 会去重，慢）。
+
+### 边界：CTE 与子查询的通用路径
+
+C04 页讲的是子查询方面的一般表达式路径；本页只讲 CTE 特有的部分 —— 别混淆。
+
+### 递归 CTE 的 UNION 与 UNION ALL
+
+UNION（非 ALL）在递归里会去重 —— 这可能极大改变终止条件（尤其是无限循环）。这是写递归 CTE 最容易踩的坑。
 
 ## 机制是什么
 
