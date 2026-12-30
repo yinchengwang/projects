@@ -2,7 +2,7 @@
 project: sqlite
 feature: btree-integrity-check
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/btree.c
     symbols: [sqlite3BtreeIntegrityCheck, sqlite3BtreeCount, sqlite3BtreeRowCountEst]
@@ -10,9 +10,113 @@ refs:
 
 # B-tree 完整性检查
 
+<figure class="wiki-viz" data-viz="sqlite-f08-btree-integrity-check" data-kind="flow-chart" data-title="SQLite B-tree 完整性检查：integrity_check 的三层与符号表"></figure>
+
 ## 一句话职责
 
 `sqlite3BtreeIntegrityCheck` 负责把一个数据库文件里的所有 B-tree 从根页往下走一遍，逐页核对页头字段、单元偏移、单元键序、覆盖完整性、溢出页链与指针映射（ptrmap），并统计「每棵树被引用了几次」，把发现的每一条问题累积成一段错误文本返回；它只做检查与报告，不做任何修复，也不负责页缓存的淘汰。
+
+## 先讲个场景
+
+PRAGMA integrity_check 会偏一个数据库文件里所有的 B-tree 走一遍，把发现的问题连成一段文字返回。它分三层：SQL 层（pragma.c 的 PragTyp_INTEGRITY_CHECK）收集根页号、发 OP_IntegrityCk；VDBE 层的 OP_IntegrityCk 调 sqlite3BtreeIntegrityCheck；B-tree 层做真正的遍历与核对。
+
+场景一：一个数据库跑 PRAGMA integrity_check 正常返回 ok。就是把每一个表的根页、每一个索引的根页作为根，深度优先走遍每个页；没有 nErr，结果寄存器为 NULL → 输出 ok。
+
+场景二：页里单元指针指向页外。遍历某页时发现单元偏移越界，就在错误文本里写一行（带页号与说明），继续走；超过 100 条（SQLITE_INTEGRITY_CHECK_ERROR_MAX）就停下。
+
+场景三：PRAGMA integrity_check(TABLENAME)。只检查该表——aRoot[1] 置 0 作为「部分检查」的信号。
+
+这一页讲三件事：三层各管什么（机制）、B-tree 层如何遍历与收集错误（实现）、以及哪些问题会被报出来（取舍）。
+
+### 三层各自的边界
+
+SQL 层只做两件事：收集根页号、发指令。VDBE 指令层只是一个壳：把参数从寄存器里取出来、把错误文本放回寄存器、把 rc 传回。真正干活的是 btree.c 的 sqlite3BtreeIntegrityCheck —— 它遍历页、核对结构、收集错误。三层这样分是因为「根页从哪来」是 schema 的知识，「怎么走树」是 B-tree 的知识，二者的接口就是一条指令。
+
+### integrity_check 什么时候值得跑
+
+它是一趟全库遍历，表越大越慢。常规做法是在可疑时刻跑：备份后校验、崩溃恢复后、或者 PRAGMA quick_check 报了问题时。quick_check 跳过索引内容，只做结构检查 —— 更快，但可能把索引不一致放过去。
+
+## 数据结构长什么样
+
+相关的结构、字段与常量：
+
+- **根页数组 aRoot[]**：aRoot[0] 是根页个数 cnt，aRoot[1] 起是根页号；带表名时 aRoot[1]=0 表示部分检查。
+- **错误上限**：SQLITE_INTEGRITY_CHECK_ERROR_MAX=100（pragma.c）；PRAGMA 的 N 参数 ≤0 时回落这个默认值。
+- **vn 符号表（bitvec）**：按页号记录每页被访问次数；重复引用、未引用的页（丢失页）由此判断。
+- **MemPage 的字段**：leaf、nCell、hdrOffset、nFree、aCellIdx、xCellSize 等 —— 检查逐项读它们。
+- **指针映射（ptrmap）**：每个页对应一个类型字节（BTREE/FREE/OVERFLOW/FIRSTOVERFLOW），检查会比对。
+- **错误文本**：sqlite3_str 构建，含页号与类别；nErr 是累计条数；错误上限达到后文本提前结束。
+
+### aRoot[] 的结构
+
+aRoot[0] 存根页个数 cnt，于是索引时从 1 开始放根页号；带表名时 aRoot[1] 先置 0（表示部分检查），然后把那个表及其索引的根页接在后面。注意 aRoot 是通过 P4_INTARRAY 传给 VDBE 的整数数组 —— 它在指令的参数里，不是寄存器。
+
+### vn 与 ptmap 的对照
+
+vn 是一个按页号索引的计数数组（bitvec），记录每页被引用了几次；ptmap 是文件里每个页的指针映射表（类型字节）。检查时二者互相印证：一个页被引用两次 → vn 记到 2 → 报重复页；有 ptmap 类型却从没被任何树访问过 → 报丢失页。这种「引用计数与磁盘元数据对照」是完整性检查的核心方法。
+
+### 错误文本的形状
+
+错误文本由 sqlite3_str 拼成多行，每行是一句描述（可带页号与上下文）；nErr 是累计条数。通过 vdbe.c 的 OP_IntegrityCk 把它写进结果寄存器 —— PRAGMA 的结果列就是这些行（按行拆开）或一行 ok。
+
+### 其它相关的计数接口
+
+sqlite3BtreeCount(pCur, &nEntry, &nEntry) 统计一棵树里有多少行；sqlite3BtreeRowCountEst(pCur) 从页数的统计估计行数。它们与 integrity_check 无关但都用游标遍历 — 完整性检查的遍历从根页开始，游标的 pCur 在树里移动。
+
+### PAGE HEADER 的检查项
+
+检查逐个读页头：页类型（bTreePage 与 leaf 位）、hdrOffset（页 1 时是 100）、nCell、单元内容起始处、freeblock 链。非法值（如 hdrOffset 小于页头、nCell 超过可用容量）都会被报。这些字段与 File Format 文档的结构一一对应 —— 检查器基本上就是那篇文档的可执行版本。
+
+### freeblock 与碎片
+
+页内的空闲块链（freeblock）以 2 字节偏移 + 2 字节大小串起来，头指针在页头偏移 1。检查会走这条链：指针越界、块重叠、不终止都会被报。碎片（未使用的零散空隙）过多时可能给出 fragmented free bytes 一类的提示 —— 这是 warning 而不是错误。
+
+## 一次操作里数据怎么变
+
+**一次 PRAGMA integrity_check**：① PragTyp_INTEGRITY_CHECK 遍历 tblHash 收集表与索引的 tnum 进 aRoot[]；② 发 OP_Integer(mxErr-1) 到寄存器 1，再发 OP_IntegrityCk(1, cnt, 8, aRoot, P4_INTARRAY)；③ VDBE 执行时调 sqlite3BtreeIntegrityCheck(db, pBt, &aRoot[1], &aMem[p3], nRoot, pnErr+1, &nErr, &z)；④ 返回后 nErr==0 就把寄存器置 NULL（ok），否则写错误文本；⑤ rc 非零时释放 z 并 abort_due_to_error。
+
+**一次 B-tree 遍历**：从每个根页深度优先；对每页：核对页头字段、单元指针数组、单元越界、页内键序、子页号有效；对单元：溢出链逐页检查并确认属于同一 ptmap；最后用 vn 记录该页被引用次数并核对 ptmap。
+
+**一次错误收集**：每发现问题调 sqlite3_str_appendf 拼一行说明并 nErr++；达到上限就停整趟检查，返回已有结果。
+
+### 一次零错误的路径
+
+每个根页遍历结束都不产生错误 → nErr==0 → VDBE 把结果寄存器置 NULL → PRAGMA 输出 ok。这条路径上检查仍然做了全部工作（读每个页、核对每个单元）—— 「ok」只是「没有发现问题」的表达。
+
+### 一次单元级的核对
+
+对页内每个单元：读它的偏移是否在页内（aCellIdx 的每项）；解析单元大小；键序比较相邻两个单元；若含溢出则沿溢出链逐页核对并记录 vn。只要有一个单元出问题，就在错误文本里加一行，然后继续下一个。
+
+### 一次整库检查的根列表
+
+PRAGMA 遍历当前库的所有表与索引（tblHash 里每个 Table 的 tnum、每个 Index 的 tnum），放进 aRoot[] 传给检查。视图没有根页（它不在 B-tree 里），不参与；虚拟表没有 B-tree 根页 —— 检查的是「磁盘上的 B-tree」。另外还检查 free page 链与 freelist 计数是否一致。
+
+### 一次 cell 的校验内容
+
+对每个单元：从 aCellIdx 读 2 字节偏移（或 4 字节变体）；偏移必须在页内且属于「单元应当所在的方向」；解析头部的载荷长度与 rowid 变长整数；若 nPayload>nLocal 则沿溢出页链逐页检查（每页 4 字节下一页指针 + 数据）。任何一处越界或自相矛盾都会产生一条错误。
+
+### 一次遍历结束之后的核对
+
+遍历完所有根页后，检查器做收尾核对：pnErr 是否超过上限；vn 中标记为已用但 ptmap 不是 BTREE/OVERFLOW 的页；ptmap 标记为 BTREE/OVERFLOW 但未被引用的页。这些都是泄漏类问题，与页内损坏分属两类。
+
+## 边界与常见误解
+
+- **以为 integrity_check 会修复问题**：不会 —— 只报告；修复要重建数据库（.dump 之后重建）或用 sqlite3 命令行做别的操作。
+- **以为 quick_check 与 integrity_check 等价**：quick_check 跳过索引内容的检查，只看结构性错误。
+- **以为检查一定走完整个库**：错误数到上限（默认 100）就提前结束。
+- **以为 aRoot[0] 是根页号**：它是根页个数，根页号从 aRoot[1] 起。
+- **以为带表名参数时与全库检查相同**：带表名时 aRoot[1]=0 表示部分检查。
+- **以为重复引用的页会立即报错**：它通过 vn 符号表记录，在遍历中（再次见到已访问页时）报出。
+- **以为索引与表的不一致不会被发现**：错误文本里会报「wrong # of entries in index」「row N missing from index」之类。
+- **以为检查不占锁**：它要读页面，会走正常的读事务与页缓存。
+
+### 检查对被锁数据库的影响
+
+检查要读库页，所以在读事务里进行；WAL 模式下它读的是当前快照。它不会获取任何写锁 —— 除非 PRAGMA 实现里隐含地做了（如检查之后不改变状态）。因此 integrity_check 不会阻塞其他读写。
+
+### 错误分「问题」与「提示」
+
+integrity_check 的输出里既有 error 也有 warning（比如大量碎片）。PRAGMA 默认把全部文本作为结果；带有 -1 之类限制的变体只取前若干。理解这一点，才不会把碎片多当成数据损坏。
 
 ## 机制是什么
 
