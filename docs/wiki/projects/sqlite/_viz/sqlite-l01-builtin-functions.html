@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SQLite 内置函数：静态注册表、名字解析与聚合契约</title>
+<!-- viz: project=sqlite feature: builtin-functions
+ source: src/func.c#sqlite3RegisterBuiltinFunctions
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">SQLITE / FUNC / BUILTIN</div>
+<h1>内置函数：静态注册表、名字解析与聚合契约</h1>
+<p class="sub">除日期时间与 JSON 之外的内置函数集中在 aBuiltinFunc[] 里：全局注册一次共享所有连接，MATCH 另外走每连接旁路。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {t:'1. 注册表：一个 FuncDef 结构体数组',c:['sqlite3RegisterBuiltinFunctions 持有 static FuncDef aBuiltinFunc[]','每项字段：nArg、funcFlags、pUserData、xSFunc、xFinalize、xValue、xInverse、zName','nArg 的负值表达变长：-1 任意个数、-3 至少 1 个、-4 至少 2 个'],mid:'sqlite3InsertBuiltinFuncs 把每项插进全局哈希 sqlite3BuiltinFunctions',foot:'哈希下标由 SQLITE_FUNC_HASH(zName[0], nName) 算，宏是 ((C)+(L)) % SQLITE_FUNC_HASH_SZ，桶数 SQLITE_FUNC_HASH_SZ 为 23；同桶同名的新条目挂到旧条目的 pNext 链上——重载靠链与 matchQuality 挑选。',n:'全局表只建一次，所有连接共享：sqlite3_initialize 路径在 isInit 与 inProgress 都为 0 时清零后重建，不是增量插入。'},
+ {t:'2. 注册宏：标志位决定函数的性质',c:['FUNCTION：BUILTIN + CONSTANT + UTF8（bNC 为真时加 NEEDCOLL）','VFUNCTION 不带常量性；SFUNCTION 带 DIRECTONLY + UNSAFE（有副作用，如 load_extension）','DFUNCTION 带 SLOCHNG（结果随连接状态变）；MFUNCTION 是数学函数；INLINE_FUNC 走指令展开'],mid:'LIKEFUNC：CONSTANT + UTF8 + flags，pUserData 指向 likeInfoNorm / likeInfoAlt / globInfo',foot:'WAGGREGATE 同时填 xSFunc / xFinalize / xValue / xInverse 四个入口；TEST_FUNC 仅在未定义 SQLITE_UNTESTABLE 时编译。末尾依次调 AlterFunctions、WindowFunctions、RegisterDateTimeFunctions、RegisterJsonFunctions，最后 InsertBuiltinFuncs。',n:'INLINE_FUNC 的 xSFunc 填 noopFunc（实为 versionFunc 的别名，注释说 noopFunc 永不被调用）：coalesce/ifnull/iif 由代码生成器展开成指令，不走函数调用。'},
+ {t:'3. 每连接注册与名字解析',c:['sqlite3RegisterPerConnectionBuiltinFunctions 只做一件事：sqlite3_overload_function(db, "MATCH", 2)','名字不存在就建一个永远抛错的占位 sqlite3InvalidFunction','sqlite3FindFunction 先查 db->aFunc（用户函数）再查全局内置表'],mid:'matchQuality 打分：参数个数精确匹配 4 分、变长 1 分；编码一致加 2、字节序不同加 1',foot:'这样虚拟表才能通过 xFindFunction 覆盖 MATCH，而全局名字解析仍找得到占位符。调用点在连接打开路径：之后紧接 sqlite3_errcode(db)，再加载编译内扩展与自动扩展。',n:'此处注册内置函数但不读数据库 schema：注释说明 schema 读取推迟到首次访问数据库时。'},
+ {t:'4. 标量与聚合的两种执行契约',c:['标量：xSFunc(context, argc, argv) 一次调用求得结果','聚合：xSFunc 当 step、xFinalize 产出最终值、xValue 产出当前值、xInverse 用于窗口帧逆序撤销','累积状态靠 sqlite3_aggregate_context(p, nByte)：首次按 nByte 分配，之后返回同一块内存'],mid:'参数个数超过 SQLITE_MAX_FUNCTION_ARG（默认 1000）的注册在 main.c 被拒',foot:'sum/total/avg 共用 sumStep 与 SumCtx（rSum、rErr、iSum、cnt、approx、ovrfl）；count 的 CountCtx 只有 n；min/max 用 user data 区分方向（max 的 user data 为 -1）；group_concat 走 StrAccum 并先追加分隔符。',n:'sqlite3QuoteValue 把值渲染成 SQL 字面量：浮点 %!0.17g、整数 %lld、BLOB 大写十六进制 X 引号、文本 %Q/%#Q、NULL 输出 NULL。'}
+];
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
