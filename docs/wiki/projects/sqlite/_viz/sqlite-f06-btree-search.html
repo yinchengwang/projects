@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SQLite B-tree 键定位：btreeMoveto、页内二分与三态 pRes</title>
+<!-- viz: project=sqlite feature: btree-search
+ source: src/btree.c#sqlite3BtreeIndexMoveto
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">SQLITE / BTREE / MOVETO</div>
+<h1>键定位：从根页往下，每一页都做一次二分</h1>
+<p class="sub">btreeMoveto 按 pKey 是否为空分派到索引路径或表路径；两条路径逐页二分缩小 lwr/upr，查不到时游标停在「该键若存在就应落入」的叶页，*pRes 回传三态。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {t:'1. 统一入口：按键的形态分派',c:['pKey != NULL：索引 B-tree，调 sqlite3VdbeAllocUnpackedRecord 分配 + sqlite3VdbeRecordUnpack 解包，字段数不符即 SQLITE_CORRUPT_BKPT','pKey == NULL：rowid 表，直接调 sqlite3BtreeTableMoveto(pCur, nKey, bias, pRes)','两条路径共用页结构，差别只在键的比较方式'],mid:'一路解包记录、一路直接比整数；btreeMoveto 自己不做查找',foot:'入口最后统一 sqlite3DbFree 释放解包记录；边界：不负责游标移动（f05）与比较函数语义（C03）',n:'索引路径解出的 UnpackedRecord 交给 sqlite3VdbeFindCompare 选出的 RecordCompare 来比较'},
+ {t:'2. 表路径：整数键，页内拆 varint',c:['命中缓存直接返回：nKey 相等 → *pRes=0；比目标小且 AtLast → *pRes=-1；nKey+1==intKey 则用 BtreeNext 走一步复查','回到根页 moveToRoot，返回 EMPTY 时 *pRes=-1 视作空表','逐页二分：lwr=0、upr=nCell-1，中点 idx=(lwr+upr)>>1，biasRight 时从右端起查'],mid:'单元体先跳过载荷长度 varint 再解 rowid；字节越界即 SQLITE_CORRUPT_PAGE',foot:'内部页按 lwr 选左孩子；lwr>=nCell 取最右孩子。命中内部页的分隔键就左侧下降',n:'表路径不调任何外部比较函数 —— 整数键的比较是内联的'},
+ {t:'3. 索引路径：记录键，逐字段比较',c:['键是 UnpackedRecord，逐字段与页内记录比；比较函数 sqlite3VdbeFindCompare 按首字段类型与 nAllField 选','页内二分同样用 lwr/upr，比较结果决定走向哪一侧','命中叶页时设 pCur->ix、BTCF_ValidNKey、nKey，*pRes=0'],mid:'索引的键是打包记录：列值 + rowid，末尾 rowid 保证 (值, rowid) 唯一',foot:'查不到精确匹配时游标总停在叶页上、x 指向插入位置',n:'源码注释：the cursor is always left pointing at a leaf page which would hold the entry if it were present'},
+ {t:'4. 三态结果：*pRes 如何回报',c:['*pRes<0：游标停在一个小于目标键的单元（空表也报 -1）','*pRes==0：精确匹配，游标指向该单元','*pRes>0：游标停在一个大于目标键的单元'],mid:'三分支：nCellKey<intKey → lwr=idx+1；> → upr=idx-1；== → 命中',foot:'查不到即等于「该键若存在会落在哪一页」：这是所有游标操作的前提',n:'收尾统一置 info.nSize=0 并断言 BTCF_ValidOvfl 为 0'}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>

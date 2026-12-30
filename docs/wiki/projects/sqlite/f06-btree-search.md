@@ -2,7 +2,7 @@
 project: sqlite
 feature: btree-search
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/btree.c
     symbols: [sqlite3BtreeIndexMoveto, sqlite3BtreeTableMoveto, btreeMoveto]
@@ -10,9 +10,113 @@ refs:
 
 # B-tree 键定位
 
+<figure class="wiki-viz" data-viz="sqlite-f06-btree-search" data-kind="flow-chart" data-title="SQLite B-tree 键定位：btreeMoveto、页内二分与三态 pRes"></figure>
+
 ## 一句话职责
 
+SELECT * FROM t WHERE id=42 时，VDBE 调 sqlite3BtreeTableMoveto 在 rowid 的 B-tree 里找 42；SELECT ... WHERE a=5 走索引时，调 sqlite3BtreeIndexMoveto 在记录键上找。两者都从根页往下，每一页里做一次二分（lwr/upr），最后把 *pRes 设成「小于 0 / 等于 0 / 大于 0」三态。
+
+场景一：找 42，表里有它 —— 叶页里 nCellKey==intKey，设 pCur->ix、*pRes=0 返回，游标指向那一行。
+
+场景二：找 42，表里没有 —— 走到叶页时 lwr>upr，游标停在插入位置，*pRes 是 -1 或 +1。后面如果要做插入，游标已经在新键应该落的那一行旁边。
+
+场景三：空表。moveToRoot 返回 SQLITE_EMPTY，函数把 *pRes 设成 -1 并返回 OK —— 「空表」被当成「所有键都比目标小」。
+
+这一页讲三件事：两条路径如何分派（机制）、页内二分怎么收敛（实现）、以及游标状态的边界（取舍）。
+
 `sqlite3BtreeIndexMoveto` 与 `sqlite3BtreeTableMoveto` 负责在 B-tree 里按比较结果定位到目标键所在的单元位置：两者都是自根页向下的逐页二分查找（每页内用二分缩小 `lwr`/`upr` 区间），查不到时把游标停在「若该键存在就应落在的那一页」上，并通过 `*pRes` 回传游标当前所指键与目标键的大小关系（小于 0 / 等于 0 / 大于 0）；`btreeMoveto` 是二者的统一入口，按 `pKey` 是否为 NULL 决定走索引路径还是表路径。
+
+## 先讲个场景
+
+### 为什么查不到也要停在叶页上
+
+因为调用方的下一步往往是插入或定位临近键：插入新键需要知道「应插在哪一页、第几个单元之前」。如果查找失败只返回一个错误码，调用方还得再走一遍。把游标留在叶页并让 *pRes 说明偏左还是偏右，这一个位置就同时服务了「查」「插」「删」三种用途。
+
+### 页内二分而不是线性扫描
+
+一页 4KB、上千个单元时，线性扫描平均要看一半的单元；二分只需 log2 次比较。每层页一次二分，树高通常 2 到 4 层 —— 这就是 SQLite 一次等值查询的定位开销。
+
+### 场景四：沿着索引查一个范围
+
+SELECT ... WHERE a BETWEEN 1 AND 9，索引的等值定位只找到 a=1 的第一项（最小 rowid 那个）；接着 VDBE 用 Next 逐个往前走，直到 a>9 为止。定位函数只负责「第一个位置」，范围扫描的推进由游标移动负责 —— 两个模块的边界就在这里。
+
+## 数据结构长什么样
+
+键定位涉及三样数据结构：BtCursor（游标：pPage 当前页、ix 当前单元号、eState 状态、curIntKey 是否整数键、info 缓存 nKey/nSize/nPayload、curFlags 位标志）；KeyInfo（索引的键描述：nKeyField、nAllField、coll 排序规则数组、aSortFlags）；UnpackedRecord（解包后的记录：nField、aMem 数组，每个 Mem 一个列值）。
+
+表路径的键是 intKey（i64）；索引路径的键是 UnpackedRecord。两者都放在函数参数里，不进 BtCursor —— 游标只记录「当前停在哪里」。
+
+遮游标停在叶页时，pCur->ix 是「第几个单元」。这个下标有两重含义：匹配时指匹配单元；不匹配时指「若存在会插在这里」的位置。源码把这两种情况统一在同一套三态输出上。
+
+### BtCursor 上与定位有关的字段
+
+pPage：当前页（Page 指针，含 aData 字节区）；ix：当前单元下标（u16）；eState：CURSOR_VALID / CURSOR_INVALID / CURSOR_REQUIRESEEK / CURSOR_FAULT；curFlags：BTCF_ValidNKey（info.nKey 有效）、BTCF_ValidOvfl（溢出指针信息有效）、BTCF_AtLast（已在最后一项）；info（CellInfo）：nKey、nSize、nPayload、nLocal、nZero；curIntKey：此游标是整数键表还是记录键。
+
+### KeyInfo 与 UnpackedRecord
+
+KeyInfo 描述索引键的形状：nKeyField（键列数）、nAllField（总字段数，含附加的 rowid）、coll 数组（每列的排序规则）、aSortFlags；db 指明所属连接。UnpackedRecord 是「解包后的记录」：nField 个 Mem 的数组 aMem，每个 Mem 是一个列值；nField 要与 KeyInfo 的字段数对得上。
+
+### 页内的单元布局
+
+表 B-tree 叶页：每个单元 = 载荷长度 varint + rowid varint + 载荷（本地部分 + 溢出指针）。内部页：左孩子指针（4 字节）+ rowid varint + 载荷。索引叶页：每个单元 = 载荷长度 varint + 载荷（索引键记录）；内部页：左孩子 + 载荷。二分时通过 findCellPastPtr 取到单元，再按类型跳过头做比较。
+
+### 两套比较函数
+
+表路径的比较在函数内联（nCellKey<intKey 之类），没有函数指针调用；索引路径的比较是「按 pIdxKey 的首字段类型与 nAllField 选出来的 RecordCompare 函数指针」，决定走「整型快路径」还是逐字段的通用路径。之所以能这样分，是因为索引键的首列类型在 prepare 时就已知。
+
+### Mem 与列值比较
+
+索引键的每个字段在 UnpackedRecord.aMem 里是一个 Mem（VDBE 的通用值槽，类型标志 flags、u 联合放 int64/double/字符串/Blob）。RecordCompare 逐字段比较时按排序规则（coll）与类型（aSortFlags）走 SQLite 的三值比较：NULL 最小；数值与文本之间按类型优先级；等值则看 coll 决定的排序规则。
+
+### Payload 的本地与溢出部分
+
+单元超过页内能放的部分时用溢出页链（每页 4 字节下一页指针 + 数据）。命中时 curFlags 的 BTCF_ValidOvfl 标志表示溢出指针信息已经算好、nPayload 等缓存可用；定位函数本身不读溢出页 —— 读数据是 sqlite3BtreePayload 的事。
+
+## 一次操作里数据怎么变
+
+一次 sqlite3BtreeTableMoveto(pCur, 42, 0, &res) 的路径：① 若 pCur->eState 是 CURSOR_VALID 且 curFlags 有 BTCF_ValidNKey，先比对缓存里的 info.nKey：相等即返回 0；差 1 且不是最后一行就 BtreeNext 走一步再看。② 否则 moveToRoot 回到根页，遇到 EMPTY 返回 -1。③ 外层逐页、内层 lwr/upr 二分：取中点单元、跳过载荷长度 varint、解 rowid、三分支更新区间。④ 命中内部页的分隔键时记 lwr=idx 并下降到左孩子；没命中而 lwr>=nCell 就取最右孩子。⑤ 叶页收尾时设 pCur->ix、*pRes=c（-1 或 +1）、info.nSize=0 返回。
+
+索引路径结构相同，只是每个单元的键换成「用 RecordCompare 比较 pIdxKey 与页内记录」；比较函数由 sqlite3VdbeFindCompare 按首字段类型与 nAllField 选定。
+
+每次下降一层都要 moveToChild，它会把子页加载进 pCur->pPage —— 页缓存（I 组）里若有该页就直接用，否则读磁盘。定位的开销就是树高乘上页内 log nCell。
+
+### 一次下降中游标状态的变迁
+
+每次 moveToChild 把 pCur->pPage 换成子页，并把 ix 设成「父页里选中单元的下标」；在叶页命中时 ix 改成单元号，并置 BTCF_ValidNKey 与 info.nKey。回到根页时 moveToRoot 会把 info 清空、curFlags 去掉 ValidNKey —— 之前的缓存失效。
+
+### 一次 BtreeNext 的复查优化
+
+当缓存里 info.nKey+1==intKey 时，代码不去重新二分，而是走隔壁页里紧邻的那一项（sqlite3BtreeNext）。这是「顺序主键连续插入」的常见模式：新行总是接在上一行后面，于是这一步几乎总是一次移动就命中。注释说这纯属优化，去掉结果也一样。
+
+### 一次内部页命中分隔键的下降
+
+内部页里的键是「左孩子里所有键都小于等于它」。当目标键与某个分隔键相等时，源码记 lwr=idx 然后下降到该单元的**左孩子** —— 因为等值的记录就在左子树的键范围内，不能往右走。这一步选错就丢了所有相等项。
+
+### 一次未命中时的内部页选择
+
+页内二分结束时 lwr>upr：若 lwr 仍小于 nCell，就取第 lwr 个单元的左孩子（「目标落在该单元之后」）；若 lwr>=nCell，取最右孩子。内部页的这个选择规则和叶页的插入位置规则是同一套三态划分 —— 都是「比目标小的单元有几个」。
+
+## 边界与常见误解
+
+游标的三态约定是所有上游代码的基础：SELECT 用 pRes 判断是否精确命中，INSERT 用它找到插入点，DELETE 用它定位要删的行。改动任何一个分支都可能破坏这三个约定。
+
+边界：不负责游标移动（sqlite3BtreeNext/Previous，见 f05）、不负责比较函数本身（C03）、不负责页缓存引用计数（I 组）。
+
+- 游标初始化与校验
+
+调用前必须已经 sqlite3BtreeCursor 建好游标；这一层不负责建游标，也不校验 pKeyInfo 的完整性（那在 prepare 阶段）。若在未打开写事务的游标上做定位，只读路径也可以。
+
+- 空表与空键
+
+空表时 *pRes=-1 是固定约定：不要把它当成「找到了某个特殊项」。游标的 eState 会是 CURSOR_INVALID —— 读数据要先判断状态。
+
+- 重复键与 rowid 顺序
+
+索引键末尾附 rowid，所以「(值, rowid)」唯一，定位到的是这个唯一键。查询非唯一列的值时，VDBE 会定位到最小 rowid 的那一项，再用 Next 逐项扫完相等值 —— 这是索引查找与游标移动的分工。
+
+- biasRight 的用途
+
+INSERT 时若想「插在相等项的右边」可传 biasRight=1：初值从 upr 起查，二分收敛更快到最右。它不改变结果语义，只改变页内的查找路径。
 
 ## 机制是什么
 
