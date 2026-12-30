@@ -2,7 +2,7 @@
 project: sqlite
 feature: string-formatter
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/printf.c
     symbols: [sqlite3_str_vappendf, sqlite3_str_appendf, sqlite3_str_finish]
@@ -10,9 +10,109 @@ refs:
 
 # 字符串格式化
 
+<figure class="wiki-viz" data-viz="sqlite-j05-string-formatter" data-kind="flow-chart" data-title="SQLite 字符串格式化：sqlite3_str 累加器与自带的 printf"></figure>
+
 ## 一句话职责
 
 给全库提供一套自带的 printf 实现和可增长的动态字符串累加器：把格式串与变参渲染成字节串，并把结果追加进 `sqlite3_str` 对象里（这个对象可以挂在栈上、用固定缓冲区起步，也可以由 `sqlite3_str_new()` 在堆上分配）。
+
+## 先讲个场景
+
+SQLite 不用系统的 printf：它自带一套渲染器（src/printf.c），专门避免 libc printf 受 locale 影响（某些 locale 下会用逗号作小数点），并额外提供 SQL 专用的转换符（%q 转义单引号、%Q 加引号、%w 双引号、%T 输出词法单元等）。同一套渲染代码有三种用法：往可增长的 sqlite3_str 累加器里追加、从 SQL 函数 printf() 里按参数列表取值、以及内部拼 SQL 与错误消息。
+
+这一页讲累加器为什么有两个「容量」字段、格式串怎么被扫描与查表、几条渲染路径（整数、浮点、字符串、转义、内部转换符）怎么做、扩容与收尾各自管什么，以及 SQL 函数 printf() 的结果所有权怎么转移。
+
+为什么 SQLite 不能直接用系统 printf？理由写在 sqlite3_snprintf() 的注释里：它忽略当前 locale。某些 locale 下 libc 会用逗号作小数点，SQLite 的输出必须跨平台一致，所以它自己写了整数、浮点（调 sqlite3FpDecode）、UTF-8 与转义的渲染。
+
+同一套渲染代码有三种用法：往可增长的 sqlite3_str 累加器追加（sqlite3_str_appendf）、从 SQL 函数 printf() 按参数列表取值（SQLITE_PRINTF_SQLFUNC）、以及内部拼 SQL 与错误消息（sqlite3VMPrintf 置 SQLITE_PRINTF_INTERNAL）。三者的区别不在渲染逻辑，而在「参数从哪来」与「哪些转换符可用」。
+
+## 数据结构长什么样
+
+核心数据结构是 sqlite3_str（src/sqliteInt.h），六个字段：zText（收集到的文本或静态缓冲区）、nAlloc（已分配容量）、mxAlloc（允许的最大字节数；**0 表示永不做堆分配**）、nChar（当前长度）、accError（SQLITE_NOMEM 或 SQLITE_TOOBIG）、printfFlags（SQLITE_PRINTF_INTERNAL / SQLITE_PRINTF_SQLFUNC / SQLITE_PRINTF_MALLOCED）。
+
+两个固定的常量：etBUFSIZE 即 SQLITE_PRINT_BUF_SIZE（默认 70，可在小栈机器上重定义）；SQLITE_FP_PRECISION_LIMIT 取 SQLITE_PRINTF_PRECISION_LIMIT 与一亿两者的较小值。转换符描述是一张 25 项的静态表 fmtinfo[]，每项含 fmttype、base、flags、type（etRADIX/etFLOAT/etGENERIC/etSTRING/etDYNSTRING/etESCAPE_q/etESCAPE_Q/etESCAPE_w/etESCAPE_j/etESCAPE_J/etTOKEN/etSRCITEM/etORDINAL 等）。
+
+还有一个特殊对象 sqlite3OomStr（src/global.c）：sqlite3_str_new 分配失败时返回的单例，accError 预置 SQLITE_NOMEM。调用方拿到的指针永不为 NULL，失败通过 sqlite3_str_errcode 报出。
+
+### 累加器怎么起步
+
+固定缓冲区用 sqlite3StrAccumInit(p, db, zBase, n, mx)：zBase 多为栈上数组。sqlite3VMPrintf、sqlite3_snprintf、sqlite3_vsnprintf、renderLogMsg 都走这条路；mx 传 0 时累加器永远不做堆分配。堆上动态增长走 sqlite3_str_new(db)：mxAlloc 取 db->aLimit[SQLITE_LIMIT_LENGTH]，db 为 NULL 时取 SQLITE_MAX_LENGTH。
+
+### 三个标志位
+
+printfFlags 里的 SQLITE_PRINTF_MALLOCED 表示 zText 是 malloc 来的、finish 时不做拷贝；SQLITE_PRINTF_INTERNAL 让 %T 与 %S 可用；SQLITE_PRINTF_SQLFUNC 表示参数不是 va_arg 而是从 PrintfArguments 列表里取。
+
+### 「真实容量」而不是申请值
+
+sqlite3StrAccumEnlarge 成功后把 p->nAlloc 回写成 sqlite3DbMallocSize(p->db, zNew) —— 即真实占用。所以后续判断「还能不能放下」用的是真实容量，不是当初申请的 szNew。
+
+### 那条 25 项的查表
+
+fmtinfo[] 是静态常量数组，每项含 fmttype（格式字母）、base（进制）、flags、type（转换范式：etRADIX/etFLOAT/etEXP/etGENERIC/etSIZE/etSTRING/etDYNSTRING/etPERCENT/etCHARX/etESCAPE_q/etESCAPE_Q/etESCAPE_w/etESCAPE_j/etESCAPE_J/etTOKEN/etSRCITEM/etORDINAL/etPOINTER/etDECIMAL 等）、字符集偏移与前缀偏移。编表方法：idx = ((unsigned)c) % 25，看 fmtinfo[idx].fmttype==c，不中沿 fmtinfo[idx].iNxt 走链，最多比两下。源码里保留了当初生成这个布局的 TCL 脚本（在 #if 0 块里）。
+
+### 为什么 25 个桶
+
+这个手工排布的哈希表让转换符查找是常数时间，不必为每个字母写一个 case。定义 SQLITE_EBCDIC 时不走哈希而做线性查找——注释写明哈希只对 ASCII 有效。
+
+### 两个「限」以及它们的差别
+
+SQLITE_PRINTF_PRECISION_LIMIT 只在被定义时才生效：三处（数字字面量宽度、星号宽度、点号精度）的限幅都包在 #ifdef 里，未定义时宽度只受 width = wx & 0x7fffffff 截断。浮点另有 SQLITE_FP_PRECISION_LIMIT（定义在 printf.c，取 SQLITE_PRINTF_PRECISION_LIMIT 与一亿的较小者，未定义则一亿），sqlite3FpDecode 的断言 iRound>=-100000000 正对应它。
+
+### 动态字符串接口那一边
+
+sqlite3_str_new、sqlite3_str_appendf、sqlite3_str_finish 三件套暴露给扩展（loadext.c 的 sqlite3_api_routines 数组里可见）。用完必须调 sqlite3_str_finish 收尾，否则累加器自身那块内存会泄漏——finish 先 sqlite3StrAccumFinish 拿文本再 sqlite3_free(p) 释放对象。
+
+### 渲染缓冲的两级
+
+第一级是栈上的 buf[etBUFSIZE]（etBUFSIZE 即 SQLITE_PRINT_BUF_SIZE，默认 70，注释说可在小栈机器上重定义成更小的值）；走栈缓冲的条件是 precision < etBUFSIZE-10-etBUFSIZE/3，不满足则用 printfTempBuf 申请临时堆缓冲，用完在循环末尾 sqlite3DbFree(pAccum->db, zExtra) 释放。第二级是累加器自己的 zText——它才是最终输出。两者不要混：前者是「这一次转换的草稿纸」，后者是「所有转换拼在一起的结果」。
+
+## 一次操作里数据怎么变
+
+以 sqlite3_str_appendf(&s, "%Q", z) 为例：① sqlite3_str_appendf 起一个 va_list 调 sqlite3_str_vappendf；② 扫描格式串，普通字符块交给 sqlite3StrAppend64 一次追加；③ 遇到 % 时取 c=% ，桶号 idx=((unsigned)c)%25，查 fmtinfo[idx].fmttype==c 或沿 iNxt 走链，得到 etESCAPE_Q 一类；④ 解析标志位（-、+、空格、#、!、0、逗号、l、ll）与宽度/精度；⑤ 按类型走渲染路径：%Q 把单引号翻倍并加引号、NULL 变成字面量 NULL（%q 与 %w 变成 "(NULL)"），# 形式走 unistr 转义；⑥ 输出长度不够时调 sqlite3StrAccumEnlarge 扩容：szNew = nChar+N+1，若 szNew+nChar<=mxAlloc 再加 nChar（指数增长）；超过 mxAlloc 则 reset 后置 SQLITE_TOOBIG 返回 0；⑦ 成功则回写 nAlloc=sqlite3DbMallocSize(真实容量)、nChar++退；最后由 sqlite3StrAccumFinish 补 0 终止符，静态缓冲区模式下转成堆分配并置 SQLITE_PRINTF_MALLOCED。
+
+### 容量不够时怎么办
+
+sqlite3StrAccumEnlarge 里：accError 非零直接返回 0；mxAlloc==0 则置 SQLITE_TOOBIG 并返回 nAlloc-nChar-1；否则算 szNew = nChar+N+1，若 szNew+nChar<=mxAlloc 再加 nChar（指数增长），超 mxAlloc 则先 sqlite3_str_reset 再置 SQLITE_TOOBIG 返回 0。
+
+### 栈缓冲不够的那个分支
+
+浮点/字符串渲染时若 szBufNeeded+nChar >= nAlloc 且 mxAlloc==0（即 sqlite3_snprintf 这类固定缓冲模式），改用 sqlite3_malloc64(szBufNeeded) 申请临时空间渲染后再 memcpy 回来；申请失败置 SQLITE_NOMEM 返回。mxAlloc!=0 则调 sqlite3StrAccumEnlarge，扩容不足则把 width 与 length 双双置 0 并 break，这次转换退化为空输出。
+
+### %z 的接管路径
+
+当 nChar==0 且 mxAlloc 非零且 width==0 且 precision<0 且 accError==0 五个条件同时成立时，%z 直接把传入的内存当作 zText、nAlloc 取 sqlite3DbMallocSize、nChar 取 strlen、置 SQLITE_PRINTF_MALLOCED —— 不再复制。
+
+### 一条普通文本块的追加
+
+扫描到普通字符时，有 HAVE_STRCHRNUL 就用 strchrnul 一次跳到下一个 % 或串尾，交给 sqlite3StrAppend64 追加；否则 strchr + strlen 两趟。追加本身走快路径：空间够就直接 memcpy 并推进 nChar；不够则调 SQLITE_NOINLINE 标注的 enlargeAndAppend()。
+
+### 转换符查不到时会怎样
+
+查不到时 infop 退回 &fmtinfo[0]、xtype 置 etINVALID，随后落到 switch 的 default 分支直接 return —— 不报错、不输出，格式串原样被截断在这里。
+
+### 一条 SQL 函数 printf() 的走法
+
+func.c 的 printfFunc 构造 PrintfArguments（x.nArg = argc-1、x.nUsed = 0、x.apArg = argv+1），调 sqlite3StrAccumInit(&str, db, 0, 0, db->aLimit[SQLITE_LIMIT_LENGTH])，置 printfFlags = SQLITE_PRINTF_SQLFUNC，再调 sqlite3_str_appendf(&str, zFormat, &x)。渲染器入口因为该标志从 va_list 里取出一个 PrintfArguments*，之后所有参数都通过 getIntArg/getDoubleArg/getTextArg 从列表里取——用尽时返回 0、0.0、NULL。最后 sqlite3_result_str(context, &str, SQLITE_XFER) 转移所有权：以 SQLITE_DYNAMIC 交给结果槽，再 sqlite3StrAccumInit 把累加器重置为空壳但保留 mxAlloc。
+
+### 错误怎么被记下
+
+sqlite3StrAccumSetError 置错误码（SQLITE_NOMEM 或 SQLITE_TOOBIG），必要时先 sqlite3_str_reset。一旦 accError 非零，后续的 enlarge 直接返回 0、写入不再推进——错误是粘性的，不会因为后面还有空间就恢复。
+
+## 边界与常见误解
+
+- **以为 mxAlloc==0 是无上限**：它恰恰表示「永不 malloc」；此时写不下即置 SQLITE_TOOBIG。这是一个极易读反的语义。
+- **以为 sqlite3_str_new 分配失败返回 NULL**：它返回全局单例 sqlite3OomStr 的地址，accError 是 SQLITE_NOMEM；调用方要查 sqlite3_str_errcode，而不是判空；finish 与 free 都要显式判这个单例。
+- **以为 %Q 对 NULL 输出空串**：%Q 对 NULL 输出字面量 NULL；%q 与 %w 对 NULL 输出 "(NULL)"。
+- **以为 %T 与 %S 谁都能用**：它们会泄露内部对象指针，只对置了 SQLITE_PRINTF_INTERNAL 的累加器开放，否则直接 return；公开 API 不置该位。
+- **以为 sqlite3_str_appendf 能靠参数传 bFlags**：函数签名里没有这个参数，标志是通过 p->printfFlags 传的（源码注释与签名不一致，以签名为准）。
+- **以为宽度/精度没有上限**：三处（字面量宽度、* 宽度、. 精度）的限幅包在 #ifdef SQLITE_PRINTF_PRECISION_LIMIT 里，没定义该宏时只靠 wx & 0x7fffffff 截断；浮点另有 SQLITE_FP_PRECISION_LIMIT 硬顶。
+
+- 以为 sqlite3_str_finish(NULL) 会崩：它显式判 p==0 与 p==&sqlite3OomStr 后返回 0。
+- 以为 %s 与 %q 的精度按字节：带 ! 标志时精度与宽度按字符数（用 SQLITE_SKIP_UTF8 跳过续接字节）算，不带时才是字节数。
+
+- 以为 %! 前缀是笔误：! 是 flag_altform2，把浮点有效位上限从 16 抬到 20，同时让宽度与精度按字符数而非字节数算。
+- 以为 printfTempBuf 的检查是多余的：它把「申请临时缓冲」与「申请输出空间」合并成同一道闸门——n > nAlloc 且 n > mxAlloc 时在分配之前就置 SQLITE_TOOBIG，防止恶意 SQL 用宽度/精度字段请求巨额分配。
+- 以为 %r 是标准转换符：它是 SQLite 自有的序数词转换（zOrd[] = "thstndrd"，按个位与十位判后缀）。
 
 ## 机制是什么
 
