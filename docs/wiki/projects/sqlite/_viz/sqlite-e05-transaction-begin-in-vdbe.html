@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SQLite 虚拟机内的事务与保存点：OP_Transaction 与 writeMask</title>
+<!-- viz: project=sqlite feature: transaction-begin-in-vdbe
+ source: src/build.c#sqlite3BeginTransaction
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">SQLITE / BUILD / BEGIN</div>
+<h1>事务边界不是运行时的事：BEGIN 在编译期就编成了指令</h1>
+<p class="sub">sqlite3BeginTransaction 给 sqlite3BeginWriteOperation 两条路：前者直接追加 OP_Transaction 与 OP_AutoCommit，后者只在 Parse 上置 writeMask 位，语句收尾时才由 sqlite3FinishCoding 变成 OP_Transaction 的 P2。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {t:'1. 显式 BEGIN：语法动作直接追加两条指令',c:['parse.y 的 BEGIN 规则调 sqlite3BeginTransaction(pParse, Y)，Y 是 TK_DEFERRED 或 IMMEDIATE/EXCLUSIVE','先 sqlite3AuthCheck(SQLITE_TRANSACTION=22) 和 sqlite3GetVdbe；失败不生成指令','type != TK_DEFERRED 时遍历每个库：只读库 eTxnType=0，EXCLUSIVE 为 2，否则 1'],mid:'DB 有三个层次：只读事务、写事务、排他事务，对应 OP_Transaction 的 P2',foot:'最后无论类型都发 OP_AutoCommit（P1=0、P2=0）：进入显式事务。',n:'BEGIN DEFERRED 只发 OP_AutoCommit：不在任一库上预先开事务，延迟到首次读写才拿锁。'},
+ {t:'2. 隐式写事务：sqlite3BeginWriteOperation 只置位',c:['取 pToplevel = sqlite3ParseToplevel(pParse)：触发器里的写登记到顶层语句','sqlite3CodeVerifySchemaAtToplevel 置 cookieMask；DbMaskSet(pToplevel->writeMask, iDb) 标要写','pToplevel->isMultiWrite |= setStatement：可能中途失败要撤销的才置 1'],mid:'调用方：StartTable / DropTable / CreateIndex / DropIndex 传 1；RefillIndex 与 VtabUsesAllSchemas 传 0',foot:'sqlite3FinishCoding 收尾时按 writeMask 发 OP_Transaction，P2 就是那一位。',n:'usesStmtJournal = isMultiWrite && mayAbort；mayAbort 只置不清（安全路线）。'},
+ {t:'3. 执行期：OP_Transaction、OP_AutoCommit 与 OP_Savepoint',c:['OP_Transaction：P2 为 0 只读、非 0 写、>=2 排他；usesStmtJournal 为真时另开语句事务','OP_AutoCommit：desiredAutoCommit != db->autoCommit 才动手；回滚走 sqlite3RollbackAll','OP_Savepoint：P1 为 BEGIN/RELEASE/ROLLBACK 三值 0/1/2；自动提交下建保存点会顺带开启事务'],mid:'重复 BEGIN 报 cannot start a transaction within a transaction',foot:'OP_AutoCommit 成功切换后 sqlite3CloseSavepoints(db) 关掉所有保存点。',n:'sqlite3VdbeUsesBtree 把库置进 btreeMask；共享缓存库还置 lockMask。'},
+ {t:'4. 保存点与编译期一致性检查',c:['sqlite3Savepoint 授权检查后发 OP_Savepoint，名字以 P4_DYNAMIC 交给 VDBE 释放','SAVEPOINT_BEGIN 时 db->nVdbeWrite>0 返回 SQLITE_BUSY；否则分配 Savepoint 结构','sqlite3VdbeAssertMayAbort 在 FinishCoding 里断言：标了 isMultiWrite 就必须标 mayAbort'],mid:'Savepoint 结构：zName、nDeferredCons、nDeferredImmCons、pNext',foot:'授权动作码：SQLITE_TRANSACTION=22、SQLITE_SAVEPOINT=32；xAuth 为空时直接 OK。',n:'writeMask 还影响查询计划：WhereMightRerunAfterWrite 与 wherecode 的 DeferredSeek 优化都读它。'}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>

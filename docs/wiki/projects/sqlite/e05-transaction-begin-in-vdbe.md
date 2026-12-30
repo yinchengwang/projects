@@ -2,7 +2,7 @@
 project: sqlite
 feature: transaction-begin-in-vdbe
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/build.c
     symbols: [sqlite3BeginTransaction, sqlite3BeginWriteOperation]
@@ -10,9 +10,120 @@ refs:
 
 # 虚拟机内的事务与保存点
 
+<figure class="wiki-viz" data-viz="sqlite-e05-transaction-begin-in-vdbe" data-kind="flow-chart" data-title="SQLite 虚拟机内的事务与保存点：OP_Transaction 与 writeMask"></figure>
+
 ## 一句话职责
 
 把「语句要开事务」和「语句要写库」这两件事翻译成虚拟机能执行的形式：前者由 `sqlite3BeginTransaction` 发出 `OP_Transaction` / `OP_AutoCommit` 指令，后者由 `sqlite3BeginWriteOperation` 在编译期打上写库标记位，再由 `sqlite3FinishCoding` 落成 `OP_Transaction` 的 P2 操作数。
+
+## 先讲个场景
+
+SQL 文本里写 BEGIN IMMEDIATE，虚拟机并不知道「事务」两个字 —— 它在 parse 阶段就被翻译成几条指令：每个库一条 OP_Transaction，加一条 OP_AutoCommit。这一页讲事务边界怎么出现在 VDBE 程序里：显式 BEGIN 直接发指令；隐式（写语句自动包在事务里）则先用 writeMask 位登记，到语句收尾时统一落成指令。
+
+场景一：BEGIN DEFERRED。它不预先在任何库上开事务，只发 OP_AutoCommit 关掉自动提交；第一次读或写时才真正去拿锁。
+
+场景二：一条 INSERT 语句。编译器在建表、建索引、改行的路径上都调 sqlite3BeginWriteOperation 把该库的 writeMask 置位；语句结束前 sqlite3FinishCoding 按 writeMask 发出 OP_Transaction，P2 就是那一位 —— 1 表示写事务。
+
+这一页讲三件事：两层事务边界（机制）、真实指令的现场（实现）、以及编译期标志与执行期开关如何配合（取舍）。
+
+### 为什么事务要做成指令
+
+如果事务只是 C 代码里的一次函数调用，那么它在虚拟机里就没有位置无从与其它指令交错；但 SQLite 的 VDBE 是一串可被中断、可分步执行、可以被并发读共享的字节码，锁的获取必须发生在指令流里的确定位置。所以事务的开与关被编成 OP_Transaction 与 OP_AutoCommit —— 执行它们时数据库才真正去拿锁。
+
+### 自动提交是默认状态
+
+连接一开始 db->autoCommit 为 1：每条语句都被包在自己的一次事务里。BEGIN 做的第一件事就是把 db->autoCommit 置 0（通过 OP_AutoCommit 的 P1=0），之后语句之间不再各自提交，直到 COMMIT 把它改回 1。理解这一点，才能看懂为什么写语句要自己去开写事务 —— 在自动提交模式下，每条语句都可以开一个事务，而它必须知道自己写的是哪个库。
+
+## 数据结构长什么样
+
+相关常量、结构与字段：
+
+- **保存点操作码**：SAVEPOINT_BEGIN=0、SAVEPOINT_RELEASE=1、SAVEPOINT_ROLLBACK=2（P1 操作数）。
+- **授权动作码**：SQLITE_TRANSACTION=22、SQLITE_SAVEPOINT=32。
+- **Parse 结构**：writeMask（要开写事务的库位图）、cookieMask（要校验 schema cookie 的库）、isMultiWrite、mayAbort。
+- **Vdbe 结构**：usesStmtJournal（=isMultiWrite && mayAbort）、btreeMask、lockMask（共享缓存时要锁的库）。
+- **Savepoint 结构**：zName、nDeferredCons、nDeferredImmCons、pNext（链到外层保存点）。
+- **DbMask 宏**：DbMaskSet/Test/NonZero/AllZero；SQLITE_MAX_ATTACHED 默认 10，超过 30 时位图变成字节数组。
+- **事务类型**：TK_DEFERRED / TK_IMMEDIATE / TK_EXCLUSIVE 三种 token；eTxnType 0 只读、1 写、2 排他。
+
+### 位掩码：哪些库、为什么是位图
+
+SQLite 最多有 SQLITE_MAX_ATTACHED（默认 10）个附加库，所以「库集合」可以按位表示。writeMask 的每一位是一个库：置 1 表示这条语句要在这个库上开写事务；cookieMask 表示需要校验 schema 的库。DbMaskSet/Test/NonZero/AllZero 四个宏操作它；当 SQLITE_MAX_ATTACHED 超过 30 位时，掩码从 unsigned int 变成字节数组，宏的实现随之改变。
+
+### 保存点结构的四个字段
+
+Savepoint 结构里有 zName（保存点名字，用于 ROLLBACK TO）、nDeferredCons 与 nDeferredImmCons（保存点建立时的延迟外键计数，回滚到它要恢复这两个计数）、pNext（外层保存点）。保存点是一条链：建立就压栈、释放或回滚到它就弹栈。db->nSavepoint 与 db->nStatement 记录打开的数量，db->isTransactionSavepoint 标记事务级保存点。
+
+### Vdbe 上的三个布尔
+
+usesStmtJournal 表示这条语句要开语句级事务（=isMultiWrite && mayAbort）；btreeMask 记录本语句用到的库，btreeEnter/Leave 按它决定进哪些 Btree 互斥锁；lockMask 是共享缓存下还要加锁的库。三者都由编译期决定，执行期只读 —— 所以指令怎么执行不依赖运行时窥探。
+
+### 语句事务的含义
+
+OP_Transaction 的注释写着：P2 非 0 且 usesStmtJournal 为真时，额外开一个「语句事务」—— 允许本 VDBE 的改动在出错时被回滚，而不必回滚整个外层事务；没有错误时语句事务在停机时自动提交。这解释了为什么 isMultiWrite 的注释说「可能在执行中途失败的才需要 checkpoint」。
+
+### 三个库上限常量的关系
+
+SQLITE_MAX_ATTACHED 默认 10；SQLITE_MAX_DB 是它的加 2（main、temp 与 10 个附加库）。writeMask 与 cookieMask 的位数随 MAX_ATTACHED 变化：不超过 30 时是 32 位 unsigned int（用 yDbMask 别名），超过就是用字节数组。DbMaskSet 对两种实现各有一套写法，所以代码里看到的位操作宏既可读又不依赖具体宽度。
+
+### db 上的自动提交与保存点计数
+
+sqlite3 结构里的 autoCommit（非 0 表示自动提交）、nSavepoint（打开的保存点个数）、nStatement（SAVEPOINT 语句建的个数）、isTransactionSavepoint（当前是否在事务级保存点里）、nVdbeWrite（正在执行的写语句个数）。OP_AutoCommit 动的是 autoCommit；OP_Savepoint 动前四个中的保存点相关几个；回滚后 sqlite3CloseSavepoints 把它们全部清零。
+
+### 事务类型 token 的三个值
+
+parse.y 的 transtype 产生三个 token：TK_DEFERRED（缺省）、TK_IMMEDIATE、TK_EXCLUSIVE。sqlite3BeginTransaction 只看这三个值：DEFERRED 跳过 OP_Transaction，EXCLUSIVE 时 eTxnType=2，其余为 1；若库只读则一律 0。所以「延迟、立即、排他」三种语义的差别并不在指令上，而在指令的参数与是否发出。
+
+## 一次操作里数据怎么变
+
+**一次显式 BEGIN**：① sqlite3AuthCheck(SQLITE_TRANSACTION) 检查授权、sqlite3GetVdbe 取程序；② 非 DEFERRED 时遍历 i=0..nDb-1：只读库 eTxnType=0，EXCLUSIVE 为 2，否则为 1；③ 对每个库 sqlite3VdbeAddOp2(v, OP_Transaction, i, eTxnType)，并 sqlite3VdbeUsesBtree(v, i)；④ 最后 sqlite3VdbeAddOp0(v, OP_AutoCommit)（P1=0 进入显式事务）。
+
+**一次隐式写事务**：① 代码生成时各写语句调 sqlite3BeginWriteOperation(pParse, setStatement, iDb)：取顶层 Parse、校验 schema、置 writeMask 位、isMultiWrite |= setStatement；② sqlite3FinishCoding 按 writeMask 发 OP_Transaction(P2=DbMaskTest(writeMask,iDb))；③ Vdbe 的 usesStmtJournal = isMultiWrite && mayAbort 决定是否开语句级事务。
+
+**一次保存点**：sqlite3Savepoint 授权检查后 sqlite3VdbeAddOp4(v, OP_Savepoint, op, 0, 0, zName, P4_DYNAMIC)，名字交给 VDBE 释放。
+
+### 一次 OP_Transaction 的执行
+
+执行到 OP_Transaction 时：按 P1 取库号，按 P2 决定事务类型（0 只读、非 0 写、≥2 排他），调 Btree 的 beginTransaction 拿相应的锁；若 P2 非 0 且 usesStmtJournal，就为这条语句再开一层语句事务（写入回滚日志的 checkpoint）。之后若语句在约束检查中失败，虚拟机回退到语句事务的起点而不是整条事务。
+
+### 一次 OP_AutoCommit 的检查
+
+执行 OP_AutoCommit 时先比较 desiredAutoCommit 与 db->autoCommit：相同就报错（cannot commit - no transaction is active 等三种文案之一）；不同则动手：若 P2 非 0 就 sqlite3RollbackAll(db, SQLITE_ABORT_ROLLBACK) 并置 autoCommit=1；要提交（desiredAutoCommit 为真）但 db->nVdbeWrite>0 时报 SQLITE_BUSY 并给 cannot commit transaction - SQL statements in progress；否则 sqlite3VdbeCheckFkDeferred 检查未决外键，最后置 autoCommit 为该值。
+
+### 一次 FinishCoding 的循环
+
+sqlite3FinishCoding 在语句收尾时遍历 iDb=0..nDb-1：对 cookieMask 置位的库各发一条 OP_Transaction，参数是 iDb、DbMaskTest(writeMask, iDb)、schema cookie 与 iGeneration；VdbeComment 记下 usesStmtJournal=%d。这一步意味着「哪些库要被写」这个信息在语句生成结束时已完全确定，之后虚拟机不必再测任何掩码。
+
+### 一次触发器的登记
+
+触发器内的代码生成时 pParse->pToplevel 指向外层语句的 Parse；sqlite3BeginWriteOperation 里的 sqlite3ParseToplevel 取出它，于是触发器里对某库的写会记到外层语句的 writeMask 上。这保证了「外层语句有一条原子边界」不被触发器里的写破坏：要么一起成功，要么一起回滚。
+
+### 一次写入登记与撤销
+
+没有显式 BEGIN 时，写语句在自动提交模式下仍会得到事务保护：代码生成阶段 sqlite3StartTable、sqlite3DropTable、sqlite3CreateIndex 等处调用 BeginWriteOperation，把 writeMask 置位并把 isMultiWrite 或 mayAbort 置起来；sqlite3FinishCoding 才把它们落成指令。于是「语句能不能被单独回滚」由 mayAbort 与 isMultiWrite 的与决定，而不是由 SQL 文本决定。
+
+### 一条写语句怎样的失败会被撤销
+
+usesStmtJournal = isMultiWrite && mayAbort：只有当这条语句可能改多行（中途失败需要撤销已做的部分）且可能在中途抛 ABORT（约束冲突之类）时，才值得为它开语句事务。对于约束都在改动之前检查完的操作（例如多数单行插入），不置 isMultiWrite —— 省掉一次回滚日志 checkpoint。
+
+## 边界与常见误解
+
+- **以为 BEGIN 时就把锁拿了**：DEFERRED 不发 OP_Transaction，锁要到首次读写才拿。
+- **以为写事务指令只有 BEGIN 会发**：SQL 里没写 BEGIN 时，写语句自己会通过 writeMask 在收尾时发 OP_Transaction。
+- **以为触发器里的写事务标记写在子 Parse 上**：sqlite3ParseToplevel 让它登记到顶层语句。
+- **以为只读库会按用户要求开写事务**：只读库会被降级为 eTxnType=0（只读事务），即使在 BEGIN EXCLUSIVE 里。
+- **以为 isMultiWrite 可以清零**：它是按位或置位，置 1 之后不会被清回 0。
+- **以为没开事务也能有保存点**：断言 db->pSavepoint==0 || db->autoCommit==0；反过来说，自动提交下建保存点会顺带开启事务。
+- **以为写语句与保存点可以并存**：OP_Savepoint 在 db->nVdbeWrite>0 时返回 SQLITE_BUSY。
+- **以为授权失败只给个错误码**：sqlite3BeginTransaction 授权失败直接 return，不生成任何指令。
+- **以为重复 BEGIN 会被忽略**：desiredAutoCommit == db->autoCommit 时报 cannot start a transaction within a transaction。
+
+### 保存点与自动提交
+db->pSavepoint==0 || db->autoCommit==0 的断言说明：保存点只存在于已开的事务里。反过来，在自动提交状态下执行 SAVEPOINT 时，OP_Savepoint 会顺带把 db->autoCommit 置 0（开启一个事务）并把 isTransactionSavepoint 置 1 —— 于是「保存点」与「事务」两个概念在自动提交模式下合并了。
+
+### 授权钩子不设时的直通
+
+sqlite3AuthCheck 在 pParse->db->xAuth==0 或 pParse->db->init.busy 非零时返回 SQLITE_OK —— 也就是没有授权回调的连接不会为事务语句付出额外代价；只在设置了授权函数时才走 realAuthCheck。BEGIN/COMMIT/ROLLBACK 用动作码 SQLITE_TRANSACTION(22)，SAVEPOINT 用 SQLITE_SAVEPOINT(32)。
 
 ## 机制是什么
 
