@@ -119,6 +119,7 @@ refs:
 - **v2 新增**：[`f33-flatten-json-path-collision.md`](f33-flatten-json-path-collision.md) —— 嵌套 JSON 扁平化：两遍收集再补位、路径碰撞并成数组、数组层级压平面对象层级保留
 - **v2 新增**：[`f55-federated-weighted-scores-compare.md`](f55-federated-weighted-scores-compare.md) —— Meilisearch 的加权分比较：先比迭代器、None 退全局分
 - **v2 新增**：[`f56-community-network-stubs.md`](f56-community-network-stubs.md) —— Meilisearch 社区版 Network：shards 恒 None、sharding 恒 false
+- **v2 新增**：[`f57-asc-desc-member-and-error-mapping.md`](f57-asc-desc-member-and-error-mapping.md) —— Meilisearch 的 asc_desc：Member 两种目标、AscDesc 拆方向、AscDescError 到两种六变体错误
 
 ## 关键取舍
 
