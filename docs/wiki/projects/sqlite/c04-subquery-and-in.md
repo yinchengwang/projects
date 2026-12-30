@@ -2,7 +2,7 @@
 project: sqlite
 feature: subquery-and-in
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/expr.c
     symbols: [sqlite3CodeSubselect, sqlite3ExprCodeIN, sqlite3CodeRhsOfIN]
@@ -10,9 +10,117 @@ refs:
 
 # 子查询与 IN 条件
 
+<figure class="wiki-viz" data-viz="sqlite-c04-subquery-and-in" data-kind="flow-chart" data-title="SQLite 子查询与 IN：CodeSubselect、RhsOfIN 与 ExprCodeIN 三条路径"></figure>
+
 ## 一句话职责
 
+WHERE x IN (SELECT y FROM t) 这条 SQL 里，IN 的右边是一个子查询 —— 编译器要把「一个查询」变成可以在外层每行上反复求值的东西。SQLite 在 expr.c 里用三条路径分别处理：标量子查询与 EXISTS 走 sqlite3CodeSubselect（子程序 + LIMIT 1）；IN 的右值走 sqlite3CodeRhsOfIN（物化成临时 B-tree 或复用已有索引）；整条 IN 条件走 sqlite3ExprCodeIN（三路跳转）。
+
+场景一：EXISTS (SELECT 1 FROM s WHERE s.x = t.a) —— 对 t 的每一行，子查询都要跑一次；子程序 + LIMIT 1 让它找到一行就停。
+
+场景二：x IN (1,2,3) —— 三个常量被塞进一张 ephemeral B-tree，x 在里面做一次二分查找。
+
+场景三：x IN (SELECT y FROM indexed) —— 右值正好是一张有索引的表列时，不需要物化，直接复用该索引。
+
+这一页讲三件事：三条路径各自产出什么（机制）、代码生成的分步（实现）、NULL 与相关子查询的边界（取舍）。
+
 把 SQL 里的子查询与 `IN` / `EXISTS` 条件翻译成 VDBE 可执行的字节码：标量子查询与 `EXISTS` 走「子程序 + `LIMIT 1`」路径，`IN` 走「右值物化成临时 B-tree（或复用已有索引）后做二分查找」路径，并在相关子查询下退化为逐行重算。
+
+## 先讲个场景
+
+### 为什么 IN 要物化
+
+IN 的右边是一个集合：可能是几个常量，也可能是一个查询结果。要对左值做「是否属于」的判定，最直接的办法是把集合先算出来放进一张临时表，然后每次成员判断就是一次查找。这张表是 ephemeral B-tree —— 不进数据库文件、在内存里，也就是 expr.c 里 `OP_OpenEphemeral` 建出来的那张表。
+
+### 子程序 + LIMIT 1 为什么适合 EXISTS
+
+EXISTS 只关心「有没有至少一行」。子程序内部放一个 LIMIT 1：找到一行就让计数器耗尽、后面的行跳过。这样对每行调用一次子程序时，代价就是找到第一行之前那部分。
+
+### 场景四：一条语句里两条不同路径
+
+SELECT (SELECT count(*) FROM a) AS n, x IN (1,2,3) FROM t —— 左边的标量子查询走 CodeSubselect 的子程序，右边的 IN 走 ephemeral 临时表。同一句 SQL 里两条路径并行：这就是「三条承重符号各管一条语法」的直观样子。
+
+### 场景五：EXISTS 的子查询没有 WHERE 也能停
+
+EXISTS (SELECT 1 FROM big) —— 子查询本身不筛选任何行，但仍然要判断「表里有没有至少一行」。子程序里的 LIMIT 1 让它在扫到第一行时就停，否则整张大表会被扫完。这是「子程序 + LIMIT 1」这条路径最直接的理由。
+
+## 数据结构长什么样
+
+相关的数据结构有：Expr（子查询节点自身：op 是 TK_SELECT/TK_EXISTS/TK_IN；u.zToken 是子查询的 Select 结构指针；iTable 存结果寄存器号；y.sub 存子程序的返回地址与入口），Select（内层查询的完整描述：pEList 结果列、pSrc FROM、pWhere），以及 ephemeral B-tree（OpenEphemeral 打开的临时表，存放 IN 的右侧集合）。
+
+子程序（subroutine）是 VDBE 里的一段「可调用代码」：OP_BeginSubrtn 记录返回地址、OP_Return 跳回调用点。EXISTS 的子程序内部还有一个 LIMIT 1 计数器 —— 找到一行就把计数器耗尽、跳过其余。
+
+IN 的临时表是一张临时 B-tree（ephemeral），键按 IN 的排序规则保持一致；多列 IN 则是多字段记录键。
+
+边界（依据条目 boundary）：本页负责把子查询与 IN/EXISTS 展开成可执行代码（相关子查询逐行求值、IN 列表物化与短路）；不负责外层查询规划（D 组），不负责表达式通用代码生成（C02）。
+
+### Expr 里与子查询有关的字段
+
+Expr 的 op 是 TK_SELECT / TK_EXISTS / TK_IN；u.zToken 指向 Select 结构；iTable 记录结果所落的寄存器号；y.sub.regReturn 与 y.sub.iAddr 记录子程序入口与返回地址；flags 里 EP_Subrtn 表示已生成过子程序。标志位与子程序地址的耦合是「同一表达式被引用多次」的复用基础。
+
+### IN 的三态编码
+
+ExprCodeIN 用三个目的地址表达结果：destIfFalse（确定不在集合中）、destIfNull（无法判定）、其余落原地表示命中。这对应 SQL 的三值逻辑 —— IN 的结果可能是 TRUE、FALSE 或 NULL。NULL 的出现有两种：左值本身是 NULL，或右侧集合里含 NULL；两者都会让 IN 得 NULL。
+
+### 临时 B-tree 的键与排序规则
+
+集合里的值插入 ephemeral 表时，键按 IN 的排序规则（左侧列的 coll）编码；数字和文本按类型优先级比较。多列 IN（a,b）IN (SELECT x,y ...) 时键是 (a,b) 组成的记录。三者一致才能保证二分查找正确。
+
+### IN_INDEX：现成索引用不用
+
+FindInIndex 的返回值告诉 ExprCodeIN：右值是用「一个索引」还是「一张临时表」表达。若是现成索引，索引号记进 pExpr->iTable，并打上 IN_INDEX_ROWID / IN_INDEX_EPH 之类标志；若用了临时表，索引号与临时表名一起在 pExpr 上记录。这个标志决定后面发的是 OP_Found 还是带索引表名的 OP_Found。
+
+### 子查询结果寄存器的约定
+
+标量子查询要占一个结果寄存器（多列时是一段连续的寄存器数组）；返回的寄存器号要足够「每表达式一处」—— 这是由 ExprCodeSubselect 创建子程序时一并分配的寄存器数决定的。EXISTS 只占一个布尔寄存器：子程序把它置 1 或 0。
+
+## 一次操作里数据怎么变
+
+一次 x IN (SELECT y FROM t) 的编译：① sqlite3ExprCodeIN 进来，用它算左值 x 到某寄存器；② 调 sqlite3FindInIndex 判断右值能否用现成索引 —— 能就记下索引号；不能就回调 sqlite3CodeRhsOfIN。③ CodeRhsOfIN 发 OP_OpenEphemeral 建临时 B-tree，再生成子查询的执行代码，把每一行 y 写入（IN_INDEX 插入）；写完这张表里就有整个右侧集合。④ 回到 ExprCodeIN：发一次 OP_Found 在临时表里查 x —— 找到走命中分支，找不到跳 destIfFalse，x 或集合里有 NULL 则跳 destIfNull。
+
+一次 EXISTS 的编译：sqlite3CodeSubselect 里发一段子程序；子程序内部先 OP_BeginSubrtn、再编内层 SELECT、然后 OP_Limit 限 1、最后 OP_Return。外层的每个条件位置调用 OP_Gosub 调它；同一个表达式第二次用到时直接复用一个 OP_Gosub。
+
+一次标量子查询 (SELECT max(id) FROM t)：走同一条子程序路径，取的是子查询第一行的第一列 —— 多于一行会被忽略（标准 SQL 只允许至多一行）。
+
+### 一次 FindInIndex 的判断
+
+sqlite3FindInIndex 看右值的形状：若右侧是一个单列子查询且它的来源表有可用索引、且子查询不涉及本查询的列（非相关）—— 就直接复用那张表的索引，把索引号记进 pExpr->iTable，并在 pExpr->iSrtTab 之类字段上标记「不需要物化」。否则返回「需要物化」，由调用者走 CodeRhsOfIN 建临时表。
+
+### 一次临时表里的查找
+
+物化完成后，对外层每一行：把左值算进寄存器 → OP_Found 在 ephemeral 表里查这个键 → FoundResult 是 1（找到）或 0（没找到）→ 按三路跳转决定去哪。临时表在语句结束时随游标一起关闭、释放。
+
+### 一次相关子查询的逐行求值
+
+当子查询引用了外层的列（nRef>0），它不能只算一次 —— 外层的每一行参数都不同。代码生成把子程序放在外层循环体里，由 OP_Gosub 每次调用；内层的那个 SELECT 每轮重新执行。相关子查询因此是「行数 × 内层代价」的开销来源。
+
+### 一次 CodeSubselect 的地址回填
+
+Op_BeginSubrtn 时记下子程序入口地址（iAddr），生成完子程序后把外层的 OP_Gosub 的 P2 回填成该地址。这是 VDBE 里常见的「先发跳转、后填目的地」的模式 —— 因为要跳到的地方在生成时还没出现。
+
+## 边界与常见误解
+
+不负责外层查询的规划 —— 子查询被展开成什么形状，这部分在 D 组；表达式通用的代码生成（逐个 opcode）在 C02 页，本页只讲子查询特有的那几条指令。
+
+另一处边界是 NULL：x NOT IN (1, NULL) 的结果不是真而是 NULL，所以 ExprCodeIN 的三路跳转必须把 destIfNull 单独留出来。
+
+- 本页不负责什么
+
+外层查询的规划（D 组）与表达式通用的代码生成（C02）都不在此 —— 这里只讲子查询与 IN 特有的编译。
+
+- NOT IN 的两个坑
+
+一是 NULL：x NOT IN (1, NULL) 在 x=1 时为假，x=2 时也是 NULL（因为等值比较遇 NULL 得 NULL）。二是性能：NOT IN 的子查询若右侧含 NULL，优化器必须假设它可能为 NULL，不能提前短路。
+
+- 标量子查询返回多行
+
+(SELECT a FROM t) 若 t 有多行，SQLite 取第一行、不报错（标准 SQL 里通常报错）。关心这个差别时，应显式加 LIMIT 1。
+
+- EXISTS 与 IN 的选择
+
+EXISTS 看的是「有没有行」，一旦找到即可停（LIMIT 1）；IN 需要建构集合或复用索引。两者在优化器里都可能被改写为 JOIN（D 组的 flatten 之类）。
+
+- 一次性物化：右侧集合只物化一次就复用 —— 但它对本语句之外的生命周期不存在，语句结束随游标关闭。跨语句的 IN 需要自己建表加索引，不能指望 IN 的缓存。
 
 ## 机制是什么
 

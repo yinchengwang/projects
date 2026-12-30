@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SQLite 子查询与 IN：CodeSubselect、RhsOfIN 与 ExprCodeIN 三条路径</title>
+<!-- viz: project=sqlite feature: subquery-and-in
+ source: src/expr.c#sqlite3CodeSubselect
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">SQLITE / EXPR / SUBQUERY</div>
+<h1>子查询与 IN：三条编译路径，一个总入口</h1>
+<p class="sub">sqlite3ExprCodeIN 是 IN 的总入口：查现成索引、没有就物化 ephemeral B-tree；sqlite3CodeSubselect 独立处理标量子查询与 EXISTS，走子程序 + LIMIT 1。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {t:'1. 三个承重符号，各管一条语法',c:['sqlite3CodeSubselect：标量 (SELECT ...) 与 EXISTS 走「子程序 + LIMIT 1」路径','sqlite3CodeRhsOfIN：IN 的右值——值列表或子查询——物化成 ephemeral B-tree，或复用已有索引','sqlite3ExprCodeIN：IN 运算符整体，三路跳转 destIfFalse / destIfNull / 命中'],mid:'ExprCodeIN 先调 FindInIndex 决定右值怎么表达，没现成索引才回调 CodeRhsOfIN',foot:'三者都在 expr.c；CodeRhsOfIN 与 CodeSubselect 在 sqliteInt.h 导出，ExprCodeIN 是静态函数',n:'边界：不负责外层查询规划（D 组），不负责表达式通用代码生成（C02）'},
+ {t:'2. CodeSubselect：子程序 + LIMIT 1',c:['入参 (pParse, pExpr)，返回结果寄存器号；断言 op 必须是 TK_EXISTS 或 TK_SELECT','已编译过（EP_Subrtn 置位）就发 OP_Gosub 调回旧地址，直接返回 pExpr->iTable','首次编译：发一段子程序（OP_BeginSubrtn 起、OP_Return 收尾），内部带 LIMIT 1'],mid:'EP_Subrtn 是「这段子程序已经生成过」的标记，同一表达式被引用多次才用得上',foot:'标量子查询取第一行第一列；EXISTS 只要子查询能返回一行即真',n:'相关子查询时子程序不能只算一次 —— 每行都要重新求值'},
+ {t:'3. CodeRhsOfIN：把右值物化成临时 B-tree',c:['值列表：逐项插进 OP_OpenEphemeral 的临时 B-tree，key 带排序规则','子查询：执行子查询、把每行写进同一张临时表','若右值本来就有索引（如某表的列）且不相关，就直接复用那个索引，不必物化'],mid:'临时 B-tree 的键就是 IN 的右侧集合；查一次是一次二分',foot:'物化之后同一个集合可以在 WHERE 里被多次查找（缓存）',n:'多列 IN（a,b）IN (SELECT x,y ...)：临时表用多字段记录键'},
+ {t:'4. ExprCodeIN：三路跳转与 NULL 语义',c:['命中：左值在集合中 → 落在原地继续','destIfFalse：确定不在集合中 → 跳到假分支','destIfNull：因为 NULL 无法判定（左值为 NULL 或集合含 NULL）→ 跳到 NULL 分支'],mid:'NOT IN 与 NULL：x NOT IN (1, NULL) 结果不是真，而是 NULL —— 三路跳转正是为此',foot:'三路跳转都用源代码里显式地址回填（jump 的 P2 先占位再回填）',n:'短路：IN 列表里命中即可停；这就是「IN 列表的短路」在边界条目里的意思'}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
