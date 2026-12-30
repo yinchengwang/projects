@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Bleve Scorch：不可变段、可替换根快照与引用计数</title>
+<!-- viz: project=bleve feature: scorch-segment
+ source: index/scorch/scorch.go#Scorch
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">BLEVE / SCORCH / SEGMENT</div>
+<h1>Scorch：段不可变，根快照可以换</h1>
+<p class="sub">一次批写入变成一个不可变段文件；删除不改文件、只改位图，更新不覆盖、只让旧文档号变陈旧。读侧通过「换根快照」看到自洽的段集合，引用计数保证正在查询的快照不被释放。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {t:'1. Scorch 的关键字段与通道',c:['root *IndexSnapshot（当前根）+ rootLock sync.RWMutex（只保护根指针交换）','nextSnapshotEpoch（单调递增纪元号）、eligibleForRemoval / ineligibleForRemoval / copyScheduled','四个通道：introductions / persists / merges / introducerNotifier'],mid:'Scorch 是第二代索引实现（Name 为 scorch，Version 为 2）',foot:'核心模型：不可变段 + 可替换根快照',n:'scorch.go 定义；NewScorch 构造'},
+ {t:'2. 段与快照的结构',c:['SegmentSnapshot = segment.Segment（倒排与存储字段的不透明对象，由 SegmentPlugin 实现）+ *roaring.Bitmap 删除位图 + 缓存','额外带 id（段编号）、stats（字段级统计）、cachedDocs / cachedMeta','IndexSnapshot 持有 segment []*SegmentSnapshot 与 offsets []uint64 —— offsets 让全局文档号二分定位到「第几个段的第几个本地文档号」'],mid:'默认插件是 zapx 的 v17',foot:'段不可变带来后果：文档全局编号不稳定',n:'snapshot_segment.go：LiveSize、DocNumbersLive、VisitDocument'},
+ {t:'3. 引用计数与纪元',c:['IndexSnapshot 有 refs 计数与 parent *Scorch 反向指针；AddRef/DecRef 成对出现','Scorch.root 自己持 1 个引用；Reader() 每次返回多 1 个，查询结束 Close 时归还','计数归零时快照释放它持有的所有段引用'],mid:'读一个快照是纯内存动作：加读锁、取指针、加计数、放锁，全程不等写入',foot:'epoch 给每个快照编号，判断哪些旧纪元可安全删除',n:'introducerLoop 负责引入段'},
+ {t:'4. 边界',c:['段不可变：删除不改文件、只改位图（roaring bitmap 标记删除）','更新不覆盖旧文档 —— 旧文档号变陈旧（在删除位图里）','段引入走 introducerLoop 的通道；新段先写盘再换根'],mid:'换根快照后，新 Reader 看到新集合；老 Reader 仍持有老快照（引用计数挡着）',foot:'只有引用计数归零的快照/段才能删除',n:'merges 通道做段合并'}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
