@@ -2,7 +2,7 @@
 project: sqlite
 feature: user-defined-functions
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/main.c
     symbols: [sqlite3_create_function, sqlite3CreateFunc]
@@ -12,9 +12,95 @@ refs:
 
 # 用户自定义函数
 
+<figure class="wiki-viz" data-viz="sqlite-l02-user-defined-functions" data-kind="flow-chart" data-title="SQLite 用户自定义函数：注册表、回调与结果写回"></figure>
+
 ## 一句话职责
 
 把应用注册的 C 回调登记到指定连接的函数表里，并在 SQL 执行时把该回调原样调起、把回调写回的返回值变成 SQL 值。
+
+## 先讲个场景
+
+页面上写一句 SELECT myfunc(x) 就能调用自己写的 C 函数，是因为注册发生在语句执行之前。应用在初始化时调用 sqlite3_create_function(db, "myfunc", 1, SQLITE_UTF8, NULL, xFunc, NULL, NULL)，把一个函数名、参数个数、文本编码、用户数据指针和一个 C 回调函数一次性登记到 sqlite3 连接自己的函数表 db->aFunc 里。
+
+之后 prepare 这条 SQL 时，解析器把 myfunc 放进表达式的函数槽，sqlite3FindFunction 在这张表里按名字、参数个数和编码挑出对应的 FuncDef，把它写成 OP_Function 的参数；exec 时 VDBE 才真正去调那个指针。这一页讲三件事：这张表怎么建（注册与覆盖）、怎么查（findFunction 与 matchQuality）、怎么调（构造 context、调回调、写回结果、聚合函数的累加器）。
+
+UDF 不是「SQL 扩展语法」，它就是一条连接级约定：函数名在表里、函数行为在指针里、结果经由 Mem 回到 VDBE。理解了这一点，参数绑定（E04）、内置函数分派（L01）、虚拟机执行（C06）三页就都和它接上了。
+
+### 为什么 UDF 必须是连接级的
+
+SQLite 没有全局函数注册表。同一个进程里开两个连接，各调用 sqlite3_create_function 注册同名函数，两个 FuncDef 各在各自的 db->aFunc 里，互不干扰。这与「函数是 SQL 语言的一部分」的直觉相反，但正是 SQLite 嵌入式的取舍：扩展能力由宿主程序按连接授予，不需要编译进库，也不影响别的连接。也因此「这个函数存在吗」这个问题只能针对某个连接回答。
+
+### 注册与调用的时间是分开的
+
+注册发生在 prepare 之前；prepare 时函数名被解析成 FuncDef，写进 VDBE 的操作码；执行时才真正调指针。三段发生在不同时间，意味着注册表可以在语句准备好之后继续变化，也可以让已准备好的语句失效 —— 这也是为什么覆盖注册要处理 nVdbeActive 与 sqlite3ExpirePreparedStatements 的原因。
+
+## 数据结构长什么样
+
+相关结构体与字段：
+
+- **FuncDef**：名字 zName、函数标志 funcFlags、参数个数 nArg、三个回调指针 xSFunc（标量函数，或聚合的步进函数）、xFinalize（聚合收尾，标量常为 0）、xValue 与 xInverse（窗口函数用）、用户数据 pUserData、析构对象 pDestructor、同一条链上的下一个 pNext，以及结果类型提示等字段。
+- **FuncDestructor**：nRef 引用计数、xDestroy 销毁回调、pUserData。它让同一条注册可以被多个 FuncDef 共享，只有引用归零时才调 xDestroy。
+- **sqlite3_context**：pOut（输出 Mem 的指针）、pFunc（当前 FuncDef）、pMem（聚合时是聚合上下文那块内存）、pVdbe、iOp、isError（encode 后写进 pOut 的 flags）、enc（连接编码）等；另有 sqlite3_context_db_handle 从 context 反查到 db。
+- **sqlite3_value**：就是一块 Mem 指针 —— 参数以 sqlite3_value** 数组交给回调，回调只能用 sqlite3_value_* 接口读它，不能假设底层布局。
+- **db->aFunc**：按名字排序的 FuncDef 数组，与内置函数表同处；注册时文件头里的若干「保留名」（如 glob、like、date 之类，视编译选项）不允许被用户直接替换。每次 sqlite3FindFunction 都在这张数组上做二分查找。
+- **MEM_Agg 与聚合上下文**：聚合调用时累加器的 Mem 打上 MEM_Agg 标志，其值指向 agg_context 块；块大小由第一次调用的 nByte 决定，后续调用复用同一块。
+
+### FuncDef 的字段
+
+struct FuncDef 里，zName 是函数名（不含结尾零，长度另记）；nArg 是参数个数，-1 表示可变参数；funcFlags 里用位表示「确定性」「可直接调用」「不安全」等属性；xSFunc、xFinalize、xValue、xInverse 是四个回调指针；pUserData 是注册时传入的用户数据；pDestructor 指向共享的 FuncDestructor。另有 resultType 与 pNext：pNext 把同名不同参数个数的 FuncDef 串在一起，供 sqlite3FindFunction 一次遍历。
+
+### FuncDestructor 的引用计数
+
+FuncDestructor 只有三个字段：nRef、xDestroy、pUserData。注册 _v2 或窗口函数时分配一个，nRef 初值为 1；如果 SQLITE_ANY 让一次注册生成三份 FuncDef，三份共享它，nRef 相应增加。引用归零时调 xDestroy(pUserData)：这是「一次注册、多处函数」的唯一析构时机。
+
+### sqlite3_context 里有什么
+
+pOut 指向输出 Mem，是回调写结果的目标；pFunc 指回 FuncDef；pMem 是聚合上下文那块内存；pVdbe 与 iOp 标出当前是哪条指令在调；isError 记录最后一次写回的错误码与错误文字（由 sqlite3_result_* 设置）；enc 是连接编码。sqlite3_context_db_handle(context) 由 pFunc 反查 db，配合 sqlite3_user_data(context) 取 pUserData。
+
+### sqlite3_value 与 Mem
+
+sqlite3_value 在头文件里是不透明类型，实现上就是 Mem。Mem 是 VDBE 的通用值槽：flags 记录类型与所有权（MEM_Int、MEM_Real、MEM_Str、MEM_Blob、MEM_Null、MEM_Agg 等位），u 联合里放整型、浮点、字符串指针与长度。回调不能直接读 Mem 的字段，只能经 sqlite3_value_type、sqlite3_value_text、sqlite3_value_bytes 等接口，这些接口可能进行类型转换并回写 flags。
+
+### 函数表的查找结构
+
+db->aFunc 是 FuncDef* 数组，按名字的字典序与参数个数排好序；sqlite3FindFunction 在它上面找名字相同、参数个数相符（或 FuncDef 的 nArg 为 -1）的项。内置函数也在这张表里，在连接 open 时建好（sqlite3RegisterBuiltinFunctions），与用户注册的函数是同一数组里的邻居。
+
+## 一次操作里数据怎么变
+
+**注册**：① sqlite3_create_function 调 createFunctionApi，后者检查 db、加锁、按需分配 FuncDestructor（只有 _v2 与 create_window_function 才带析构）；② createFunctionApi 再调 sqlite3CreateFunc，后者先查函数名长度（≤255 字节）与参数个数（≤SQLITE_MAX_FUNCTION_ARG 即 1000），再用 sqlite3FindFunction 找已有同名同参数同编码的 FuncDef；③ 若有旧函数正在执行（nVdbeActive 不为 0），直接返回 SQLITE_BUSY，否则调 sqlite3ExpirePreparedStatements 让旧计划作废；④ 编码为 SQLITE_ANY 时认定「三种编码都要」，于是为 UTF8、UTF16LE、UTF16BE 各建一份 FuncDef；⑤ 最后 functionInsert 把新项插进 db->aFunc 的有序位置（必要时扩容），把入口指针与 pUserData 填进 FuncDef。
+
+**调用**：① prepare 期间 sqlite3FindFunction 用 matchQuality 打分（名字相同、参数个数匹配或函数可空等），返回分值满的 FuncDef；② VDBE 把它写进 OP_Function 或 OP_AggStep 的 pDef；③ exec 时 OP_Function 把参数以 Mem 数组摆到栈顶，调 sqlite3VdbeMemFinalize 或直接调 xSFunc —— VDBE 里用的是 sqlite3VdbeMemSetNull 清出输出槽，再调回调；④ 回调内部用 sqlite3_value_* 读参数、用 sqlite3_result_* 写结果；⑤ result_text 走 setResultStrOrError：检查长度是否超过 SQLITE_MAX_LENGTH（返回 SQLITE_TOOBIG）、分配失败返回 SQLITE_NOMEM；⑥ 写完输出槽的 flags 被标成对应类型，VDBE 把该 Mem 当表达式结果继续。
+
+**聚合**：OP_AggStep 每行调一次 xStep，把累加器地址交给用户；OP_AggFinal 调 xFinalize 一次；OP_AggValue 取窗口帧内的聚合值，此时要求注册时带了 xValue 与 xInverse。
+
+### 注册里的每一步都在改什么
+
+createFunctionApi 先做参数合法性检查并加连接锁；需要析构时分配 FuncDestructor；进入 sqlite3CreateFunc 后先查名字长度与参数个数；sqlite3FindFunction 找旧项，若旧项在某个活跃计划里（nVdbeActive 非 0）返回 SQLITE_BUSY；否则让所有缓存计划过期（sqlite3ExpirePreparedStatements），接着按编码复制出 1 或 3 个 FuncDef；最后 functionInsert 把新项写进数组并把旧项摘掉，旧项若共享析构对象则减引用。
+
+### 一次调用里 Mem 的流向
+
+VDBE 拿到 OP_Function 时，先把参数从寄存器栈上拷成一块 Mem 数组，然后调用 FuncDef 的 xSFunc；回调用 sqlite3_value_* 读参数时，若参数类型与请求不符（如 text 当 blob 读），接口会就地转换并把转换结果写回该 Mem；回调调 sqlite3_result_text 时，结果被写进输出槽 Mem，并从 context.pOut 这条路回去。OP_Function 结束后，输出槽的值就是整个表达式的值，继续被上层运算使用。
+
+### 聚合调用的三段
+
+聚合语句执行时，VDBE 的 OP_AggStep 在每一行都调一次 xStep，传入聚合上下文指针（由 sqlite3_aggregate_context(context, nByte) 首次分配）；所有行扫完后 OP_AggFinal 调一次 xFinalize 把累加器变成最终值；窗口查询还需要 OP_AggValue 在帧滚动时取当前帧的聚合值，这要求注册时同时提供 xValue 与 xInverse，后者用于把滑出窗口的行从累加器里撤销。
+
+## 边界与常见误解
+
+- **以为一个 FuncDef 可以同时是标量与聚合**：sqlite3CreateFunc 断言 xSFunc 与 xFinalize 不能同时非空，且 xFinalize 与 xStep 必须同时有或同时没有 —— 两种形态互斥。
+- **以为覆盖注册总成功**：有语句正处于执行中（nVdbeActive 非 0）时直接返回 SQLITE_BUSY，不会悄悄替换正在用的指针；没有活跃语句时则先 sqlite3ExpirePreparedStatements 让计划过期，再替换。
+- **以为 SQLITE_ANY 只存一份**：它为三种文本编码各注册一份 FuncDef，查找时按连接编码挑其中一份。
+- **以为结果写回失败会抛异常**：sqlite3_result_* 不返回错误，而是把错误码记在 context 里（result_error_code 返回 -1 表示尚未出错），VDBE 下一次检查参数时把它转成 SQLITE_ERROR 或 SQLITE_NOMEM。
+- **以为聚合上下文每次调用都清零**：sqlite3_aggregate_context 只在首次调用时分配并清零一次，之后原样返回同一块内存；写之前要自己用 nfa() 判断是不是新分配的。
+- **以为 sqlite3_value_blob 只会返回 blob**：参数是 text 时它回退到 value_text，结果仍是那块文本的字节，类型标志随之改变。
+- **以为用户数据指针归 SQLite 管理**：pUserData 只是原样存着，除非你注册时给了 FuncDestructor 的 xDestroy。
+- **以为 matchQuality 满分就是 6 分固定**：它按名字、参数个数和「可空」等条件累计，不同版本里上界会变，代码不要依赖具体分值。
+- **以为参数个数没有上限**：SQLITE_MAX_FUNCTION_ARG 默认 1000，函数名不能超过 255 字节，超了注册失败。
+- **以为 aggregate_count 还有用**：该接口已废弃，需要在上下文里自己维护计数。
+
+### 覆盖注册与并发语句
+
+如果一条语句正在执行，它在 VDBE 里存着旧的 FuncDef 指针；注册方若替换并释放旧项，执行中的语句就悬空了。SQLite 的解法很直接：nVdbeActive 不为 0 时拒绝（SQLITE_BUSY）；为 0 时先让所有计划过期再替换。这也是「删函数」与「覆盖函数」走同一条路的原因。
 
 ## 机制是什么
 

@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SQLite 用户自定义函数：注册表、回调与结果写回</title>
+<!-- viz: project=sqlite feature: user-defined-functions
+ source: src/main.c#sqlite3_create_function
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">SQLITE / FUNC / UDF</div>
+<h1>用户自定义函数：注册表、回调与结果写回</h1>
+<p class="sub">应用把 C 回调注册进该连接的 aFunc 表；语句执行时 VDBE 构造 sqlite3_context，把参数以 sqlite3_value 数组交给回调，回调用 sqlite3_result_* 写回结果。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {t:'1. 注册入口：create_function 到 createFunctionApi',c:['sqlite3_create_function 把参数转交 createFunctionApi（main.c）','API_ARMOR 下先 sqlite3SafetyCheckOk，再 sqlite3_mutex_enter(db->mutex)','只有 _v2 与 create_window_function 带析构回调：分配 FuncDestructor（nRef/xDestroy/pUserData）'],mid:'sqlite3CreateFunc 做真正的登记；失败时 pArg->nRef 仍为 0 就由调用方补调 xDestroy',foot:'sqlite3CreateFunc 的校验：函数名非空、xSFunc 与 xFinal 不同时非空、xFinal 与 xStep 同生共死、xValue 与 xInverse 同生共死、nArg 在 -1 到 SQLITE_MAX_FUNCTION_ARG 之间、名字长度不超过 255。',n:'析构器带 nRef 引用计数：SQLITE_ANY 一次注册会建多份 FuncDef 共享同一个 FuncDestructor。'},
+ {t:'2. 标志位、编码与覆盖规则',c:['先摘出 DETERMINISTIC/DIRECTONLY/SUBTYPE/INNOCUOUS/RESULT_SUBTYPE/SELFORDER1 存进 extraFlags','extraFlags 与 SQLITE_FUNC_UNSAFE 异或：API 侧 INNOCUOUS 与内部 UNSAFE 同位反义','SQLITE_ANY 递归注册 UTF8 与 UTF16LE 两份，最后把当前编码置 UTF16BE'],mid:'覆盖既有定义前 sqlite3FindFunction(db, z, nArg, enc, 0) 查旧定义',foot:'连接上有活动语句（db->nVdbeActive 非零）时返回 SQLITE_BUSY：unable to delete/modify user-function due to active statements；没有活动语句就 sqlite3ExpirePreparedStatements(db, 0) 让已预编译语句失效。',n:'删除不存在的函数（xSFunc 与 xFinal 都为 0）直接返回 SQLITE_OK，视为 no-op。'},
+ {t:'3. 登记本体：新建或复用 FuncDef',c:['再调 sqlite3FindFunction(db, z, nArg, enc, 1)，createFlag=1 时跳过内置表','命中就复用；找不到新建 FuncDef，用 DbMallocZero 分配 sizeof(*pBest)+名字长度+1 并转小写存进 db->aFunc','覆盖旧版本前先 functionDestroy(db, p)：pDestructor->nRef 减到 0 才调 xDestroy 并 DbFree'],mid:'写入：xSFunc 取 xSFunc 或 xStep；xFinalize/xValue/xInverse/pUserData/nArg 一并写；带析构器则 nRef++',foot:'funcFlags 只保留旧的编码掩码再并上新的 extraFlags；p->nArg = (u16)nArg。',n:'候选函数按 matchQuality 打分择优：参数个数精确匹配得 4 分、可变得 1 分，编码精确再加 2 分，满分 6 为 FUNC_PERFECT_MATCH。'},
+ {t:'4. 调用与结果写回：OP_Function 与聚合家族',c:['OP_Function 构造 sqlite3_context（pOut 指向结果寄存器、argc/argv 指向参数 Mem），调 xSFunc','回调后查 pCtx->isError：大于 0 时用 sqlite3_value_text(pOut) 取错误文本交 sqlite3VdbeError 并中止','聚合：OP_AggStep 首次把 OP_AggStep0 改写成 OP_AggStep1；xInverse 用于窗口帧逆序撤销，OP_AggFinal 调 xFinalize'],mid:'sqlite3_result_text 走 setResultStrOrError：UTF8 用 MemSetText，失败转 toobig 或 nomem',foot:'sqlite3VdbeMemFinalize 在栈上构造 ctx 与临时 Mem t，调 xFinalize 后把 t 整体 memcpy 回 pMem；sqlite3VdbeMemAggValue 调 xValue。',n:'sqlite3_value_blob 对非 blob 非字符串参数回退到 sqlite3_value_text；blob 情形先 ExpandBlob 展开零填充。'}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
