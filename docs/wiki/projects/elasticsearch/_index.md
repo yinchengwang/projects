@@ -261,3 +261,4 @@ Elasticsearch 把 Lucene 的段式倒排索引包装成一个可水平扩展的�
 - **v2 新增**：[`f109-transport-await-cluster-state-version-applied-action.md`](f109-transport-await-cluster-state-version-applied-action.md) —— Elasticsearch 的 TransportAwaitClusterStateVersionAppliedAction（在节点上等集群状态版本被应用）
 - **v2 新增**：[`f110-cluster-state-request.md`](f110-cluster-state-request.md) —— Elasticsearch 的 ClusterStateRequest（本地取回部分集群状态，五个布尔开关、两个等待参数）
 - **v2 新增**：[`f111-cluster-state-response.md`](f111-cluster-state-response.md) —— Elasticsearch 的 ClusterStateResponse（三个字段、可选 ClusterState、最好努力的相等性）
+- **v2 新增**：[`f112-remote-cluster-state-request.md`](f112-remote-cluster-state-request.md) —— Elasticsearch 的 RemoteClusterStateRequest 与 TransportRemoteClusterStateAction（远端请求与转发动作）
