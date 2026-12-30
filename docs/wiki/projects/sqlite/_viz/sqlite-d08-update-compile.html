@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SQLite UPDATE 编译：aXRef 贯穿的六段流水线</title>
+<!-- viz: project=sqlite feature: update-compile
+ source: src/update.c#sqlite3Update
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">SQLITE / UPDATE / COMPILE</div>
+<h1>UPDATE 编译：一条语句，六段流水线</h1>
+<p class="sub">sqlite3Update 是入口；aXRef 数组贯穿全程：前 nCol 个槽位是「列→pChanges 下标」，后面紧跟 aRegIdx 与 aToOpen。定位路径有三条：one-pass、两遍临时表、带 FROM 的物化。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {t:'1. 一张 aXRef 数组贯穿全程',c:['长度 = pTab->nCol + nIdx + 1；前 nCol 槽是「列→pChanges 下标」：-1 表示未被修改','aRegIdx 紧接其后：每索引一个槽位 = 该索引键占用的寄存器号（非 0 表示要更新）','aToOpen 紧接其后：每索引一字节 = 是否要打开游标'],mid:'aXRef 用 sqlite3DbMallocRawNN 分配 —— 一块内存三种用途',foot:'入口 sqlite3Update，由 parse.y 的 UPDATE 规则调用；带 LIMIT/ORDER BY 的分支另传参数',n:'边界：不负责 B-tree 写入（F 组），不负责触发器语义（K 组）'},
+ {t:'2. 六段流水线：每一段在改什么',c:['解析与授权：逐 SET 项解析名字、判 rowid/PK 变没变、生成列改了就报错、逐列授权','派生列传播：生成列若引用了被改列，也标为会变（sqlite3ExprReferencesUpdatedColumn）','索引需求判定：逐索引判断键是否要重写（indexColumnIsBeingUpdated / WhereClauseMightChange）','定位待更新行：one-pass / 两遍临时表 / 带 FROM 物化三条路径','装配新行 + 落地序列：ComputeGeneratedColumns、TableAffinity → 约束检查 → 删旧索引 → 删旧行 → 插新行'],mid:'每一段都产出下一步要用的状态：aXRef、aRegIdx、aToOpen、newReg 数组',foot:'整个流程不改 B-tree 的物理实现，只生成调用它的指令',n:'中文注释里「定位、装配、落地」的边界很清楚：本页只负责生成指令'},
+ {t:'3. 三条定位路径怎么选',c:['one-pass（单遍）：扫描直接拿到当前行，改完就写 —— 大多 UPDATE 走这条路','两遍临时表：需要遍历两次时（例如带 LIMIT/ORDER BY），先物化到临时表','带 FROM 的物化：UPDATE ... FROM 时先把来源关系物化，再逐行应用'],mid:'sqlite3WhereOkOnePass 问规划器：能否对每行只访问一次',foot:'选的路径决定执行形态：一次扫描还是「先存后改」',n:'物化的方式与 INSERT 的 rowid 分配有关（INSERT 编译页讲）'},
+ {t:'4. 落地序列：新行验证后的写入',c:['约束检查：sqlite3GenerateConstraintChecks（NOT NULL、CHECK、唯一）','删旧索引项（sqlite3GenerateRowIndexDelete）→ 删旧行 → 插新行（sqlite3CompleteInsertion）','外键动作与行计数在最后'],mid:'顺序固定：先验证（可回滚），再删旧键、删旧行、插新行',foot:'外键动作（级联删除/置空）由约束检查段生成；触发器前后重算生成列',n:'落地序列与 DELETE、INSERT 的编译共用同一批子程序函数'}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>

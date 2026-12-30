@@ -2,7 +2,7 @@
 project: sqlite
 feature: update-compile
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/update.c
     symbols: [sqlite3Update, sqlite3ColumnDefault]
@@ -10,9 +10,143 @@ refs:
 
 # UPDATE 编译
 
+<figure class="wiki-viz" data-viz="sqlite-d08-update-compile" data-kind="flow-chart" data-title="SQLite UPDATE 编译：aXRef 贯穿的六段流水线"></figure>
+
 ## 一句话职责
 
+UPDATE t SET a=1 WHERE id=5 要编译成一段 VDBE 程序：先定位目标行，再装配新行，然后做约束检查、删旧索引、删旧行、插新行。sqlite3Update 就是把这串事排成指令的地方；一张 aXRef 数组贯穿 Always：列到修改值的映射、每索引的键寄存器、每索引要不要开游标。
+
+场景一：单行 UPDATE，WHERE 用主键。定位走 one-pass：扫到那一行时直接在它之前改它。
+
+场景二：UPDATE 改到被索引的列。aXRef 的索引段标出需要重写键的索引，aRegIdx 里给它们分配按键寄存器。
+
+场景三：UPDATE ... FROM。来源关系先物化再逐行应用 —— 这是第三条定位路径。
+
+这一页讲三件事：aXRef 的布局（机制）、六段流水线（实现）、以及不负责的边界（取舍）。
+
 本页负责把一条 `UPDATE` 语句编译成 VDBE 程序：识别哪些列被改、rowid 或主键是否被改、哪些索引需要跟着改、如何定位待更新的行（走单遍 one-pass、临时表两遍，还是带 `FROM` 的物化路径），并把新行内容装进寄存器数组交给后续的约束检查与写入。本页不负责 B-Tree 的实际写入，也不负责触发器的语义。
+
+## 先讲个场景
+
+### 为什么 UPDATE 的编译这么绕
+
+一条 UPDATE 要同时处理：哪些列被改（SET 列表）、哪些索引会变（列 → 索引）、哪些行要改（WHERE）、新行长什么样（含默认值、生成列）、以及改完之后怎么「先删后插」。这五件事互相牵连（改了 A 列可能让带 A 的索引失效、可能触发外键级联）。把它们排成六段流水线，是为了让每一步只关心自己的事。
+
+### one-pass 是什么意思
+
+如果 WHERE 的游标扫描行与修改是同一个游标，那就可以「扫到一行当场改、当场写」—— 这就是 one-pass。不是所有情况都能：例如 WHERE 的条件要读表两次、或修改会破坏扫描条件（说「改完这行它就不满足条件了」），就必须先物化再改（两遍）。
+
+### 场景四：SET 了索引列
+
+UPDATE t SET name='x' WHERE id=5 而 name 上有索引：判断段知道索引要跟着变 → aRegIdx 给这个索引分配寄存器 → 装配新行后先删旧索引项，再插新行的索引项。不改索引列的 UPDATE 完全绕过这段。
+
+### 场景五：UPDATE 带 LIMIT 与 ORDER BY
+
+要按顺序改前 N 行，只用一次扫描不够 —— 所以走两遍：先把命中的 rowid 物化排序、限数，再逐行改。它也只有在编译开关到位时才可用。
+
+## 数据结构长什么样
+
+aXRef 数组长度 = pTab->nCol + nIdx + 1，按 sqlite3DbMallocRawNN 分配：前 nCol 槽是「列 → pChanges 下标」的映射（-1 表示未修改）；之后 aRegIdx 每索引一槽 = 该索引键占用的寄存器号（非 0 表示该索引要更新）；最后 aToOpen —— 每索引一个字节表示是否要打开它的游标。
+
+新行装配在 regNew 起的寄存器数组里。「触发前后重算生成列」用 sqlite3ComputeGeneratedColumns；列亲和性用 sqlite3TableAffinity。
+
+pChanges：SET 子句的表达式列表（每个 SET 项的 Expr 与列号）；pTab->nCol、nIdx 给出表的规模；update 的 FROM 用 pSrc 描述来源。
+
+边界（依据条目 boundary）：负责 UPDATE 语句的编译：定位待更新行、生成新行记录、处理列默认值与生成列；不负责 B-tree 的写入（F 组）、不负责触发器（K 组）。
+
+### aXRef 的布局示意
+
+下标 0..nCol-1 是列映射（值 = pChanges 下标，-1 = 未改）；下标 nCol..nCol+nIdx-1 是 aRegIdx（每索引的键寄存器号，非 0 表示要更新该索引）；下标 nCol+nIdx 是 aToOpen。所以分配长度是 nCol+nIdx+1。看这个布局，就知接下来某一列是否在 SET 里、某个索引是否要重写。
+
+### pChanges 与新行寄存器
+
+pChanges 是 SET 子句的项列表：每一项是一个 Expr（新值表达式）与它对应的列号。新行装在 regNew 起的连续寄存器数组里：第 i 列在 regNew+i 上（列数为 nCol）。这个数组由 Table 的列数决定大小，装配完就直接拿去插行。
+
+### 与索引相关的两个判定函数
+
+indexColumnIsBeingUpdated：判断某个索引的列是不是在 SET 里被改；indexWhereClauseMightChange：判断部分索引的 WHERE 条件是否会因本次更新而改变。两者合起来回答「这个索引要不要跟着改」—— 答案是 aRegIdx[k] 非 0 就改。
+
+### Table 上的列/索引计数
+
+pTab->nCol 是表的列数（含生成列）；nIdx 是索引数；aCol[] 是列描述（zCnName、eType、notNull、pDflt、colFlags、iDflt）；pIndex 链是索引列表。sqlite3ColumnIndex 按列名找列号 —— 解析 SET 项的第一步。
+
+### 列亲和性与默认值
+
+sqlite3ColumnDefault 处理「没有给值的列」：如果该列有正题默认值，就用它；否则按列的亲和性（eType）转成对空值。sqlite3TableAffinity 把整行的寄存器按列的亲和性转换 —— 这在装配新行之后、插行之前发生。
+
+### aToOpen：不是所有索引都要开游标
+
+每个索引一个字节的 aToOpen：为真就为该索引打开一个游标（写操作用）。若某索引这个 UPDATE 根本没碰到它，就不用开游标 —— 省下 OP_OpenWrite 的开销。
+
+### 生成列的 pDflt 与参考列
+
+生成列（GENERATED ALWAYS AS）的描述里存有它的表达式节点（pDflt 在列对象上）。装配新行时生成列不该由 SET 给值 —— 它的值要由表达式算出来，所以 sqlite3ComputeGeneratedColumns 会遍历所有生成列、求值、写进 regNew 的对应槽。
+
+## 一次操作里数据怎么变
+
+一次 sqlite3Update 的六段。① 解析与授权：逐个 SET 项解析名字（sqlite3ResolveExprNames），判定 rowid/主键是否被改，生成列被改直接报错，逐列过 sqlite3AuthCheck。② 派生列传播：生成列的表达式若引用了被改列，该生成列也标「会变」（sqlite3ExprReferencesUpdatedColumn）。③ 索引需求判定：逐索引判断是否需要重写键（indexColumnIsBeingUpdated、indexWhereClauseMightChange），必要时在 aRegIdx 分配寄存器。④ 定位待更新行：sqlite3WhereBegin 规划路径 —— 单遍 one-pass、两遍临时表、带 FROM 的物化。⑤ 装配新行：把新值装进 regNew 起的一串寄存器，重算生成列、设亲和性。⑥ 落地序列：sqlite3GenerateConstraintChecks（约束）→ sqlite3GenerateRowIndexDelete（删旧索引）→ 删旧行 → sqlite3CompleteInsertion（插新行）→ 外键动作与行计数。
+
+一次带 LIMIT/ORDER BY 的 UPDATE（SQLITE_ENABLE_UPDATE_DELETE_LIMIT）：soft limit 需要「先数再改」，所以定位走两遍。
+
+一次 UPDATE t SET a=substr(...)：SET 项是任意表达式，编译时它被当作普通表达式（ExprCode）求值到寄存器 —— 然后再写进新行的对应列。
+
+### 一次「改主键列」的后果
+
+如果 SET 项改了 rowid 或主键列：所有索引的键都要改（索引键里含 rowid），新行要用新 rowid 插，旧索引项全删。代码里这个判定一落地，就会把 aRegIdx 全部置非零。
+
+### 一次生成列的重算
+
+生成列的值不随 SET 直接给 —— 它由表达式算出。所以 SET 修改了生成列引用的列之后，sqlite3ComputeGeneratedColumns 会被调用两次（触发器前后各一次：BEFORE 触发器可能改了列，AFTER 之后再算最终值）。
+
+### 一次带 FROM 的 UPDATE 物化
+
+UPDATE t SET ... FROM s WHERE ...：先把 s 的结果物化成临时表（rowid 与各列），然后逐行 UPDATE t。物化保证「从来源查出的行」与「要改的行」不会互相干扰 —— 与不走 FROM 的 UPDATE 区别就在这里。
+
+### 一次约束失败时的事务效果
+
+生成代码里约束检查在插入之前：NOT NULL/CHECK/唯一的任一失败都会跳去 abort，整个语句回滚（在事务内则回滚到此前的状态）。这一段的指令顺序很重要：先检查、再删旧键、再插新行 —— 重复的「先删后插」正是为此。
+
+### 一次触发器的配合
+
+BEFORE UPDATE 触发器可以改 NEW 的列：所以装配新行之后、插之前要重算生成列与亲和性。AFTER UPDATE 在提交改行之后运行（可能改别的表）—— 触发器语义归 K 组。
+
+## 边界与常见误解
+
+不负责 B-tree 的写入（F 组）、不负责触发器（K 组）。
+
+边界：本页只讲「编译成指令」；这些指令怎么落到.py 上、页怎么变，是 B-tree 与 pager 的事。
+
+- 本页不负责什么
+
+B-tree 的写入（F 组）、触发器（K 组）不在本页。
+
+- UPDATE 与 INSERT OR REPLACE 不一样
+
+UPDATE 的操作是「删旧行 + 插新行」的序列；REPLACE 冲突处理是另一条路径。本页讲的是普通 UPDATE 的编译。
+
+- 更新带 LIMIT / ORDER BY 需要编译开关
+
+只有定义了 SQLITE_ENABLE_UPDATE_DELETE_LIMIT 才支持带 ORDER BY/LIMIT 的 UPDATE/DELETE —— 各分支传的参数不同。
+
+- one-pass 不是一个独立的执行计划
+
+它就是「重复扫描没有必要」，由规划器（sqlite3WhereOkOnePass）在生成指令时判定，而不是一种用户可见的选项。
+
+### 约束与触发器谁先谁后
+
+约束检查（NOT NULL、CHECK、唯一）在生成代码里位于删旧导出之前 —— 这样失败时能整行回滚。触发器（BEFORE/AFTER）的语义执行由 K 组的机制负责，本页只说编译顺序。
+
+### 更新行数的来源
+
+每改一行，sqlite3 的统计（SQLITE_DBSTATUS_*）也会动，这是执行时的事，不是编译时。但「哪些行被改」的判定在编译时就已经定了（WHERE 条件与定位路径）。
+
+### UPDATE 语句里的子查询
+
+SET 的值可以是子查询（SET a=(SELECT ...)）。编译它时走的是普通表达式代码生成（C02/C04），结果落寄存器后再进新行 —— 本页只在「新值怎么进 regNew」这一步与它衔接。
+
+### 更新到不存在的行
+
+WHERE 没命中时 UPDATE 什么也不做，不报错，返回 0 行变更。编译期不会也不能预知命中数 —— 定位、执行、计数都是运行时的事。
 
 ## 机制是什么
 
