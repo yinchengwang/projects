@@ -2,7 +2,7 @@
 project: sqlite
 feature: virtual-machine-program-build
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/vdbeaux.c
     symbols: [sqlite3VdbeAddOp0, sqlite3VdbeAddOp1, sqlite3VdbeAddOp2, sqlite3VdbeAddOp3, sqlite3VdbeAddOp4]
@@ -12,9 +12,157 @@ refs:
 
 # 虚拟机构建
 
+<figure class="wiki-viz" data-viz="sqlite-c06-virtual-machine-program-build" data-kind="flow-chart" data-title="SQLite VDBE 程序构建：追加操作码、标签解析与封箱"></figure>
+
 ## 一句话职责
 
 把代码生成阶段决定好的「做什么」翻译成一条可以直接交给虚拟机执行的 opcode 序列——追加操作码、分配寄存器、登记跳转标签，最后把这段程序封箱（MakeReady），使它成为与 Parse 对象无关、可独立运行的自足实体。
+
+## 先讲个场景
+
+一句 SELECT 或一条 INSERT 编译完，最终留下的是一段线性指令序列：从下标 0 开始，每条指令是一个 Op 结构（opcode 加 P1 到 P5 五个操作数）。代码生成器负责「做什么」，而把语义写成指令、给每处跳转打上标签、最后封箱成可独立运行的程序，是这一段机制的事。
+
+看 EXPLAIN 输出时你会看到 OP_OpenRead、OP_Column、OP_ResultRow 这样的行，那就是这段数组的可见形态。本页讲它怎么被逐条追加、标签如何变成地址、以及封箱那一刻发生了什么。
+
+### 程序生命周期的两个状态
+
+Vdbe.eVdbeState 在程序构建期是 VDBE_INIT_STATE（允许 AddOp），封箱后变 VDBE_READY_STATE（允许 step），执行时是 VDBE_RUN_STATE，结束时 VDBE_HALT_STATE。sqlite3VdbeAddOp3 的断言就钉在 INIT 上：构建期一结束就不许再加指令。
+
+### 为什么「标签」要等到封箱才解析
+
+跳转的目标指令可能还没生成（向前跳），也可能回头跳到已生成的指令（向后跳）。生成期只能写「标签号」占位，等整条程序写完再统一换成绝对地址——这就是 resolveP2Values 在 MakeReady 里才跑的原因。
+
+## 数据结构长什么样
+
+构建期要读写的状态分在三个对象上：
+
+- **Vdbe**：aOp（Op 数组）、nOp（已追加条数）、nOpAlloc（容量）、szOpAlloc（已分配字节数）、aMem（寄存器数组 Mem[]）、aVar、apCsr、nCursor、nVar、nMem、pVList（变量名表）、eVdbeState（INIT/READY/RUN/HALT）、pc、rc、minWriteFileFormat 等。
+- **Parse**：nMem（已用寄存器数，编号从 1 起）、nTab（游标数）、nVar（参数数）、nMaxArg（虚表参数上限）、nLabel 与 aLabel[]（标签表）、szOpAlloc、pVList、explain、isMultiWrite、mayAbort、nErr。
+- **Op**：opcode 与 P1..P5；P4 是一个 union（p4.p 指针、p4.i 整数等）加 p4type。
+
+标志位常量：P4_NOTUSED、P4_INT32、P4_DYNAMIC、P4_STATIC、P4_COLLSEQ、P4_VTAB；上限常数 SQLITE_MAX_VDBE_OP=250000000 与运行时槽 SQLITE_LIMIT_VDBE_OP。
+
+### Vdbe 的寄存器数组
+
+aMem 是 Mem 数组（每个 Mem 有 flags、联合值、关闭的引用），aVar 是参数区（初值 MEM_Null），apCsr 是游标指针数组。它们都是在 MakeReady 时按 nMem/nVar/nCursor 一次定长分配的，寄存器编号 1 起。
+
+### Parse 上的记账字段
+
+nMem 是已用寄存器数（sqlite3GetTempRange 在池不够时 i = nMem+1 并 nMem += nReg）；nTab 是游标数；nVar 是参数数；nMaxArg 是虚表参数上限；aLabel 与 nLabel 是标签表；szOpAlloc 是操作码数组已分配字节数；explain 是 EXPLAIN 标志（0 普通、1 EXPLAIN、2 EQP）。
+
+### Op 的字段与 P4 联合体
+
+Op 里有 int opcode、P1、P2、P3、p5，以及 union p4 与 char p4type；p4.p 是指针、p4.i 是整数。P4 的类型标记决定怎么解释这个联合体，也决定 freeP4 怎么释放它（P4_DYNAMIC 要 free，P4_STATIC 不用）。
+
+### Mem 里放的是什么
+
+每个 Mem 有 flags（位标：MEM_Null、MEM_Int、MEM_Str、MEM_Term、MEM_Undefined 等）、联合值 u（整型 i、浮点 r、字符串 z/pnBytes 等）以及 db 指针。aMem 在封箱时用 initMemArray 初始化：aVar 的标志是 MEM_Null，aMem 的标志是 MEM_Undefined。
+
+### 寄存器编号从 1 起
+
+sqlite3GetTempRange 在临时寄存器池不够时执行 i = pParse->nMem+1; pParse->nMem += nReg；sqlite3TouchRegister 在 nMem < iReg 时把 nMem 抬到 iReg。寄存器 0 不用来存取值，所以 aMem[0] 在 nCursor==0 且 nMem>0 时要额外留位。
+
+### 标签表的表示
+
+aLabel 是一个动态数组，nLabel 是已用个数；负数标签号经 ADDR(x) 映射成 aLabel 的下标。sqlite3VdbeResolveLabel 把 aLabel[iLabel] 填成当前 nOp（解析后它存的就是绝对地址）。
+
+### 游标在寄存器数组尾部
+
+apCsr 是 VdbeCursor 指针数组，每个游标占一个内存单元，因此 MakeReady 里 nMem += nCursor；游标 0 可以复用 aMem[0]，其余游标在 aMem[] 尾部另占位置。
+
+### 操作码数组的容量字段
+
+nOpAlloc 是 aOp 能容纳的条数，szOpAlloc 是它占用的字节数（由 sqlite3DbMallocSize 回读得到）；两者的比值即 sizeof(Op)。growOpArray 里 nOpAlloc 为 0 时初值是 1024/sizeof(Op) 条——一块约 1KB 的小数组。
+
+### Vdbe 的状态机字段
+
+eVdbeState 四态（INIT/READY/RUN/HALT）、pc（当前指令下标，MakeReady 后是 -1）、rc（错误码）、errorAction（出错时的处理方式，初值 OE_Abort）、nChange（变更计数）、readOnly 与 bIsReader（resolveP2Values 扫描时改）。
+
+### 与子程序相关的两个字段
+
+pFrame 与 nFrame 指向当前触发器子程序的帧（VdbeFrame），用于嵌套执行；sqlite3VdbeTakeOpArray 把一段子程序字节码取走交给父程序时会调用 resolveP2Values。
+
+### 封箱前的两趟分配在切什么
+
+第一趟从 x.pSpace 开始按 aMem、aVar、apArg、apCsr 依次切；每切一段就前移指针并减少 nFree。切不下的部分累计到 x.nNeeded，第二趟 sqlite3DbMallocRawNN 分配整块再切。这一设计让大多数语句的寄存器数组与操作码数组同处一块内存。
+
+## 一次操作里数据怎么变
+
+### 一次追加指令
+
+sqlite3VdbeAddOp3(p, op, p1, p2, p3)：i = p->nOp，断言 eVdbeState==VDBE_INIT_STATE 且 op 在 0..0xff；若 p->nOpAlloc<=i 转 growOp3（先 growOpArray 再递归回来）；否则 p->nOp++，填 opcode/p1/p2/p3，p4type 置 P4_NOTUSED、p5 置 0，按编译期开关清可选字段，返回 i。
+
+### 一次封箱
+
+sqlite3VdbeMakeReady(p, pParse)：① 摘 pVList；② 取 nVar/nMem/nCursor/nArg 四个规模；③ nMem += nCursor；④ 算操作码数组尾部空闲区；⑤ resolveP2Values 解析标签；⑥ 定 usesStmtJournal；⑦ explain 时调 nMem=10、nResColumn = 12-4*explain；⑧ 两趟 allocSpace 分配 aMem/aVar/apArg/apCsr；⑨ 初始化数组（initMemArray / memset）；⑩ sqlite3VdbeRewind 置 READY、pc=-1、rc=SQLITE_OK。
+
+### 一次标签解析
+
+resolveP2Values 反向遍历到 OP_Init，只处理 opcode 不大于 SQLITE_MX_JUMP_OPCODE 的指令；默认分支 pOp->p2 小于 0 时写回 aLabel[ADDR(pOp->p2)]。
+
+### 一次 growOp3 慢路径
+
+sqlite3VdbeAddOp3 发现 nOpAlloc<=i 时转 growOp3：它先在检查扩容上限后调 growOpArray，再把 AddOp3 递归调一次。数组满时这条路径只发生一次，之后 nOpAlloc 翻倍，追加是摊还 O(1)。
+
+### 一次 allocSpace 的两趟
+
+allocSpace 先从 x.pSpace 指向的尾部空闲区依次切出 aMem、aVar、apArg、apCsr；切不下的部分累加到 x.nNeeded，第二趟统一 sqlite3DbMallocRawNN 分配一整块再切分。注释说这是为了显著减少 prepared statement 持有的内存——把操作码数组尾部的浪费回收了。
+
+### 一次 sqlite3FinishCoding 的收尾
+
+它在 pParse->nErr==0 时先补上 OP_Halt、各库的 OP_Transaction、虚表的 OP_VBegin，然后调 sqlite3VdbeMakeReady 并置 pParse->rc = SQLITE_DONE；nErr 非 0 时置 rc = SQLITE_ERROR 而不封箱。
+
+### 一次 sqlite3VdbeJumpHere 与 ChangeToNoop
+
+sqlite3VdbeJumpHere 把某条跳转指令的 P2 改成「下一条待生成指令的地址」（即 p->nOp）；sqlite3VdbeChangeToNoop 把某条指令改成 OP_Noop 并按 p4type 调 freeP4 释放旧 P4——plan 阶段的回调就是靠它把没用的排序/去重指令改掉。
+
+### 一次 initMemArray
+
+initMemArray(pMem, n, flags, db)：给 n 个连续 Mem 逐个置 flags、db、szMalloc（DEBUG 下另清 pScopyFrom 与 bScopy）。封箱的两趟分配之后，aVar 用 MEM_Null 初始化、aMem 用 MEM_Undefined 初始化。
+
+### 一次 sqlite3VdbeRewind 的字段复位
+
+Rewind 置 eVdbeState = VDBE_READY_STATE、pc = -1、rc = SQLITE_OK、errorAction = OE_Abort、nChange = 0、cacheCtr = 1、minWriteFileFormat = 255、iStatement = 0、nFkConstraint = 0。这些字段都是「解释执行这条程序」的初始条件。
+
+### 一次 V0（无操作数）指令的追加
+
+AddOp0(p, op) 等价于 AddOp3(p, op, 0, 0, 0)：所有操作数补 0，p4type 置 P4_NOTUSED、p5 置 0；返回的下标可用于后续 sqlite3VdbeJumpHere 回填。
+
+### 一次 opcode 编号是怎么来的
+
+opcode 的编号与 sqlite3OpcodeProperty[] 表由 tool/mkopcodeh.tcl 扫描 src/vdbe.c 里的 case OP_ 行生成；SQLITE_MX_JUMP_OPCODE 是其中最大的 JUMP 类编号，resolveP2Values 用它把扫描范围剪短。
+
+### 一次 ChangeP4 的地址语义
+
+addr 小于 0 时表示「改最近一条指令」，取 p->nOp - 1；否则就是给定下标的指令。AddOp4 就是先 AddOp3 拿到 i，再调 sqlite3VdbeChangeP4(p, i, zP4, n)。
+
+### 一次 growOpArray 的测试分支
+
+定义了 SQLITE_TEST_REALLOC_STRESS 时（仅测试），容量未到 512 条时每次只加 nOp 条，过了 512 才翻倍；默认构建直接翻倍。测试分支刻意让扩容频繁发生以便压测。
+
+### 一次 pVList 的移交
+
+p->pVList = pParse->pVList; pParse->pVList = 0; 让变量名表从 Parse 移到 Vdbe。这一步之后重编译（reprepare）时旧的变量名表随旧 Vdbe 一起被换走或释放。
+
+## 边界与常见误解
+
+边界与常见误解：
+
+- 以为 opcode 可以是任意整数：断言要求 0..0xff，单字节。
+- 以为每条指令都带 P4：默认是 P4_NOTUSED，只有 ChangeP4 写入后才有类型。
+- 以为标签在生成时刻就能变成地址：生成期写负标签号，封箱时才由 resolveP2Values 换成绝对地址。
+- 以为封箱后还能再 AddOp：会触到断言，VDBE 已进入 READY 态。
+- 以为数组扩容失败会破坏已有指令：aOp 与 nOpAlloc 保持不变，已分配的仍可随 Vdbe 正确释放。
+- 以为寄存器在封箱时分配：编号在代码生成期由 Parse.nMem 记账，MakeReady 只按这个数一次定长分配 aMem[]。
+- 以为 P4_DYNAMIC 与 P4_STATIC 是一回事：前者是 Db 分配、随语句释放的副本，后者是指针，生命周期由 VDBE 自行保证。
+
+- 以为 sqlite3VdbeTakeOpArray 只是返回指针：它先触发 resolveP2Values，把负标签换成地址后把操作码数组交给父程序（用于子程序字节码移交）。
+- 以为 nMem 在封箱后还能涨：不能，aMem 是定长数组；运行时需要的临时寄存器只能复用已分配的槽。
+- 以为 gh 里 nOpAlloc 是条数上限：它是容量，nOp 才是当前条数；扩容阈值是二者比较。
+
+- 以为 aMem[] 的下标与寄存器号一致：数组从 0 开始，寄存器编号从 1 开始，所以代码里常用 aMem === &p->aMem[1] 一类写法配合偏移。
+- 以为 makeReady 后的 p->pVList 与 pParse->pVList 指向同一块：摘走之后 pParse->pVList 被置 0，两者不再共享。
+- 以为 explain 打开时 register 数不变：nMem 至少 10、nResColumn 改成 12-4*explain。
 
 ## 机制是什么
 
