@@ -2,7 +2,7 @@
 project: sqlite
 feature: btree-insert
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/btree.c
     symbols: [sqlite3BtreeInsert, balance_nonroot, sqlite3BtreeClearTable]
@@ -10,9 +10,153 @@ refs:
 
 # B-tree 插入与单元搬移
 
+<figure class="wiki-viz" data-viz="sqlite-f03-btree-insert" data-kind="flow-chart" data-title="SQLite B-tree 插入：定位、页内搬移与平衡三层"></figure>
+
 ## 一句话职责
 
+INSERT INTO t VALUES(5) 的最后一步是 sqlite3BtreeInsert：把一条新记录变成「单元（cell）」塞进所在页。如果页内空间够就完事；不够就登记溢出，再由 balance 触发 balance_nonroot 把本页与最多两个兄弟页的单元重新分配，必要时分出新页并往父页插入分隔单元。
+
+场景一：页内有空余。insertCellFast 直接把单元放进去；nFree 减下来。
+
+场景二：页装不下。溢出登记：apOvfl 与 aiOvfl 记下单元与槽位，nOverflow 加一；随后 balance 在兄弟页之间摊平。
+
+场景三：根页溢出。balance_deeper 把根页拆成新根加一个子页 —— 树长高一层。
+
+这一页讲三件事：三层各自的边（机制）、页内搬移与平衡（实现）、以及相关边界的取舍（边界）。
+
 `sqlite3BtreeInsert` 负责把一条新记录变成「单元（cell）」并塞进 B-tree 所在的那一页：当页内空间不够时先记一条 overflow 单元，再由 `balance` 触发 `balance_nonroot` 把本页与最多两个兄弟页的单元重新分配、必要时分出新页并往父页插入分隔单元；`sqlite3BtreeClearTable` 负责整表清空（递归清页并把页还回 freelist）。
+
+## 先讲个场景
+
+### 三层为什么这样分
+
+定位（找到该插哪）与页内搬移（放进这一页）是两件事：借的是 F06 的定位结果。平衡（放不下时重新分配）又要用到兄弟页与父页 —— 于是第三层独立。三层之间唯一要共享的量就是 nFree（还有多少空闲字节）。
+
+### 插入会带出「父页也满」的连锁
+
+balance_nonroot 把本页的单元摊平到兄弟页之后，可能还多出一个分隔单元要插进父页 —— 父页也可能满，于是再递归 balance。这样一路往上，直到根页；根页溢出时 balance_deeper 让树长高一层。
+
+### 场景四：索引的插入
+
+CREATE INDEX 之后每插一行就要往每个索引的 B-tree 插键。索引的单元是记录键而非 rowid —— 定位走 sqlite3BtreeIndexMoveto。这一个 INSERT 语句里的若干次「插入」各自平衡各自页。
+
+### 场景五：清空一张表
+
+DELETE FROM t（无 WHERE）走 sqlite3BtreeClearTable：递归清各页并把页还回 freelist —— 与「一行行插」相反。
+
+### 场景六：插入碰到溢出页
+
+一行 payload 很大（超过一页能容纳的本地部分）—— 单元只把一小段留在页内，其余放进溢出页链。插入登记溢出后，balance 决定是否要重写这些溢出页。
+
+## 数据结构长什么样
+
+MemPage 是页的描述：aData（页字节区）、hdrOffset、nCell、nFree（页内可用字节）、cellOffset（单元索引数组起点）、apOvfl[] 与 aiOvfl[]（溢出单元的指针与槽位）、nOverflow。apOvfl/aiOvfl 长度 4，但断言 j < ArraySize-1 —— 实际最多用 3 个，第 4 个预留。
+
+loc 三态：loc==0 表示游标正好指向要被覆盖的单元；loc<0 游标键小于新键；loc>0 相反。这是定位层（btreeMoveto）交给插入的输入。
+
+页内单元索引区（cell index array）：页头 cellOffset 起，每单元 2 字节指针（或 4 字节的大页变体）。allocateSpace 里的 gap = cellOffset + 2*nCell 就是这个数组的末端 —— 判断「还有多少空间」时要用。
+
+边界：不负责页写回（pager 层；这里只是调 sqlite3PagerWrite）、不负责事务可见性（M 组；insert 只 assert 自己在 TRANS_WRITE）。
+
+### 单元（cell）的几种形态
+
+表 B-tree 叶页单元：载荷长度 varint + rowid varint + 载荷；内部页单元：4 字节左孩子 + rowid varint + 载荷；索引叶页：载荷长度 varint + 载荷；索引内部页：4 字节左孩子 + 载荷。尺寸 sz 决定要多少空间，单元指针还要额外 2 字节。
+
+### 溢出单元的构成
+
+一个单元放不下时：本地部分留在页内，其余部分放进一串溢出页（每页 4 字节指向下一页 + 数据）。页内的单元里记着溢出页的页号与长度。insertCellFast 登记到 apOvfl 之后，balance 再决定这些溢出页是否要重写。
+
+### BtCursor 与 BtShared 的配合
+
+插入要用到 BtCursor（当前页、ix）与它的 BtShared（pBt）：用于拿页缓存、开事务。insert 里 assert 事务处于 TRANS_WRITE —— 写事务的检查。页的引用计数交给 pager（I 组）。
+
+### 与平衡有关的三个入口
+
+balance（按 nOverflow 分派）、balance_nonroot（在兄弟页间摊平）、balance_deeper（根页拆成新根）。另有 balance_quick（单分隔键的快捷扰动）。
+
+### 页头中的单元索引区
+
+页头 cellOffset 之后是每单元 2 字节的偏移数组（大页 4 字节）。它让「第 i 个单元在哪」可以 O(1) 拿到；代价是插入/删除时要挪动整个数组（memmove）。insertCellFast 里 aCellIdx 是个地址指针 —— 移动数组是这个函数的一步。
+
+### nFree 的组成
+
+nFree = 真正空闲的字节（gap + 碎片 + 空闲块）。allocateSpace 从空闲区里切一块；放不下就可能合并空闲块（defragmentPage）。页级碎片会让 nFree 看起来大但实际插不进 —— 这时先 defrag 再说。
+
+### 页内空闲块链
+
+页头偏移 1 的 2 字节是 freeblock 链的头（页内偏移）；每块的前 2 字节指向下一块、后 2 字节是大小。allocateSpace 从「碎片」与这块链里找空间；页被整理（defragmentPage）时会把所有空闲合并成一个大块。
+
+### cellSizePtr 与可放下的判断
+
+cellSizePtr 从单元头部算出整个单元占多少字节（载荷长度 + rowid + 载荷 + 溢出指针）。insertCellFast 用它算 sz；`sz+2 > nFree` 是「放不下」的判据 —— 这 2 字节还是索引数组的。
+
+## 一次操作里数据怎么变
+
+一次 sqlite3BtreeInsert(pCur, ...) 的流程：① 定位：按表类型走 sqlite3BtreeTableMoveto / sqlite3BtreeIndexMoveto（或统一入口 btreeMoveto），得到 loc 三态。② 填新单元：按页的类型（表叶、索引叶等）算单元内容，可能把载荷放进溢出页。③ 放页内：insertCellFast 检查 sz+2 > pPage->nFree —— 不够就登记溢出；够就 allocateSpace 分配并拷贝。④ 末尾：若 pPage->nOverflow 非零则 balance(pCur)。
+
+一次平衡：balance_nonroot 收集本页和兄弟的单元（页内按排序重组），把它们在两个或三个页上重新摊平 —— 必要时申请新页，并往父页插一个分隔单元（这会递归触发父页的 balance）。根页溢出走 balance_deeper（新根 + 子页）。
+
+一次「覆盖」插入：用同样的键（loc==0）在 REPLACE 语义下会先删旧单元再插新的。
+
+一次「快速路径」balance_quick：当只有一个分隔键待插入时（页被拆得刚好），可以不走完整的 balance_nonroot。
+
+### 一次 insertCellFast 的空间计算
+
+① 算 sz（单元大小）；② if( sz+2 > pPage->nFree ) → 登记溢出；③ 否则 alloc pPage->cellOffset + 2*nCell 处向下用 spare（manage 空闲区）；④ 拷贝单元内容，记下 aCellIdx。这条路径里不做「丢掉旧单元」也不改孩子指针（那是 insertCell 的活）。
+
+### 一次 balance_nonroot 的摊平
+
+① 收集本页与兄弟页的所有单元（按键序）；② 估算总字节，决定要几个页（1/2/3）；③ 把这些单元重新分配到 K 页上；④ 分配新页号（从 freelist 或扩展文件）；⑤ 把这些页的页头写成同类型、连成兄弟链；⑥ 往父页插新分隔键。
+
+### 一次重新分配新页 WhereToPut 的选择
+
+对溢出到要拆页的情况：从 freelist 拿空闲页（或扩展文件）；新页的页号有时要求比父页小/大 —— 决定哪个单元成为子页左孩子 —— 这就是「WhereToPut」这个函数的差事。
+
+### 一次插入引发父页分列的连锁
+
+往父页插入分隔单元之后：可能父页的 nFree 也不够 → 父页也进 byte 溢出 → 再次 balance(pCur)，这时 pCur 已经指向父页。链式直到根。
+
+### 一次 pager 的写
+
+插入之前页的内容要能被回写：代码里 sqlite3PagerWrite 先把页标为可写（写日志、标记脏）。没有这一步，插入过的页在回滚时无法恢复。
+
+### 一次「页数增加」
+
+新页从哪里来？从 freelist 拿（先有空闲页）或通过 sqlite3PagerWrite 扩展文件（新页号 = 原页数 + 1）。这决定了库文件随之变大 —— 「插入多、降不下来」的原因就在这。
+
+## 边界与常见误解
+
+不负责页写回（pager 层）与事务可见性（M 组）。
+
+边界：insertCellFast 是裁剪版，只从 sqlite3BtreeInsert 调用；它的假设（pTemp、iChild 为零）不满足时要用 insertCell。
+
+- 本页不讲什么
+
+页写回（pager）、事务可见性（M 组）、索引的维护（K 组）不在本页。
+
+- 索引的插入也要走这条路吗
+
+索引的插入最终也是 B-tree 插入（bTree 的概念相同）—— 但「哪个索引要插、什么时候插」是 EXPR/K 组的生成代码负责的。
+
+- 插入与覆盖
+
+loc==0 表示键已存在：普通 INSERT 可能报约束冲突，REPLACE 则会覆盖。这条分支在 sqlite3BtreeInsert 的前面。
+
+- 删除不会让树变矮
+
+DELETE 只从页里删单元，不会把树「缩高度」—— 树会慢慢变稀疏。VACUUM（或 auto-vacuum 的搬页）才整理空间。
+
+### 插入有序 string 的页分裂
+
+连续插入按 rowid 递增的记录 —— 总是往最右页插：最右页满了就 split、新单元往右分。这比「随机插入」少「中间插入时移动大量单元」的代价。
+
+### 关于「溢出页链」的方向
+
+溢出链的下一指针在每页开头（4 字节）+ 数据。写入时逐页串起来；读时沿链走。链中的页在 ptrmap 里有类型记录（auto-vacuum 下）。
+
+### balance 与事务回滚
+
+balance 改动了页头、单元数组、父页 —— 这些改动都在事务里，靠回滚日志（G03）或 WAL 回滚 —— 本页只描述它们的生成。
 
 ## 机制是什么
 
