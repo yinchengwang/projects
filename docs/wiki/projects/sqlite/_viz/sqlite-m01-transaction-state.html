@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SQLite 事务状态机：autoCommit、inTrans 与全库回滚</title>
+<!-- viz: project=sqlite feature: transaction-state
+ source: src/main.c#sqlite3RollbackAll
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">SQLITE / TXN / ROLLBACK</div>
+<h1>事务状态机：autoCommit、inTrans 与全库回滚</h1>
+<p class="sub">两个连接级状态位表达事务：db->autoCommit 是布尔意图开关，每个 Btree 的 inTrans 是文件级的实际层级。回滚由 sqlite3RollbackAll 遍历所有库完成。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {t:'1. 两层状态：意图开关与实际层级',c:['db->autoCommit 是连接级 u8：1 自动提交，0 显式事务','每个 Btree 各有 inTrans 三级：TRANS_NONE=0、TRANS_READ=1、TRANS_WRITE=2','对应公开常量 SQLITE_TXN_NONE/READ/WRITE，btreeInt.h 有编译期断言数值一致'],mid:'BEGIN 关掉 autoCommit；COMMIT/ROLLBACK 再打开它',foot:'两者可以脱钩：自动提交下单条写语句执行期间 Btree 处于 WRITE 但 autoCommit 仍是 1；显式 BEGIN 之后还没读页时各 Btree 仍是 NONE。',n:'sqlite3_get_autocommit 加锁后直接返回 db->autoCommit，不做任何状态推导。'},
+ {t:'2. sqlite3_txn_state：逐库取最大值',c:['先 sqlite3SafetyCheckOk(db)，失败返回 -1','zSchema 非空：sqlite3FindDbName 查下标；找不到返回 -1（nDb-- 让循环不执行）','zSchema 为空：iDb 从 0 到 nDb-1 遍历全部库'],mid:'累加器 iTxn 初值 -1；对每个库取 SQLITE_TXN_* 并用 if(x 大于 iTxn) iTxn = x',foot:'sqlite3BtreeTxnState 实现为 return p ? p->inTrans : 0；空指针返回 0 与 SQLITE_TXN_NONE 数值一致是配套设计。',n:'返回的是「所有已挂载数据库的最大事务状态」，不是逐库明细：要区分哪个库在写，必须带 zSchema 逐个查。'},
+ {t:'3. sqlite3RollbackAll：先拿全部锁再回滚',c:['assert 持有 db->mutex；sqlite3BeginBenignMalloc 开启良性 malloc 区间','sqlite3BtreeEnterAll(db) 一次性取得所有 b-tree 互斥锁','算 schemaChange 等于 DBFLAG_SchemaChange 置位且 db->init.busy 为 0'],mid:'writeOnly = !schemaChange：模式没变只 trip 写游标；模式变了全部游标 trip',foot:'逐个库：若 sqlite3BtreeTxnState(p) 为 WRITE 则置 inTrans=1，再 sqlite3BtreeRollback(p, tripCode, !schemaChange)。',n:'先拿全部锁的理由：被回滚的事务改过模式时，共享缓存下别的连接不能插在「回滚」与「重置模式」之间，否则会误报数据损坏。'},
+ {t:'4. 全库回滚的收尾与触发者',c:['sqlite3VtabRollback 让虚拟表回滚；sqlite3EndBenignMalloc 结束良性区间','schemaChange 时 sqlite3ExpirePreparedStatements 与 sqlite3ResetAllSchemasOfConnection','清 nDeferredCons 与 nDeferredImmCons 并清 DeferFKs 与 CorruptRdOnly 标志'],mid:'回滚回调条件：inTrans 非零或 !db->autoCommit 时调 xRollbackCallback',foot:'sqlite3VdbeHalt 出错路径、OP_AutoCommit 的回滚分支、连接关闭 sqlite3LeaveMutexAndCloseZombie 都会调 sqlite3RollbackAll。',n:'sqlite3BtreeRollback 在 tripCode 为 OK 时先 saveAllCursors 保存游标；保存失败就把 writeOnly 置 0 改为 trip 全部。'}
+];
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>

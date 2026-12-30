@@ -2,7 +2,7 @@
 project: sqlite
 feature: transaction-state
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/main.c
     symbols: [sqlite3_get_autocommit, sqlite3_txn_state, sqlite3RollbackAll]
@@ -10,9 +10,153 @@ refs:
 
 # 事务状态机
 
+<figure class="wiki-viz" data-viz="sqlite-m01-transaction-state" data-kind="flow-chart" data-title="SQLite 事务状态机：autoCommit、inTrans 与全库回滚"></figure>
+
 ## 一句话职责
 
 SQLite 用两个连接级状态位——`db->autoCommit` 与每个 Btree 的 `inTrans`——表示「当前是否在事务中、事务处于只读还是可写」，并提供查询接口与全库回滚入口。
+
+## 先讲个场景
+
+BEGIN 了没有？现在是在写事务里吗？SQLite 用两个字段回答这类问题：连接级的 db->autoCommit 与每个 Btree 的 inTrans。前者是一个布尔意图开关，后者是文件级的三级状态。两者可以脱钩，理解这一点才不会把「已经 BEGIN 但还没读页」与「自动提交下正在写」搞混。
+
+对外查询走 sqlite3_get_autocommit 与 sqlite3_txn_state；需要把连接上所有库一起回滚时走 sqlite3RollbackAll。这一页讲这两个字段怎么定义、状态查询怎么聚合、以及全库回滚的先后顺序。
+
+### sqlite3_txn_state 的公开语义
+
+它是对外 API：zSchema 非空要一个具名库的状态，为空则给所有已挂载库的最大状态。源码注释提醒返回值 -1 表示「在자동提交模式并且在任何事务里」的一种特殊情形——实际上还要看 -1 与 API 语义。
+
+### 回滚不是单个文件的动作
+
+一条显式事务里你改了 main 与 temp 两个库，出错时 SQLite 要把两个库都回滚：sqlite3RollbackAll 遍历 db->aDb[0..nDb-1]，逐个调 sqlite3BtreeRollback。这就是「全库回滚」名字的来历。
+
+## 数据结构长什么样
+
+状态字段与常量：
+
+- **sqlite3（连接体）**：autoCommit（u8）、nVdbeRead / nVdbeWrite（当前连接上活跃的读/写语句数）、nDb 与 aDb[]（已挂载的库）、nStatement、nSavepoint、isTransactionSavepoint、mDbFlags（含 DBFLAG_SchemaChange）、init.busy、xRollbackCallback。
+- **Btree**：inTrans（TRANS_NONE=0 / TRANS_READ=1 / TRANS_WRITE=2）、tabFlags / 其他字段；BtShared 上有 inTransaction（共享的当前事务层级）。
+- **公开常量**：SQLITE_TXN_NONE / SQLITE_TXN_READ / SQLITE_TXN_WRITE，与 btreeInt.h 里的 TRANS_* 数值一致（有编译期断言）。
+- **tripCode**：sqlite3RollbackAll 的第二个参数，非 SQLITE_OK 时用 sqlite3BtreeTripAllCursors(p, tripCode, writeOnly) 让游标失效。
+
+sqlite3_txn_state 返回 -1、0、1、2 四种值：-1 表示查不到（参数非法或库名不存在），其余是三种状态。
+
+### 与事务有关的连接字段
+
+db->autoCommit 是 u8 布尔；nVdbeRead 与 nVdbeWrite 是当前连接上活跃的读/写语句数（提交时若还有写者在则报 BUSY）；nStatement 是语句级保存点计数；nSavepoint 是保存点个数；isTransactionSavepoint 标记那个由 BEGIN 建立的「事务保存点」；mDbFlags 里的 DBFLAG_SchemaChange 告诉回滚是否需要重置模式。
+
+### Btree 与 BtShared 的两层事务字段
+
+Btree.inTrans 是连接私有的目光下的层级；BtShared.inTransaction 在共享缓存下是共享的。txn_state 读的是 pBt->inTrans（Btree 私有）。二者在正常路径下保持一致，共享缓存时由连接锁协调。
+
+### SQLITE_TXN 三个常量
+
+SQLITE_TXN_NONE 0、SQLITE_TXN_READ 1、SQLITE_TXN_WRITE 2，定义在 sqlite.h.in；btreeInt.h 里的 TRANS_NONE / TRANS_READ / TRANS_WRITE 与之一致并有 #if 断言。sqlite3BtreeTxnState 直接把 p->inTrans 返回给上层。
+
+### 回滚的参数与回调
+
+xRollbackCallback 与 pRollbackArg 是连接上的回调钩子；tripCode 是回滚的「熔断码」，非 OK 时游标被 trip（此后用它返该错误码），读游标保留但被「保存」以应对表页被搬走。
+
+### nStatement 与 nSavepoint 的分工
+
+nStatement 是「语句级匿名保存点」的计数器（每开一次语句级子事务加一），nSavepoint 是用户可见保存点个数；p->iStatement = nSavepoint + nStatement 给每个匿名保存点一个独有编号，避免与用户保存点冲突。
+
+### 事务相关的标志位
+
+DBFLAG_SchemaChange 是 mDbFlags 的位，表示这次事务改过模式；SQLITE_DeferFKs 与 SQLITE_CorruptRdOnly 是 db->flags 的两个位，回滚后会被清掉（db->flags &= ~(u64)(SQLITE_DeferFKs|SQLITE_CorruptRdOnly)）；每次回滚都把 nDeferredCons 与 nDeferredImmCons 两个延迟约束计数清零。
+
+### 走锁的那几个字段
+
+Btree 侧的 btreeLock／sqlite3BtreeEnter 一族与 db->mutex 是并发控制；sqlite3BtreeEnterAll 把连接上所有 b-tree 锁一次全拿。DBFLAG 之外还有 SQLITE_DBCONFIG_MAINDBNAME 用来改主库名，而 "main" 永远仍可作为主库别名。
+
+### sqlite3FindDbName 的返回约定
+
+按名字查 db->aDb[] 下标；名字是 main 时永远算主库；找不到返回 -1。sqlite3_txn_state 在 zSchema 非空时用它求出单个下标作区间起点与终点（iDb = nDb = 该下标，则循环恰好执行一次）。
+
+### iStatement 与保存点编号
+
+p->iStatement 存在 Vdbe 上（语句级匿名保存点的编号），给 sqlite3BtreeBeginStmt 用；它等于 nSavepoint + nStatement，每次新开语句子事务都重新算一次。
+
+### 事务状态查询返回值的四个数
+
+0 是 SQLITE_TXN_NONE、1 是 SQLITE_TXN_READ、2 是 SQLITE_TXN_WRITE、-1 表示查不到。sqlite3_txn_state 以「合法状态非负、错误为负」区分，调用方可以直接写 if (rc 小于 0) 认为是出错。
+
+## 一次操作里数据怎么变
+
+### 一次 OP_AutoCommit 的翻转
+
+取 desiredAutoCommit = pOp->p1、iRollback = pOp->p2。若 desiredAutoCommit != db->autoCommit：iRollback 为真（只允许 desiredAutoCommit==1）就 sqlite3RollbackAll(db, SQLITE_ABORT_ROLLBACK) 并把 autoCommit 置 1；否则若 desiredAutoCommit 且 db->nVdbeWrite>0 报 cannot commit transaction - SQL statements in progress 并返回 SQLITE_BUSY；再否则 sqlite3VdbeCheckFkDeferred(p) 后再 autoCommit = desiredAutoCommit。若 sqlite3VdbeHalt(p) 返回 BUSY，回退 pc 并把 autoCommit 还原成 1-desiredAutoCommit。两者相等时按状态报三种错误（cannot start a transaction within a transaction / cannot rollback - no transaction is active / cannot commit - no transaction is active）。
+
+### 一次 OP_Transaction 的开启
+
+调 sqlite3BtreeBeginTrans(pBt, pOp->p2, &iMeta)：p2 为 0 开只读、非 0 开写（已有只读则升级）。若 p->usesStmtJournal 且 pOp->p2 且（autoCommit==0 或 db->nVdbeRead>1）则开语句级子事务：nStatement++，p->iStatement = nSavepoint + nStatement，调 sqlite3BtreeBeginStmt。p5 非零时比对 schema cookie 与代次。
+
+### 一次语句结束时的回滚
+
+sqlite3VdbeHalt 出错且不是 SQLITE_NOMEM/SQLITE_FULL 的语句回滚场景：sqlite3RollbackAll(db, SQLITE_ABORT_ROLLBACK)，随后 sqlite3CloseSavepoints 并置 autoCommit = 1。
+
+### 一次 sqlite3VdbeCloseStatement 的失败
+
+自动提交为 0 时语句结束走 sqlite3VdbeCloseStatement(p, eStatementOp)；它关闭语句级子事务；失败则 sqlite3RollbackAll(db, SQLITE_ABORT_ROLLBACK)。这是非自动提交路径上的回滚入口。
+
+### 一次 vdbeCommit 的提交
+
+自动提交且无其它写者时，语句成功结束走 vdbeCommit(db, p)：提交若失败则 sqlite3RollbackAll(db, SQLITE_OK)。
+
+### 一次 sqlite3BtreeRollback 的顺序
+
+先 saveAllCursors(pBt, 0, 0) 保存所有游标（失败则 writeOnly 置 0）；若 p->inTrans==TRANS_WRITE 调 sqlite3PagerRollback(pBt->pPager) 并重新取第 1 页修正 pPage1->aData（回滚可能销毁该值）；把 pBt->inTransaction 从 WRITE 降为 READ；最后 btreeEndTransaction(p) 结束事务。
+
+### 一次 OP_Savepoint 的事务保存点
+
+OP_Savepoint 在 db->autoCommit 为真时建立一个「事务保存点」：置 autoCommit = 0 并标 db->isTransactionSavepoint = 1；释放时若 pSavepoint->pNext==0 且 isTransactionSavepoint 仍为 1，就置 autoCommit = 1。
+
+### 一次关闭连接的回滚
+
+sqlite3LeaveMutexAndCloseZombie 在释放资源前调用 sqlite3RollbackAll(db, SQLITE_OK)：注释说这一调用同时确保未提交事务修改过的模式被重置、所需的 b-tree 锁被持有，使 pager 回滚与模式重置成为原子操作。
+
+### 一次 snapshot 的前提检查
+
+sqlite3_snapshot_get 与 sqlite3_snapshot_open 都以 db->autoCommit==0 作为「已显式开事务」的前提；snapshot_get 还要求 sqlite3BtreeTxnState(pBt) != SQLITE_TXN_WRITE，否则不取快照。
+
+### 一次说明：自动提交下的写语句
+
+自动提交模式里一条 INSERT 由 OP_Transaction（p2 非 0）开写事务，执行完由 sqlite3VdbeHalt 走 vdbeCommit 提交并调 sqlite3RollbackAll 场景之外的清理；整个过程中 db->autoCommit 始终是 1。
+
+### 一次 nVdbeWrite 的守护
+
+OP_AutoCommit 在 desiredAutoCommit 为 1（要提交）且 db->nVdbeWrite>0 时报 cannot commit transaction - SQL statements in progress；nVdbeWrite 是当前连接上还在运行的写语句数，由 vdbe 进出时增减。
+
+### 一次 savepoint 的「事务保存点」判定
+
+SAVEPOINT 在自动提交模式下把 autoCommit 置 0 并置 isTransactionSavepoint=1；RELEASE 时若该保存点是链上最后一个（pNext==0）且 isTransactionSavepoint 为真，就把 autoCommit 置回 1——这等于隐式提交。
+
+### 一次展开保存点的编号来源
+
+sqlite3BtreeBeginStmt(pBt, p->iStatement) 里的 p->iStatement 由 nSavepoint 与 nStatement 两个计数相加得到，这样内层保存点和外层用户保存点的编号不会撞上。
+
+## 边界与常见误解
+
+边界与常见误解：
+
+- 以为 BEGIN 之后 txn_state 就返回 READ：不会，还没读到页时 Btree 仍是 SQLITE_TXN_NONE（0）。
+- 以为 autoCommit 为 1 就不可能有写事务：自动提交下单条写语句执行期间 Btree 可以是 WRITE。
+- 以为 sqlite3_txn_state(NULL) 会给逐库明细：它返回所有库的最大值，只是聚合视图。
+- 以为 sqlite3_txn_state 的 -1 是一个合法状态：-1 表示参数非法或库名不存在。
+- 以为回滚只锁主库：sqlite3BtreeEnterAll 一次性取所有 b-tree 互斥锁。
+- 以为回滚钩子总被调：只有确实处于写事务或不在自动提交模式时。
+- 以为多库事务是两阶段提交：各库独立持有事务状态，连接层统一回滚。
+
+- 以为 savepoint 与 BEGIN 是一回事：BEGIN 会把 autoCommit 置 0；SAVEPOINT 只有在自动提交模式下才会建「事务保存点」并把 autoCommit 置 0。
+- 以为 COMMIT 时读语句无障碍：desiredAutoCommit 为 1 且 db->nVdbeWrite>0 时报 SQLITE_BUSY。
+- 以为 SQLITE_ABORT_ROLLBACK 只在 ROLLBACK 用：出错回滚、提交失败回滚也用不同的 tripCode（SQLITE_OK）。
+
+- 以为 sqlite3_txn_state 返回的 -1 就等于 NONE：不是，-1 是「查不到/参数非法」，NONE 是 0。
+- 以为 Btree.inTrans 是共享缓存的唯一真相层：BtShared 上另有 inTransaction，共享缓存下由连接锁协调。
+- 以为 autoCommit 是只读观察者：OP_AutoCommit、OP_Savepoint 都直接改写它。
+
+- 以为第 1 页的 aData 在回滚后还能用：sqlite3BtreeRollback 会重新取第 1 页修正 pPage1->aData，因为回滚可能销毁该值。
+- 以为 saveAllCursors 失败会在哪报错：它失败时把 writeOnly 置 0 改为 trip 全部游标，不向上报错。
 
 ## 机制是什么
 
