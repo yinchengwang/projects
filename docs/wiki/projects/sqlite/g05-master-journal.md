@@ -2,7 +2,7 @@
 project: sqlite
 feature: master-journal
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/pager.c
     symbols: [sqlite3PagerSetFlags, sqlite3PagerSavepoint, sqlite3PagerOpenSavepoint]
@@ -10,9 +10,173 @@ refs:
 
 # 主日志与多文件原子提交
 
+<figure class="wiki-viz" data-viz="sqlite-g05-master-journal" data-kind="flow-chart" data-title="SQLite 主日志与多文件原子提交：super-journal 的三个不变式"></figure>
+
 ## 一句话职责
 
+在现行 SQLite 源码里，跨文件原子提交由 super-journal（超级日志）承担：多文件写事务提交时，vdbeCommit 把参与事务的各个库的回滚日志文件名逐个写进一个 super-journal 文件并同步它，然后逐库调 sqlite3BtreeCommitPhaseOne 把 super-journal 名写进各自回滚日志尾部，最后删除 super-journal 文件 —— 删除动作就是整笔多文件事务的原子性提交点。
+
+场景一：ATTACH 两个数据库，写两边之后 COMMIT —— 两个库的回滚日志都要进一个 super-journal。
+
+场景二：提交到一半崩溃 —— 恢复时发现 super-journal 还在，各库据此回滚。
+
+场景三：savepoint（SAVEPOINT）—— pager 的 savepoint 开关决定哪些页进子日志。
+
+这一页讲三件事：命名历史与三条不变式（机制）、vdbeCommit 的提交编排（实现）、以及 savepoint 与同步级别的边界（取舍）。
+
 在 SQLite 的现行源码里，跨文件原子提交由 **super-journal（超级日志）** 承担：多文件写事务提交时，`vdbeCommit` 把参与事务的各个库的**回滚日志文件名**逐个写进一个 super-journal 文件并同步该文件，然后逐库调用 `sqlite3BtreeCommitPhaseOne(pBt, zSuper)` 把 super-journal 名写进各自的回滚日志尾部，最后**删除 super-journal 文件**——删除动作就是整笔多文件事务的原子性提交点。pager 层对应的是 `sqlite3PagerSavepoint` / `sqlite3PagerOpenSavepoint` 这一对 savepoint 开关（决定哪些页进入子日志与主日志、从而决定回滚粒度），以及 `sqlite3PagerSetFlags` 决定的同步级别（决定主日志与主库文件的落盘强度）。
+
+## 先讲个场景
+
+### 为什么需要 super-journal
+
+ATTACH 之后一条 COMMIT 要原子地作用到多个数据库文件。若只写各自的回滚日志，提交时「谁是老大」无法判定：崩溃后恢复搞不清各库是否一起提交。super-journal 就是这个「老大」—— 它列出所有参与库的回滚日志名；删掉它就宣告「全部结束」。
+
+### 删除就是提交点
+
+super-journal 文件被删除的那一刻，所有子日志都成了「可以安全终结」的 —— 这正是「原子提交」的含义。所以真正不可逆的动作是这个删除，而不是任何一次写。
+
+### 场景四：崩溃后恢复打开库
+
+进程在 COMMIT 半途崩溃。下次打开某个库时，pager 发现目录里有个回滚日志（journal）—— 读它的尾部得到 super-journal 名，再检查那个文件还存在 —— 在，说明这个事务没提交完，于是按日志回滚。
+
+### 场景五：PERSIST / TRUNCATE 的差别
+
+DELETE 模式提交后删掉日志；PERSIST 把日志头部保留（不必重建）；TRUNCATE 把日志截断为 0 —— 三种收尾都遵循同一套 super-journal 规则。
+
+## 数据结构长什么样
+
+三条不变式：每个参与库的回滚日志尾部都记着同一个 super-journal 名（writeSuperJournal 写）；只要 super-journal 文件还在磁盘上，各库就都处于可回滚状态（pager_playback 回放前先 readSuperJournal，再用 sqlite3OsAccess 确认文件存在与否 —— 不存在则不是 hot journal）；super-journal 只在所有子日志都回滚完毕后才能删（pager_delsuper 逐个检查是否仍指向它）。
+
+命名：master_journal / zMaster / MasterJournal 在 src/ 下无命中 —— 现行机制叫 super-journal，符号 writeSuperJournal、readSuperJournal、pagerIsSuperJrnlName、freeSuperJournal、pager_delsuper。SQLITE_OPEN_MASTER_JOURNAL 只在 sqlite.h.in 作为 VFS 遗留标志（0x00004000）。
+
+### super-journal 文件的格式
+
+它是一行一行的文本：每行是一个子日志的完整路径（文件名），末尾一个空行 —— 这样 pager_delsuper 能逐行读出每个子日志名逐个检查。
+
+### 回滚日志尾部的 super-journal 名字段
+
+每个参与库的回滚日志文件末尾都追加了所指向的 super-journal 名（末尾带空字符的字符串）。这是「这个日志属于哪个 super-journal」的标记 —— 读日志时靠它判断「是否 hot」。
+
+### aMJNeeded 静态表与 JournalMode 枚举
+
+aMJNeeded[] 逐项对应 PAGER_JOURNALMODE_*：DELETE=0→1、PERSIST=1→1、OFF=2→0、TRUNCATE=3→1 …（WAL/MEMORY 亦然）。值 1 表示该模式需要 super-journal。
+
+### Pager 与 Sqlite3 的关系
+
+Pager 是每个数据库文件一个（pPager->zJournal 是它的回滚日志名）。super-journal 只在少数场景（多库提交）才创建 —— 单个库提交时不涉及。
+
+### Sqlite3 与 aDb 数组
+
+每个连接（sqlite3）有一个 aDb[]（附加库数组）：aDb[0] 是主库 main，其余是 ATTACH 进来的库。vdbeCommit 遍历 aDb[] 收集每个库的 pBt（含它的回滚日志名）走一遍。
+
+### super-journal 的文件名
+
+vdbeCommit 生成的临时名在主库所在目录 —— 保证同一个目录下唯一。删除它发生在提交的最后一步。
+
+### pager_playback 与 hot journal
+
+「hot journal」的定义：一个库目录里存在回滚日志、且它的尾部指向的 super-journal 不存在（或日志是完整的）。pager_playback 用 readSuperJournal 读尾部、用 sqlite3OsAccess 查存在性，确认后按日志回滚。
+
+### 回滚日志头部的格式
+
+回滚日志（journal）有固定头部（魔数、页数、页大小等），之后是「旧的页」记录 —— pager_playback 按头部知道怎么回放。super-journal 只是另附的尾缀名字。
+
+### zSuperJrnl 这个字段
+
+Pager 结构上有个字段保存当前 super-journal 名 —— 用于知道「本库的日志与哪个 super-journal 关联」。
+
+### VFS 底线：xDelete/xSync
+
+super-journal 的创建、同步、删除最终都通过 VFS 的接口（xDelete/xSync/xOpen）落到文件系统 —— 这些接口是否真的同步，决定了崩溃安全。
+
+### super-journal 的名字从哪里来
+
+vdbeCommit 生成一个临时名（基于主库目录 + 唯一后缀），传给每个库的 CommitPhaseOne。所以各库日志尾部写的是同一个字符串 —— 这就是「它们属于一起」的凭据。
+
+### 三种需要它的日志模式
+
+DELETE / PERSIST / TRUNCATE 是传统回滚日志的三种收尾方式（删掉、保留头部、截断），都需要 super-journal 做多库协调；WAL/MEMORY/OFF 不需要。
+
+## 一次操作里数据怎么变
+
+vdbeCommit 里有个静态表 aMJNeeded[]，按 journalMode 枚举值决定是否需要 super-journal：DELETE(0)=1、PERSIST(1)=1、OFF(2)=0、TRUNCATE(3)=1 …
+
+提交编排：写 super-journal 文件（列出各库回滚日志名）并同步 → 逐库 sqlite3BtreeCommitPhaseOne(pBt, zSuper) 把 super-journal 名写进各库回滚日志尾部 → 删除 super-journal 文件。删除即提交点。
+
+回放：pager_playback 先 readSuperJournal 读出日志尾部记录的 super-journal 名，检查该文件是否还存在；不存在说明不是 hot journal。
+
+### 一次 COMMIT 的 super-journal 生命周期
+
+写到一半：create super-journal（写各库回滚日志名）→ 同步 → 逐库写日志尾部 → 删除。
+
+### 一次崩溃恢复
+
+恢复时打开某库看到有回滚日志 → 读尾部得到 super-journal 名 → 检查它是否还在 → 在就按它的内容逐个回滚参与库；不在则这个日志不是 hot journal（已提交）。
+
+### 一次「多库但没有 super-journal」
+
+若 journalMode 是 OFF/WAL/MEMORY，aMJNeeded 为 0 —— 不需要 super-journal，多库提交不保证跨文件原子性（WAL 模式下多库是有限制的）。
+
+### 一次「写 super-journal」的内容
+
+writeSuperJournal 把每个参与库的 zJournal（回滚日志文件路径）逐行写入 super-journal 文件，然后 fsync 它。
+
+### 一次「写回滚日志尾部」
+
+sqlite3BtreeCommitPhaseOne(pBt, zSuper) → pager 的 CommitPhaseOne 把 zSuper（super-journal 名）追加到日志文件末尾并同步，这是各库「已参与本次提交」的记录。
+
+### 一次「删除 super-journal」
+
+pager_delsuper 遍历 super-journal 里的每个子日志名，逐个打开并检查它是否仍指向本 super-journal —— 只要有一个还指向就不删（说明还有库没回滚完）。全都不再指向才删除。
+
+### 一次「提交失败」
+
+若某库的 PhaseOne 失败：super-journal 还在，别的库的日志也还在 → 恢复时会按 super-journal 回滚所有参与库，回到一致状态。
+
+### 一次「单库提交」的对照
+
+单库事务：创建自己的回滚日志 → 写 → 同步 → 删除日志 —— 没有 super-journal，因为不需要协调别的库。
+
+### 一次「恢复顺序」
+
+恢复时打开某库：发现回滚日志 → readSuperJournal 得名字 → sqlite3OsAccess 检查它在不在 → 在 → 读取它列出的各库日志 → 逐个回滚。
+
+### 一次「回滚完之后」
+
+各库回滚完，它们的日志被截断/删除 → super-journal 不再被任何日志引用 → pager_delsuper 此时才能安全删除它。
+
+## 边界与常见误解
+
+职责反转：从「master journal 记录主库文件名」到「super-journal 记录各库回滚日志名」—— 删除主日志的语义从「主库已提交」变成「所有子日志都可以安全终结」，把原子性边界从「数据落库」后移到「日志终结」，与 G03 的两段式提交一致。
+
+pager 层两个开关：sqlite3PagerSavepoint / sqlite3PagerOpenSavepoint 决定哪些页进子日志与主日志（回滚粒度）；sqlite3PagerSetFlags 决定同步级别（主日志与主库文件的落盘强度）。
+
+只对回滚日志模式（DELETE/PERSIST/TRUNCATE）需要；OFF、WAL、MEMORY 不需要 super-journal。
+
+- super-journal 与普通回滚日志不是一回事
+
+回滚日志（journal）是每个库一份的回滚记录；super-journal 只记录「哪些库的回滚日志属于这次提交」。二者名字相近但角色不同。
+
+- 只有单库提交时没有 super-journal
+
+正常单库事务不需要它 —— 只有多库（ATTACH）提交才建。所以「没看到 super-journal 文件」不代表没提交。
+
+- 与 WAL 的关系
+
+WAL 模式不用 super-journal（自己的帧日志机制）；多库 WAL 事务有额外限制。
+
+- 命名遗留只是名字
+
+SQLITE_OPEN_MASTER_JOURNAL（0x00004000）今天只在 VFS 打开文件时被保留 —— 不再有对应的主日志实现。看到 VFSSTAT_MASTERJRNL 也只是统计归类。
+
+- super-journal 的失败语义
+
+写 super-journal 或同步失败 → 提交可放弃并回滚；删 super-journal 失败 → 事务不能声称已提交（下次恢复时按 hot journal 处理）。
+
+- 与两段式提交的关系
+
+G03 的 pager 提交分两阶段（PhaseOne 刷盘 / PhaseTwo 终结）；super-journal 的删除发生在所有库的 PhaseOne 之后 —— 它是「多库 PhaseTwo」的协调者。
 
 ## 机制是什么
 
