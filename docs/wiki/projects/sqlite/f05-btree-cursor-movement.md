@@ -2,7 +2,7 @@
 project: sqlite
 feature: btree-cursor-movement
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/btree.c
     symbols: [sqlite3BtreeNext, sqlite3BtreePrevious, sqlite3BtreeFirst, sqlite3BtreeLast, sqlite3BtreeEof]
@@ -10,9 +10,171 @@ refs:
 
 # B-tree 游标移动
 
+<figure class="wiki-viz" data-viz="sqlite-f05-btree-cursor-movement" data-kind="flow-chart" data-title="SQLite B-tree 游标移动：页内快路径与跨页慢路径"></figure>
+
 ## 一句话职责
 
+SELECT * FROM t 扫表时，游标先从 First 到最左叶单元，然后每出一行就调一次 Next。Next 在常见情形里只把当前页的单元下标 ix 加一；到了页尾则要「上溯到某个还有下一单元的祖先页，再下沉到那棵子树的最左叶子」。Previous 与 First/Last 是镜像的一套。
+
+场景一：同一页内走下一行。Next 只改 ix，不碰页栈 —— 这是绝大多数扫描步走的路。
+
+场景二：到页尾。要跨页：moveToParent 上溯到父页、父页也到末尾就继续上溯，直到某层还有下一个单元，然后 moveToLeftmost 下沉到它下面最左叶子。
+
+场景三：向右查下一个单元要用到的孩子指针在页头（hdrOffset+8），向左要用单元自己的前 4 字节 —— 这就是「方向不对称」。
+
+这一页讲三件事：BtCursor 是页栈加下标（机制）、快路径与慢路径（实现）、以及空树/EOF 的边界（取舍）。
+
 `sqlite3BtreeNext` / `sqlite3BtreePrevious` 负责把游标沿 B-tree 的叶子链前后移动一格（跨页时逐级上溯父页再下沉子页），`sqlite3BtreeFirst` / `sqlite3BtreeLast` 负责把游标定位到整棵树的最左 / 最右叶子单元，`sqlite3BtreeEof` 负责回答「游标当前是否已不在有效条目上」。
+
+## 先讲个场景
+
+### 为什么游标是「页栈」而不是指针
+
+扫描时游标要在「当前页的最后一项之后」跳到「下一个叶子的第一项」；如果只存「下一页的指针」，跳回去（Previous）就要往前找。存一整条从根到当前页的路径，向前向后都能走。这就是「页栈 + 下标」的由来。
+
+### 游标与扫描的契约
+
+VDBE 的 OP_Rewind 把游标定位到 First（结果 0 表示空表）；然后每次 OP_Next 调 sqlite3BtreeNext 并跳回循环顶部。Last/Previous 用于逆序扫描。
+
+### 场景四：反向扫描
+
+ORDER BY id DESC 里 VDBE 用 Last 定位到最右叶子、然后反复调 Previous。Previous 与 Next 走一条镜像的路，但方向不对称：页头最右孩子与单元里的左孩子各在不同的位置。
+
+### 场景五：查完一页跳下一页
+
+一个叶页的单元扫完之后，Next 的慢路径 moveToParent 上溯到父页，看看父页还有没有下一个单元，有就 moveToLeftmost 下沉到下一子树的最左叶子 —— 这就是「跨页」全貌。
+
+### 场景六：空表
+
+表里一行都没有时，First 汇报「没有第一行」（*pRes=1），游标 eState 是 CURSOR_INVALID，Eof 恒真。空表上任何 Next/Previous 也都立刻返回 —— 不用走那条慢路径。
+
+## 数据结构长什么样
+
+BtCursor 是一个「页栈 + 单元下标」的结构：pPage 指向当前页（MemPage），ix 是当前页内单元下标（u16）；apPage[] 与 aiIdx[] 是从根页到当前页的祖先页栈与每层下标。eState 取 CURSOR_VALID 才算「有效条目上」。
+
+MemPage 描述一个页：aData 页字节区、hdrOffset（页 1 的页头偏移是 100）、nCell、leaf/intKeyLeaf 标志、nFree 等。游标移动要靠这些字段算「本页还有没有下一个单元」。
+
+Page 栈的构造在 moveToRoot/moveToChild 里：每下沉一层压一格（记录页与下标），上溯时弹一格。
+
+边界：本页不负责「定位到某个键」（F06 btree-search 负责），也不负责页缓存的引用计数（I 组）。
+
+### MemPage 里读的字段
+
+aData（页字节区）、hdrOffset（页 1 的页头偏移是 100）、nCell（单元数）、leaf（是不是叶子页）、intKeyLeaf（整数键表叶）、aCellIdx（单元偏移数组）。移动时判断「还有没有下一个单元」就是比 ix+1 与 nCell。
+
+### curFlags：慢路径要清掉的缓存
+
+BTCF_ValidNKey（info.nKey 有效）、BTCF_ValidOvfl（溢出指针有效）、BTCF_AtLast（已在最后一格）、BTCF_Multiple（来自 not-NULL 索引扫描）。页内移动只改 ix 但缓存要清空；慢路径上有效值的缓存也会被清。
+
+### CellInfo 与 getCellInfo
+
+info 是 CellInfo：nKey（rowid 或键值缓存）、nSize、nPayload、nLocal、nZero、aiOvfl 等。移动到一个新单元之后要被「getCellInfo」重算（读当前的 cell 的头部）。
+
+### apPage 页栈的容量
+
+apPage[] 与 aiIdx[] 在 BtCursor 里各是定长数组，长度覆盖树高（如 SQLITE_N_MAX_DEPTH）。每层记录页指针与下标；上溯时把栈顶弹出即可。
+
+### 内部页的孩子指针两种取法
+
+向左：findCell(pPage, idx) 返回单元地址，前 4 字节就是左孩子页号。向右：get4byte(&pPage->aData[pPage->hdrOffset+8]) 取页头的最右孩子 —— 它不在任何单元里。这就是「方向不对称」的物理原因：K 个分隔单元只有 K 个左孩子指针，第 K+1 个（最右）放在页头。
+
+### 单元下标 ix 与单元偏移
+
+ix 是单元在页内的序号（0..nCell-1），不是字节偏移。真正的字节位置要从 aCellIdx 里取（每单元 2 或 4 字节的偏移）。查询某个单元的内容要先 findCell(pPage, ix)。
+
+### btree.h 导出的移动 API
+
+sqlite3BtreeFirst、sqlite3BtreeLast、sqlite3BtreeNext、sqlite3BtreePrevious、sqlite3BtreeEof —— 这五个是 btree.h 里对 VDBE 暴露的「移动」接口。sqlite3BtreeMoveto 是定位（F06），在它之上还有 sqlite3BtreeCursorState 这些状态查询。
+
+### 栈上每格存的东西
+
+apPage 的一格是一个 MemPage*（当前页），aiIdx 的一格是 u16（该层选中的单元下标）。整栈就是「从根到叶的那一条路径」—— 这正是 Previous 能原路退回、Next 能一路往下的原因。
+
+### 游标上一个「当前单元」要存哪些缓存
+
+除了 pPage 与 ix，游标还有 CellInfo（nKey/nSize/nPayload/nLocal/nZero/aiOvfl）与 curFlags（BTCF_ValidNKey、BTCF_ValidOvfl…）。移动后这些缓存会失效所以要清掉，否则读数据会用到过时的键值或溢出指针。
+
+## 一次操作里数据怎么变
+
+一次 sqlite3BtreeNext(pCur)：① 若 eState 不是 CURSOR_VALID 可直接返回；② 若 ix+1 < nCell：ix++，清掉 curFlags（.ValidNKey 等）返回 —— 快路径。③ 否则调慢路径 btreeNext（SQLITE_NOINLINE）：把当前页的上行/下行路径走一遍。④ 滑到某页之后还要重新计算该页的 nCell，再设置 ix。
+
+一次 btreeNext 的跨页：找父层（moveToParent）；如父页当前下标还有下一个单元，上升时 incremented 然后 moveToLeftmost 从那一层往下。到根都没有则 EOF。
+
+一次 sqlite3BtreePrevious：对称。越过页首时上溯，进入对应子树的最右叶（moveToRightmost）。
+
+一次 First / Last：先 moveToRoot（把栈清回根页），然后 moveToLeftmost 或 moveToRightmost。遇到 SQLITE_EMPTY 时把 *pRes 置 1 返回 OK。
+
+一次 Eof：return (CURSOR_VALID != pCur->eState) —— 只要不是 VALID 就算到末尾/开头。
+
+### 一次页内下一步的细节
+
+sqlite3BtreeNext 的代码路径：if( pCur->ix+1 < pPage->nCell ){ pCur->ix++; 清缓存; return SQLITE_OK; } —— 这是最常见的一步。整个过程不访问页缓存管理器、不加锁 —— 全在游标自己的字段上动。
+
+### 一次跨页的步骤
+
+btreeNext 里：调 moveToParent（弹栈）；检查父页的下一个单元：有就 moveToLeftmost；没有继续上溯；到根还没有 → CURSOR_INVALID。路径上的每个新页都要 getCellInfo 和小 authcheck。
+
+### 一次 btreePrevious 的样子
+
+与 Next 对称但方向相反：越过页首时 moveToParent 上溯；如果父层下标 > 0，进入对应子树的 moveToRightmost；否则继续上溯。
+
+### 一次 First / Last 的细节
+
+sqlite3BtreeFirst：moveToRoot 之后 moveToLeftmost；空表 moveToRoot 返回 SQLITE_EMPTY → *pRes=1 返回 OK。sqlite3BtreeLast 镜像。moveToLeftmost 与 moveToRightmost 的差别在「从哪开始找」——见机制段。
+
+### 一次空表上的移动
+
+空表时（根页是叶页且 nCell==0）moveToRoot 返回 SQLITE_EMPTY，eState 是 CURSOR_INVALID；之后任何 Next/Previous 都会在开头就返回（不进入慢路径）。Eof 直接返回真。
+
+### 一次 moveToLeftmost 的下沉
+
+从当前单元的左孩子进入，再循环取该页第 0 个单元的左孩子……直到叶页，然后 ix 设为 0 并 getCellInfo。如果某页是叶页就直接停在它的第 0 个单元。子页号从 findCell(pPage, idx) 的前 4 字节读。
+
+### 一次 moveToRightmost 的下沉
+
+取页头的最右孩子（hdrOffset+8 处的 4 字节），下沉后 ix 设为 pPage->nCell —— 因为「最右」在内部页上是「所有单元之后」的位置，叶页上也类似。这个 ix 的设定是 moveToRightmost 独有的。
+
+### 一次渐进到慢路径的判定
+
+入口先做 eState 检查（VALID 才继续），然后看本页是否还有下一个单元（ix+1 < nCell），没有才调慢路径。这就是「快路径只是把 aiIdx +1」这句话的字面意思。
+
+## 边界与常见误解
+
+不负责「按键定位」（F06）、不负责页缓存引用（I 组）。
+
+边界：Previous 的实现不是 Next 的镜像 —— 方向不对称来自内部页的布局（K 个分隔单元加 K+1 个孩子）。
+
+- 本页不管什么
+
+按键定位（F06 btree-search）、页缓存引用（I 组）不在本页。
+
+- Next 与 Previous 不是镜像
+
+方向不对称：页头 hdrOffset+8 存最右孩子；某个单元的左孩子在该单元的前 4 字节里。找出这条路是两个函数各自的。
+
+- EOF 的判据不在 ix 上
+
+sqlite3BtreeEof 只看 eState 是否 CURSOR_VALID；ix 的值在 EOF 时无意义。
+
+- 删除/插入后游标的失效
+
+页面重组（balance）会挪动单元 —— 所以游标必须重定位（saveCursorPosition / restoreCursorPosition）。本页只讲移动本身。
+
+### 游标与排序
+
+扫描的次序由树结构决定：B-tree 的叶子链按主键升序。Next 总是走到「大一点」的记录；Previous 相反。这决定了 ORDER BY 可以直接用树序（无排序步骤）。
+
+### 不同键的树，Next 的代价不同
+
+整数键表（rowid）与记录键索引的移动路径相同，但 getCellInfo 里解 keys 的方式不同：前者解 rowid 的 varint，后者解整个记录头。
+
+### 游标何时的 eState 会变
+
+moveToRoot（没有行）、close、定位失败……都会把 eState 改成 CURSOR_INVALID。在这些之后判定 Eof 为真 —— 这就是「Eof 只看状态」的意图。
+
+### NOINLINE 与热路径
+
+btreeNext 标记为 SQLITE_NOINLINE：编译器不把慢路径内联进 sqlite3BtreeNext。热路径于是很小、指令缓存友好 —— 这是性能考量的直接体现。
 
 ## 机制是什么
 

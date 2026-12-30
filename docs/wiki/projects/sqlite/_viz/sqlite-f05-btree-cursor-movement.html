@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SQLite B-tree 游标移动：页内快路径与跨页慢路径</title>
+<!-- viz: project=sqlite feature: btree-cursor-movement
+ source: src/btree.c#sqlite3BtreeNext
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">SQLITE / BTREE / CURSOR</div>
+<h1>游标移动：页内改下标，跨页上溯再下沉</h1>
+<p class="sub">sqlite3BtreeNext 是薄封装：常见情形只把 aiIdx 递增一；需要跨页时调 SQLITE_NOINLINE 的 btreeNext 慢路径 —— 上溯到还有下一个单元的祖先，再下沉到最左叶子。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {t:'1. BtCursor 是「页栈 + 单元下标」，不是指针',c:['pPage：当前所在页（MemPage）；ix：当前页内单元下标（u16）','apPage[] / aiIdx[]：从根页到当前页的祖先页栈与每层下标','eState：CURSOR_VALID 才算「有效条目上」'],mid:'页内移动只改 ix，不碰页栈 —— 这是绝大多数扫描步走的路',foot:'跨页移动必须沿页栈上行或下行',n:'btreeInt.h 里 BtCursor 的字段就是这三样 + 页号/键缓存（info）'},
+ {t:'2. 一个薄封装 + 一个 SQLITE_NOINLINE 慢路径',c:['sqlite3BtreeNext ↔ btreeNext；sqlite3BtreePrevious ↔ btreePrevious','薄封装把「把 aiIdx 增量到当前页下一单元」这个常见情形直做','需要到别的页或恢复游标时，调较慢的 btreeNext()/btreePrevious() 辅助例程'],mid:'两个函数分开，是为了让快路径短到只剩几条指令',foot:'注释原文：主入口 sqlite3BtreeNext 做了这个优化，辅助例程处理其余',n:'NOINLINE 让编译器不把慢路径内联进热路径 —— 对代码体积与指令缓存都有好处'},
+ {t:'3. 跨页：上溯与下沉，方向不对称',c:['向前越过叶页末尾：moveToParent 上溯，某层还有下一单元就从那层下沉到最左叶子','向后越过叶页开头：上溯后进入对应子树的最右叶子','向左走用 findCell(pPage, idx) 取单元里的左孩子页号；向右走取页头 hdrOffset+8 的最右孩子'],mid:'内部页 K 个分隔单元 + K+1 个孩子：左右查孩子指针的位置本来就不同',foot:'「方向不对称」是 B-tree 结构本身决定的，不是实现随意',n:'btreeNext 与 btreePrevious 里那两行就是这种不对称的直接体现'},
+ {t:'4. First / Last / Eof',c:['sqlite3BtreeFirst / Last 不走增量：回根页再一路下沉到最左/最右叶','moveToLeftmost 从「当前指着的单元的左孩子」开始；moveToRightmost 直接取页头最右孩子并把 ix 设为 nCell','空树：moveToRoot 置 CURSOR_INVALID 返回 SQLITE_EMPTY；First/Last 翻成 *pRes=1 返回 OK'],mid:'sqlite3BtreeEof：return (CURSOR_VALID != pCur->eState) —— 极简判据',foot:'空树时第一个单元不存在：ix 未定义，eState 是 INVALID',n:'注释写明 moveToLeftmost 与 moveToRightmost 的差别 —— 容易被忽略的一处'}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
