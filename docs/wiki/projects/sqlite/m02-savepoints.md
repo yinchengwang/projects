@@ -2,7 +2,7 @@
 project: sqlite
 feature: savepoints
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/main.c
     symbols: [sqlite3CloseSavepoints]
@@ -12,9 +12,124 @@ refs:
 
 # 保存点
 
+<figure class="wiki-viz" data-viz="sqlite-m02-savepoints" data-kind="flow-chart" data-title="SQLite 保存点：Savepoint 链表、子日志与三层状态"></figure>
+
 ## 一句话职责
 
+SAVEPOINT name 在自动提交模式下等价于开启一个延迟事务（db->autoCommit 清零）；在显式事务中只是往 Savepoint 链表上再压一层标记。ROLLBACK TO name 撤销该点之后的所有写入而外层事务继续存活，RELEASE name 把这个点及之上的点弹出合并。
+
+场景一：脚本里先 SAVEPOINT sp1，做一批更新，出错时 ROLLBACK TO sp1 再重试 —— 外层事务不受影响。
+
+场景二：嵌套保存点。SAVEPOINT a 之内再 SAVEPOINT b；ROLLBACK TO a 会把 b 之后的写入也一并撤销（因为 b 的点在 a 之后）。
+
+场景三：一条 SQL 语句失败，只想撤销这条语句本身 —— 这是匿名保存点（BtreeBeginStmt）干的事，序号大于所有显式保存点。
+
+这一页讲三件事：三层状态怎么对应（机制）、三条语句编译成什么指令（实现）、还有哪些东西保存点管不到（边界）。
+
 保存点是 SQLite 在单个连接上提供的**具名、可嵌套的事务内标记**：用 `SAVEPOINT` 建立、`RELEASE` 合并、`ROLLBACK TO` 回退到该标记，标记以下的写入被撤销，而外层事务本身继续存活。
+
+## 先讲个场景
+
+### 为什么保存点要分成三层记
+
+因为三条语句在不同层的语义不一样：SAVEPOINT 建的是嵌套层次，由连接层 sqlite3 的 pSavepoint 链表记录；而回退要撤销的是写入对数据库文件的影响，由 pager 的 aSavepoint 与子日志处理；中间的 VDBE 只负责把「保存点这个名字」变成一个编译期的数值（要回退到第几层）。三层各管一段，正是「保存点是事务的嵌套层次」这句话的落地方式。
+
+### 保存点与 SAVEPOINT 语句的对应
+
+所有显式保存点都从 sqlite3Savepoint 这个编译入口走；而「一条语句失败就撤掉这条语句」的匿名保存点是 BtreeBeginStmt 建出来的，它不在 pSavepoint 链上 —— 它的序号比所有显式保存点都大，所以语句失败的回滚不会顺带撤掉外层的保存点。
+
+### 场景四：一次 ROLLBACK TO 之后还想再回滚一次
+
+回滚到一个保存点并不把它消费掉：该保存点本身继续留在链表上，可以对着它再 ROLLBACK TO 一次；而它之上的点全部消失，想继续嵌套就得重新 SAVEPOINT。这就是「保存点是标记而不是快照栈」的直接体现。
+
+## 数据结构长什么样
+
+保存点在三层各留一份状态。连接层：sqlite3 的 pSavepoint（活跃保存点链表头是最近打开的）、nSavepoint、nStatement、isTransactionSavepoint；VDBE 层：struct Savepoint 的 zName、nDeferredCons、nDeferredImmCons、pNext，以及 SAVEPOINT_BEGIN/RELEASE/ROLLBACK 三个 opcode 常量；Btree/pager 层：每个数据库文件各持一套 Pager.aSavepoint 数组与 nSavepoint 计数。
+
+结构 Savepoint 的 pNext 是父指针，形成一条嵌套链。zName 以 NUL 结尾。两个外键计数字段保存「该保存点建立时已经积累的延迟违例数」，回退时把它们还原到该值。
+
+边界（依据页面清单条目）：本页负责保存点的建立、释放与回滚到保存点时的语句级撤销；不负责 WAL 模式的帧截断（H05），也不负责分页器层的保存点（G05）。
+
+### struct Savepoint 的六个字段
+
+src/sqliteInt.h 的 struct Savepoint：zName（名字，NUL 结尾）；nDeferredCons 与 nDeferredImmCons（两个外键违例计数，回退时还原）；pNext 指向父保存点；另外还有与语句级子事务关联的计数字段。链表的方向是「头 = 最近打开的」，所以新 SAVEPOINT 往头插，查找按头往尾匹配最近的同名点。
+
+### pager 的 aSavepoint 与子日志页
+
+每个 Pager 有一个 aSavepoint 数组（大小 SQLITE_MAX_SAVEPOINT —— 定义在 sqliteInt.h 的保存点上限宏）与 nSavepoint 计数。回滚时要逐级释放子日志：对每个被撤销的保存点，先把该层的原始页内容写回文件，再丢弃这一段子日志。调试时可以在 Pager 上看到 nSavepoint 与 aSavepoint 的对应关系。
+
+### 三条 SQL 编译成什么 VDBE 指令
+
+三条语句各自编译成一条 VDBE 指令（保存点 opcode 带一个操作类型参数：BEGIN/RELEASE/ROLLBACK），而不是一组 SQL 级操作。这说明保存点在 SQL Server/MySQL 里是「语句」，在 SQLite 里则是一条字节码 —— 执行时由虚拟机在一个地方处理。
+
+### 标志与计数
+
+db->nSavepoint 记录非事务型保存点数量；db->nStatement 是正在进行的语句级子事务数（递归计数）；db->isTransactionSavepoint 标记「最外层是事务级保存点」。这三个字段先于链表存在，链表每压一个节点，计数加一；弹出时减一。
+
+### 三层状态之间的映射关系
+
+连接层的 nSavepoint 是「显式保存点层数」，db->nStatement 是「语句级子事务数」，pager 层的 nSavepoint 则把前者镜像下来。回退时三层要一起对齐：VDBE 先告诉 pager 回退到第几层，pager 写回旧页并调 nSavepoint，最后连接层弹出链表节点并还原外键计数。任何一层落单都会让下一句 SAVEPOINT/RELEASE 找不到位置。
+
+### 保存点序号与指令参数
+
+VDBE 的保存点指令带一个「目标层数」参数：ROLLBACK TO 要把 nSavepoint 还原到某个值，RELEASE 要把子事务数还原到某个值。这个数值在编译期就算出来并写进指令；lya 层运行时只是把当前计数与目标值比较。这也是为什么保存点的嵌套深度必须按「编译时看到的上下文」来算：同一个文件里两个不同的 SAVEPOINT 语句各编出各自的数值。
+
+## 一次操作里数据怎么变
+
+SAVEPOINT name：sqlite3Savepoint 往链表头压节点，记录当前外键延迟违例计数到 nDeferredCons / nDeferredImmCons；若这是最外层且库处于自动提交，则 db->autoCommit 清零、开启延迟事务，同时把该层标记为事务级保存点（isTransactionSavepoint）。
+
+RELEASE name：把该保存点及链上比它更新的节点逐个弹出 —— 释放语句级子事务会把 jrnl 里的保存点序号也一起释放；外键计数合并到父层（父层的 nDeferredCons 取较大者）。
+
+ROLLBACK name：Btree/pager 层用子日志（sub-journal）把该保存点之后的旧页写回，然后撤掉「当前子事务」—— 匿名保存点被关掉，显式保存点保留；同时把 pSavepoint 链上位于该点之上的节点弹出。外层的 autoCommit 保持不变，事务继续。
+
+一次 ROLLBACK TO 拿到的不是一份行的拷贝，而是页级别的旧内容：子日志里每一条是一项被改过的原始页；回退时逐条写回。这也解释了为什么保存点会显著增加磁盘写入量。
+
+### 一次 ROLLBACK TO name 的分步
+
+1. 找到名为 name 的保存点（链表从最近打开的开始，等于从头往尾找）；
+2. 释放该点之上所有匿名/显式保存点的子日志；
+3. 把子日志里的原始页按页号写回；
+4. 把链表上比该点更新的节点弹出（该点本身保留）；
+5. 还原因外键计数、清空 pager 的保存点计数到该点为止。
+
+### 一次 RELEASE name 的分步
+
+RELEASE 和 ROLLBACK TO 的区别是：RELEASE 不写回任何页，只是把该点及之上的节点弹出合并 —— 这一段的改动正式归并进外层事务。外键违例计数向父层归并（取较大值）。所以 RELEASE 之后不能再回滚到这个名字；忙碌日志里那一段也可以丢弃了。
+
+### 一次 SAVEPOINT name 的分步
+
+1. 在连接层查重名 —— 不要求唯一（最近匹配）；
+2. 分配 Savepoint 节点，记下当前 nDeferredCons 与 nDeferredImmCons；
+3. 若处于自动提交且为最外层，则开延迟事务：autoCommit 清零、事务对象初始化；
+4. 在 pager 层把 nSavepoint 加一、把该槽位的「已写页起点计数」记下（记录从这里之后的页写入都属于这个保存点）。
+
+## 边界与常见误解
+
+保存点不是独立机制，而是普通事务的嵌套层次。它不改变事务的持久化语义 —— 事务内的所有写入仍是一份整体；COMMIT 只提交最外层。
+
+- 保存点不是独立机制
+
+它是普通事务的嵌套层次：COMMIT 只最外层才真正提交，保存点本身不产生持久化。
+
+- ROLLBACK TO 之外还有 ROLLBACK
+
+SQLite 支持 ROLLBACK [TO name]；不带 TO 的是整事务回滚，保存点随之全部消失。注意语法上 savepoint 名是标识符，大小写敏感匹配。
+
+- 保存点在 WAL 模式下的代价
+
+WAL 模式里回滚用「帧截断」，子日志在 WAL 上要靠 wal 自己的撤销帧；因此 WAL 下的回退行为归 H05 页讲，本页只讲连接层的保存点状态。
+
+- ROLLBACK TO 之后不能只靠名字续接
+
+回滚到一个保存点后，该点之上的保存点都没了；如果回滚后又想继续，需要重新 SAVEPOINT。而该保存点本身还在 —— 可以再次 ROLLBACK TO 它。
+
+- 保存点的别名
+
+SQLite 里 SAVEPOINT / RELEASE / ROLLBACK TO 三种名字里，RELEASE 的保存点关键字可省。文档里说清这些写法可以避免「我以为 SQL 语法错」。
+
+- 保存点与 WAL / journal 的关系
+
+显式保存点本身不依赖 journal 模式：ROLLBACK TO 在 delete 日志模式下靠子日志、在 WAL 下靠 WAL 帧；这部分被 H05 与 G03/G05 页覆盖，本页只描述连接层状态。
 
 ## 机制是什么
 

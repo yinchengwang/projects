@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SQLite 保存点：Savepoint 链表、子日志与三层状态</title>
+<!-- viz: project=sqlite feature: savepoints
+ source: src/main.c#sqlite3CloseSavepoints
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">SQLITE / SAVEPOINT / TRANSACTION</div>
+<h1>保存点：事务的嵌套层次，三层各存一份状态</h1>
+<p class="sub">SAVEPOINT 在自动提交模式下开启延迟事务，在显式事务里只压一层标记；连接层的 Savepoint 链表、VDBE 的 opcode、pager 的 aSavepoint 各管一段。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {t:'1. 三层状态：连接、VDBE、pager',c:['连接层 sqlite3：pSavepoint 链表（头是最近打开）、nSavepoint、nStatement、isTransactionSavepoint','VDBE 层 struct Savepoint：zName、nDeferredCons、nDeferredImmCons、pNext；三个 opcode 常量钉死 0/1/2','Btree/pager 层：每个数据库文件各持 aSavepoint 数组与 nSavepoint 计数'],mid:'三层各管一段：连接层管嵌套与名字，pager 层管文件级子日志',foot:'语句级撤销用匿名保存点（sqlite3BtreeBeginStmt），序号大于所有显式保存点',n:'Savepoint 结构在 sqliteInt.h；isTransactionSavepoint 为真表示最外层是事务级保存点'},
+ {t:'2. 三条语句归一到一个入口',c:['SAVEPOINT nm → sqlite3Savepoint(pParse, SAVEPOINT_BEGIN, &X)','RELEASE savepoint_opt nm → sqlite3Savepoint(..., SAVEPOINT_RELEASE, &X)：两种拼写都合法','ROLLBACK TO nm → sqlite3Savepoint(..., SAVEPOINT_ROLLBACK, &X)'],mid:'语法在 parse.y，编译成一条 VDBE 保存点指令，由 build.c 的 sqlite3Savepoint 生成',foot:'ROLLBACK（不带 TO）是整事务回滚，不是保存点回滚',n:'build.c 有编译期断言把 BEGIN/RELEASE/ROLLBACK 三个常量钉死为 0/1/2，与 SQLite 存盘的 opcode 码对应'},
+ {t:'3. 压入与弹出：链表怎么变',c:['SAVEPOINT 往 pSavepoint 链头压一个 Savepoint 节点，记下当时的外键延迟违例计数','RELEASE 把该点及之上的点弹出并合并：nDeferredCons 归还给父层','ROLLBACK TO 保留该保存点本身，把其后的写入撤销'],mid:'链表头即最新保存点；名字按最近匹配查找',foot:'嵌套 SAVEPOINT a / SAVEPOINT b 后 ROLLBACK TO a 会连带撤销 b 之后的写入',n:'RELEASE 一个中间保存点会把外层保存点连同它的外键计数合并到父层，而不是简单删除'},
+ {t:'4. 回退时改了什么：子日志与页缓存',c:['pager 的子日志（sub-journal）记下保存点之后被改过的原始页，回退时把旧页读回','回退的是页内容，不是重放 SQL：没有触发器重跑、没有外键级联','回退完成后子日志被丢弃，保存点节点仍留在链上'],mid:'ROLLBACK TO 撤销的是写入区间，外层事务的 autoCommit 不变',foot:'回滚到保存点不结束事务；RELEASE 或 COMMIT 才决定外层去留，WAL 模式下的帧截断见 H05',n:''}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
