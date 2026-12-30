@@ -2,7 +2,7 @@
 project: sqlite
 feature: snapshot-isolation
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/main.c
     symbols: [sqlite3_snapshot_get]
@@ -12,9 +12,141 @@ refs:
 
 # 快照与并发读
 
+<figure class="wiki-viz" data-viz="sqlite-m03-snapshot-isolation" data-kind="flow-chart" data-title="SQLite 快照与并发读：sqlite3_snapshot、WalIndexHdr 与覆盖判断"></figure>
+
 ## 一句话职责
 
+WAL 模式下，一个连接读到的是「当下那一刻的 WAL 状态」。sqlite3_snapshot 把那一刻固化成一个 48 字节的句柄，别的连接可以拿它回到那个历史点继续读 —— 这就是快照（snapshot）能力的全部。
+
+场景一：主连接写完之后，读连接想「仍然看到写之前的数据」—— 它取一个快照，之后每次读都用这个快照所指的版本。
+
+场景二：快照过期。WAL 里的帧被 checkpoint 写回主库并销毁之后，老快照就再也读不到那些帧了 —— 快照检查会报 SQLITE_ERROR_SNAPSHOT。
+
+场景三：WAL 重启（aSalt[0] 自增）。上次取的快照在那之后对不上新的 WAL 段。
+
+这一页讲三件事：快照的载体（机制）、WalIndexHdr 与检查（实现）、以及它与事务状态机的边界（取舍）。
+
 SQLite 在 WAL 模式下把「某一时刻的 WAL 状态」固化成不透明的 `sqlite3_snapshot` 句柄，允许别的连接事后回到那个历史点继续读；并用「快照帧号 vs. checkpoint 已回填帧号」的比较来判断快照是否已被覆盖。
+
+## 先讲个场景
+
+### 为什么快照要是一个不透明的 48 字节
+
+快照需要被几个连接传递（作为句柄），所以要按值复制；但它又不想让调用方知道内容 —— 内容对其它子系统不透明，WAL 模块想放什么就放什么。48 字节正好装下一份 WalIndexHdr —— 这一尺寸是「用了就说了」的约定。
+
+### 快照和「读事务」的关系
+
+快照不是一个事务状态：它是一张「到达某个版本的入场券」。拿这张票开读事务，读的就是那个版本；读事务结束，票还可以留着下次再用（只要有 WAL 帧还在）。所以「快照」与「事务」正交。
+
+### 场景四：两个读者看不同版本
+
+连接 A 在写，连接 B 取了旧快照在读 —— B 看到的是写之前的版本。A 接着提交、checkpoint 推进后，B 的快照可能失效。所以快照只适合「短期、可重试」的读，不适合长期挂着的分析会话。
+
+### 场景五：WAL 重启后快照作废
+
+WAL 文件在检查点之后可能从头重写：aSalt[0] 自增。上次拿的快照 salt 与新 WAL 头不一致 → check 失败 → 需要重新取快照。
+
+## 数据结构长什么样
+
+快照的公开定义是不透明结构：struct sqlite3_snapshot { unsigned char hidden[48]; }。实际内容由 wal.c 的 sqlite3WalSnapshotGet 用 memcpy 把一份 WalIndexHdr 填进去 —— sizeof(WalIndexHdr) 恰好落在 48 字节内。
+
+WalIndexHdr 的关键字段：iVersion（wal-index 版本，也当作「这是不是真快照」的标记）、mxFrame（快照时刻 WAL 中的最后一帧序号）、aSalt[2]（从 WAL 文件头复制——aSalt[0] 每次 WAL 重启自增）、aFrameCksum[2]（最后一帧的校验和）。
+
+wal.c 的注释说：快照内容对其它子系统不透明 —— WAL 模块想放什么就放什么，上层只当指针用。
+
+边界：快照是否与事务状态机（M01）有关？二者通过 db->autoCommit 与 sqlite3BtreeTxnState() 耦合，但不是同一套机制。全部快照代码被 SQLITE_ENABLE_SNAPSHOT 圈起，且外层被 #ifndef SQLITE_OMIT_WAL 包住 —— 只在 WAL 模式下存在。
+
+### WalIndexHdr 的字段
+
+iVersion（wal-index 版本号，被当作「这是不是真快照」的标记）；mxFrame（快照时刻 WAL 里的最后一帧号）；aSalt[2]（从 WAL 文件头复制的两个 salt）；aFrameCksum[2]（最后一帧的校验和）。再看 wal.c 的 SQLITE_ENABLE_SNAPSHOT 注释：快照的内容对其它子系统不透明。
+
+### sqlite3_snapshot 是固定大小的盒子
+
+struct sqlite3_snapshot { unsigned char hidden[48]; } —— 公开头文件只给一个 48 字节的数组。调用方拿到指针，能把它当句子传（sqlite3_snapshot_cmp 比较两个快照、sqlite3_snapshot_open 打开它）。它不是一个可以自由构造的东西 —— 只能由 sqlite3_snapshot_get 产生。
+
+### 检查快照的三个判据
+
+什么时候一个快照不能用：① 它对应的 salt 与当前 WAL 头不符（WAL 自上次以来重启过）；② 它的 mxFrame 小于已回填的帧号（被 checkpoint 覆盖）；③ 文件里的帧不足（WAL 被截断）。sqlite3_snapshot_cmp 在两个快照之间比较顺序 —— 较大者更新。
+
+### 连接上的快照相关字段
+
+sqlite3 结构有 aSnap 之类指针指当前打开的多个快照共享的内存；pager 上有 pSnapshot 指向当前用于读的快照。连接上的 autoCommit 与 pager 的 TxnState 共同决定「能不能拿快照」。
+
+### 读标记（read mark）与快照的关系
+
+WAL 索引头上的 aReadMark[] 数组记录每个读者「读到第几帧」—— 快照机制就建立在它上面：sqlite3_snapshot_get 从索引头复制设置好的 aReadMark 值。快照的 mxFrame 实际上就是这个值，再加上校验和与 salt 来做有效性验证。
+
+### 快照用到的错误码
+
+SQLITE_ERROR_SNAPSHOT 表示「你要求的快照不可用」；SQLITE_ERROR_MISSING_COLLSEQ 等错误码也有与快照有关的路径。区别在于：SQLITE_ERROR_SNAPSHOT 是「快照过期」，要重新取；而 SQLITE_NOTFOUND 是「快照不存在」。
+
+### 快照与 wal-index 的 48 字节约束
+
+之所以是「48 字节」，是因为 WalIndexHdr 恰好这么大（成员校、版本号、帧号、salt、校验和加起来）—— 若将来 WalIndexHdr 变大，sqlite3_snapshot 定义也要跟着变。这提醒我们：这个不透明结构的尺寸是「隐式接口」的一部分，编译开关之间不能随意改。
+
+## 一次操作里数据怎么变
+
+一次 sqlite3_snapshot_get(db, zSchema, &snap)：要求在「已读过某快照」之后调用（先 sqlite3_snapshot_get 之前需有过一次读事务），函数把当前 WalIndexHdr 复制到 snaphandle。这要求连接是 WAL 模式、且当前确实读到了某个版本。
+
+一次检查：sqlite3PagerSnapshotCheck(pPager, pSnapshot) 比较快照的 mxFrame 与「已被 checkpoint 回填的帧号」。如果快照的最后一帧已经被写回并删除，这个句柄就过期了 —— 上层 receive SQLITE_ERROR_SNAPSHOT。
+
+一次恢复：sqlite3PagerSnapshotRecover 在句柄过期时尝试从当前 WAL 重建可读范围 —— 它不能「把已删的帧找回来」，只能把句柄指向现存的帧。
+
+一次跨连接使用：读连接通过 sqlite3_snapshot_open(db, zSchema, &snap) 拿这个句柄开读事务 —— 于是它读到的版本就是快照那一刻的版本，而不管之后别处写了什么。
+
+### 一次 sqlite3_snapshot_get 的前置条件
+
+先 sqlite3_snapshot_get 之前必须有一次读事务并且已 sqlite3_step 读到数据（到达某个版本了）。函数把当前的 WalIndexHdr 按值拷进 *ppSnapshot。成功之后这个句柄可以在多个连接间按值传递 —— 把 48 字节原样复制给别人即可。
+
+### 一次 sqlite3_snapshot_open 的开读
+
+别的连接调 sqlite3_snapshot_open(db, "main", snap)：先验证这个快照是否可用（check）；可用就拿它开一个读事务，此后所有读都基于那个版本的帧。如果 check 失败 → SQLITE_ERROR_SNAPSHOT。
+
+### 一次 sqlite3_snapshot_cmp 的比较
+
+两个快照比大小：谁的 mxFrame 大谁更新。这个比较在内部用来判断「当前连接拿到的快照是否比旧的更新」；也是「快照是线性序」这一点的体现：可能多个读者回头看同一段历史。
+
+### 一次 SqliteSnapshotFree 的释放
+
+sqlite3_snapshot_free 只释放 sqlite3_snapshot 这个内存对象（它是在 sqlite3_snapshot_get 时分配的）。关闭连接并不一定释放快照 —— 快照的生命周期是调用方管的。
+
+### 一次快照数据的流向
+
+调用 sqlite3_snapshot_get 时：从当前连接的 wal 索引头复制一份到句柄；之后这个句柄即使不再使用也不会被修改（除非调用 snapshot_free）。传递快照：直接把结构体按值复制（memcpy 48 字节）给另一个连接 —— 另一个连接用同一份数据开读。
+
+### 一次 sqlite3_snapshot_check 失败之后
+
+检查失败 → SQLITE_ERROR_SNAPSHOT → 调用方该把句柄丢掉重新取。没有别的补救办法 —— 已经 checkpoint 走的帧不在了。这是「快照是窗口而不是备份」的直接后果。
+
+## 边界与常见误解
+
+不负责事务状态机（M01）。快照回答「读哪个历史版本」，事务状态机回答「现在处在哪个事务状态」。
+
+边界：快照只有 WAL 模式有；回滚日志模式没有这条路径。SQLITE_ENABLE_SNAPSHOT 不定义时 API 不存在。
+
+- 本页不负责什么
+
+事务状态机（M01）——它回答「现在是什么事务状态」，快照回答「读哪个版本」。
+
+- 快照只在 WAL 模式下才会存在
+
+SQLITE_ENABLE_SNAPSHOT 是编译开关；不编进去就根本没有这些 API。且 #ifndef SQLITE_OMIT_WAL 把整个快照内容包住 —— 回滚日志模式下没有这条路径。
+
+- 快照过期后不能「恢复」内容
+
+只有一个办法：重新取一个新快照。sqlite3PagerSnapshotRecover 做的事只是把句柄指向可用的 WAL 帧 —— 已经 checkpoint 掉的那些帧是找不回来的。
+
+- 快照与检查点谁先谁后
+
+checkpoint 想让老帧被回收，就必须知道还有没有读者在用它 —— WalCkptInfo 的 nBackfill 与 read marks 一起回答。快照不是「锁」；它只是让读者在台账里记了一笔。
+
+### 快照不能被「创建」
+
+你只能从已经读过的某个版本里取快照（get 之前要有一次读）。不能凭空指定「我想读某个帧号的历史」—— 那是另一回事。
+
+### 快照与备份
+
+快照不是备份：它只是指回 WAL 里的帧。一旦 checkpoint 覆盖或 WAL 重启，快照就失效。备份（backup API）才有独立的数据副本。
 
 ## 机制是什么
 

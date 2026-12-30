@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SQLite 快照与并发读：sqlite3_snapshot、WalIndexHdr 与覆盖判断</title>
+<!-- viz: project=sqlite feature: snapshot-isolation
+ source: src/pager.c#sqlite3PagerSnapshotGet
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">SQLITE / WAL / SNAPSHOT</div>
+<h1>快照与并发读：把 WAL 的某一刻固化成 48 字节句柄</h1>
+<p class="sub">sqlite3_snapshot 是 48 字节的不透明结构；里面是一份 WalIndexHdr（mxFrame、salt、校验和）。快照是否已被 checkpoint 覆盖，靠「快照帧号 vs. 已回填帧号」比。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {t:'1. 快照是什么：48 字节的 WalIndexHdr',c:['公开头文件：struct sqlite3_snapshot { unsigned char hidden[48]; } —— 不透明','实际内容由 wal.c 的 sqlite3WalSnapshotGet 用 memcpy 填入一份 WalIndexHdr','WalIndexHdr 的字段：iVersion、mxFrame、aSalt[2]、aFrameCksum[2]'],mid:'上层只当指针用，不解析内容 —— WAL 模块想放什么就放什么',foot:'sizeof(WalIndexHdr) 必须落在 48 字节内',n:'iVersion 被当作「这是不是一个真快照」的标记；mxFrame 是最后一帧号'},
+ {t:'2. 两个判据：事务状态 vs 快照',c:['事务状态机（M01）回答：这个连接处在事务的哪个状态','快照回答：我要读到哪个历史版本的数据','两者通过 db->autoCommit 与 sqlite3BtreeTxnState() 耦合，但不是同一套机制'],mid:'M01 管「现在」，m03 管「哪个版本」',foot:'快照只在 WAL 模式下存在 —— 回滚日志模式下没有这条路径',n:'SQLITE_ENABLE_SNAPSHOT 编译开关圈住全部快照代码，且外层还套 #ifndef SQLITE_OMIT_WAL'},
+ {t:'3. 三个 API：get / check / recover',c:['sqlite3_snapshot_get：在读过本连接当前快照后拿到一个快照句柄（复制 WalIndexHdr）','sqlite3PagerSnapshotCheck：检查快照是否仍然有效 —— 对应帧号是否还在 WAL 里','sqlite3PagerSnapshotRecover：快照被覆盖的句柄恢复（在 pager 层处理）'],mid:'get 复制的是「此刻的索引头」：它在随后的任意时刻可用于「回到那一刻」',foot:'快照句柄可以在多个连接间传递（按值复制）—— 这是它「窗口」性质的前提',n:'sqlite3_snapshot_get 在 main.c 导出；pager/wal 的 SnapshotGet/Check/Recover 是内部实现'},
+ {t:'4. 覆盖判断：帧号 vs. checkpoint 回填',c:['WAL 只保留一段帧：checkpoint 把帧写回数据库后可以销毁旧帧','如果快照的 mxFrame 小于「已回填的帧号」，这个快照就读不到完整的历史了','aSalt 每次 WAL 重启自增 —— 快照与「另一段 WAL」对不上就要重试'],mid:'检查的结果决定是否 SQLITE_ERROR_SNAPSHOT：快照过期，得重新取',foot:'并发读的场景：一个连接读到某个版本，另一个连接继续写 —— 读连接用快照固定它的视角',n:'aFrameCksum 是最后一帧的校验和，校验数据的连贯性'}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
