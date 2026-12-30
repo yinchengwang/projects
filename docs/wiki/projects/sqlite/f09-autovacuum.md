@@ -2,7 +2,7 @@
 project: sqlite
 feature: autovacuum
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/btree.c
     symbols: [sqlite3BtreeIncrVacuum, sqlite3BtreeGetAutoVacuum, sqlite3BtreeSetAutoVacuum]
@@ -10,9 +10,133 @@ refs:
 
 # 自动整理空闲页
 
+<figure class="wiki-viz" data-viz="sqlite-f09-autovacuum" data-kind="flow-chart" data-title="SQLite 自动整理空闲页：三档模式、ptrmap 与增量 vacuum"></figure>
+
 ## 一句话职责
 
+删掉大量数据后，数据库文件不会自动变小 —— 空闲页进了 freelist。auto-vacuum 三档里，FULL 会在每次提交时把空闲页挪到文件末尾并截短；INCR 模式把这件事摊成很多小步，由 PRAGMA incremental_vacuum 一步步推进。
+
+场景一：删除一半数据。文件大小不变（NONE 模式）；FULL 模式提交时就把空闲页搬到末尾、文件截短。
+
+场景二：想别阻塞写入，就用 INCR：每事务后调一次 PRAGMA incremental_vacuum(N)，一次搬 N 页。
+
+场景三：auto-vacuum 需要 ptrmap 页 —— 没有它，搬走一个页就不知道「谁还在引用它」。
+
+这一页讲三件事：三档模式与两个布尔量（机制）、搬页的步骤（实现）、以及 VACUUM 与 auto-vacuum 的边界（取舍）。
+
 `sqlite3BtreeIncrVacuum` 在增量 vacuum（incremental vacuum）模式下，把数据库文件尾部的空闲页搬回文件内部的空闲区，从而让文件尾部被截短；`sqlite3BtreeGetAutoVacuum` / `sqlite3BtreeSetAutoVacuum` 则负责读写这个库的 auto-vacuum 模式位（none / full / incremental）。
+
+## 先讲个场景
+
+### 为什么删了数据文件不变小
+
+SQLite 的 B-tree 页在删除行后只是被标成空闲、挂到 freelist 上；文件里的页数不变，文件也就不变小。auto-vacuum 的作用是把这些空闲页从文件中部搬到尾部，然后截短 —— 只有被搬到尾部的部分才能被截掉。
+
+### INCR 模式为什么存在
+
+FULL 模式在每个提交点都要做一次完整的整理，大库上会带来不可预期的提交延迟。INCR 模式把整理拆成小块：每调用一次 PRAGMA incremental_vacuum(N) 只推进 N 页。用「多次小步」换掉「一次大停顿」，代价是需要自己记得去推。
+
+### 场景四：新库直接设 FULL
+
+CREATE TABLE 之后 PRAGMA auto_vacuum=FULL 立即生效（还没发生写）—— 建库时就把模式位写进库头，ptrmap 也会在建文件时安排。之后每个提交点都会整理尾部空闲页。
+
+### 场景五：老库改模式
+
+对一个已有数据的库执行 PRAGMA auto_vacuum=INCREMENTAL 之后，要 VACUUM 一趟：重建文件、放入 ptrmap —— 之后增量 vacuum 才能工作。直接改模式字节而不重排页，ptrmap 就不存在。
+
+## 数据结构长什么样
+
+模式位：BTREE_AUTOVACUUM_NONE=0 / FULL=1 / INCR=2（btree.h）。BtShared 上用两个布尔量表示三态：autoVacuum 与 incrVacuum —— 0/0 是 NONE，1/0 是 FULL，1/1 是 INCR。
+
+ptrmap 页：文件里某些页专门记录「每个页的主页（parent）」—— 搬页时用来找谁引用了它。PTRMAP_ISPAGE(pBt, pgno) 判断某页是不是 ptrmap 页；PENDING_BYTE_PAGE(pBt) 给出锁字节页的页号（PENDING_BYTE/pageSize + 1）。这两个页在搬页时不能当普通空闲页处理。
+
+Btree 层的字段：BtShared 上的 autoVacuum、incrVacuum；Page 上的 nFree 与 freelist 项；ptrmap 页的条目结构（type 字节 + parent 页号，每个条目 5 字节）。
+
+边界：本页只管 btree 层的搬页与模式位；PRAGMA 的解析在 pragma.c；VACUUM 命令是另一条路（sqlite3RunVacuum）；页写回是 pager 的事。
+
+### ptrmap 页的结构
+
+ptrmap 页是一串条目：每项 5 字节 —— 1 字节类型（根页、空闲页、溢出页、B-tree 页、ptrmap 页之类）+ 4 字节父页号（big-endian）。文件里 ptrmap 页的位置有固定规则：第 2 页是第一张 ptrmap，之后每张 ptrmap 后面跟若干数据页。
+
+### freelist 与记录空闲页的地方
+
+BtShared 维护 freelist（空闲页链表）与 nFree（空闲页数）；数据库头里的 freelist trunk 页号与 freelist 页数也记着这份信息。一个空闲页在文件里占的位置「不一定是文件末尾」—— auto-vacuum 的活儿就是把末尾的空闲页与中部的占位页交换。
+
+### 库头里的 auto-vacuum 模式字节
+
+数据库头偏移 52 的 4 字节是 auto-vacuum 模式（0/1/2）。以这个值为准读模式：它在文件创建时写定（sqlite3BtreeSetAutoVacuum 在创建时设置），之后改动要走 VACUUM。
+
+### Page 结构里与搬页相关的字段
+
+Page 上的 pgno（页号）、nFree（本页空闲项数）、aData（页字节区）、intKeyLeaf/leaf 等标志。搬页时：目标页与源页的内容互相交换，再改相关指针 —— 这不是拷贝一个字节数组那么简单，涉及整页的重映射。
+
+### ptrmap 条目的类型字节
+
+每个 ptrmap 条目是一个 1 字节类型 + 4 字节父页。类型：0 = rootpage（根页，父页号 0）、1 = freelist 页、2 = 溢出链的第一页（父页是它所属的页）、3 = 溢出链的后续页、4 = B-tree 页（父页是其父节点）、5 = ptrmap 页。这些类型决定搬页时怎么改指针。
+
+### 文件里 ptrmap 页的位置规则
+
+ptrmap 页与编号页的关系是「每张 ptrmap 后跟 J 页数据，J = usableSize/5」。第一张 ptrmap 在页 2（页 1 是库头），之后 ptrmap 页号为：2, 2+J+1, 2+2(J+1), …。所以 PTMPAGE_ISPAGE 判断只需检查这些位置 —— 不要用「模某个数」的想法。
+
+### 库头里的关键偏移
+
+页大小在偏移 16（2 字节）、自动 vacuum 模式在偏移 52（4 字节）、最大/最小页数的变化计数在偏移 28/32。读模式字节之前要先知道页大小 —— 这是所有页内偏移计算的起点。用 sqlite3_analyzer 或直接按文件格式解头，都能看到这三处。
+
+## 一次操作里数据怎么变
+
+一次 sqlite3BtreeSetAutoVacuum(p, mode)：写入库头里的 auto-vacuum 模式字节，并更新 BtShared 的 autoVacuum/incrVacuum。但该模式只在库**创建时**生效 —— 已经存在的库要改模式必须 VACUUM 一遍，重建文件。
+
+一次 sqlite3BtreeIncrVacuum(p)(约)：找文件尾部（最后一页）是否是空闲页：是就把它搬回内部的空闲位置（更新 ptrmap 与引用它的指针），于是文件末尾的那一页就「空出来」；若不是就找上一个可搬的。推进到不能再搬时返回 SQLITE_DONE。
+
+一次 FULL 模式的提交：提交前先做一次 increment：把能达到的尾部空闲页都搬回内部，然后截短文件。这就是「每次提交自动 vacuum」的实现。
+
+搬页里最关键的一步是更新 ptrmap：要把「被搬走的页的主页」改为新位置、把「引用它的指针」改指向新位置，同时把旧位置标为空闲。任何一处漏改，库就坏了。
+
+### 一次把尾页搬到内部空位的步骤
+
+① 记下文件最后一页的页号 endPgno；② 检查这个页是不是空闲页（若还在被引用，就找上一页）；③ 在 freelist 里挑一个内部的空闲槽；④ 把 endPgno 的内容写到这个槽，把 ptrmap 里「谁引用 endPgno」的条目改指向新页；⑤ 原 endPgno 处标为空闲；⑥ 文件页数减一（可在下次写时体现）。
+
+### 一次 sqlite3BtreeIncrVacuum 的推进量
+
+这个函数推进「一步」最多搬若干页；当已经没有尾部空闲页可搬时返回 SQLITE_DONE。FULL 模式（incrVacuum=0）会在一个循环里一直调到 DONE —— 所以 FULL 的整理是一次性的；INCR 只做「一步」。
+
+### 一次 ptrmap 条目更新
+
+ptrmapPut 把「页号 P 的主页是 Q、类型是 T」写进 P 所在的 ptrmap 页，并校验旧值（若旧值不对，说明库损坏）。搬页前后都要调它：先读旧主页、把新主页写下去。这一来一回就是 ptrmap 的一致性的保证。
+
+### 一次模式切换的代价
+
+对小库设 PRAGMA auto_vacuum=INCREMENTAL 之后执行 VACUUM，会重建文件：新文件里的页排布带上 ptrmap，之后增量 vacuum 才能工作。对已存在的库直接改模式字节而不 VACUUM 是不行的 —— ptrmap 不存在。
+
+## 边界与常见误解
+
+不负责 VACUUM 命令本身（sqlite3RunVacuum）、不负责页的写回（pager）、不负责 PRAGMA 的解析（pragma.c）。
+
+边界：auto-vacuum 不会「重写整个数据库」—— 它只原文件内搬页并截短。VACUUM 才是重建文件。
+
+- 本页不讲什么
+
+VACUUM 命令（sqlite3RunVacuum）是另一条路：重建整个文件。PRAGMA 的解析与指令生成在 pragma.c；页的写回与移动在 pager。
+
+- auto-vacuum 不等于 VACUUM
+
+auto-vacuum 在原文件里搬页、截短；VACUUM 是重写全部数据到新文件。前者不需要额外空间，后者需要临时空间但不留碎片。
+
+- INCR 模式不会在提交时自动整理
+
+INCR 模式的 incrVacuum=1：提交时调用的是 sqlite3BtreeIncrVacuum 一步（或 emits PENDINGBYTE 检查），而不是完整循环。要推进必须显式 PRAGMA incremental_vacuum。
+
+- 锁字节页与 ptrmap 页不能当空闲页
+
+PENDING_BYTE_PAGE 与 PTRMAP_ISPAGE 判定为真的页，在搬页与 freelist 处理上要跳过 —— 否则会把锁字节页搬走或把 ptrmap 页放进 freelist，库就坏了。
+
+### 搬页失败与回滚
+
+搬页发生在写事务里；中途失败会走普通回滚。因此 freelist 与 ptrmap 的改动要放在同一个事务里 —— 它们不是独立提交的。
+
+### incremental_vacuum 一次走多少
+
+PRAGMA incremental_vacuum 不带参数时一次推进必要的量（直到没有可搬的）；带 N 则最多推进 N 步。每一步都是「搬一个尾部的空闲页回来」的粒度。
 
 ## 机制是什么
 

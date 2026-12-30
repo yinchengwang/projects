@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SQLite 自动整理空闲页：三档模式、ptrmap 与增量 vacuum</title>
+<!-- viz: project=sqlite feature: autovacuum
+ source: src/btree.c#sqlite3BtreeIncrVacuum
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">SQLITE / BTREE / AUTOVACUUM</div>
+<h1>自动整理空闲页：把尾部的空闲页搬回文件内部，再截短文件</h1>
+<p class="sub">BTREE_AUTOVACUUM 三档（NONE/FULL/INCR）；btree 内部用 autoVacuum 与 incrVacuum 两个布尔量表示。搬页要能反查引用，靠的是 ptrmap 页。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {t:'1. 模式三档：两个布尔量的组合',c:['BTREE_AUTOVACUUM_NONE=0 关闭：空闲页进 freelist，文件大小不变','BTREE_AUTOVACUUM_FULL=1 每次提交时自动搬空页、截断文件','BTREE_AUTOVACUUM_INCR=2 增量：搬页不自动发生，要 PRAGMA incremental_vacuum 推'],mid:'内部表示：autoVacuum=0 为 NONE；1 且 incrVacuum=0 为 FULL；1 且 1 为 INCR',foot:'sqlite3BtreeGetAutoVacuum / SetAutoVacuum 读写这两个量',n:'三个常量在 btree.h；两个布尔量在 btreeInt.h 的 BtShared 上'},
+ {t:'2. ptrmap：能反查「每页被谁引用」',c:['ptrmap 页把「引用关系」存进文件：每个条目记录一个页的主页（父页）','PTRMAP_ISPAGE(pBt, pgno)：某页是不是 ptrmap 页','PENDING_BYTE_PAGE(pBt) = PENDING_BYTE/pageSize + 1：锁字节页的页号'],mid:'搬页时 ptrmap 页与锁字节页不能当普通空闲页处理',foot:'没有 ptrmap 就无法知道「搬走的页该更新谁的指针」—— auto-vacuum 的前提',n:'ptrmap 页与普通页交错排布：第 2 页是 ptrmap，之后每页 ptrmap 后面跟着若干数据页'},
+ {t:'3. 增量 vacuum 的一步',c:['sqlite3BtreeIncrVacuum：找到文件尾部的空闲页，把它搬回文件内部的空闲位置','搬页要同步更新 ptrmap 与引用它的那条指针','每推进一步，文件尾部（末尾的空闲区）就少一页；可被截短'],mid:'PRAGMA incremental_vacuum(N) 一次推 N 页；没给 N 就一直推到没有可需要的',foot:'增量模式把「全量整理」摊成很多小步 —— 不阻塞写入，代价是要手动推',n:'搬页与页写回都在 pager 层（sqlite3PagerWrite / Movepage），本页不管'},
+ {t:'4. 与 VACUUM / 回收的边界',c:['VACUUM 是另一条路（sqlite3RunVacuum）：重建整个数据库文件','auto-vacuum 只在原文件内搬页与截短，不重写全库','PRAGMA auto_vacuum / incremental_vacuum 的解析与指令生成在 pragma.c'],mid:'边界由 boundary 条目规定：本页只管 btree 层的搬页与模式位',foot:'FULL 模式在每次提交时自动做增量；INCR 模式要显式推',n:'auto-vacuum 需要库创建时就开启 —— 之后改模式要 VACUUM 一遍才生效'}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
