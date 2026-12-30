@@ -2,7 +2,7 @@
 project: sqlite
 feature: pager-page-cache-ref
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/pager.c
     symbols: [sqlite3PagerGet, sqlite3PagerRef, sqlite3PagerUnref, sqlite3PagerPageRefcount, sqlite3PagerPagecount]
@@ -10,9 +10,177 @@ refs:
 
 # 分页器的页获取与引用计数
 
+<figure class="wiki-viz" data-viz="sqlite-g02-pager-page-cache-ref" data-kind="flow-chart" data-title="SQLite 分页器页获取与引用计数：PgHdr、DbPage 与 PCache 接口"></figure>
+
 ## 一句话职责
 
+sqlite3PagerGet 按页号从分页器的页缓存里取出一页：命中就返回，未命中就从磁盘读进来。返回的是一个句柄（DbPage），并把这页的引用计数加一。sqlite3PagerRef 加引用，sqlite3PagerUnref 减引用；归零后这页在缓存里就变成「可被回收」。
+
+场景一：扫描一张表，需要很多页。每读一页 PagerGet 一次，读完 Unref —— 引用计数此起彼落，缓存按需淘汰。
+
+场景二：同一个页被两个游标同时用。引用计数到 2；两个都 Unref 之后才降到 0。
+
+场景三：该页是脏页（被改过、还没写回磁盘）。引用计数降到 0 时进入脏页链表而不是被淘汰 —— 之后由提交时统一写回。
+
+这一页讲三件事：三个对象（机制）、取页与放页（实现）、以及引用计数与淘汰的边界（取舍）。
+
 `sqlite3PagerGet` 按页号从分页器的页缓存里取出一页（缓存命中直接返回，未命中则从磁盘读入），`sqlite3PagerRef` / `sqlite3PagerUnref` 维护这页的引用计数（引用计数归零即页可被回收），`sqlite3PagerPageRefcount` 报出单页的引用数，`sqlite3PagerPagecount` 报出当前数据库的页数。
+
+## 先讲个场景
+
+### 为什么「取页」就是「加引用」
+
+一页的页数据在内存里只有一份（缓存命中）。多个读者（游标）可能同时需要它 —— 于是引用计数决定「还有多少人在用」。引用计数归零意味着没人用，可以淘汰；归零之前，页即使很旧也不能被换出。这是所有页缓存最基本的规则。
+
+### 「未命中就从磁盘读」是什么意思
+
+缓存里找不到该页的句柄 → 分配一个新的 PgHdr、从 VFS 读出页内容到这个句柄的缓冲区、返回。这中间可能触发一次淘汰（缓存满了）。所以「读一页」的代价可能包含「为它腾地方」。
+
+### 场景四：一次 UPDATE 的页
+
+UPDATE 改行时 PagerGet 拿到那一页 → PagerWrite 把它标可写（写日志）、引用计数加 → 改完 Unref。若它是脏页：引用计数到零后进脏页链等写回，而不是立即丢弃。
+
+### 场景五：读一个页号超过 dbSize 的页
+
+pager 先检查 pgno 是否在 1..dbSize 内；越界（读不存在的页）返回 SQLITE_CORRUPT（或空）。这一检查在 PagerGet 之前由 B-tree 做。
+
+## 数据结构长什么样
+
+PgHdr（pcache.h）是页在缓存里的控制结构：pPage（sqlite3_pcache_page 句柄）、pData（页数据首地址）、pExtra（页后的附加区）、pgno（页号）、flags（状态位）、nRef（引用计数）。
+
+sqlite3_pcache_page 是可插拔页缓存（PCache）层的对象，经 sqlite3GlobalConfig.pcache2.xFetch / xUnpin / xPagecount 访问。DbPage 是 pager.c 对外的不透明类型 —— 实现时就是 PgHdr*。
+
+flags：PGHDR_CLEAN=0x001（不在脏页链表上）、PGHDR_DIRTY=0x002（在脏链表上）、PGHDR_WRITEABLE=0x004（已入日志可以改）、PGHDR_NEED_SYNC=0x008（写之前需 fsync 回滚日志）。
+
+边界：页缓存本身的实现（LRU、哈希）在 I 组的 pcache 页里；本页讲 pager 如何使用它。
+
+### PgHdr 与 pgno 的哈希
+
+Page 在缓存里由 PCache 层按 pgno 组织（哈希表 + LRU 链）。PgHdr 就是哈希桶链的一个节点：通过 pgno 找到（xFetch 做这件事）。它连着 pDirty 链（脏页）、pDontWrite 链等。
+
+### 页的 nRef 与 nRefSum
+
+PCache 有 nRefSum（所有页的引用计数之和）以便知道「还有多少引用悬着」；拿来判断何时可以独占缓存。单页的引用计数在 PgHdr 上。
+
+### pExtra：页后的附加区
+
+PgHdr 的 pExtra 指向页数据后的附加区，里面放由上层需要的额外数据（例如 pager 放自己的 PagerPage 结构）。数组布局是 PgHdr 在 page 与 extra 之先。
+
+### 页的 pin 与 unpin 术语
+
+pin（钉住）= 有引用计数 > 0；unpin = 引用计数回到 0，页可以被回收。在 PCache 层，xUnpin 把页交还；bPurgeable 为真时进入 LRU 链尾。
+
+### PgHdr 的链表归属
+
+一个页的 PgHdr 同时挂在若干链表上：PCache 的哈希桶（按 pgno 查）、LRU 链（可回收的页）、脏页链 pDirty（待写回）。它在哪个链上由 flags 决定 —— CLEAN 在 LRU，DIRTY 在脏链。这些链表是 PCache 层的内部 —— pager 只读 flags。
+
+### 页大小的获取
+
+页大小在 pager 上（pPager->pageSize），从库头（页 1 偏移 16）读来。PgHdr 的 pData 缓冲区大小是 pageSize + extra。所以每页的分配是「一页数据 + 附加区」。
+
+### i64 类型的 nRef
+
+PgHdr 的 nRef 是 i64（不是 int）以防溢出 —— 虽然实际一个页的引用数通常很小（几个游标）。
+
+### PCacheMethods 的函数表
+
+sqlite3_pcache_methods2 是一张函数表：xInit、xShutdown、xCreate、xCachesize、xPagecount、xFetch、xUnpin、xRekey、xTruncate、xDestroy、xShrink。默认实现由 pcache1 提供；可以 sqlite3_config 换别的（论文里的 sqlite3_pcache_methods）。
+
+### 页的额外字节（extra）
+
+pExtra 的字节数由把 pager 当页使用的模块指定 —— 例如 B-tree 的 MemPage 结构（很多字段）。分配页时一块内存里留给额外数据的空间就是 extraSize。
+
+### 关联到 Pager 的 pageSize 与 nPage
+
+pPager->pageSize（页大小）、pPager->dbSize（当前页数），PgHdr 的页号 pgno 在 1..dbSize 范围。
+
+### 页上「被引用」标志的含义
+
+有些内部结构不是用 nRef 而是用 curFlags（BTCF_ValidNKey 等）表示「这一页的内容缓存还准不准」—— 它们与引用计数不同：引用计数是「还有谁在用」，这些标志是「页内的派生数据是否过期」。
+
+### 引用计数的总账
+
+PCache 里记录 nRefSum（全缓存引用总数）与 nPage（页数）。故障（如锁）时只会丢页，不会把它们的引用弄数错 —— 每个 Pin 有对应的 Unpin。
+
+## 一次操作里数据怎么变
+
+一次 sqlite3PagerGet(pPager, pgno, ppPage, flags)：① 查页缓存（sqlite3PcacheFetch）—— 命中就直接拿到 PgHdr，引用计数加一；② 未命中（缺页）就从磁盘读：新分配一页、从 VFS 读出页内容、设好标志；③ 返回 DbPage（= PgHdr*）。
+
+一次 sqlite3PagerRef(page)：nRef 加一。sqlite3PagerUnref：减一；到零时 —— 干净的页交还给 PCache 回收（xUnpin），脏页留在脏页链表上等写回。
+
+一次 sqlite3PagerPageRefcount：返回这个页的 nRef。sqlite3PagerPagecount：返回当前数据库的页数（dbSize）—— 不是缓存的页数。
+
+一次「页被被换出」：缓存满时需要淘汰 —— 只有 nRef == 0 的页可以被淘汰；引用计数非零的页不能动。这就是「游标还开着时页被钉住」的原因。
+
+### 一次 PagerGet 的命中路径
+
+sqlite3PcacheFetch(pCache, pgno, createFlag) 找到页 → 返回 sqlite3_pcache_page* → sqlite3PcacheFetchFinish 把 pCachePage 变成 PgHdr* → nRef++ → 返回。全程不碰磁盘。
+
+### 一次 PagerGet 的缺页路径
+
+createFlag=0 时 xFetch 会去分配（若 bPurgeable 与空闲链）；分配后 xRead 读盘（页大小字节）；页头 flags 置 PGHDR_CLEAN；nRef 置 1。若读盘失败 → 返回错误（IOERR）。
+
+### 一次 Unref 到零时发生什么
+
+nRef 归零：干净页 → xUnpin（可被回收）；脏页 → 留在脏页链表（pDirty），等写回。脏页也被引用的状态：nRef 大于零。
+
+### 一次页面计数（Pagecount）
+
+sqlite3PagerPagecount 报的是文件里的页数（dbSize / 库头记录），不是缓存里的页数。别和 PageRefcount 混淆：一个是「数据库有几页」，一个是「这页被几个引用」。
+
+### 一次「缓存满了」时的淘汰
+
+xFetch 找不到空闲的页位时，PCache 从 LRU 链尾淘汰一个没有引用（nRef==0）的页；若被淘汰的页是脏的，必须先写回（sqlite3OsWrite）。这就是「内存压力下读一页可能带来一次写」。
+
+### 一次 btree 游标持页
+
+B-tree 的 moveToChild 会 PagerGet 子页并持有（引用计数加一）；游标移动时释放旧页（PagerUnref）。所以一个游标扫描时最多持有几页 —— 取决于树高。
+
+### 一次在页上用完后
+
+VDBE 的 OP_Column 读了某页的某列 → 引用该页的栈上持有随后 Release → 引用计数减一。若之后没有新的引用，它过滤到 0 → 可淘汰。
+
+### 一次 pager 关闭时
+
+close 要依次把没有引用的页释放、丢掉还是写回（看有没有需要）—— 若还有 dirty 页，pager 单位不能直接关。
+
+### 一次 xRekey 的场景
+
+当一页改变页号（例如 VACUUM 或虽然在本页中改号）→ xRekey 把页在哈希表里换位。
+
+## 边界与常见误解
+
+不负责页缓存本身的实现（I 组 pcache），也不负责写回/日志（G03/G04 组）。
+
+边界：引用计数是「还有谁在用」的计数，不是锁；线程互斥由互斥量与共享缓存协议负责（J07/H 组）。
+
+- 本页不管什么
+
+页缓存本身的实现（I 组 pcache）、写回与日志（G03/G04）不在本页。
+
+- 引用计数不是锁
+
+nRef 只表示「还有多少使用者」；线程互斥由互斥量负责（J07）。引用计数归零不等于「这一步就把它释放」—— 只是把它标为可淘汰。
+
+- 页被钉住时的淘汰
+
+nRef > 0 的页不能被换出：这就是为什么一个游标（拿了页却不释放）会让缓存空间不够、性能下降。
+
+- 共享缓存下的 PageRefcount
+
+共享缓存（shared cache）里一个页的引用计数跨连接累加 —— sqlite3PagerPageRefcount 返回的数可能就是平台的多个连接共用。
+
+### Pagecount 与库头
+
+sqlite3PagerPagecount 从库头（页 1）的数据库大小字段读（dbSize 由 pager 维护并写回）。在文件刚写时可能还没更新。
+
+### 引用计数的线程安全
+
+nRef 的修改在共享缓存下由 sqlite3_mutex 保护 —— 本页只说计数本身的语义。
+
+### nRef 与 bPurgeable 的区别
+
+nRef 是「被引用次数」；bPurgeable 是「缓存页是否允许被回收」的配置 —— 两者决定淘汰策略，不能混为一谈。
 
 ## 机制是什么
 
