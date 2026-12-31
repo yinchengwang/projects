@@ -3,13 +3,16 @@ project: milvus
 feature: search-reduce
 title: 检索结果归并
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: ./internal/querynodev2/segments/search_reduce.go
     symbols: [SearchReduce, SearchCommonReduce, SearchGroupByReduce, ReduceSearchResultData, getSearchResultDedupKey]
   - path: ./internal/querynodev2/segments/reducer.go
     symbols: [TimestampedRetrieveResult, NewTimestampedRetrieveResult]
 ---
+
+<figure class="wiki-viz" data-viz="milvus-c02-search-reduce" data-kind="flow-chart" data-title="Milvus 检索结果归并：多路选择、PK 去重与 GroupBy 约束"></figure>
+
 ## 一句话职责
 
 `SearchReduce` 把多段返回的 `SearchResultData` 归并成一个 top-k 结果：按距离做多路选择、按主键去重、按元素级命中保持 key 一致，并在溢出输出上限时直接报错。
@@ -24,6 +27,30 @@ refs:
 
 `SearchGroupByReduce` 在归并之上加“每组最多 groupSize 条、最多 topK 组”的约束。单字段 group by 用 `map[any]int64` 直接计数，多字段用 `map[uint64][]*reduceGroupEntry` 加值比较链，因为 `[]any` 不能作为 map key；注释把这一点写得很清楚。
 
+### 为什么归并是 k 路选择
+
+每段的局部结果已按距离有序：归并只需比较各段当前 offset 的 score 取最大 —— 不需要把所有结果再排一次序。
+
+### 为什么 group by 要限制每组条数
+
+每组最多 groupSize 条、最多 topK 组 —— 不限制的话一个大组就能占满结果。
+
+### 为什么需要去重
+
+同一 PK 可能出现在多个段（数据被更新或删除后副本并存）—— 归并时按 PK 只留一条。
+
+### 为什么元素级检索不能用 PK 去重
+
+同一文档的多个向量元素就是多个命中 —— 只按 PK 去重会丢结果。
+
+### 为什么每段只需要一个游标
+
+每段的局部结果已有序：归并只需知道「该段当前最靠前的还没取的是什么」—— 游标正好表示它。
+
+### 为什么要保留 skipped
+
+重复的候选被跳过时只推进 offset —— 这样下一轮还能选到该段的下一个。
+
 ## 怎么实现的
 
 `ReduceSearchResultData` 先处理空输入，构造带 `Ids: &schemapb.IDs{}` 的空结果，保证下游 proto 不为 nil。然后计算 `rowCap` 并预分配 `FieldsData`、`Scores`、`Topks`：`reduceFieldsData` 在 `rowCap == 0` 时调用 `typeutil.PrepareResultFieldData(sources[i], 0)`，注释说明“No row will be appended to initialize the columns. Preserve their metadata so downstream reranking can still find the primary field”。
@@ -35,6 +62,18 @@ refs:
 group by 版本先校验 `ValidateGroupByFieldsPresent`，再按 `groupBound = topk*groupSize` 循环。单字段热循环用 `groupCounts[val]`：`!exists && len >= topK` 或 `exists && cnt >= groupSize` 都计入 `filtered`；多字段用哈希桶加 `findReduceGroupEntry` 线性比较。结束后 `writeGroupByOutput` 统一写 group 字段值；若过滤比例超过 30%，打 `GroupBy reduce filtered too many results` 警告。
 
 `reducer.go` 提供检索侧的配套类型 `TimestampedRetrieveResult[T]`：包装任意实现 `typeutil.ResultWithID` 的结果，额外带 `Timestamps []int64`。`NewTimestampedRetrieveResult` 从 `FieldsData` 找 `common.TimeStampField`，缺失报 `RetrieveResult does not have timestamp field`；再比较时间戳长度与 ID 数量，不等报 `id length is not equal to timestamp length`。这让按 PK 合并时能以时间戳判新旧，而不是只按 PK 排序。
+
+### InitSearchReducer 的选择
+
+它看 info.HasGroupBy() 决定返回哪个实现 —— 普通与分组两种 reduce 共用 ResultInfo。
+
+### 预分配与容量的关系
+
+预分配的大小由上界算（rowCap 乘字段数）—— 估算与 Nq 和 TopK 相关。
+
+### 为什么先算 rowCap
+
+rowCap 是输出上界，预分配能避免 append 时反复扩容 —— 估算与 Nq、TopK 相关。
 
 ## 关键取舍
 
@@ -78,3 +117,230 @@ group by 版本先校验 `ValidateGroupByFieldsPresent`，再按 `groupBound = t
 3. 用共享 backing array 与预分配控制高频路径的分配成本。
 4. 对输出大小设硬上限，避免一次查询把内存打满。
 5. 统计跳过/过滤比例，并对异常比例告警，补上可解释的归并视图。
+
+## 先讲个场景
+
+### 场景一：多段局部 top-k 合成全局 top-k
+
+每个段各返回自己的一小批结果 —— SearchReduce 把它们归并成每个查询一条全局 top-k，按距离做多路选择、按主键去重。
+
+### 场景二：普通检索与 group by
+
+InitSearchReducer 按 info.HasGroupBy() 选实现：普通检索用 SearchCommonReduce，group by 用 SearchGroupByReduce。
+
+### 场景三：元素级命中
+
+有元素索引时去重键是 (PK, elementIndex) —— 同一文档的多个向量元素可以同时入结果。
+
+### 场景四：结果超上限
+
+累计 retSize 超过 QuotaConfig.MaxOutputSize 时直接报错：search results exceed the maxOutputSize Limit %d。
+
+### 场景五：按主键判新旧
+
+TimestampedRetrieveResult 从 FieldsData 找 common.TimeStampField，比较时间戳长度与 ID 数量 —— 按 PK 合并时以时间戳判新旧。
+
+### 场景六：同分怎么排
+
+分数相等时用 ComparePK 决定先后 —— 排序是确定的，不依赖段到达顺序。
+
+### 场景七：过滤掉太多要告警
+
+GroupBy 过滤比例超过 30% 时打警告 —— 静默丢弃最危险。
+
+### 场景八：结果要保留主字段
+
+rowCap == 0 时仍调 PrepareResultFieldData 保留字段元数据 —— 下游 reranking 还能找到主字段。
+
+### 场景九：多字段 group by
+
+多字段分组在哈希桶里线性比较条目 —— 桶内通常很少，线性足够。
+
+## 数据结构长什么样
+
+### reduce.ResultInfo
+
+提供 Nq（查询个数）、TopK（每个查询要多少条）、GroupSize（每组多少）、GroupByFieldIds（分组字段）—— 归并的全部参数。
+
+### SearchCommonReduce 的三类状态
+
+resultOffsets（各结果 Topks 的前缀和，存在共享 backing array 里）、FieldDataIdxComputer（字段数据索引计算缓存）、每查询的 dedupSet。
+
+### 元素级去重键
+
+elementSearchResultKey{pk, elementIndex} —— 有元素索引时的键；没有元素索引时就是 PK 本身。
+
+### SearchGroupByReduce 的计数容器
+
+单字段用 map[any]int64 直接计数；多字段用 map[uint64][]*reduceGroupEntry 加值比较链，因为 []any 不能做 map key。
+
+### TimestampedRetrieveResult[T]
+
+包装任意实现 typeutil.ResultWithID 的结果，额外带 Timestamps []int64 —— 按 PK 合并时用时间戳判新旧。
+
+### 输出的 FieldData 与 Scores
+
+预分配 FieldsData、Scores、Topks；每查询结束追加 ret.Topks = append(ret.Topks, j) —— 形状是每查询一行。
+
+### 空结果的占位
+
+先构造带 Ids: &schemapb.IDs{} 的空结果 —— 保证下游 proto 不为 nil。
+
+### resultOffsets 的作用
+
+结果偏移是 Topks 的前缀和：每段结果在共享 backing array 里的起点。所有查询共用这一份数组 —— 避免每查询重新算一遍。
+
+### dedupSet 的类型与作用
+
+每查询一个去重集合（存去重键）—— 主键或 (PK, 元素索引)，用它判断是否已见过。
+
+### groupCounts 与 groupBound
+
+单字段 group by 用 map[any]int64 计数；groupBound = topk 乘 groupSize —— 判断超限的边界。
+
+### reduceGroupEntry
+
+多字段分组时的桶条目：有值比较链，因为 []any 不能做 map key —— 键是 uint64、值是条目列表。
+
+### 输出结构
+
+FieldData、Scores、Topks 三个平行数组，每查询一行 —— 与搜索结果 proto 的形状一致。
+
+### Topks 的形状
+
+Topks 是每个查询的命中数（长度 Nq）—— 每查询结束 append 一次 j。
+
+### Scores 与距离方向
+
+Scores 每查询每结果一个 float —— 归并按 score 取最大，度量语义由搜索端统一。
+
+### 元素索引的字段
+
+元素级检索的时间戳数组与 ID 数等长；ElementIndices 是 LongArray 类型。
+
+### 结果里的字段顺序
+
+FieldsData 的每个字段按 name 对应 —— 拼装时按字段名找准再 append。
+
+### SearchReduce 接口的形状
+
+一个方法、一个实现接口 —— SearchCommonReduce 与 SearchGroupByReduce 都实现它，InitSearchReducer 决定用哪个。
+
+### backing array 的共享
+
+resultOffsets 把前缀和存进共享的 backing array，所有查询共用 —— 不是每个查询一份。
+
+### 多字段分组的桶值
+
+reduceGroupEntry 的列表按出现顺序排 —— 比较时按值链逐个比。
+
+### 字段数据索引的计算
+
+FieldDataIdxComputer 是每个结果一个，把「全局 idx → 字段数据位置」的换算缓存下来。
+
+
+### 结果里的元数据
+
+每段结果带自己的 Topks 与字段数据 —— 归并只从这些源里挑行，不额外解析字段。
+
+### SearchResultData 的来源
+
+它来自 C++ 段的搜索结果：Go 侧只做归并不改段内数据 —— 归并发生在 querynode 的聚合层。
+
+
+### 归并的单位是「查询」
+
+结果按查询一行一行拼 —— 每个查询都有自己的一条全局 top-k。
+
+## 一次操作里数据怎么变
+
+### 一次 SelectSearchResultData
+
+比较各段当前 offset 的 score 取最大；分数相等时用 ComparePK 决定先后；distance == -maxFloat32 这类 knowhere 误返回打 warn。
+
+### 一次主循环
+
+对每个查询 i：反复选最优 sel、算全局 idx、取 PK 与 score、算 dedup key；未见过就 AppendFieldData、AppendPKs、追加 score 与元素索引并 j++；重复则 skipDupCnt++ 且只推进 offsets[sel]。
+
+### 一次 rowCap 与预分配
+
+计算 rowCap 后预分配 FieldsData、Scores、Topks；rowCap == 0 时调 PrepareResultFieldData(sources[i], 0) 并保留元数据 —— 下游 reranking 还找得到主字段。
+
+### 一次元素级一致性检查
+
+任一结果含 ElementIndices 则所有结果都要有；某段 0 命中时 Go 侧补 &schemapb.LongArray{}；有数据却缺索引返回 inconsistent element-level flag。
+
+### 一次 group by 循环
+
+先校验 ValidateGroupByFieldsPresent，再按 groupBound = topk 乘 groupSize 循环；单字段热循环用 groupCounts[val]，!exists 且 len >= topK、或 exists 且 cnt >= groupSize 都计入 filtered。
+
+### 一次 output 写入
+
+writeGroupByOutput 统一写 group 字段值；过滤比例超过 30% 时打 GroupBy reduce filtered too many results 警告。
+
+### 一次 GetValue 取字段数据
+
+按全局 idx 把字段数据取出来：字段数据经过 FieldDataIdxComputer 算好的偏移直接定位 —— 不必逐行搜索。
+
+### 一次 dedup 的计数
+
+重复时 skipDupCnt 加一，且只推进 offsets[sel]（不推进 j）—— 循环的终止条件由 offset 到达该段末尾保证。
+
+### 一次 ValidateGroupByFieldsPresent
+
+group by 前先校验分组字段是否都在结果里 —— 缺失时报错而不是返回空。
+
+### 一次 findReduceGroupEntry
+
+多字段分组时在哈希桶里线性比较 —— 桶内条目通常很少，线性足够。
+
+### 一次 dedup 键的构造
+
+getSearchResultDedupKey 按有无元素索引返回不同 key —— 文档级与元素级是两套去重规则。
+
+### 一次 output 的写入时机
+
+writeGroupByOutput 在循环末尾统一写分组字段值 —— 不在循环里写，避免重复。
+
+### 一次 SelectSearchResultData 的比较
+
+比较各段当前 offset 的 score 取最大 —— 各段当前候选按多路选择推进。
+
+### 一次空 LongArray 的补位
+
+某段 0 命中时 Go 侧补 &schemapb.LongArray{} —— 否则结果里字段数对不上。
+
+### 一次 offset 的推进
+
+每选中一个候选，offsets[sel] 加一 —— 推进的是该段自己的游标，不是全局的。
+
+### 一次 dedupSet 的加入
+
+新键加入 dedupSet 并算跳过数 —— 重复的键不再 Append。
+
+### 一次输出末尾的统计
+
+每查询结束 append Topks；全部查询跑完后再检查总 retSize 是否超限。
+
+### 一次 Filtered 计数
+
+group by 里 filtered 记录被过滤的候选数 —— 超过 30% 就打警告。
+
+## 边界与常见误解
+
+- 「归并只是把结果拼在一起」：按距离多路选择、按主键去重、保持元素级 key 一致 —— 三步都不省。
+- 「重复就丢」：不同段返回同一 PK 时只留一条，skipDupCnt 计数 —— 文档级检索按 PK 去重。
+- 「元素级和文档级结果可以混」：只要任一结果含 ElementIndices，所有结果都必须有 —— 否则报 inconsistent element-level flag。
+- 「某段 0 命中就是没问题」：C++ 侧空 LongArray 被 proto3 序列化成缺失，Go 侧要补 &schemapb.LongArray{}。
+- 「rowCap == 0 的结果是空的」：它也保留字段元数据（PrepareResultFieldData）—— 下游 reranking 还要找主字段。
+- 「输出可以无限大」：超过 QuotaConfig.MaxOutputSize 直接报错，不会悄悄截断。
+- 「group by 没有代价」：过滤比例超过 30% 会告警 —— 说明结果被大量丢弃。
+- 「多字段 group by 也能用 map」：[]any 不能做 map key，所以用哈希桶加值比较链。
+- 「同分随便排」：分数相等时用 ComparePK 决定先后 —— 排序是确定的。
+
+- 字段数据的形状：schema 的 FieldData 按字段组织、每字段一个数组 —— 输出也按字段拼装。
+- 空查询：Nq 为 0 时结果为空但仍构造 Ids 占位 —— 下游拿到的是空数组而非 nil。
+
+- distance == -maxFloat32 是哨兵值：knowhere 误返回时出现，打 warn 但不中断 —— 仍照常参与归并。
+
+- 时间戳字段缺失：NewTimestampedRetrieveResult 报 RetrieveResult does not have timestamp field；长度不等报 id length is not equal to timestamp length。
