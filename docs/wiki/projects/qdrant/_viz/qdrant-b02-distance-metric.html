@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Qdrant 距离度量与 SIMD 分派：Metric trait、四种度量与归一化幂等</title>
+<!-- viz: project=qdrant feature: b02-distance-metric
+ source: lib/segment/src/spaces/metric.rs#Metric
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">QDRANT / METRIC / SIMD</div>
+<h1>度量：Metric trait 统一四种距离与预处理</h1>
+<p class="sub">用 Metric trait 统一四种距离的定义与预处理，并在运行时按 CPU 特性与维度选择标量、AVX、SSE、NEON 实现；similarity 越大越近，所以排序只需一种堆。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. Metric trait：统一四种距离",
+  "c": ["Metric<T>：distance() 返回 Distance 枚举、similarity(v1, v2) 返回 ScoreType、preprocess(vector) 返回 DenseVector",
+        "MetricPostProcessing：postprocess(score) 把内部相似度转成展示分数（如欧氏距离要 abs().sqrt()）",
+        "「similarity 越大越近」而非距离越小越近 —— 所有排序代码只需统一的 max-heap"],
+  "mid": "euclid_similarity 返回 -Σ(a-b)²；manhattan_similarity 返回负绝对差和",
+  "foot": "metric.rs 只有 22 行 —— 两个 trait 的定义",
+  "n": "lib/segment/src/spaces/metric.rs"},
+ {"t": "2. 四种度量的结构体",
+  "c": ["simple.rs（278 行）实现 DotProductMetric、CosineMetric、EuclidMetric、ManhattanMetric",
+        "另有 metric_f16（半精度）与 metric_uint（uint8）子模块：simple、avx、sse、neon 各一套",
+        "同一套接口适配三种向量元素类型"],
+  "mid": "余弦 = 预归一化 加 点积：CosineMetric::similarity 转发 DotProductMetric",
+  "foot": "cosine_preprocess 先算长度，零或已归一化就原样返回",
+  "n": "lib/segment/src/spaces/simple.rs"},
+ {"t": "3. 双层分派：编译期加运行时",
+  "c": ["#[cfg(target_arch = \"x86_64\")] 决定代码是否存在", "is_x86_feature_detected!(\"avx\") 决定运行时是否走它",
+        "v1.len() >= MIN_DIM_SIZE_AVX（32）或 >= MIN_DIM_SIZE_SIMD（16）；短向量走标量更快",
+        "EuclidMetric::similarity：AVX+FMA 且 >=32 → avx；SSE 且 >=16 → sse；NEON（aarch64）→ neon；否则标量"],
+  "mid": "每个分支都用 unsafe 调 intrinsic，因为 CPU 特性已确认",
+  "foot": "短向量避免 SIMD 启动开销",
+  "n": "MIN_DIM_SIZE_AVX / MIN_DIM_SIZE_SIMD"},
+ {"t": "4. 预处理幂等与 postprocess",
+  "c": ["is_length_zero_or_normalized：length < f32::EPSILON || (length - 1.0).abs() <= 1e-6",
+        "docstring：we don't check exactly 1.0 but close enough —— 防止多次归一化不稳定",
+        "test_cosine_stable_preprocessing 用 100 次随机向量验证二次归一化结果不变",
+        "postprocess：欧氏 score.abs().sqrt()、曼哈顿 score.abs()、点积与余弦原样"],
+  "mid": "预处理发生在入库前（before adding it to the collection）",
+  "foot": "查询向量也必须经过同样的 preprocess —— 使用方契约",
+  "n": "tools.rs is_length_zero_or_normalized"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
