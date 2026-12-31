@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>d02-vector-search</title>
+<!-- viz: project=marqo feature: d02-vector-search
+ source: src/marqo/neural_search/neural_search.py#_vector_text_search
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">MARQO / FEATURE</div>
+<h1>d02-vector-search</h1>
+<p class="sub">d02-vector-search</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. _vector_text_search：两次校验 + 查询向量化",
+  "c": ["_vector_text_search(config, index_name, text, result_count=5, return_doc_ids=False, searchable_attributes=None, number_of_highlights=3, verbose=0, raise_on_searchable_attribs=False, hide_vectors=True, k=500, simplified_format=True)", "两次校验：result_count < 0 or > constants.MAX_VECTOR_SEARCH_RESULT_COUNT（100）抛 ValueError；get_index_info() 抛 KeyError 时转成「Tried to search a non-existent index」的 MarqoError", "注意这里的上界 100 与 search() 的 500 不一致 —— 通过门面传 200 会在这里被拒绝", "查询向量化只用第一块：text_processor.split_text(text)[0]", "查询侧只取首块，写入侧会切多块 —— 不对称，但保证查询向量与块向量在同一空间", "向量字段选择：searchable_attributes 为 None 用 index_info.get_vector_properties().keys()；否则转 __vector_{name} 求交集或严格校验"],
+  "mid": "上界 100 与门面的 500 不一致 —— 两个数字必须同时记住",
+  "foot": "查询只取首块是一个刻意的不对称",
+  "n": "src/marqo/neural_search/neural_search.py"},
+ {"t": "2. nested k-NN 查询：每个向量字段一条 msearch 子查询",
+  "c": ["search_query = {\"size\": result_count, \"query\": {\"nested\": {\"path\": NeuralField.chunks, \"inner_hits\": ..., \"query\": {\"knn\": ...}}, \"score_mode\": \"max\"}}", "inner_hits 的 _source.exclude = [\"*__vector*\"]；knn 里带 vector 与 k", "hide_vectors=True 时额外在顶层与 inner_hits 的 _source 加 exclude —— 减少传输体积", "body 是 [{\"index\": index_name}, search_query, ...] 的 msearch 格式，经 utils.dicts_to_jsonl 序列化后 GET {index}/_msearch", "score_mode: \"max\" —— 一个 chunk 只取它的最佳分", "GET 带 body 发 _msearch —— 复用 HttpRequests 的「GET 也能带 body」能力"],
+  "mid": "score_mode max —— 同一文档多个 chunk 只取最高分",
+  "foot": "隐藏向量减少传输体积 —— 向量不参与展示",
+  "n": "nested k-NN / inner_hits / _msearch"},
+ {"t": "3. 合并与排序：文档分数等于最佳块分数",
+  "c": ["遍历每个 query 的 hits，用 doc[\"_id\"] 作 key 汇总 inner_hits[__chunks][hits][hits]；同一文档跨字段的 chunks 累加", "随后删掉没有 inner hits 的文档", "sort_chunks() 把每篇文档的 chunks 按 _score 降序；sort_docs() 用 x[\"chunks\"][0][\"_score\"]（最高块分）给文档排序", "文档分数等于其最佳块分数 —— 这是排序语义的全部", "三个内部函数都定义在 _vector_text_search() 体内（闭包）", "两套输出格式：format_ordered_docs_simple（默认，只返回最高分块的 highlight、_score、_highlights）与 preserving（doc/highlights 两个键，支持 num_highlights 个高亮）"],
+  "mid": "文档分数 = 最佳块分数 —— 更长的文档不会因为「多块都相关」而加分",
+  "foot": "两套格式都截断到 result_count",
+  "n": "sort_chunks / sort_docs / format_ordered_docs_simple"},
+ {"t": "4. 词法分支：搜父文档并排除 chunk",
+  "c": ["_lexical_search() 用 bool.should 对每个文本字段 match，must_not exists __field_name 排除 chunk 文档", "返回时补 _id / _score / _highlights: []", "词法检索搜的是父文档，向量检索搜的是 chunk —— 两条路径的检索对象不同", "因为 chunk 文档也有 __field_content 文本字段，不排除会污染父文档检索", "hide_vectors=True 时额外在顶层 _source 加 exclude: [\"*__vector*\"]", "两套输出都截断到 result_count —— 这一点一致"],
+  "mid": "不排除 chunk 会污染父文档检索 —— 这是词法分支里最容易被忽略的一步",
+  "foot": "词法搜父文档、向量搜 chunk —— 同一份数据两种粒度",
+  "n": "_lexical_search / must_not exists"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
