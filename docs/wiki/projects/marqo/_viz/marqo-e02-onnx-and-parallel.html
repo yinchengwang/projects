@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>e02-onnx-and-parallel</title>
+<!-- viz: project=marqo feature: e02-onnx-and-parallel
+ source: src/marqo/s2_inference/sbert_onnx_utils.py#SBERT_ONNX
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">MARQO / FEATURE</div>
+<h1>e02-onnx-and-parallel</h1>
+<p class="sub">e02-onnx-and-parallel</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. SBERT_ONNX.load：转换与加载塞在一个方法里",
+  "c": ["SBERT_ONNX 的 docstring：takes an existing huggingface or sbert model and converts to onnx and loads ready for inference on cpu or gpu；留 TODO「split the convert and loading/encoding」", "load() 依次 _prepare()（AutoTokenizer + AutoModel，model.eval()）→ _convert_to_onnx()（仅当文件不存在或 enable_overwrite）→ _load_sbert_session()", "ModelCache 是两个类属性：onnx_cache_path = os.environ.get('ONNX_SAVE_PATH', './cache/models_onnx/') 与 torch_cache_path = os.getenv('SENTENCE_TRANSFORMERS_HOME', './cache/models/')", "_get_paths() 在 onnx_folder 为 None 时取默认路径并 mkdir(parents=True, exist_ok=True)", "onnx_model_name 默认是把 model_name_or_path 里的 / 换成 _ 再加 .onnx", "转换与加载放在同一个 load() 里 —— 首次调用要付转换成本，但换来零配置可用"],
+  "mid": "TODO split the convert and loading —— 作者自己也知道这两件事该分开",
+  "foot": "首次调用付转换成本 —— 换来零配置",
+  "n": "src/marqo/s2_inference/sbert_onnx_utils.py"},
+ {"t": "2. 导出与推理：provider 回退、opset 11、mean pooling",
+  "c": ["_get_onnx_provider() 先 onnxruntime.get_available_providers()：device == 'cpu' 用 CPUExecutionProvider；否则若 CUDAExecutionProvider 不在可用列表里静默回退到 CPU 并记录日志", "容错降级 —— 但调用方无法从返回值知道实际用了什么设备", "_convert_to_onnx() 用 \"hello, how are you\" 构造示例输入，torch.onnx.export(..., opset_version=11, do_constant_folding=True, dynamic_axes={batch_size, max_seq_len}, input_names=[input_ids, attention_mask, token_type_ids], output_names=[start, end])", "输出名 start/end 看起来是从问答模型复制来的，但 encode() 只用 ort_outputs[0] 做 mean pooling", "encode() 把 tokenizer 输入转成 numpy，session.run(None, ort_inputs)，再 mean_pooling 与 normalize", "mean_pooling 用 torch.clamp(..., min=1e-9) 防止除零"],
+  "mid": "输出名 start/end 与语义不匹配 —— 只取 ort_outputs[0] 做 mean pooling",
+  "foot": "静默回退 CPU —— 部署更宽容，但设备变得不可见",
+  "n": "_get_onnx_provider / torch.onnx.export / mean_pooling"},
+ {"t": "3. parallel：spawn 与进程数上限",
+  "c": ["parallel.py 在 import 时 mp.set_start_method('spawn', force=True)（try/except 吞异常）", "get_max_processes() 来自 configs：CPU 上限 6、GPU 上限 4；get_threads_per_process() = max(1, (cpu_count()-2) // 6)", "add_documents_mp(config, index_name, docs, auto_refresh, batch_size=50)：n_processes = get_processes(config.indexing_device)，文档数少于进程数时缩减", "get_device_ids(n_processes, device)：CPU 返回 ['cpu']*n，CUDA 按 list(range(n_gpus))*n_processes 循环分配再截断", "检查索引存在（404 则创建）—— 索引创建只做一次，不在 worker 里重复", "用 np.array_split(docs, n_processes) 分片，每片一个 IndexChunk(config=..., device=device_ids[p_id], process_id=p_id)，with mp.Pool(n_processes) 跑 map"],
+  "mid": "spawn 避免 CUDA 与 fork 的冲突 —— 代价是每个 worker 重新 import 与加载依赖",
+  "foot": "进程级分片 + 请求级分批 —— 两层并行控制",
+  "n": "src/marqo/parallel.py / add_documents_mp"},
+ {"t": "4. 并行执行的确定性与可观测性对比",
+  "c": ["主核有 pg_locks / pg_stat_activity 与明确的并行 worker 状态", "marqo 的 mp.Pool 只返回结果列表 —— 没有 worker 健康、进度查询或失败恢复", "CUDA 不可用时静默回退 CPU —— 调用方不知道实际设备", "进程内再按 batch_size 切分 —— 两层并行控制", "索引创建在主进程做一次，worker 不重复创建 —— 与 add_documents 内部的兜底创建形成双保险", "get_device_ids 按 n_gpus 循环分配 —— 多个进程共享一张卡"],
+  "mid": "mp.Pool 只返回结果列表 —— worker 健康、进度、失败恢复都没有",
+  "foot": "索引创建只做一次 —— 双保险的另一半在 add_documents 里",
+  "n": "mp.Pool / get_device_ids / pg_stat_activity 对比"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
