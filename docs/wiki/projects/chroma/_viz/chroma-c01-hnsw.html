@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>c01-hnsw</title>
+<!-- viz: project=chroma feature: c01-hnsw
+ source: rust/index/src/hnsw.rs#HnswIndex
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">CHROMA / FEATURE</div>
+<h1>c01-hnsw</h1>
+<p class="sub">c01-hnsw</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. 薄封装 + 强缓存：HnswIndex 与 HnswIndexConfig",
+  "c": ["Chroma 的 HNSW 层是「薄封装 + 强缓存」组合：rust/index/src/hnsw.rs 第 125 行 pub struct HnswIndex", "字段：index: hnswlib::HnswIndex、id: IndexUuid、distance_function: DistanceFunction", "真正的图算法来自 hnswlib，Chroma 自己负责配置、持久化头解析与索引身份", "第 132 行 HnswDimensionMismatch 的错误信息：Embedding dimensionality {actual} does not match index dimensionality {expected}，映射为 ErrorCodes::InvalidArgument", "HnswIndexConfig 是配置的单一来源：max_elements、m、ef_construction、ef_search、random_seed、persist_path: Option<String>", "new_ephemeral(m, ef_construction, ef_search) 用 DEFAULT_MAX_ELEMENTS 且 persist_path: None；new_persistent 会 to_str() 失败返回 MissingConfig(\"persist_path\")"],
+  "mid": "真正的图算法来自 hnswlib —— Chroma 只管配置、持久化与身份",
+  "foot": "维度不匹配是参数错误 —— InvalidArgument",
+  "n": "rust/index/src/hnsw.rs"},
+ {"t": "2. 默认容量 100：对象存储优先的直白取舍",
+  "c": ["第 8-13 行注释：Setting it to a small value to prevent bloating of the index which directly impacts query latency by increasing the amount of bytes that need to be fetched from s3", "The trade off is that there will be more data movement/allocations during compaction which is acceptable since compaction is a background operation", "索引膨胀会直接增加 S3 拉取字节数 —— 宁可让后台压缩多搬数据", "这把「对象存储优先」的设计取向写得非常直白", "DEFAULT_MAX_ELEMENTS = 100 是一个有意为之的取舍，不是疏漏", "对象存储场景下，「索引小」直接等于「查询快」"],
+  "mid": "索引小直接等于查询快 —— 这是对象存储场景的算术",
+  "foot": "后台压缩多搬数据可以接受 —— 前台延迟不能接受",
+  "n": "DEFAULT_MAX_ELEMENTS = 100 / 注释原文"},
+ {"t": "3. 持久化头反推维度：在解析 hnswlib 的原生 POD 布局",
+  "c": ["parse_persisted_hnsw_dim(header) -> Option<usize>（第 98 行）先 read_i32 读 version，非 1 直接 None", "依次读 _offset_level0、_max_elements、_cur_element_count、size_data_per_element、label_offset、offset_data", "用 label_offset.checked_sub(offset_data) 得 data_size，要求非 0 且能被 size_of::<f32>() 整除", "检查 label_offset + size_of::<usize>() <= size_data_per_element，最后返回 data_size / 4", "注释：The vector byte width is not stored directly, but is exactly the gap between the vector payload offset and the label offset", "这是在读 hnswlib 的原生 POD 布局，不是自有格式 —— 格式耦合的代价"],
+  "mid": "向量字节宽度不是直接存的 —— 而是两个 offset 之间的缝隙",
+  "foot": "checked_sub 是防御性的 —— 头损坏时不能算出负的 data_size",
+  "n": "parse_persisted_hnsw_dim / label_offset / offset_data"},
+ {"t": "4. Provider 把索引变成可缓存资源",
+  "c": ["HnswIndexProvider 第 52 行持 cache: Arc<dyn Cache<CollectionUuid, HnswIndexRef>>、storage: Storage、write_mutex: AysncPartitionedMutex<IndexUuid>", "HnswIndexRef 内部是 Arc<RwLock<DistributedHnswInner>>", "WrappedHnswInitError 有 InvalidHeader、HeaderIo、NoConfigProvided、Other(hnswlib::HnswInitError)", "InvalidHeader | HeaderIo 映射为 ErrorCodes::DataLoss —— 持久化头坏了被视为数据丢失，不是参数错误", "write_mutex 按 IndexUuid 分区 —— 同一索引的写串行化", "按集合缓存、按索引分叉的 provider 让 HNSW 可在对象存储上复用"],
+  "mid": "持久化头坏了视为数据丢失 —— 不是参数错误",
+  "foot": "按 IndexUuid 分区的写锁 —— 同一索引的写串行",
+  "n": "HnswIndexProvider / WrappedHnswInitError / DataLoss"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
