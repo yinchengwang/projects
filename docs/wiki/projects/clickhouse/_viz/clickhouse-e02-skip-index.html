@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ClickHouse 跳数索引：粒度、三件套与 RPN 静态短路</title>
+<!-- viz: project=clickhouse feature: e02-skip-index
+ source: src/Storages/MergeTree/MergeTreeIndices.h#IMergeTreeIndex
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">CLICKHOUSE / MERGETREE / SKIP INDEX</div>
+<h1>跳数索引的粒度、聚合器与条件判定：粗粒度的排除器不是精确定位器</h1>
+<p class="sub">为每 granularity 行生成一份独立小索引，读查询时用它跳过整个 granule，而不是让引擎逐行判断。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. 两套索引：主键索引找区间，跳数索引再剪掉 granule",
+  "c": ["主键索引（primary.idx）：稀疏的「每 index_granularity（默认 8192）行取一个主键值」，二分找到可能满足 WHERE 的 granule 区间",
+        "跳数索引（skp_idx_<name>.idx）：每 granularity 个 granule 一个索引片段（是 granule 的倍数，不是行），minmax / bloom filter / 全文 token",
+        "跳数索引不改变「哪些 granule 会被读」的精度，只减少数量 —— 粗粒度的「排除器」，不是精确定位器",
+        "一个 granule 一旦没被排除，里面 8192 行都会被完整读入、完整计算 —— 与 B+tree「索引直接给你行号」完全不同",
+        "列式读取的瓶颈是「打开文件 + 解压块 + 扫列」，而不是「定位一行」",
+        "只要能把 1000 个 granule 减到 10 个，就已经省了 99% 的 IO；再精确到行反而要为行级索引付出随机读的代价"],
+  "mid": "在主键筛选之后进一步剪掉 granule —— 两套索引作用互补",
+  "foot": "粗粒度索引是列存的正确选择 —— 序列化与缓存都简单得多",
+  "n": "src/Storages/MergeTree/MergeTreeIndices.h"},
+ {"t": "2. 三件套：Aggregator 构建、Granule 存储、Condition 查询",
+  "c": ["IMergeTreeIndexAggregator（构建期）：update(block, pos, limit) 喂一批行，getGranuleAndReset() 吐出一个 granule",
+        "IMergeTreeIndexGranule（存储期）：serializeBinary / deserializeBinary(version) / empty / memoryUsageBytes",
+        "IMergeTreeIndexCondition（查询期）：alwaysUnknownOrTrue() / mayBeTrueOnGranule() / getPossibleGranules()",
+        "写索引只在 INSERT / merge / mutation 时发生，读在每条查询里发生 —— 两者生命周期完全不同，除磁盘格式外不共享状态",
+        "pos 是输入输出参数 —— 返回时被推进到处理到的位置，因为索引粒度可能与 Block 边界不对齐",
+        "getGranuleAndReset() 取走并重置 —— 避免额外一次拷贝"],
+  "mid": "把「写索引」与「读索引」拆成两个独立对象 —— 因此可以独立演进",
+  "foot": "memoryUsageBytes 纯虚 —— 索引常驻内存，必须能报告自己多大，否则缓存淘汰无从下手",
+  "n": "MergeTreeIndices.h / 三件套接口"},
+ {"t": "3. 两层过滤：静态 RPN 短路 + 动态 granule 判定",
+  "c": ["alwaysUnknownOrTrue()：WHERE 里没有这个索引的列，就连 granule 都不读 —— 比每个 granule 都问一遍省得多",
+        "rpnEvaluatesAlwaysUnknownOrTrue：把 WHERE 转成 RPN 栈，四种状态 TRUE / FALSE / ALWAYS_TRUE / ALWAYS_FALSE",
+        "evalAndRpnIndexStates / evalOrRpnIndexStates 对 AND / OR 做短路：AND 有 ALWAYS_FALSE 则整体恒假；OR 有 ALWAYS_TRUE 则整体恒真",
+        "return rpn_stack.front() != Internal::RPNEvaluationIndexUsefulnessState::TRUE; —— 只有明确 TRUE 才用索引",
+        "minmax：granule 持有 Ranges hyperrectangle（每列一个 min/max 区间，合起来是超矩形），mayBeTrueOnGranule 是相交测试",
+        "静态短路决定「要不要读索引文件」，动态判定决定「这个 granule 要不要读数据文件」—— 两层粒度差三个数量级"],
+  "mid": "ALWAYS_TRUE（条件恒真、不需要索引）也算「不用」—— 合在同一返回值里",
+  "foot": "返回 true 只代表「可能命中」，绝不声称「一定命中」",
+  "n": "rpnEvaluatesAlwaysUnknownOrTrue / MergeTreeIndexMinMax"},
+ {"t": "4. 格式版本与类型兼容：字节相同不等于语义相同",
+  "c": ["getPhysicalFormat(): what is ON DISK?  getDeserializedFormat(): may this part's copy of the index be DESERIALIZED?",
+        "Deliberately NON-virtual: the usability checks below must not be bypassable by a format override.",
+        "「磁盘上是什么」与「能不能读」必须是两个不同的问题，且「能不能读」不允许被子类覆盖",
+        "否则某个新索引类型就会在格式异常时「自认为能读」，然后静默解出错误的 granule",
+        "isPartTypeCompatible()：part 里记录的列类型与当前元数据声明的类型是否兼容（时区变化、UInt8 -> Bool）",
+        "deserializeBinary 带 MergeTreeIndexVersion version —— 同一个索引文件可能有多个版本格式"],
+  "mid": "安全判定不许被扩展点覆盖 —— 这是把「信任」留在核心层",
+  "foot": "索引的语义绑定在类型上而不只是字节上 —— schema evolution 时很容易被忽略",
+  "n": "getPhysicalFormat / getDeserializedFormat / isPartTypeCompatible"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>

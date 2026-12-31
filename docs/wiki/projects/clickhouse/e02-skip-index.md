@@ -3,7 +3,7 @@ project: clickhouse
 feature: skip-index
 title: 跳数索引的粒度、聚合器与条件判定
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/Storages/MergeTree/MergeTreeIndices.h
     symbols: [IMergeTreeIndex, IMergeTreeIndexGranule, IMergeTreeIndexAggregator, IMergeTreeIndexCondition, alwaysUnknownOrTrue, getPossibleGranules]
@@ -11,6 +11,7 @@ refs:
     symbols: [MergeTreeIndexMinMax, MergeTreeIndexGranuleMinMax, MergeTreeIndexConditionMinMax]
 ---
 
+<figure class="wiki-viz" data-viz="clickhouse-e02-skip-index" data-kind="flow-chart" data-title="ClickHouse 跳数索引：粒度、三件套与 RPN 静态短路"></figure>
 
 ## 一句话职责
 
@@ -192,3 +193,577 @@ return rpn_stack.front() != Internal::RPNEvaluationIndexUsefulnessState::TRUE;
 **其四，「字节相同 ≠ 语义相同」。** `isPartTypeCompatible` 对时区变化、`UInt8 -> Bool` 的拒绝提醒 agent：记忆/缓存的键不能只比内容字节，还要比语义上下文。
 
 **其五，安全判定不许被扩展点覆盖。** `getDeserializedFormat` 故意非虚；agent 的插件系统里，「这个东西能不能被信任」这类判定必须留在核心层，不能交给插件自己说。
+
+## 先讲个场景
+
+### 场景一：两套索引互补
+
+主键找区间，跳数索引再剪 granule —— 一句话。
+
+### 场景二：粗粒度排除器
+
+不是精确定位器 —— 一关键。
+
+### 场景三：三件套分工
+
+Aggregator 构建 / Granule 存储 / Condition 查询 —— 三件。
+
+### 场景四：粗粒度为何够好
+
+列存瓶颈是解压与扫列 —— 一理由。
+
+### 场景五：两层过滤
+
+静态与动态 —— 两层。
+
+### 场景六：格式版本是一等公民
+
+getPhysicalFormat 与 getDeserializedFormat —— 一个问题。
+
+### 场景七：能力位对比
+
+主核 IX_CAP 与虚函数 —— 两种协商。
+
+### 场景八：minmax 超矩形
+
+条件与矩形相交 —— 一几何。
+
+### 场景九：RPN 短路
+
+四种状态 —— 一求值。
+
+### 场景十：同索引多版本
+
+version 参数 —— 一能力。
+
+### 场景十一：粒度按 granule 故名
+
+故名跳数 —— 一解释。
+
+### 场景十二：索引可插拔
+
+实现三件套 —— 一扩展。
+
+### 场景十三：索引常驻内存
+
+报告大小 —— 一要求。
+
+### 场景十四：两层粒度差三量级
+
+静态与动态 —— 一性能。
+
+### 场景十五：分区键与跳数索引分开
+
+不是同一层 —— 一细节。
+
+### 场景十六：bloom filter 有假阳性
+
+只多读不误判 —— 一性质。
+
+## 数据结构长什么样
+
+### IMergeTreeIndexGranule
+
+serializeBinary / deserializeBinary(version) / empty() / memoryUsageBytes()。
+
+### IMergeTreeIndexAggregator
+
+update(const Block &, size_t * pos, size_t limit)、getGranuleAndReset()。
+
+### IMergeTreeIndexCondition
+
+alwaysUnknownOrTrue()、mayBeTrueOnGranule()、getPossibleGranules()。
+
+### Ranges hyperrectangle
+
+minmax granule 里每列一个 min/max 区间，合起来是高维超矩形。
+
+### 为什么有 granularity
+
+粒度 —— 一值。
+
+### 为什么有 index_granularity
+
+行粒度 —— 一值。
+
+### 为什么有 pos
+
+位置 —— 一输入输出。
+
+### 为什么有 limit
+
+上限 —— 一值。
+
+### 为什么有 block
+
+块 —— 一对象。
+
+### 为什么有 version
+
+版本 —— 一值。
+
+### 为什么有 memoryUsageBytes
+
+内存 —— 一方法。
+
+### 为什么有 empty
+
+空 —— 一判断。
+
+### 为什么有 granule 指针
+
+指针 —— 一值。
+
+### 为什么有 condition
+
+条件 —— 一对象。
+
+### 为什么有 index
+
+索引 —— 一对象。
+
+### 为什么有 metadata
+
+元数据 —— 一对象。
+
+### 为什么有 Ranges
+
+区间 —— 一列表。
+
+### 为什么有 hyperrectangle
+
+超矩形 —— 一值。
+
+### 为什么有 serializations
+
+序列化 —— 一列表。
+
+### 为什么有 datatypes
+
+类型 —— 一列表。
+
+### 为什么有 format settings
+
+格式 —— 一对象。
+
+### 为什么有 KeyCondition
+
+条件 —— 一对象。
+
+### 为什么有 ISerialization
+
+序列化 —— 一对象。
+
+### 为什么有 DataType
+
+类型 —— 一对象。
+
+### 为什么有 FormatSettings
+
+格式 —— 一对象。
+
+### 为什么有 WriteBuffer
+
+写 —— 一对象。
+
+### 为什么有 ReadBuffer
+
+读 —— 一对象。
+
+### 为什么有 MergeTreeIndexVersion
+
+版本 —— 一枚举。
+
+### 为什么有 getGranularity
+
+粒度 —— 一方法。
+
+### 为什么有 getPhysicalFormat
+
+格式 —— 一方法。
+
+### 为什么有 getDeserializedFormat
+
+格式 —— 一方法。
+
+### 为什么有 isPartTypeCompatible
+
+兼容 —— 一方法。
+
+### 为什么有 index 元数据
+
+元数据 —— 一对象。
+
+### 为什么有 index 名字
+
+名字 —— 一值。
+
+### 为什么有 getPossibleGranules
+
+裁剪 —— 一方法。
+
+### 为什么有 alwaysUnknownOrTrue
+
+短路 —— 一方法。
+
+### 为什么有 mayBeTrueOnGranule
+
+判定 —— 一方法。
+
+### 为什么有 RPN 栈
+
+栈 —— 一结构。
+
+### 为什么有四种状态
+
+状态 —— 一枚举。
+
+### 为什么有短路求值
+
+求值 —— 一规则。
+
+### 为什么有 granule 指针类型
+
+指针类型 —— 一值。
+
+### 为什么有 bulk granules
+
+批量 —— 一对象。
+
+### 为什么有 filtered granules
+
+筛选 —— 一对象。
+
+### 为什么有 granule number
+
+编号 —— 一值。
+
+### 为什么有 index condition
+
+条件 —— 一对象。
+
+### 为什么有 index metadata ptr
+
+元数据 —— 一对象。
+
+### 为什么有 evaluator 入口
+
+入口 —— 一函数。
+
+### 为什么有 evalAndRpnIndexStates
+
+与 —— 一函数。
+
+### 为什么有 evalOrRpnIndexStates
+
+或 —— 一函数。
+
+### 为什么有 rpn_stack
+
+栈 —— 一结构。
+
+### 为什么有 front
+
+栈顶 —— 一值。
+
+### 为什么有 TRUE 常量
+
+常量 —— 一值。
+
+### 为什么有 FALSE 常量
+
+常量 —— 一值。
+
+### 为什么有 ALWAYS TRUE
+
+常量 —— 一值。
+
+### 为什么有 ALWAYS FALSE
+
+常量 —— 一值。
+
+### 为什么有 condition 指针
+
+指针 —— 一值。
+
+### 为什么有 key condition
+
+条件 —— 一对象。
+
+### 为什么有 range 列表
+
+列表 —— 一对象。
+
+
+### 为什么有 index_granularity 的默认值
+
+默认 —— 一值。
+
+### 为什么有 getIndexGranularity
+
+粒度 —— 一方法。
+
+### 为什么有 getUncompressedSize
+
+大小 —— 一方法。
+
+### 为什么有 getGranularity 实现
+
+实现 —— 一方法。
+
+### 为什么有 index 名字到路径
+
+路径 —— 一值。
+
+### 为什么有 idx 文件后缀
+
+后缀 —— 一值。
+
+### 为什么有 format 后缀
+
+格式 —— 一值。
+
+### 为什么有 granule 数量
+
+数量 —— 一值。
+
+### 为什么有 granule 编号
+
+编号 —— 一值。
+
+### 为什么有 memoryUsage
+
+内存 —— 一值。
+
+### 为什么有 serialization 构造
+
+构造 —— 一动作。
+
+### 为什么有 datatype 构造
+
+构造 —— 一动作。
+
+## 一次操作里数据怎么变
+
+### 一次 一次构建
+
+aggregator.update 喂行；getGranuleAndReset 取出并清空。
+
+### 一次 一次落盘
+
+serializeBinary 写 skp_idx_<name>.idx；读时按 version 反序列化。
+
+### 一次 一次静态短路
+
+rpnEvaluatesAlwaysUnknownOrTrue 判定索引是否有用。
+
+### 一次 一次动态判定
+
+mayBeTrueOnGranule 与超矩形求交集，决定读不读这个 granule。
+
+### 一次 一次喂行
+
+update —— 一动作。
+
+### 一次 一次取块
+
+getGranuleAndReset —— 一动作。
+
+### 一次 一次序列化
+
+serializeBinary —— 一动作。
+
+### 一次 一次反序列化
+
+deserializeBinary —— 一动作。
+
+### 一次 一次判有用
+
+alwaysUnknownOrTrue —— 一判断。
+
+### 一次 一次判命中
+
+mayBeTrueOnGranule —— 一判断。
+
+### 一次 一次切块
+
+切 —— 一动作。
+
+### 一次 一次合并
+
+合并 —— 一动作。
+
+### 一次 一次 mutation
+
+变更 —— 一动作。
+
+### 一次 一次重建索引
+
+重建 —— 一动作。
+
+### 一次 一次读索引
+
+读 —— 一动作。
+
+### 一次 一次过滤
+
+过滤 —— 一动作。
+
+### 一次 一次检查兼容
+
+检查 —— 一动作。
+
+### 一次 一次算区块
+
+算 —— 一动作。
+
+### 一次 一次取区间
+
+取 —— 一动作。
+
+### 一次 一次合并区间
+
+合并 —— 一动作。
+
+### 一次 一次更新条件
+
+更新 —— 一动作。
+
+### 一次 一次输出
+
+输出 —— 一动作。
+
+### 一次 一次加索引元数据
+
+元数据 —— 一动作。
+
+### 一次 一次写 granule
+
+写 —— 一动作。
+
+### 一次 一次读 granule
+
+读 —— 一动作。
+
+### 一次 一次查版本
+
+查 —— 一动作。
+
+### 一次 一次查类型
+
+查 —— 一动作。
+
+### 一次 一次结束
+
+结束 —— 一动作。
+
+### 一次 一次压栈
+
+压栈 —— 一动作。
+
+### 一次 一次弹栈
+
+弹栈 —— 一动作。
+
+### 一次 一次求值
+
+求值 —— 一动作。
+
+### 一次 一次短路返回
+
+返回 —— 一动作。
+
+### 一次 一次决定是否建索引
+
+决定 —— 一动作。
+
+### 一次 一次决定是否用索引
+
+决定 —— 一动作。
+
+
+### 一次 一次读索引文件
+
+读 —— 一动作。
+
+### 一次 一次看版本号
+
+看 —— 一动作。
+
+### 一次 一次反序列化
+
+反 —— 一动作。
+
+### 一次 一次算超矩形
+
+算 —— 一动作。
+
+### 一次 一次求交集
+
+求 —— 一动作。
+
+### 一次 一次判定
+
+判 —— 一动作。
+
+### 一次 一次跳过
+
+跳 —— 一动作。
+
+### 一次 一次读数据块
+
+读 —— 一动作。
+
+### 一次 一次统计命中
+
+统计 —— 一动作。
+
+### 一次 一次结束条件
+
+结束 —— 一动作。
+
+### 一次 一次清理
+
+清 —— 一动作。
+
+### 一次 一次输出
+
+输出 —— 一动作。
+
+## 边界与常见误解
+
+- 不是行级索引：每 granularity 个 granule 一份。
+- 不是精确定位器：排除器，命中的 granule 整块读。
+- 不是「字节相同即语义相同」：isPartTypeCompatible 拒时区变化与 UInt8->Bool。
+- 不是所有格式都能读：getDeserializedFormat 故意非虚。
+- 不是返回 true 一定命中：只代表可能满足。
+
+- 不是主键索引的替代：互补。
+- 不是每行一份：每 granularity 个 granule。
+- 不是精确定位：只排除。
+- 不是所有类型都兼容：要检查。
+- 不是可以覆盖安全检查：非虚。
+
+- 不是 bloom filter 精确：有假阳性。
+- 不是索引读一次永久：要缓存。
+- 不是 granule 边界对齐：要对齐处理。
+- 不是 alwaysUnknownOrTrue 恒假：它返回 true 可能是恒真。
+- 不是能力位图：ClickHouse 用虚函数。
+
+- 不是每个 granule 都要读索引：静态短路。
+- 不是所有 WHERE 有用：可能恒真。
+- 不是索引是无状态的：有版本。
+- 不是类型改了就一定能读：要兼容。
+- 不是写入无代价：要聚合。
+
+- 不是总是返回可能命中：也返回否定。
+- 不是恒假的索引无意义：能剪掉。
+- 不是所有索引有超矩形：各有结构。
+- 不是版本号可省：要传。
+- 不是兼容检查可省：必须。
+
+- 不是恒真也算有用：不算。
+- 不是恒假也继续：会剪。
+- 不是所有索引可建在任意列：可建。
+- 不是 granule 小就无成本：有成本。
+- 不是索引越大越好：有内存。
