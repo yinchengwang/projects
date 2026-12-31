@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>d01-tenant-sharding</title>
+<!-- viz: project=weaviate feature: d01-tenant-sharding
+ source: usecases/sharding/state.go#State
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">WEAVIATE / FEATURE</div>
+<h1>d01-tenant-sharding</h1>
+<p class="sub">d01-tenant-sharding</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. 多租户等价于分区分片：State 与 Physical",
+  "c": ["多租户在 Weaviate 里等价于分区分片", "usecases/sharding/state.go 的 State 含 PartitioningEnabled bool、Physical map[string]Physical、Virtual []Virtual、ReplicationFactor int64", "Physical.BelongsToNode() / IsLocalShard(nodeName) 决定本地归属", "路由两条：Shard(partitionKey, objectID)（335 行）", "分区开启时 partitionKey 就是租户名，若 Physical 里存在直接返回（注释 will change in the future），否则空串 —— 租户即 shard", "租户即 shard 简化隔离（每租户独立目录/索引），代价是租户数多时 shard 元数据膨胀 —— 这也是配额存在的原因"],
+  "mid": "租户即 shard —— 隔离最彻底，元数据也最重",
+  "foot": "PartitioningEnabled 决定走哪条路由",
+  "n": "usecases/sharding/state.go"},
+ {"t": "2. 非分区路由：murmur3 虚拟桶两层映射",
+  "c": ["非分区时 PhysicalShard(objectID) 用 murmur3.New64() 对 objectID 求哈希，经 virtualByToken 找到虚拟桶，返回 virtual.AssignedToPhysical", "shardNameLength = 12，物理 shard 名是目录名", "虚拟桶 → 物理层的两层映射让扩缩容只搬虚拟桶，代价是路由多一次查表", "ValidateShardNames() 在加载备份时校验 map key 与 Physical.Name 都是合法租户名", "注释：A shard's name is its directory under the index, so a state read from a backup must pass this before any of it is applied", "恢复路径的安全门禁 —— 把目录名当安全边界，防止恶意备份写任意路径"],
+  "mid": "恢复时校验 shard 名 —— 目录名就是安全边界",
+  "foot": "murmur3 对 objectID 求哈希 —— 稳定的对象到桶映射",
+  "n": "PhysicalShard / virtualByToken / ValidateShardNames"},
+ {"t": "3. 租户 API：配额、去重计数与鉴权",
+  "c": ["AddTenants 先 namespacing.QualifyClass，再对 authorization.ShardsMetadata(class, tenantNames...) 鉴权；validateTenants(tenants, true) 校验", "UsageLimits.MaxTenantsPerCollection 动态值，先算 len(existing)+len(validated) > cap 上界，再用 set 去重只数真正新租户", "注释：re-asserting an existing name (e.g. auto-tenant creation on object ingest) doesn't trip it —— 只有真正新租户计数", "超限返回 usagelimits.NewLimitExceededError；常量 ErrMsgMaxAllowedTenants 限制单次最多更新 100 个租户", "tenantClusterNodes(class) 找节点，构造 api.AddTenantsRequest 走 RAFT/控制面", "配额只数新增实体，即重复声明已存在租户不占额度"],
+  "mid": "配额只数「真正新」租户 —— 自动创建不受影响",
+  "foot": "单次最多 100 个租户 —— 一个硬上限",
+  "n": "usecases/schema/tenant.go AddTenants"},
+ {"t": "4. 读侧一致性、副本调整与错误脱敏",
+  "c": ["读侧 GetConsistentTenants / GetConsistentTenant 带 consistency bool，ConsistentTenantExists 用于写入前校验", "maskUnauthorizedTenantsErr 防止通过错误信息枚举未授权租户 —— 安全设计而非功能设计", "Handler.GetConsistentSchema（schema/handler.go）提供一致的 schema 读", "Physical.AdjustReplicas(count, candidates) / AddReplica / DeleteReplica 维护副本集合", "ErrNotEnoughStorageReplicas 阻止把副本数调到超过候选节点数", "PG 有 pg_inherits / pg_partitioned_table、pg_locks 与 pg_stat_activity 展示分区布局与会话状态；Weaviate 的 shard 映射只在内存 state 与 disk 目录"],
+  "mid": "错误信息脱敏 —— 不能通过报错枚举未授权租户",
+  "foot": "一致性读带 consistency 开关 —— 有的读要强一致，有的不必",
+  "n": "GetConsistentTenants / maskUnauthorizedTenantsErr / AdjustReplicas"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
