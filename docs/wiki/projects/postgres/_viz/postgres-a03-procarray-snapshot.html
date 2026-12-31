@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ProcArray 与 MVCC 快照：活跃事务集合</title>
+<!-- viz: project=postgres feature: a03-procarray-snapshot
+ source: src/backend/storage/ipc/procarray.c#GetSnapshotData
+ kind: flow-chart
+ steps: 5 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">POSTGRES / PROCARRAY / SNAPSHOT</div>
+<h1>ProcArray 与 MVCC 快照：活跃事务集合</h1>
+<p class="sub">ProcArray 的结构、镜像数组、ProcArrayAdd/Remove 的搬移、GetSnapshotData 的三段边界与 xactCompletionCount 复用，以及热备期的 KnownAssignedXids。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[{"t": "1. ProcArray：把「谁还在跑」放进一块共享内存", "c": ["ProcArrayStruct 在 src/include/storage/procarray.h：numProcs / maxProcs 两个计数器，一个 pgprocnos[] 变长数组", "pgprocnos[] 里装的是 PGPROCNumber —— 不是 PID，是 PGPROC 在 allProcs[] 里的下标", "数组按 PGPROC 指针大小排序：注释说为了遍历时的引用局部性（cache locality）", "热区的状态不放在每个 PGPROC 里，而是镜像在 ProcGlobal->xids[] / subxidStates[] / statusFlags[] 三个数组里", "pgxactoff 是「这个 PGPROC 在镜像数组里的下标」—— 加一个进程就要把后面所有条目的 pgxactoff 整体 +1", "同一把 ProcArrayLock 保护这三组镜头，修改时还要同时拿 XidGenLock —— 注释让读者去看 ProcGlobal 的说明"], "mid": "一个事务的两个身份：PGPROC 记录「谁」，ProcGlobal->xids[] 记录「这个事务还活着」", "foot": "ProcArray 里的数组永远按 1 号 PGPROC 在前排序 —— 遍历一次尽量都落在同一批缓存行", "n": "src/backend/storage/ipc/procarray.c#ProcArrayStruct"}, {"t": "2. 进进出出：ProcArrayAdd / ProcArrayRemove 的搬移", "c": ["ProcArrayAdd：拿 ProcArrayLock 排他 + XidGenLock 排他，然后沿着 pgprocnos[] 找到插入点", "找到位置后对四个数组各做一次 memmove：pgprocnos、xids、subxidStates、statusFlags 都要同步搬", "插进去之后还要把后面所有 PGPROC 的 pgxactoff 加一 —— 循环里逐个改", "ProcArrayRemove 反向同理：memmove 往前搬，最后一个位置写 -1 供调试，numProcs--", "如果 latestXid 有效（移除的是活的 2PC gxact），还要 MaintainLatestCompletedXid 和 xactCompletionCount++", "释放按获取的逆序：先放 XidGenLock 再放 ProcArrayLock，注释说减少拿着 ProcArrayLock 等 XidGenLock 的几率"], "mid": "没有空闲槽位链，只有「往中间插/从中间删」—— 数组长度就是活跃进程数，搬移需两把锁", "foot": "四种数组一起搬 —— 镜像类和 pgprocnos 必须步调一致", "n": "src/backend/storage/ipc/procarray.c#ProcArrayAdd"}, {"t": "3. GetSnapshotData：一次读取，造出 xmin / xmax / xip", "c": ["函数一进来：先拿 ProcArrayLock 的共享锁 —— 连设置 MyProc->xmin 都只需要共享锁", "先问 GetSnapshotDataReuse：snapXactCompletionCount 没变就直接复用，不重算", "xmax = latestCompletedXid + 1；xmin 初始为 xmax，再把 myxid 和每个在跑的 xid 往下压", "遍历 for (pgxactoff...) 读 other_xids[]：跳过无效 xid、自己的、>= xmax 的、正在逻辑解码或 lazy vacuum 的", "subxidStates[pgxactoff] 没溢出就把 PGPROC->subxids.xids 拷到 snapshot->subxip；溢出则置 suboverflowed 标志", "锁内读 replication_slot_xmin，配着无锁恢复路径先把 MyProc->xmin 和 TransactionXmin 设上，再放锁"], "mid": "一次共享锁下把所有正在跑的事务号抄走，离开锁后只看自己的副本", "foot": "xmax 恒等于 latestCompletedXid + 1 —— 所以 >= xmax 的 XID 一律当「还在跑」", "n": "src/backend/storage/ipc/procarray.c#GetSnapshotData"}, {"t": "4. 恢复期与复用：KnownAssignedXids 与 xactCompletionCount", "c": ["takenDuringRecovery 时热点路径换成 KnownAssignedXidsGetAndSetXmin —— 把备机上所有已知的 XID 抄进 subxip[]", "注释写得很直白：恢复期分不清 top-level 和子事务，干脆全放较大的 subxip 数组，xip[] 留空", "KnownAssignedXids 是一个按 XID 排序的环形区间：tail 指向最旧、head 指向最新 +1", "GetSnapshotDataReuse 的判据：snapshot->snapXactCompletionCount 与 TransamVariables->xactCompletionCount 相同", "完成计数只在持有 ProcArrayLock 排他时递增 —— 所以计数没变就意味着「在跑的集合没变」", "复用路径还会把 snapshot->xmin 重新写回 MyProc->xmin —— 否则 OldestXmin 可能倒退"], "mid": "恢复期把「谁在跑」的答案换成一份从 WAL 里长出来的名单", "foot": "复用快照的代价是「回到旧 xmin」，所以复用前必须重新把自己挂回 MyProc->xmin", "n": "src/backend/storage/ipc/procarray.c#GetSnapshotDataReuse + KnownAssignedXidsGetAndSetXmin"}, {"t": "5. 提交时清理：ProcArrayEndTransaction 与组清除", "c": ["ProcArrayEndTransaction：先拿排他，失败就走 ProcArrayGroupClearXid 组清除", "组清除：原子地把自己的 PGPROC 号压进 procArrayGroupFirst 链表，第一个到的当 leader", "leader 拿锁后把链表整条摘下来（原子 exchange，避免 ABA），逐个 ProcArrayEndTransactionInternal", "每个成员清 xid / xmin / vxid / delayChkptFlags / subxidStates，并推进 latestCompletedXid 与 xactCompletionCount", "唤醒在放锁之后做：先传 complete 标志（写屏障），再 PGSemaphoreUnlock 对方信号量", "没有 xid 的事务（只读）完全不用拿锁：注释说「不会影响别人算快照」"], "mid": "组清除把一个「抢锁」问题改成一个「排队」问题 —— 抢不到的人不需要再抢", "foot": "没有 XID 的事务不碰 ProcArrayLock；有 XID 的才走排他路径", "n": "src/backend/storage/ipc/procarray.c#ProcArrayGroupClearXid"}];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
