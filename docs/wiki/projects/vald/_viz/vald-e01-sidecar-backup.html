@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>e01-sidecar-backup</title>
+<!-- viz: project=vald feature: e01-sidecar-backup
+ source: pkg/agent/sidecar/service/observer/observer.go#observer
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">VALD / FEATURE</div>
+<h1>e01-sidecar-backup</h1>
+<p class="sub">e01-sidecar-backup</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. sidecar：把索引持久化从 agent 主进程拆出去",
+  "c": ["sidecar 把「索引持久化」从 agent 主进程拆出去", "observer 监听文件变化或定时器触发备份", "restorer 在 init container 阶段把备份拉回本地目录", "把 agent 索引目录流式打包上传到对象存储，并在容器启动前恢复", "持久化不在主进程里 —— 主进程只负责向量服务", "备份与恢复分在两个方向：observer 出去、restorer 回来"],
+  "mid": "持久化不在主进程里 —— 主进程只做向量服务",
+  "foot": "observer 出去、restorer 回来 —— 两个方向",
+  "n": "observer / restorer / init container"},
+ {"t": "2. metadata 前后 stat 一致性校验",
+  "c": ["backup 在 tar 遍历前 os.Stat(metadataPath) 拿到 pmfi，遍历后再 Stat 拿 mfi", "用 os.SameFile、ModTime().Equal、Size() 三者比较", "任一变化就返回错误并在 sw.Close() 之前中止上传", "注释：索引在归档过程中被保存，上传可能混合索引代次", "对于 in-place 布局还额外检查：普通文件 ModTime 晚于遍历前的 metadata 说明保存仍在进行，返回 errSaveInProgress", "一致性检查在上传提交之前 —— 让错误赶在 Close 前面"],
+  "mid": "混合索引代次的上传 —— 靠前后 stat 一致性挡住",
+  "foot": "in-place 布局多一条检查：errSaveInProgress",
+  "n": "backup / os.SameFile / ModTime().Equal / errSaveInProgress"},
+ {"t": "3. 失败不提交部分对象：CloseWithError 与 cancel",
+  "c": ["io.Pipe 一边 filepath.Walk 写 tar，一边 io.Copy(sw, prr) 上传", "pw.CloseWithError(walk()) 把遍历/打包错误（含 safety.RecoverFunc 捕获的 panic）传给读端", "普通 Close() 只会产生干净 EOF，截断的 tar 会被当成成功上传", "上传 writer 的 context 独立可取消，失败路径先 cancel() 再 Close()", "让 S3 multipart / gocloud writer 的最终请求失败，不会把部分对象提交覆盖上一次好备份", "Close 是提交 —— 所以错误必须先于提交发生"],
+  "mid": "Close 是提交 —— 截断的 tar 必须在 Close 之前失败",
+  "foot": "先 cancel() 再 Close() —— 让最终请求失败",
+  "n": "io.Pipe / CloseWithError / cancel / S3 multipart"},
+ {"t": "4. 恢复的失败清理与路径逃逸防护",
+  "c": ["restore 记录本次创建的 written 文件列表，失败时逐一删除，避免重试误认为已有数据", "tar-slip 防护用 file.Join(r.dir, header.Name) 规范化后检查目标是否仍在 r.dir 内", "注释明确：.. 子串检查无效，因为 clean 会解析掉 ..", "目标文件已存在时提前停止且 io.ErrClosedPipe 视为正常停止，不污染进程级 errgroup", "observer.Start 支持三种触发：定时器（startTicker）、文件写入事件（onWrite/onCreate）与手动 requestBackup", "isValidMetadata 校验备份文件里的元数据有效性；indexDir 返回实际索引目录与 metadata 路径，兼容 origin 布局与 copy-on-write 布局"],
+  "mid": ".. 子串检查无效 —— 因为 clean 会把 .. 解析掉",
+  "foot": "requestBackup 是 channel，满则 Debug 丢弃",
+  "n": "restore / written / file.Join / io.ErrClosedPipe"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
