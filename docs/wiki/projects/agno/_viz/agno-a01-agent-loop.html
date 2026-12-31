@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Agno Agent 主循环与运行器：十六步清单、取消注册表与检查点</title>
+<!-- viz: project=agno feature: a01-agent-loop
+ source: libs/agno/agno/agent/_run.py#_run
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">AGNO / AGENT / RUN LOOP</div>
+<h1>Agent 主循环：十六步显式清单与四种分发形态</h1>
+<p class="sub">把一次 agent 运行拆成十六个显式阶段，并统一处理取消、重试、检查点与持久化。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. 十六步清单：函数体就是骨架",
+  "c": ["1 Read or create session；2 Update metadata and session state；3 Resolve dependencies；4 Execute pre-hooks",
+        "5 Determine tools for model；6 Prepare run messages；7 Start memory creation in background thread；8 Reason about the task if reasoning is enabled",
+        "9 Generate a response from the Model (includes running function calls)；10 Update the RunOutput；11 Store media if enabled",
+        "12 Convert the response to the structured format；13 Execute post-hooks；14 Wait for background memory creation；15 Create session summary；16 Cleanup and store the run response and session"],
+  "mid": "docstring 原文列出 16 步 —— 不是装饰，就是函数体的真实骨架",
+  "foot": "register_run(run_context.run_id) 把运行登记进全局取消表，再进 for attempt in range(agent.retries + 1)",
+  "n": "libs/agno/agno/agent/_run.py"},
+ {"t": "2. 四种形态的分发",
+  "c": ["run_dispatch / arun_dispatch：根据 stream、background 等参数选具体执行路径",
+        "底层对应 _run / _run_stream / _arun / _arun_stream",
+        "has_async_db(agent) 抛 RuntimeError：run method is not supported with an async database",
+        "AsyncMediaStorage 也拒绝同步 run：Cannot use sync run() with an AsyncMediaStorage. Use arun() instead"],
+  "mid": "run_id = run_id or str(uuid4()) —— 先设 id 并立刻登记取消追踪",
+  "foot": "RunContext（run/base.py）携带 run_id、session_id、output_schema、dependencies、authorization",
+  "n": "run_dispatch / RunContext"},
+ {"t": "3. 取消：全局注册表 + 多点检查",
+  "c": ["_run 开头 register_run(run_context.run_id)，收尾 cleanup_and_store",
+        "每个阶段前 raise_if_cancelled；第 465/544/550/580/643 行多次出现",
+        "except RunCancelledException 调 _handle_run_cancellation 生成取消事件，再尽力 cleanup_and_store —— 连失败都写回存储",
+        "_CANCEL_BYPASS_EVENT_TYPES 只允许 RunCancelledEvent 与 RunCompletedEvent 绕过逐事件取消检查"],
+  "mid": "取消注册表比异常传播更可控，能区分 KeyboardInterrupt 与外部取消",
+  "foot": "连失败都写回存储 —— 取消也是一种要留痕的终态",
+  "n": "_run / _handle_run_cancellation"},
+ {"t": "4. 重试、检查点与后台任务",
+  "c": ["num_attempts = agent.retries + 1；延迟由 agent.exponential_backoff 决定 delay_between_retries * (2**attempt)",
+        "模型层另有 _invoke_with_retry —— 两层职责不同",
+        "checkpoint_run 只在 agent.checkpoint == tool-batch 生效（tools 在 2.x 是给 3.0 保留的，会抛 NotImplementedError）",
+        "第 7 步 start_memory_future / start_learning_future；第 14 步 wait_for_open_threads 后 merge_background_metrics"],
+  "mid": "checkpoint 设 RunStatus.running 与 last_checkpoint_at_message_index 再 persist_run_in_session",
+  "foot": "docstring：Idempotent — calling twice in a row writes the same state twice",
+  "n": "checkpoint_run / start_memory_future"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
