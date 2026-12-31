@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>a02-pipnn-quantization</title>
+<!-- viz: project=diskann feature: a02-pipnn-quantization
+ source: diskann/src/graph/pipnn/mod.rs#PiPNN
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">DISKANN / FEATURE</div>
+<h1>a02-pipnn-quantization</h1>
+<p class="sub">a02-pipnn-quantization</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. PiPNN：不用图搜索的三步建图",
+  "c": ["diskann/src/graph/pipnn/mod.rs 的模块文档把 PiPNN 定义为 Provider-independent graph construction", "builds a graph without graph search, in three steps", "第一步：数据集被切分成重叠的叶（leaf，每叶最多 c_max 个点）", "第二步：每个点在它所在的每个叶里选 leaf_k 个最近邻，选中的配对组成该点的候选列表", "第三步：每条超过目标度的候选列表用 Vamana RobustPrune 剪掉", "The build links dataset points only. It does not select start points, quantize, serialize, or search the graph", "PiPNN 只产图 —— 起点/量化/序列化/搜索全部留给上层"],
+  "mid": "PiPNN 负责「候选从哪来」，RobustPrune 负责「候选怎么剪」",
+  "foot": "不图搜索的建图 —— 重叠叶 + 叶内近邻 + 剪枝",
+  "n": "diskann/src/graph/pipnn/mod.rs"},
+ {"t": "2. 默认参数与可复现性",
+  "c": ["c_max = 512、p_samp = 0.005、max_leaders = 1000、fanout = [10, 3]、max_depth = 30、leaf_k = 2", "每个点大约加入 30 个叶（fanout 的乘积 10×3）", "c_max / fanout / leaf_k 越大，候选越多越近，召回越高但构建越慢", "seed() 注释：A build with the same seed and data samples the same leaves, so a caller can log it to repeat a build", "可复现性是显式设计目标 —— seed 可以记进日志", "ConfigError 校验 p_samp ∈ (0,1]、fanout 非空、max_depth >= fanout 层数、max_leaders >= 2"],
+  "mid": "同 seed 同数据 → 同叶子 —— 构建可重复是显式目标",
+  "foot": "fanout 的乘积决定每个点进多少叶",
+  "n": "默认参数 / seed() / ConfigError"},
+ {"t": "3. 两个 trait object 抹掉类型差异，所有权即释放时机",
+  "c": ["Backend 通过 inner::Dataset trait object 读行，Kernels 通过 trait object 按 metric 与 CPU 选分区/叶核", "The element type, architecture and metric stay behind these objects, so the steps compile once", "Each step takes ownership of the previous output and frees it when it returns —— 所有权即内存释放时机", "DatasetError 校验至少一个点、至少一维、点数不超 u32 图 ID 上限", "分步编译一次 —— 不被元素类型/架构/度量重复实例化", "所有权语义让「上一阶段的输出什么时候释放」一目了然"],
+  "mid": "所有权即内存释放时机 —— 每一步独占上一步输出",
+  "foot": "元素类型、架构、度量藏在对象后面 —— 步骤只编译一次",
+  "n": "Backend / Kernels / trait object"},
+ {"t": "4. 量化侧：三种量化器覆盖三档成本",
+  "c": ["量化侧在 diskann-quantization：LightPQTrainingParameters::new(ncenters, lloyds_reps) 实现 TrainQuantizer", "train 用 kmeans 对每个 partition 聚类，返回 BasicTable；错误条件（取消请求、NaN/无穷）与 panic（data.nrows() != schema.dim()）", "ScalarQuantizationParameters：算 medoid → 各维标准差 → 取最大标准差 s → dyn = 2.0 * standard_deviations * s → scale = dyn / (2^NBITS - 1)", "超出动态范围的值被 clamp；注释明确 This function is single threaded", "MinMaxQuantizer 支持 try_deserialize / serialize，build_minmax_max_sim::<A_BITS, B_BITS> 按位宽生成 SIMD kernel", "三种量化器覆盖「高精度 PQ / 轻量标量 / 位打包 MinMax」三档成本"],
+  "mid": "三档量化器 —— 高精度 PQ、轻量标量、位打包 MinMax",
+  "foot": "标量量化是单线程的 —— 注释直接写明",
+  "n": "LightPQTrainingParameters / ScalarQuantizationParameters / MinMaxQuantizer"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
