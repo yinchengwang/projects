@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Qdrant Shard 路由、副本状态与 Raft 共识：三层分布式的协调</title>
+<!-- viz: project=qdrant feature: d01-shard-replica-consensus
+ source: lib/collection/src/hash_ring.rs#HashRingRouter
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">QDRANT / SHARD / CONSENSUS</div>
+<h1>路由、副本与共识：分布式三层</h1>
+<p class="sub">点按稳定哈希路由到 shard，副本状态机管理每个 shard 的多副本，Raft 把元数据变更排成全局一致的顺序。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. 路由层：HashRingRouter 的两种状态",
+  "c": ["HashRingRouter 枚举两个值：Single(HashRing) 与 Resharding { old, new }",
+        "HASH_RING_SHARD_SCALE = 100 —— 虚拟节点数（HashRing::fair(100)）",
+        "start_resharding(shard, direction)：扩容（Up）从 old 删除、往 new 添加；缩容（Down）反过来，断言 new.len() > 1",
+        "commit_resharding 把 new 提升为 Single，abort_resharding 回滚"],
+  "mid": "注释的不变式：resharding 期间点可能在两个 shard 中",
+  "foot": "cannot remove last shard from hash ring —— 缩容时不能删最后一个",
+  "n": "lib/collection/src/hash_ring.rs"},
+ {"t": "2. 副本层：ReplicaSetState 与十种状态",
+  "c": ["ReplicaSetState { is_local, this_peer_id, peers: HashMap<PeerId, ReplicaState> }",
+        "ReplicaState：Active、Dead、Partial（正从其它副本接收数据）、Initializing、Listener（只接收写、不参与搜索）",
+        "PartialSnapshot（1.9 后弃用）、Recovery、Resharding、ReshardingScaleDown、ActiveRead（对读 Active、对写 Partial）、ManualRecovery",
+        "MANUAL_RECOVERY_SHARD_STATE_VERSION = 1.16.4-dev —— 静态版本门槛控制兼容性"],
+  "mid": "ShardReplicaSet：读优先本地，写广播到所有副本且任一失败即报错",
+  "foot": "replica_state: Arc<SaveOnDisk<ReplicaSetState>> 自动持久化到 replica_state.json",
+  "n": "lib/collection/src/shards/replica_set/replica_set_state.rs"},
+ {"t": "3. 共识层：Consensus 线程与消息队列",
+  "c": ["Consensus 线程持有 Node（raft crate 的节点）、RaftMessageBroker、有界 mpsc::channel(max_message_queue_size)",
+        "docstring：Manages proposed changes to consensus state, ensures that everything is ordered properly",
+        "消息分 FromClient 与 FromPeer(Box<RaftMessage>) 两类",
+        "channel 在 Consensus 之外创建，共识线程重启时幸存 —— messages accumulated while consensus is down are drained once it is rebuilt"],
+  "mid": "线程失败用 backoff 重启，首次启动失败则 fail-fast",
+  "foot": "RaftMessageBroker::send 按 peer 分发到各自的 RaftMessageSender",
+  "n": "src/consensus.rs"},
+ {"t": "4. 心跳 watch 通道与乱序保护",
+  "c": ["RaftMessageSender 两个队列：普通消息 messages（mpsc）与心跳 heartbeat（tokio watch，只保留最后一个值）",
+        "exec() 用 tokio::select! { biased; ... } 优先消费普通消息，普通队列空了才发心跳",
+        "注释：消息 3（心跳）会让消息 2（心跳）过时，watch 只留最新值 —— 跳过旧心跳安全",
+        "显式序号：if prev_index <= index { send(...); prev_index = index; } —— 只发送序号不小于上一条的消息，丢弃乱序的旧消息"],
+  "mid": "biased select + watch 覆盖会取出 1, 4, 3 —— 用单调序号换乱序容忍",
+  "foot": "locally_disabled_peers：本地标记死亡但尚未提交到共识的 peer，每轮检查并提交",
+  "n": "RaftMessageSender / locally_disabled_peers"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
