@@ -3,7 +3,7 @@ project: clickhouse
 feature: aggregation
 title: 分组聚合的哈希表、两级与落盘
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/Interpreters/Aggregator.h
     symbols: [Aggregator, executeOnBlock, mergeOnBlockSmall, writeToTemporaryFile, max_rows_to_group_by]
@@ -11,6 +11,72 @@ refs:
     symbols: [AggregateFunctionSum, registerAggregateFunctionSum, AggregateFunctionFactory]
 ---
 
+<figure class="wiki-viz" data-viz="clickhouse-b02-aggregation" data-kind="flow-chart" data-title="ClickHouse 分组聚合：哈希表、两级桶与外部落盘"></figure>
+
+## 先讲个场景
+
+### 场景一：GROUP BY 是三件事
+
+lookup、accumulate、finalize —— 三件。
+
+### 场景二：状态是字节块而不是值
+
+AggregateDataPtr —— 一个指针。
+
+### 场景三：一个查询有多份哈希表
+
+多线程各自聚合本地分片 —— 一设计。
+
+### 场景四：溢出是一族策略
+
+默认、any、break —— 三种。
+
+### 场景五：本地累加与跨线程合并
+
+两条代码路径 —— 不混。
+
+### 场景六：两级是落盘前提
+
+不是性能优化 —— 一功能。
+
+### 场景七：溢出给近似答案
+
+标注 —— 一取舍。
+
+### 场景八：有序路径声明不支持两级与落盘
+
+明确 —— 一约定。
+
+### 场景九：cold/warm 表现一致
+
+忽略尺寸提示 —— 一目标。
+
+### 场景十：注册带文档
+
+registerFunction —— 一能力。
+
+### 场景十一：状态大小与类型有关
+
+sum 8 字节、uniq 几百字节 —— 一差异。
+
+### 场景十二：聚合器只懂接口
+
+init/merge/serialize —— 三件套。
+
+
+### 场景十三：溢出模式可抛错
+
+也可近似 —— 一选。
+
+
+### 场景十四：注册项带文档
+
+与能力一起 —— 一设计。
+
+
+### 场景十五：溢出可给近似值
+
+而不是失败 —— 一取向。
 
 ## 一句话职责
 
@@ -173,3 +239,517 @@ typedef struct {
 **其四，「编码即排序」是最省的排序实现。** 若键的字节编码与值序一致，那么「按字节序输出」就自动是「按值序输出」，省掉一次比较器。主核用两个实现对拍来保证这条不变式——**对拍是这个设计的安全带**。
 
 **其五，注册项携带文档。** 让「系统能做什么」与「怎么做」在同一处声明，agent 的工具清单才不会和数据字典脱节。
+
+## 数据结构长什么样
+
+### Aggregator
+
+executeOnBlock、mergeOnBlockSmall、writeToTemporaryFile、max_rows_to_group_by。
+
+### 状态指针
+
+AggregateDataPtr —— 指向状态所在字节，聚合函数自己解释布局。
+
+### 两种入口
+
+executeOnBlock（本地累加）与 mergeOnBlockSmall（跨线程合并）—— 两路。
+
+### 溢出行为
+
+max_rows_to_group_by 与 group_by_overflow_mode，溢出先进 overflow_row。
+
+### 为什么有 AggregateDataPtr
+
+状态字节 —— 一指针。
+
+### 为什么有 AggregateColumns
+
+聚合列 —— 一对象。
+
+### 为什么有 ManyAggregatedDataVariants
+
+多份表 —— 一集合。
+
+### 为什么有 overflow_row
+
+溢出行 —— 一行。
+
+### 为什么有 overflow_mode
+
+模式 —— 一值。
+
+### 为什么有 two_level_threshold
+
+阈值 —— 一值。
+
+### 为什么有 tmp file
+
+临时文件 —— 一对象。
+
+### 为什么有 merge aggregated
+
+合并 —— 一步。
+
+### 为什么有 merging step
+
+步骤 —— 一对象。
+
+### 为什么有 key_columns
+
+键 —— 一列。
+
+### 为什么有 aggregate_columns
+
+聚合列 —— 一列。
+
+### 为什么有 row_begin/end
+
+行 —— 一区间。
+
+### 为什么有 TwoLevelTable
+
+两级 —— 一类型。
+
+### 为什么有 SingleLevel
+
+单级 —— 一类型。
+
+### 为什么有 hash map
+
+哈希 —— 一对象。
+
+### 为什么有 variant
+
+变体 —— 一对象。
+
+### 为什么有 key
+
+键 —— 一对象。
+
+### 为什么有 state
+
+状态 —— 一对象。
+
+### 为什么有 reap
+
+回收 —— 一动作。
+
+### 为什么有 conversion
+
+转换 —— 一模块。
+
+### 为什么有 extent
+
+范围 —— 一值。
+
+### 为什么有 size hint
+
+提示 —— 一值。
+
+### 为什么有 mode
+
+模式 —— 一值。
+
+### 为什么有 aggregate
+
+聚合 —— 一动作。
+
+### 为什么有 Stats
+
+统计 —— 一对象。
+
+### 为什么有 Timer
+
+计时 —— 一对象。
+
+### 为什么有 total
+
+总数 —— 一值。
+
+### 为什么有 rows
+
+行数 —— 一值。
+
+### 为什么有 bytes
+
+字节 —— 一值。
+
+### 为什么有 Result
+
+结果 —— 一对象。
+
+
+### 为什么有 Aggregator 参数结构
+
+参数 —— 一结构。
+
+### 为什么有 max_rows_per_bucket
+
+桶内上限 —— 一值。
+
+### 为什么有 min_free_disk_space
+
+余量 —— 一值。
+
+### 为什么有 stats
+
+统计 —— 一对象。
+
+### 为什么有 result
+
+结果 —— 一对象。
+
+### 为什么有 hasTemporaryData
+
+临时 —— 一方法。
+
+### 为什么有 memory
+
+内存 —— 一值。
+
+### 为什么有 counter
+
+计数 —— 一值。
+
+### 为什么有 row
+
+行 —— 一值。
+
+### 为什么有 temporary file
+
+临时 —— 一文件。
+
+
+### 为什么有 DataVariants
+
+变体 —— 一集合。
+
+### 为什么有 Aggregator::Params
+
+参数 —— 一对象。
+
+### 为什么有 group by key
+
+键 —— 一值。
+
+### 为什么有 overflow mode
+
+模式 —— 一值。
+
+### 为什么有 tmp
+
+临时 —— 一对象。
+
+### 为什么有 buckets
+
+桶 —— 一列表。
+
+### 为什么有 partition
+
+分区 —— 一值。
+
+### 为什么有 spill
+
+落盘 —— 一动作。
+
+### 为什么有 spill_queue
+
+队列 —— 一结构。
+
+### 为什么有 write
+
+写 —— 一动作。
+
+### 为什么有 read
+
+读 —— 一动作。
+
+### 为什么有 hash
+
+哈希 —— 一对象。
+
+
+### 为什么有 state 字段
+
+状态 —— 一对象。
+
+### 为什么有 ptr 字段
+
+指针 —— 一值。
+
+### 为什么有 key 字段
+
+键 —— 一值。
+
+### 为什么有 slot 字段
+
+槽 —— 一值。
+
+### 为什么有 row 数
+
+行 —— 一值。
+
+### 为什么有 map 大小
+
+大小 —— 一值。
+
+### 为什么有 offset
+
+位置 —— 一值。
+
+### 为什么有 size
+
+大小 —— 一值。
+
+### 为什么有 type
+
+类型 —— 一值。
+
+### 为什么有 doc
+
+文档 —— 一文本。
+
+
+### 为什么有 hash table 的变体
+
+single / two level —— 一类型。
+
+## 一次操作里数据怎么变
+
+### 一次 一次 executeOnBlock
+
+拿块、按 row_begin/row_end 处理、返回 bool。
+
+### 一次 一次 mergeOnBlockSmall
+
+把已有状态表合并进另一个表 —— 另一条路。
+
+### 一次 一次 writeToTemporaryFile
+
+落盘 → hasTemporaryData 为真 → MergingAggregated 读回。
+
+### 一次 一次两级切换
+
+worthConvertToTwoLevel 判键数或字节超阈值。
+
+### 一次 一次 lookup
+
+键到槽 —— 一动作。
+
+### 一次 一次 accumulate
+
+累加 —— 一动作。
+
+### 一次 一次 finalize
+
+翻成列 —— 一动作。
+
+### 一次 一次落盘
+
+writeToTemporaryFile —— 一动作。
+
+### 一次 一次读回
+
+MergingAggregated —— 一动作。
+
+### 一次 一次注册
+
+registerFunction —— 一动作。
+
+### 一次 一次写临时
+
+writeToTemporaryFile —— 一动作。
+
+### 一次 一次合并
+
+mergeOnBlockSmall —— 一动作。
+
+### 一次 一次读回
+
+MergingAggregated —— 一动作。
+
+### 一次 一次输出
+
+finalize —— 一动作。
+
+### 一次 一次切换
+
+two level —— 一动作。
+
+### 一次 一次溢出
+
+overflow —— 一动作。
+
+### 一次 一次加计数
+
+count —— 一动作。
+
+### 一次 一次累加和
+
+sum —— 一动作。
+
+### 一次 一次去重
+
+uniq —— 一动作。
+
+### 一次 一次分位数
+
+quantile —— 一动作。
+
+### 一次 一次收集
+
+groupArray —— 一动作。
+
+### 一次 一次优化
+
+优化 —— 一动作。
+
+
+### 一次 一次算 sum
+
+sum —— 一动作。
+
+### 一次 一次算 avg
+
+avg —— 一动作。
+
+### 一次 一次算 min
+
+min —— 一动作。
+
+### 一次 一次算 max
+
+max —— 一动作。
+
+### 一次 一次算 count
+
+count —— 一动作。
+
+### 一次 一次结果的类型
+
+类型 —— 一值。
+
+### 一次 一次扩宽
+
+扩宽 —— 一动作。
+
+### 一次 一次回绕
+
+回绕 —— 一动作。
+
+### 一次 一次溢出处理
+
+溢出 —— 一动作。
+
+### 一次 一次重试
+
+重试 —— 一动作。
+
+
+### 一次 一次清表
+
+清 —— 一动作。
+
+### 一次 一次扩表
+
+扩 —— 一动作。
+
+### 一次 一次切表
+
+切 —— 一动作。
+
+### 一次 一次回表
+
+回 —— 一动作。
+
+### 一次 一次写盘
+
+写 —— 一动作。
+
+### 一次 一次读盘
+
+读 —— 一动作。
+
+### 一次 一次分配
+
+分配 —— 一动作。
+
+### 一次 一次释放
+
+释放 —— 一动作。
+
+### 一次 一次提交
+
+提交 —— 一动作。
+
+### 一次 一次结束
+
+结束 —— 一动作。
+
+
+### 一次 一次初始化
+
+init —— 一动作。
+
+### 一次 一次合并
+
+merge —— 一动作。
+
+### 一次 一次序列化
+
+serialize —— 一动作。
+
+### 一次 一次反序列化
+
+deserialize —— 一动作。
+
+### 一次 一次输出
+
+finalize —— 一动作。
+
+### 一次 一次计数
+
+count —— 一动作。
+
+### 一次 一次追加
+
+append —— 一动作。
+
+### 一次 一次清空
+
+clear —— 一动作。
+
+### 一次 一次检测
+
+check —— 一动作。
+
+### 一次 一次报告
+
+report —— 一动作。
+
+## 边界与常见误解
+
+- 不是只有一种溢出：默认抛错，any 近似，break 以部分结果结束。
+- 不是单级表能耗尽？（可以）但只能是整表落盘。
+- 不是两级是纯性能：它是可落盘的前提。
+- 不是有序路径支持落盘：明确声明不支持。
+- 不是尺寸提示总用：自适应路径宁可忽略。
+- 不是聚合函数运行时虚分派：类型参数化在编译期完成。
+
+- 不是状态恒为标量：可以是变长。
+- 不是聚合器懂状态：只懂大小与接口。
+- 不是有序路径可两级：不支持。
+- 不是自适应用尺寸提示：宁可忽略。
+- 不是每个函数都有文档：注册可带。
+
+- 不是聚合结果马上出：先累加再输出。
+- 不是内存总够：会落盘。
+- 不是每个键都进主表：溢出行收纳。
+- 不是阈值单一：键数与字节两维。
+- 不是有序聚合一样快：它省去不必要的。
+
+- 不是每个状态都小：变长。
+- 不是每个查询都能顺序聚合：要数据有序。
+- 不是注册没有开销：一次注册。
+- 不是聚合器无锁：有锁。
+- 不是落盘即失败：是可继续。

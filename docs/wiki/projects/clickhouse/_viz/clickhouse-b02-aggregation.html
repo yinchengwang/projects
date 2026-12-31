@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ClickHouse 分组聚合：哈希表、两级桶与外部落盘</title>
+<!-- viz: project=clickhouse feature: b02-aggregation
+ source: src/Interpreters/Aggregator.h#Aggregator
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">CLICKHOUSE / AGGREGATION / GROUP BY</div>
+<h1>分组聚合的哈希表、两级与落盘</h1>
+<p class="sub">把多路 Block 流按分组键累积成聚合状态，在内存不够时降级为两级哈希表或落盘，最后把状态翻成结果 Block。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. GROUP BY 的三件事：lookup、accumulate、finalize",
+  "c": ["键 → 槽（lookup）：把分组键的列值编码成一个可哈希的键，在哈希表里找到对应槽，找不到就新建",
+        "累加（accumulate）：把这一批行里每行的键喂给聚合函数，让它在槽里更新自己的状态",
+        "输出（finalize）：把哈希表里的状态翻成列",
+        "关键在于第 2 步的状态不是值，是「可变字节块」—— AggregateDataPtr 指向「状态所在字节」",
+        "聚合函数的接口是「给我这块字节，我按自己的布局解释它」—— 聚合器完全不必知道它复杂",
+        "sum(UInt64) 的状态就是一个 UInt64 累加器，uniq 的状态可能几百字节"],
+  "mid": "状态是字节 + 指针 —— 聚合可扩展的唯一办法",
+  "foot": "若聚合状态必须是 C++ 类，AggregateFunctionFactory 就得为每种类型组合生成一个类，组合爆炸",
+  "n": "src/Interpreters/Aggregator.h"},
+ {"t": "2. 多份哈希表：本地累加与跨线程合并是两条路径",
+  "c": ["多线程各自聚合本地分片（ManyAggregatedDataVariants），最后合并",
+        "Aggregator 有 executeOnBlock（处理一个块）与 mergeOnBlockSmall（把一个块当成「已有状态」合并进去）两套入口",
+        "本地累加与跨线程合并走的是不同的代码路径，而不是同一段代码跑两遍",
+        "executeOnBlock 签名里 key_columns 与 aggregate_columns 是跨块复用的暂存 —— Passed to not create them anew for each block",
+        "row_begin / row_end 而非「整块」—— WHERE 可能已经把块内行裁掉了，只剩一个选择向量的区间",
+        "返回值是 bool：Return false if the processing should be aborted (with group_by_overflow_mode = 'break')"],
+  "mid": "溢出策略的一种是「以部分结果正常结束」",
+  "foot": "聚合函数的接口是 init / merge / serialize 三件套",
+  "n": "Aggregator.executeOnBlock / mergeOnBlockSmall / ManyAggregatedDataVariants"},
+ {"t": "3. 溢出是一族策略，两级是落盘的前提",
+  "c": ["max_rows_to_group_by 一到，行为由 group_by_overflow_mode 决定：默认抛错",
+        "'any'：the data is aggregated as usual, except for the keys that did not fit in max_rows_to_group_by",
+        "这些没能塞进主表的键被聚合进一行额外的溢出行（源码里叫 overflow_row）—— 宁可给近似答案并标注，也不要整条查询失败",
+        "两级哈希表：键的数量超过 group_by_two_level_threshold / group_by_two_level_threshold_bytes，按键的高位分桶，每个桶一张小表",
+        "桶可以独立落盘 —— 这直接接上「外部聚合」—— writeToTemporaryFile（max_temp_file_size=0 表示不设上限）",
+        "落盘之后 hasTemporaryData() 为真，最终由 MergingAggregated 步骤把临时文件读回来再合并 —— 为什么 addAggregationStep 与 addMergingAggregatedStep 是两个独立步骤"],
+  "mid": "两级不是性能优化，是功能前提 —— 单级哈希表整体是不可分的结构，落盘只能整表写",
+  "foot": "capture_kept_keys_seed 是为「溢出模式下 any 的保留键集合」做交接用的",
+  "n": "Aggregator.writeToTemporaryFile / worthConvertToTwoLevel"},
+ {"t": "4. 自适应聚合与有序聚合：宁可选一条更弱的路径",
+  "c": ["adaptive 路径：如果用 enable_adaptive_aggregator，initDataVariantsWithSizeHint 就跳过单级/两级的预判",
+        "原因是两级表不能冻结（freeze），而自适应路径要靠冻结来限制表的大小",
+        "Ignoring the size keeps a warm run's freeze point identical to a cold run's —— 宁可忽略尺寸提示",
+        "optimize_aggregation_in_order：No two-level aggregation / No external aggregation / No without_key support",
+        "有序路径入口 executeOnBlockSmall / executeOnIntervalWithoutKey —— 顺序扫描 + 只在一段连续相同键上累加",
+        "聚合函数在工厂里注册并带文档：factory.registerFunction(\"sum\", {createAggregateFunctionSum<AggregateFunctionSumSimple>, documentation, ...})",
+        "类型参数化在编译期完成：using Function = AggregateFunctionSum<T, ResultType, AggregateDataType, AggregateFunctionTypeSum>;"],
+  "mid": "同一查询在冷热缓存下表现一致 —— 被当成比预热后更快更重要的目标",
+  "foot": "SELECT sum(...) 的语义说明是从源码里出来的，不是另写一份文档",
+  "n": "initDataVariantsWithSizeHint / optimize_aggregation_in_order / AggregateFunctionSum.cpp"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
