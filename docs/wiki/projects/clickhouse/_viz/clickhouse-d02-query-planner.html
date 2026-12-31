@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ClickHouse 查询规划：QueryPlan 步骤对象、生命周期延长与建计划耗时守卫</title>
+<!-- viz: project=clickhouse feature: d02-query-planner
+ source: src/Planner/Planner.h#Planner
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">CLICKHOUSE / PLANNER / QUERY PLAN</div>
+<h1>从查询树到 QueryPlan 的规划：步骤对象、懒计算、生命周期</h1>
+<p class="sub">把语义分析后的查询树翻译成一张带步骤的 QueryPlan，每步声明输入输出列，并能在执行期降级成 processor。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. 两套规划器：AST → QueryTree → QueryPlan → processor 图",
+  "c": ["ClickHouse 有两套规划器（历史上的 InterpreterSelectQuery 与新版 Planner）",
+        "新版的分析式流水线是：AST → QueryTree（语义分析后的树）→ QueryPlan（步骤图）→ processor 图（执行）",
+        "Planner 是第二跳的主人：输入是 QueryTreeNodePtr query_tree，输出 QueryPlan & getQueryPlan()",
+        "它是一次性算完的吗？不是 —— 懒计算：void buildQueryPlanIfNeeded();",
+        "第一次调用时若 query_plan.isInitialized() 为真就直接返回 —— 同一个 Planner 对象可被多个消费者反复询问计划",
+        "这是必要的：计划可能被多次查询（例如「这个查询能不能用并行副本」的判断会先问一遍计划）"],
+  "mid": "同一份计划被多个消费者询问 —— 只有第一问会真的构建",
+  "foot": "AST → QueryTree → QueryPlan → processor 图 —— 四跳，每跳一个主人",
+  "n": "src/Planner/Planner.h / Planner.cpp"},
+ {"t": "2. 步骤对象而不是函数：可枚举、可打印、可改写",
+  "c": ["一个 QueryPlan 由若干 IQueryPlanStep 组成，每个步骤声明它的输入/输出头部（列名 + 类型）",
+        "声明它的名字与描述（用于 EXPLAIN）；提供「怎么降级成一个 processor」的方法（执行期才调用）",
+        "让 EXPLAIN 不需要跑查询就能打印完整计划，也让「计划改写的优化」不碰执行代码",
+        "按子句顺序落步骤：addFilterStep（WHERE）、addAggregationStep（GROUP BY）、addMergingAggregatedStep（合并各线程本地聚合）",
+        "addDistinctStep、addSortingStep（ORDER BY）、addShuffleStep（分发）—— 规划器的工作就是按正确顺序调用",
+        "步骤函数是自由函数而不是成员：规划逻辑被拆成「分析结果 → 步骤」的无状态函数，Planner 只管调用顺序与上下文持有"],
+  "mid": "「步骤」比「函数调用」更适合表达查询计划 —— 函数调用不可枚举、不可打印、不可部分改写",
+  "foot": "代价是每个步骤要显式声明输入/输出 schema，schema 推导成了规划器的主要工作量",
+  "n": "src/Planner/PlannerSteps.h / IQueryPlanStep"},
+ {"t": "3. 生命周期延长 + 深度守卫 + 可解释性映射",
+  "c": ["extendQueryContextAndStoragesLifetime：把计划里用到的 Context 与 Storage 生命周期延长到计划的寿命",
+        "它做四件事：addInterpreterContext、addDistributedPlanDecisionContext、addStorageHolder、addTableLock",
+        "理由：计划是延迟执行的，生成计划时 Context 可能属于一个即将结束的请求，而步骤持有指向它的指针",
+        "「计划构建的耗时必须只计一次」：static thread_local size_t query_plan_build_depth = 0;",
+        "SCOPE_EXIT({ --query_plan_build_depth; }); —— 嵌套 planner（union 分支、子查询、CTE）递归时只计最外层",
+        "getQueryNodeToPlanStepMapping()：查询树节点 → 计划节点，双向可查，用于并行副本分析"],
+  "mid": "在「计划持有裸指针」不变的前提下，把延长做成一个函数是唯一可控的做法",
+  "foot": "「用 thread_local 深度计数保证只计最外层」是观测正确性的常见陷阱",
+  "n": "Planner.cpp / getQueryNodeToPlanStepMapping"},
+ {"t": "4. UNION 单开一条路径：集合运算的分支是它自己",
+  "c": ["建计划只有两个分支：UNION → buildPlanForUnionNode()，否则 buildPlanForQueryNode()",
+        "UNION 之所以单独一条路径，是因为它的语义不是「一个查询」而是「多个查询的组合」—— 每个分支各自规划，再合并",
+        "UNION 分支可以有自己的 use_query_cache 设置，外层是否传播查询缓存的决定必须特别处理",
+        "disableQueryCacheForSubqueriesPropagation() 就是为此存在的",
+        "「集合运算的分支是它自己」这句注释点出了规划器里一个很微妙的语义问题",
+        "构造函数三个重载：自建 context / 全局 GlobalPlannerContextPtr / 已存在的 PlannerContextPtr"],
+  "mid": "三种形态对应三个真实场景：单查询、分布式查询、以及我已经有一个 context 顺便规划一下",
+  "foot": "addAggregationStep 与 addMergingAggregatedStep 是两个步骤 —— 本地聚合与跨线程合并是两件事",
+  "n": "buildPlanForUnionNode / disableQueryCacheForSubqueriesPropagation"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>

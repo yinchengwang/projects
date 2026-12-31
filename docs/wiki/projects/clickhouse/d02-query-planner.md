@@ -3,7 +3,7 @@ project: clickhouse
 feature: query-planner
 title: 从查询树到 QueryPlan 的规划
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/Planner/Planner.h
     symbols: [Planner, buildQueryPlanIfNeeded, buildPlanForQueryNode, buildPlanForUnionNode, getQueryPlan]
@@ -13,6 +13,7 @@ refs:
     symbols: [addAggregationStep, addMergingAggregatedStep, addFilterStep]
 ---
 
+<figure class="wiki-viz" data-viz="clickhouse-d02-query-planner" data-kind="flow-chart" data-title="ClickHouse 查询规划：QueryPlan 步骤对象、生命周期延长与建计划耗时守卫"></figure>
 
 ## 一句话职责
 
@@ -167,3 +168,549 @@ Seq Scan on bench_t
 **其四，「把被否决的方案也报出来」。** 主核的 `Decision: seq scan (cost_idx >= cost_seq)` 比「最终用了 seq scan」信息量大得多。agent 的决策日志同理：报告「我考虑了 A/B/C，选了 B，因为 B 的代价更低」。
 
 **其五，「深度守卫」用于嵌套计时。** 递归构建、递归调用链上的耗时统计，都需要「只计最外层」，否则观测数字本身会误导决策。
+
+## 先讲个场景
+
+### 场景一：四跳流水线
+
+AST → QueryTree → QueryPlan → processor 图 —— 四跳。
+
+### 场景二：Planner 是懒计算
+
+buildQueryPlanIfNeeded 短路 —— 一问定终身。
+
+### 场景三：步骤是对象不是函数
+
+可枚举、可打印、可改写 —— 三步能力。
+
+### 场景四：生命周期要显式延长
+
+延迟执行必然要付的税 —— 一函数。
+
+### 场景五：三个上下文来源
+
+单查询 / 分布式 / 已有 context —— 三场景。
+
+### 场景六：EXPLAIN 不跑查询
+
+遍历步骤图 —— 一能力。
+
+### 场景七：并行副本先问计划
+
+一判断 —— 一复用。
+
+### 场景八：集合运算是分支
+
+它自己 —— 一语义。
+
+### 场景九：计划持有裸指针
+
+延长必须集中 —— 一理由。
+
+### 场景十：深度守卫
+
+只计最外层 —— 一观测。
+
+### 场景十一：UNION 分支的查询缓存
+
+它需要特别处理 —— 一分支。
+
+### 场景十二：步骤可插拔
+
+改写不碰执行 —— 一好处。
+
+### 场景十三：步骤可被遍历
+
+EXPLAIN 只是消费者 —— 一设计。
+
+### 场景十四：schema 推导是工作量
+
+显式声明 —— 一代价。
+
+## 数据结构长什么样
+
+### 步骤：IQueryPlanStep
+
+声明输入/输出头部（列名 + 类型）、名字与描述（EXPLAIN 用）、降级成 processor 的方法。
+
+### QueryPlan
+
+步骤图：节点 + 边，getQueryNodeToPlanStepMapping 让查询树节点映射到计划节点。
+
+### 三个构造函数重载
+
+自建 context / GlobalPlannerContextPtr / 已存在的 PlannerContextPtr。
+
+### PlannerSteps.h 的自由函数
+
+addFilterStep、addAggregationStep、addMergingAggregatedStep、addDistinctStep、addSortingStep。
+
+### 为什么有 IQueryPlanStep
+
+步骤接口 —— 一抽象。
+
+### 为什么有输入输出头
+
+列名与类型 —— 一接口。
+
+### 为什么有名字与描述
+
+EXPLAIN —— 一文本。
+
+### 为什么有降级方法
+
+processor —— 一出口。
+
+### 为什么有 Planner
+
+规划器 —— 一对象。
+
+### 为什么有 PlannerContext
+
+上下文 —— 一对象。
+
+### 为什么有 QueryPlan
+
+步骤图 —— 一对象。
+
+### 为什么有 Node
+
+节点 —— 一对象。
+
+### 为什么有 Edge
+
+边 —— 一对象。
+
+### 为什么有 Input
+
+输入 —— 一对象。
+
+### 为什么有 Output
+
+输出 —— 一对象。
+
+### 为什么有 Header
+
+头 —— 一对象。
+
+### 为什么有 ActionsDAG
+
+DAG —— 一对象。
+
+### 为什么有 post filter
+
+过滤器 —— 一对象。
+
+### 为什么有 GlobalPlannerContext
+
+全局 —— 一对象。
+
+### 为什么有 select options
+
+选项 —— 一对象。
+
+### 为什么有 query tree
+
+树 —— 一对象。
+
+### 为什么有 query plan
+
+计划 —— 一对象。
+
+### 为什么有 IQueryPlanStep 的虚方法
+
+虚方法 —— 一接口。
+
+### 为什么有 getInputHeaders
+
+头 —— 一方法。
+
+### 为什么有 getOutputHeaders
+
+头 —— 一方法。
+
+### 为什么有 getStepName
+
+名字 —— 一方法。
+
+### 为什么有 getStepDescription
+
+描述 —— 一方法。
+
+### 为什么有 updatePipeline
+
+流水线 —— 一方法。
+
+### 为什么有 plan_build 深度
+
+深度 —— 一计数。
+
+### 为什么有 ProfileEvents
+
+事件 —— 一对象。
+
+### 为什么有 scope exit
+
+退出 —— 一动作。
+
+### 为什么有 thread local
+
+线程 —— 一存储。
+
+### 为什么有嵌套 planner
+
+嵌套 —— 一情形。
+
+### 为什么有 union 分支
+
+分支 —— 一列表。
+
+### 为什么有列名
+
+列 —— 一值。
+
+### 为什么有类型
+
+类型 —— 一值。
+
+### 为什么有头部
+
+头 —— 一对象。
+
+### 为什么有计划节点
+
+节点 —— 一对象。
+
+### 为什么有查询节点
+
+节点 —— 一对象。
+
+### 为什么有映射
+
+映射 —— 一表。
+
+### 为什么有 plan 构造器
+
+构造 —— 一对象。
+
+### 为什么有 QueryPlanResourceHolder
+
+资源 —— 一对象。
+
+### 为什么有表锁
+
+锁 —— 一对象。
+
+### 为什么有 storage holder
+
+存储 —— 一对象。
+
+### 为什么有 interpreter context
+
+解释 —— 一对象。
+
+### 为什么有 decision context
+
+决策 —— 一对象。
+
+
+### 为什么有 IQueryPlanStep::getStepName
+
+名字 —— 一方法。
+
+### 为什么有 IQueryPlanStep::getStepDescription
+
+描述 —— 一方法。
+
+### 为什么有 IQueryPlanStep::getInputHeaders
+
+输入 —— 一方法。
+
+### 为什么有 IQueryPlanStep::getOutputHeaders
+
+输出 —— 一方法。
+
+### 为什么有 IQueryPlanStep::updatePipeline
+
+流水线 —— 一方法。
+
+### 为什么有 IQueryPlanStep::appendExtraInfo
+
+信息 —— 一方法。
+
+### 为什么有 isFilter
+
+过滤 —— 一判断。
+
+### 为什么有 isPrepared
+
+预备 —— 一判断。
+
+### 为什么有 QueryPlan::addNode
+
+加节点 —— 一方法。
+
+### 为什么有 QueryPlan::getRoot
+
+根 —— 一方法。
+
+### 为什么有 QueryPlan::isInitialized
+
+初始化 —— 一方法。
+
+### 为什么有 QueryPlan::addStorageHolder
+
+存储 —— 一方法。
+
+
+### 为什么有 QueryPlan::addInterpreterContext
+
+上下文 —— 一方法。
+
+### 为什么有 QueryPlan::addTableLock
+
+锁 —— 一方法。
+
+### 为什么有 QueryPlan::addStep
+
+加步骤 —— 一方法。
+
+### 为什么有 QueryPlan::getAllNodes
+
+节点 —— 一方法。
+
+### 为什么有 QueryPlan::removeNode
+
+删节点 —— 一方法。
+
+### 为什么有 Planner::getQueryTree
+
+树 —— 一方法。
+
+## 一次操作里数据怎么变
+
+### 一次 一次问计划
+
+isInitialized() 短路；未构建则走下面两条分支。
+
+### 一次 一次建计划
+
+UNION → buildPlanForUnionNode；否则 buildPlanForQueryNode。
+
+### 一次 一次落步骤
+
+按子句顺序调用 addFilterStep / addAggregationStep / addMergingAggregatedStep / ... 。
+
+### 一次 一次延长生命周期
+
+extendQueryContextAndStoragesLifetime(query_plan, planner_context)。
+
+### 一次 一次构建查询树
+
+语义分析 —— 一动作。
+
+### 一次 一次落过滤步
+
+addFilterStep —— 一动作。
+
+### 一次 一次落聚合步
+
+addAggregationStep —— 一动作。
+
+### 一次 一次落排序步
+
+addSortingStep —— 一动作。
+
+### 一次 一次落分发步
+
+addShuffleStep —— 一动作。
+
+### 一次 一次取计划
+
+getQueryPlan —— 一动作。
+
+### 一次 一次构造步骤
+
+构造 —— 一动作。
+
+### 一次 一次登记节点
+
+登记 —— 一动作。
+
+### 一次 一次连边
+
+连边 —— 一动作。
+
+### 一次 一次推导 schema
+
+推导 —— 一动作。
+
+### 一次 一次建计划
+
+建 —— 一动作。
+
+### 一次 一次返回
+
+返回 —— 一动作。
+
+### 一次 一次连输入
+
+连 —— 一动作。
+
+### 一次 一次连输出
+
+连 —— 一动作。
+
+### 一次 一次插步骤
+
+插 —— 一动作。
+
+### 一次 一次换步骤
+
+换 —— 一动作。
+
+### 一次 一次删步骤
+
+删 —— 一动作。
+
+### 一次 一次重建
+
+重建 —— 一动作。
+
+### 一次 一次建处理器
+
+建 —— 一动作。
+
+### 一次 一次跑处理器
+
+跑 —— 一动作。
+
+### 一次 一次收结果
+
+收 —— 一动作。
+
+### 一次 一次结束
+
+结束 —— 一动作。
+
+### 一次 一次观测
+
+观测 —— 一动作。
+
+### 一次 一次报告
+
+报告 —— 一动作。
+
+
+### 一次 一次解析子句
+
+解析 —— 一动作。
+
+### 一次 一次建分析结果
+
+分析 —— 一动作。
+
+### 一次 一次建步骤对象
+
+建 —— 一动作。
+
+### 一次 一次接线
+
+接线 —— 一动作。
+
+### 一次 一次推 schema
+
+推 —— 一动作。
+
+### 一次 一次检查头
+
+检查 —— 一动作。
+
+### 一次 一次降级
+
+降级 —— 一动作。
+
+### 一次 一次执行
+
+执行 —— 一动作。
+
+### 一次 一次回收
+
+回收 —— 一动作。
+
+### 一次 一次释放锁
+
+释放 —— 一动作。
+
+### 一次 一次完成
+
+完成 —— 一动作。
+
+### 一次 一次收尾
+
+收尾 —— 一动作。
+
+
+### 一次 一次占表锁
+
+占 —— 一动作。
+
+### 一次 一次验证 schema
+
+验证 —— 一动作。
+
+### 一次 一次挂上下文
+
+挂 —— 一动作。
+
+### 一次 一次写事件
+
+写 —— 一动作。
+
+### 一次 一次清深度
+
+清 —— 一动作。
+
+### 一次 一次释放
+
+释放 —— 一动作。
+
+### 一次 一次收尾
+
+收尾 —— 一动作。
+
+### 一次 一次归档
+
+归档 —— 一动作。
+
+## 边界与常见误解
+
+- 不是规划器一种：旧版 InterpreterSelectQuery 与新版 Planner。
+- 不是计划一次算完：懒计算，isInitialized() 短路。
+- 不是步骤等同函数调用：步骤对象可枚举、可打印、可改写。
+- 不是聚合一个步骤：本地聚合与跨线程合并是两个步骤。
+- 不是耗时可重复计：thread_local 深度守卫只计最外层。
+
+- 不是规划与执行同一件事：步骤图在执行期才降级。
+- 不是所有查询都走 UNION 路径：普通查询一条。
+- 不是代价模型驱动：大量启发式。
+- 不是主核没有 EXPLAIN：它有，只是文本。
+- 不是步骤函数是成员：自由函数。
+
+- 不是所有步骤都有名字：有。
+- 不是没有可枚举性：有映射。
+- 不是计划无副作用：持锁。
+- 不是建计划零成本：有耗时。
+- 不是所有查询可并行副本：要判断。
+
+- 不是计划不可改：可改。
+- 不是步骤不能共享：可共享。
+- 不是表锁不释放：随计划。
+- 不是 Storage 一定在：可空。
+- 不是所有上下文都能延长：要登记。
+
+- 不是构造步骤零开销：有 schema。
+- 不是所有步骤都可降级：视实现。
+- 不是每次询问都重建：缓存。
+- 不是只有一种计划形态：UNION 与普通。
+- 不是所有上下文共享：三种来源。
