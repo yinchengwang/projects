@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Weaviate 复制协调与异步队列：两阶段提交、磁盘 chunk 与 panic 语义</title>
+<!-- viz: project=weaviate feature: d02-replication-wal-queue
+ source: usecases/replica/coordinator.go#coordinator
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">WEAVIATE / REPLICA / QUEUE</div>
+<h1>复制协调与异步队列：prepare/commit 与磁盘队列</h1>
+<p class="sub">用两阶段 prepare/commit 协调跨副本写，并用磁盘持久化的 chunk 队列异步执行向量索引等后台任务。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. 两阶段协调器：broadcast 与 commitAll",
+  "c": ["usecases/replica/coordinator.go（636 行）的 coordinator[T,R] 是泛型复制协调器：Client、Router、Class/Shard/TxID、退避参数", "NewWriteCoordinator / NewReadCoordinator 分别给 replicator 与 finder 用", "broadcast（112 行）是两阶段的第一阶段：向所有副本并发发 readyOp（enterrors.GoWrapper 包装 goroutine），按 level 计数，达标后送出缓存 active 结果", "若 level > 0 仍未达标，向所有节点发 Abort，返回 prepareAbortError（NewNotEnoughReplicasErrorWithCounts(required, len(actives), errors.Join(replicaErrs...))）", "commitAll（198 行）是第二阶段：对 prepare 成功的副本调 commitOp，用 atomic.Int32 计成功数、回调里带 abortErr", "两阶段提交 + 一致性级别让 QUORUM/ONE/ALL 可配，代价是 prepare 要缓存 active 列表并在失败时广播 Abort"],
+  "mid": "prepare 阶段要缓存 active 列表 —— 失败时才能向它们广播 Abort",
+  "foot": "first phase / second phase of a two-phase commit —— 注释直接标明阶段",
+  "n": "usecases/replica/coordinator.go / broadcast / commitAll"},
+ {"t": "2. 读路径退避与能力拒绝的区分",
+  "c": ["读路径 Pull / pull 带退避：默认初始 250ms、最大 128s", "isLimitRefusal / limitFromRefusal 把 usage-limit 拒绝与普通错误区分", "defaultBackOffInitialInterval = 250ms、defaultBackOffMaxElapsedTime = 128s", "退避让读在副本暂时不可达时会重试，而不是立刻失败", "usage-limit 拒绝与普通错误的区分 —— 不是所有失败都该重试", "写路径的失败是广播 Abort，读路径的失败是退避重试 —— 两种节奏"],
+  "mid": "不是所有失败都该重试 —— 拒绝要有单独的判定",
+  "foot": "250ms 起、128s 封顶 —— 退避参数是写死的默认值",
+  "n": "Pull / pull / isLimitRefusal / limitFromRefusal"},
+ {"t": "3. 磁盘队列：chunk 文件、magic 与边际处理",
+  "c": ["queue 包实现「用磁盘存储处理后台操作的队列系统」，stores tasks in chunk files on disk, allowing for efficient handling without consuming excessive memory", "异步向量索引的落点：对象写入后立即返回，向量建索引任务落盘队列", "DiskQueue（queue.go，2157 行）用 chunk-%d.bin、magic WV8Q、chunkHeaderSize = len(magic)+1+8", "chunkFilePattern 锚定正则避免 .processed / .corrupt 派生文件被误认", "Push 写记录，DequeueBatch 读一个批次，checkIfStale 处理半满 chunk（默认 100ms 后调度）", "磁盘队列把异步索引从内存解耦，进程重启后可继续，代价是 torn / corrupt / processed 三类恢复逻辑"],
+  "mid": "对象写入后立即返回 —— 向量建索引是一个落盘的后台任务",
+  "foot": "锚定正则防误认 —— .processed 与 .corrupt 派生文件不能混进来",
+  "n": "adapters/repos/db/queue/queue.go / DiskQueue / WV8Q"},
+ {"t": "4. Scheduler/Worker：默认 worker 数、合并与 panic 语义",
+  "c": ["Scheduler（scheduler.go，791 行）默认 worker 数是 GOMAXPROCS(0)-1，ScheduleInterval 默认 1s、RetryInterval 默认 5s", "可用 QUEUE_SCHEDULER_INTERVAL / QUEUE_RETRY_INTERVAL 环境变量覆盖，intervalFromEnv 严格校验非正/非法值", "Schedule 定期扫队列，dispatchQueue 出队，sendToAvailableWorker 分发，compressTasks 把同 docID 的多个操作压成一个", "Worker（worker.go，112 行）的 do：panic 时 recover() 并 batch.Cancel() —— worker goroutine 永不重启", "不 cancel 会让 active tasks gauge 卡住、队列再也不会被调度", "isPermanent(err) 为真时丢弃失败任务，否则 batch.Cancel() 让整批在下一轮重放 —— a failing queue does not hold the worker"],
+  "mid": "worker 永不重启 —— 所以 panic 后不 cancel 会让队列永久卡住",
+  "foot": "可恢复错误整批重放 —— 代价是重复执行，任务必须幂等",
+  "n": "scheduler.go / worker.go / compressTasks / isPermanent"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
