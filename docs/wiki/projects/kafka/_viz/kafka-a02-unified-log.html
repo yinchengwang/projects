@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Kafka UnifiedLog 段管理与 LEO：跳表、两套偏移与两个追加入口</title>
+<!-- viz: project=kafka feature: a02-unified-log
+ source: storage/src/main/java/org/apache/kafka/storage/internals/log/UnifiedLog.java#UnifiedLog
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">KAFKA / STORAGE / UNIFIED LOG</div>
+<h1>UnifiedLog 的段管理与 LEO：两套偏移与两个追加入口</h1>
+<p class="sub">UnifiedLog 是分区日志的门面：管理有哪些段、维护 LEO 与 logStartOffset，并提供按偏移读与两个追加入口。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. 段集合封在 LocalLog 里，按 baseOffset 有序",
+  "c": ["UnifiedLog 的字段 private final LocalLog localLog 就是全部段",
+        "LocalLog 用跳表（ConcurrentSkipListMap）按 baseOffset 有序组织段",
+        "跳表而非数组，因为「按偏移找段」要做「找不大于目标的最大键」这类范围查找 —— 跳表天然支持",
+        "段滚动是生成新 LogSegment 对象并替换 localLog 的最后一个条目 —— 不是修改现有段",
+        "段一旦开始写就不再改名（文件名带 baseOffset）"],
+  "mid": "删除旧段 = 移除 localLog 的头部条目 —— O(log n)，不移动数组",
+  "foot": "log n 只有十几 —— 段的数量在数千量级（每段 GB 级）",
+  "n": "UnifiedLog.localLog / LocalLog"},
+ {"t": "2. 两套偏移各有含义，不能混",
+  "c": ["logEndOffset（LEO）：下一条记录将写入的偏移，等于最后一个段的 baseOffset + size",
+        "localLogStartOffset：日志的起始偏移，随保留策略删除旧段而推进",
+        "两者之差是「当前保留的数据量」",
+        "还有第三个数 highWatermark（HW，在 Partition 里）：已复制到所有 ISR 的偏移",
+        "消费者只能读到 HW —— 本地已有数据不等于可读",
+        "UNKNOWN_OFFSET 是显式哨兵（public static final long UNKNOWN_OFFSET = LocalLog.UNKNOWN_OFFSET）"],
+  "mid": "本地事实（写了多少）与集群事实（多少人确认了）分离",
+  "foot": "若只有一个游标，就无法表达「写入成功但暂不可读」这个状态",
+  "n": "UnifiedLog.logEndOffset / localLogStartOffset / UNKNOWN_OFFSET"},
+ {"t": "3. appendAsLeader 与 appendAsFollower 是两个入口",
+  "c": ["appendAsLeader(records, origin, ...)：校验 LEO 单调 → 容量不足则滚动 → LogSegment.append 写入并更新 LEO → 返回写入后的 LEO",
+        "appendAsFollower(records, leaderEpoch)：校验第一条记录的偏移是否等于本地 LEO → 不等则拒绝（本地有空洞或重复）→ LogSegment.append → 更新 LEO",
+        "关键差别在「偏移由谁定」：leader 自己分配，follower 信任 leader 给的偏移并验证连续",
+        "LEO 只能增不能减：传入偏移小于当前 LEO 必须拒绝或告警 —— 往回退意味着数据丢失，只在截断这个需显式授权的操作里",
+        "LogSegment.size 返回 .log 字节数 —— 滚动的唯一依据（按字节而非条数）"],
+  "mid": "这个不对称是复制的本质：leader 是权威，follower 只做「按序落地」",
+  "foot": "提前拒绝让问题在写入侧暴露，比在读侧读到空洞报错好得多",
+  "n": "UnifiedLog.appendAsLeader / appendAsFollower"},
+ {"t": "4. read = 定位段 + 读批；HW 推进不在这一层",
+  "c": ["给定起始偏移与最大字节数，先找「包含该偏移的段」，再从段内读出一批 record batch",
+        "返回值是「读到的记录 + 下一个偏移」，让调用方能连续拉取",
+        "localLog.floorEntry(offset) 拿到「不大于 offset 的最大 key 对应段」",
+        "若 offset 小于 localLogStartOffset，说明数据已被删除，立即返回偏移越界而不是继续找",
+        "HW 的推进在 Partition 里，不在 UnifiedLog 里 —— UnifiedLog 只知道本地有多少数据",
+        "分层让 UnifiedLog 可以被单机场景（无副本）直接使用，不必关心 ISR"],
+  "mid": "同一份存储代码服务单机与集群两种部署形态",
+  "foot": "代价是「谁负责推进 HW」需要在两层之间明确约定",
+  "n": "UnifiedLog.read / Partition.highWatermark"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>

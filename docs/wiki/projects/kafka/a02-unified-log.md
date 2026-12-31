@@ -3,13 +3,70 @@ project: kafka
 feature: unified-log
 title: UnifiedLog 的段管理与 LEO
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: storage/src/main/java/org/apache/kafka/storage/internals/log/UnifiedLog.java
     symbols: [UnifiedLog, appendAsLeader, appendAsFollower, logEndOffset]
   - path: storage/src/main/java/org/apache/kafka/storage/internals/log/LogSegment.java
     symbols: [LogSegment, read, size]
 ---
+
+<figure class="wiki-viz" data-viz="kafka-a02-unified-log" data-kind="flow-chart" data-title="Kafka UnifiedLog 段管理与 LEO：跳表、两套偏移与两个追加入口"></figure>
+
+## 先讲个场景
+
+### 场景一：段集合是跳表
+
+ConcurrentSkipListMap 按 baseOffset 组织段 —— 范围查找天然支持。
+
+### 场景二：两套偏移不能混
+
+LEO 是「下一条写入位置」，localLogStartOffset 是「保留起点」，HW 在 Partition 里。
+
+### 场景三：两个追加入口
+
+leader 自己分配偏移，follower 校验连续性后按 leader 给的偏移落地。
+
+### 场景四：HW 不在这层
+
+UnifiedLog 只知道本地有多少数据，ISR 在 Partition 里。
+
+### 场景五：段的数量在数千量级
+
+每段 GB 级 —— log n 只有十几。
+
+### 场景六：删除旧段是头删除
+
+保留策略判断哪些段可删 → 从跳表头移除。
+
+### 场景七：同一份存储代码服务两种部署
+
+单机 Kafka 没有副本 —— Partition 里 HW 恒等于 LEO。
+
+### 场景八：问题在写入侧暴露
+
+follower 校验连续性，拒绝静默空洞。
+
+### 场景九：段是物理切分单元
+
+一个段对应一组文件 —— LogSegment。
+
+### 场景十：偏移与物理位置两步
+
+按偏移找段 → 段内定位 —— 两次。
+
+### 场景十一：单机恒等
+
+单机 Kafka 没有副本 —— HW 恒等于 LEO。
+
+### 场景十二：不负责副本同步
+
+ReplicaManager 与 Partition 才是。
+
+### 场景十三：不负责元数据事务
+
+门面只做段与偏移。
+
 ## 一句话职责
 
 `UnifiedLog` 是一个分区日志的门面：它管理「当前有哪些段」、维护日志末端偏移（LEO）与日志起始偏移（logStartOffset），并提供「按偏移读到记录」与「追加记录」两个入口。它不负责副本同步（那是 `ReplicaManager` 与 `Partition`），也不负责元数据事务。
@@ -86,3 +143,286 @@ refs:
 3. **不可变的名字让定位无需打开文件。** Kafka 的段文件名带 `baseOffset`，`UnifiedLog` 靠文件名就能找段。**主核的物理文件名（含 oid/relfilenode）同理** —— 命名即索引。
 4. **显式哨兵值优于隐式约定。** `UNKNOWN_OFFSET` 比「0 表示无效」清楚。**主核若有类似的「无效值」语义，应定义常量而非散落魔数**。
 5. **按能力分层让同一份代码服务多种部署。** `UnifiedLog` 不知道 ISR，所以单机与集群共用。**主核若要做「单机/分布式」两态，应把「决策层」与「存储层」切开**，让存储层对拓扑无感。
+
+## 数据结构长什么样
+
+### LocalLog 的跳表
+
+key 是 baseOffset，value 是 LogSegment —— 一个有序映射。
+
+### 三个偏移量
+
+logEndOffset（LEO）、localLogStartOffset、highWatermark（HW，在 Partition）。
+
+### UNKNOWN_OFFSET
+
+public static final long UNKNOWN_OFFSET = LocalLog.UNKNOWN_OFFSET —— 显式哨兵。
+
+### LogSegment
+
+段对象，size 是 .log 文件字节数 —— 滚动的依据。
+
+### 为什么是跳表不是数组
+
+插入新段要移动元素、删除旧段更麻烦 —— 跳表天然有序 + O(log n) 增删。
+
+### 为什么 LEO 是「下一条写入位置」
+
+等于最后一个段的 baseOffset + size —— 一个约定。
+
+### 为什么 logStartOffset 会推进
+
+随保留策略删除旧段而推进 —— 一个游标。
+
+### 为什么 HW 要在 Partition 里
+
+「副本们各自追到哪」只有 Partition 知道 —— 分层。
+
+### 为什么 UNKNOWN_OFFSET 是常量
+
+-1 与 0 可能是合法偏移 —— 显式哨兵更好。
+
+### 为什么 size 是 .log 字节数
+
+条数无法预知每条多大 —— 按字节。
+
+### 为什么 localLog 是 final 字段
+
+段集合只换内容不换对象 —— 一个引用。
+
+### 为什么 logEndOffset 是方法不是字段
+
+从最后一个段算 —— 派生值。
+
+### 为什么 localLogStartOffset 也是派生的
+
+从第一个段算 —— 同构。
+
+### 为什么段用 ConcurrentSkipListMap
+
+并发安全 + 有序 —— 两个属性。
+
+### 为什么 key 用 baseOffset 而非序号
+
+按偏移查天然有序 —— 类型一致。
+
+### 为什么读要返回下一个偏移
+
+调用方连续拉 —— 一个游标。
+
+### 为什么段对象是不可变的名字
+
+文件名带 baseOffset —— 身份固定。
+
+### 为什么用 floorEntry 而不是 ceiling
+
+找不大于目标的段 —— 之前的段。
+
+### 为什么起点偏移与终点都要
+
+一个算可保留量，一个算下一条位置。
+
+### 为什么高端要在另一层
+
+ISR 推进需要集群信息 —— 不在本级。
+
+### 为什么局部偏移叫 localLogStartOffset
+
+本地视角 —— 名字里有 local。
+
+### 为什么段滚动不是原地改
+
+写满就换 —— 一个替换。
+
+### 为什么 UNKNOWN_OFFSET 要跨类共享
+
+UNKNOWN_OFFSET 在 LocalLog 与 UnifiedLog 都有 —— 同一哨兵。
+
+### 为什么 appending 要返回 LEO
+
+调用方要知道最新位置 —— 一个返回。
+
+### 为什么 LocalLog 独立成类
+
+段管理是一组范围操作 —— 一个集合。
+
+### 为什么段用对象而非键值对
+
+段有自己的方法（read、append、size）—— 类。
+
+### 为什么读取要按段
+
+记录存放在段内 —— 先定段。
+
+### 为什么 HW 不在本地读路径
+
+消费者读已提交 —— 一致性。
+
+### 为什么 logStartOffset 要推进
+
+删除旧段 —— 游标跟着走。
+
+### 为什么 logEndOffset 要与段算
+
+段是实际承载 —— 从段推导。
+
+### 为什么 localLogStartOffset 同样派生
+
+从第一个段 —— 对称。
+
+### 为什么段集合不对外暴露
+
+门面只给方法 —— 封装。
+
+### 为什么段要有 baseOffset
+
+相对偏移与文件名 —— 一个锚点。
+
+## 一次操作里数据怎么变
+
+### 一次 一次 leader 追加
+
+校验 LEO 单调 → 容量不足滚动 → LogSegment.append → 更新 LEO。
+
+### 一次 一次 follower 追加
+
+校验第一条偏移等于本地 LEO → 不等拒绝 → 追加 → 更新 LEO。
+
+### 一次 一次段滚动
+
+生成新 LogSegment 替换 localLog 最后一个条目 —— 旧段不变。
+
+### 一次 一次 read
+
+floorEntry(offset) 找段 → 段内读批 → 返回记录与下一个偏移。
+
+### 一次 一次滚动替换
+
+localLog 最后一个条目换成新段 —— 跳表 key 是新 baseOffset。
+
+### 一次 一次头删除
+
+保留策略删旧段 → 移除头部条目 —— O(log n)。
+
+### 一次 一次 read 找段
+
+floorEntry(offset) → 不大于 offset 的最大 key —— 定位。
+
+### 一次 一次越界读
+
+offset 小于 logStartOffset → 立即返回偏移越界。
+
+### 一次 一次下一起始偏移
+
+read 返回「读到的记录 + 下一个偏移」—— 连续拉取。
+
+### 一次 一次 LEO 校验
+
+传入偏移小于当前 LEO → 拒绝或告警。
+
+### 一次 一次追加后的 LEO
+
+返回写入后的 LEO —— 一个返回值。
+
+### 一次 一次滚动后的旧段
+
+保持不变 —— 写满不再写。
+
+### 一次 一次追加引发的索引更新
+
+段内 append 顺带更新索引 —— a01 的机制。
+
+### 一次 一次 LEO 单调约束
+
+leader 与 follower 都要 —— 两个入口。
+
+### 一次 一次 followers 校验
+
+第一条偏移等于本地 LEO —— 否则拒绝。
+
+### 一次 一次 leader 分配
+
+当前 LEO 就是新偏移 —— 自增。
+
+### 一次 一次 read 的越界检查
+
+小于起始偏移 —— 直接返回越界。
+
+### 一次 一次 read 的结果
+
+记录 + 下一个偏移 —— 两样。
+
+### 一次 一次查找段
+
+floorEntry(offset) —— 一次跳表查询。
+
+### 一次 一次两套偏移的关系
+
+LEO 减起始偏移 —— 保留量。
+
+### 一次 一次 HW 与 LEO 差
+
+未确认的尾部 —— 差别。
+
+### 一次 一次删除后
+
+localLogStartOffset 推进 —— 新起点。
+
+### 一次 一次删除前
+
+旧段仍在 —— 可读。
+
+### 一次 一次滚动后
+
+新段接替最后一段 —— 链路连续。
+
+### 一次 一次 follower 落后
+
+本地 LEO 小于 leader —— 差距。
+
+### 一次 一次 follower 超前
+
+不可能 —— 有连续性校验。
+
+### 一次 一次 leader 切换
+
+LEO 不回头 —— 除非截断。
+
+### 一次 一次 read 的结束
+
+到最大字节数或段尾 —— 两种结束。
+
+### 一次 一次 HW 推进
+
+Partition 侧 —— 不在这一层。
+
+## 边界与常见误解
+
+- 不是 LEO 可以回退：只能增，截断是显式授权操作。
+- 不是 follower 能自由分配偏移：必须信 leader 给的并校验连续。
+- 不是 HW 在 UnifiedLog 里：在 Partition。
+- 不是段对象可改：文件名带 baseOffset，身份固定。
+- 不是段满了才滚动之外别的触发：size 是唯一依据。
+
+- 不是段可修改：文件名带 baseOffset，身份固定。
+- 不是 HW 在 UnifiedLog：在 Partition。
+- 不是 -1 或 0 一定无效：可能是合法偏移。
+- 不是条数决定滚动：字节数决定。
+- 不是单机没有 HW：恒等于 LEO。
+
+- 不是 leader 也要校验连续性：它自己分配，但也要单调。
+- 不是段永远不删：保留策略会删旧段。
+- 不是 LEO 能直接给消费者读：消费者读 HW。
+
+- 不是段的数量很少：数千量级。
+- 不是段名可改：改名会让身份丢失。
+- 不是本地偏移能直接给消费者：要过 HW。
+- 不是 UNKNOWN_OFFSET 是普通值：它是哨兵。
+
+- 不是 LEO 在所有场景都能前进：截断时可以退但需授权。
+- 不是段删除会改偏移：只改起点偏移。
+
+- 不是 HW 与 LEO 永远相等：多副本时 HW 落后 LEO。
+- 不是所有段都能读：起始偏移之前的数据已删。
+
+- 不是偏移能任意跨段：每段只覆盖自己的区间。
