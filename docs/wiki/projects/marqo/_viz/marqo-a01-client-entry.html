@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Marqo 客户端入口与索引门面：三层转发、本地引用与 auto_create_index 的取舍</title>
+<!-- viz: project=marqo feature: a01-client-entry
+ source: src/marqo/client.py#Client
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">MARQO / CLIENT / ENTRY</div>
+<h1>客户端入口与索引门面：把 marqo API 收敛成几个实例方法</h1>
+<p class="sub">用 Client 作为唯一入口，用 Index 作为索引级门面，把索引操作全部转成对 OpenSearch 的 HTTP 调用。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. 客户端库而非服务端：Client 是唯一入口",
+  "c": ["这个快照里的 marqo 不是服务端引擎本体，而是客户端库 —— client.py 的类 docstring：「A client for the marqo API」",
+        "A client instance is needed for every marqo API method to know the location of marqo and its permissions",
+        "权限、地址、设备选择都挂在 Client 实例上，API 调用必须经由它发出",
+        "Client.__init__ 五件有顺序的事：_ensure_nltk_setup → 凭据拼进 URL → Config(url, indexing_device, search_device) → HttpRequests + populate_cache → _turn_off_auto_create_index",
+        "索引设备与检索设备分开保存 —— 一台机器可以用不同设备跑写入与查询",
+        "若 not self.config.cluster_is_s2search，向 _cluster/settings PUT {\"persistent\": {\"action.auto_create_index\": \"false\"}}"],
+  "mid": "关掉 auto_create_index 是为了保护索引格式 —— Marqo 索引必须带 _meta.model / neural_settings / knn 映射",
+  "foot": "客户端构造时就准备文本切分依赖（nltk punkt），而不是等到第一次写入才下载",
+  "n": "src/marqo/client.py"},
+ {"t": "2. Index 门面与「本地引用」的语义",
+  "c": ["Index 自称「Indexes routes wrapper」，持 config / http / index_name / primary_key / created_at / updated_at",
+        "index() 的 docstring 明确写 without doing an HTTP call —— 只返回句柄，index_name is None 时抛 The index UID should not be None",
+        "get_index() 构造句柄后 self.http.get(path=index_name) 验证存在 —— 后者才发 HTTP",
+        "refresh() 就是 self.http.post(path=F\"{self.index_name}/_refresh\")；get_document 转 neural_search.get_document_by_id；get_stats 转 neural_search.get_stats",
+        "add_documents 三条分支：无 batch_size 直接发；有且 use_parallel 走 parallel.add_documents_mp；否则 _batch_request 串行分批",
+        "batch_size <= 0 时抛 errors.MarqoError(\"Batch size can't be less than 1!\")"],
+  "mid": "把存在性检查推迟到真正写入 —— 句柄先给，校验后做",
+  "foot": "_batch_request 用 functools.reduce 把带序号的文档流折成批，每批 auto_refresh=False",
+  "n": "src/marqo/index.py"},
+ {"t": "3. 客户端的三层转发与批次刷新成本",
+  "c": ["Client.create_index() 直接 return Index.create(...)；delete_index() 转 neural_search.delete_index(...)；get_version() 读 self.config.paths.version",
+        "三层转发让客户端 API 保持稳定，而把索引格式与查询体的构造集中在 neural_search.py",
+        "分批写入时关掉逐批 refresh —— docstring 建议「making lots of requests 时把 auto_refresh 设为 false 提升性能」",
+        "_maybe_datetime()：None 或假值返回 None；已是 datetime 原样返回；str 则按 \"%Y-%m-%dT%H:%M:%S.%f\" 解析；其它类型隐式返回 None —— 静默降级点",
+        "_ensure_nltk_setup() 用 try/except 包住 nltk.data.find('tokenizers/punkt')，只在 LookupError 时下载",
+        "processing/text.py 的 _splitting_functions() 也做了同样的 punkt 检查 —— 两处重复的分词数据准备"],
+  "mid": "把刷新成本从每批一次降到整批一次 —— 批处理的基本功课",
+  "foot": "index.py 从 # Class functionality not included in this version 起有大段注释掉的方法群",
+  "n": "Client 三层转发 / _batch_request / _maybe_datetime"},
+ {"t": "4. 演进中的快照：注释掉的方法群与缺失的能力",
+  "c": ["index.py 保留大量注释掉的方法：update_documents、get_tasks、wait_for_task、get_filterable_attributes、get_ranking_rules、get_settings 等",
+        "本快照里 filter / score modifier / 任务等待都还没有实现 —— 不能把它们写进机制页",
+        "query.py 只有一行 docstring「Deals with queries in S2Search's query language」，没有查询语言实现",
+        "写 wiki 必须以正文而非注释为依据 —— 注释掉的东西不代表已实现",
+        "配置与索引状态的可观测性：Client 只是把设置塞进一个 dict，_turn_off_auto_create_index() 发出请求后不检查返回值",
+        "没有任何 API 能查询「当前 auto_create_index 是什么、是谁改的」"],
+  "mid": "主核有 pg_settings.source 能回答「这个设置来自默认值、配置文件还是 ALTER SYSTEM」—— marqo 没有",
+  "foot": "入口对象应显式持有配置；破坏性默认值要主动关掉；句柄创建与实体校验要分清",
+  "n": "index.py 注释群 / query.py / 可观测性对比"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
