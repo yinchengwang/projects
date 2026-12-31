@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Faiss 乘积量化与 ADC 检索：M 段子空间、查表与四种搜索模式</title>
+<!-- viz: project=faiss feature: c01-product-quantization
+ source: faiss/impl/ProductQuantizer.cpp#ProductQuantizer::set_derived_values
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">FAISS / PQ / ADC</div>
+<h1>乘积量化：切成 M 段各自量化，码长 1 字节</h1>
+<p class="sub">把 d 维向量切成 M 段各自做 k-means，用 8 位码表示每段；ADC 查表算近似距离，IndexPQ 有 ST_PQ、polysemous、SDC、encode_signs 四种模式。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. 构造：三个推导值",
+  "c": ["ProductQuantizer(d_in, M_in, nbits_in) 调 set_derived_values()",
+        "M > 0（否则抛 M must be > 0）、d % M == 0（dimension should be a multiple of M）、nbits <= 24",
+        "dsub = d/M、code_size = (nbits*M+7)/8、ksub = 1<<nbits；centroids resize 到 d*ksub"],
+  "mid": "维度必须整除子空间数 —— PQ 的硬约束",
+  "foot": "典型 d=128, M=8, nbits=8：每向量 8 字节，压缩 32 倍",
+  "n": "ProductQuantizer.cpp"},
+ {"t": "2. 训练：共享或逐切片",
+  "c": ["Train_shared：所有子空间切片拼成 n*M 个 dsub 维样本一起聚类",
+        "否则对每个 m 切片独立 train_slice(m)：抽 xslice，Clustering(dsub, ksub, cp) 训练，写回 set_params",
+        "M > 1 且线程够时 omp parallel for 并行，omp_capture_exception / omp_rethrow_if_exception 传播异常"],
+  "mid": "init_method：hypercube / hypercube_pca / hot_start；dsub < nbits 时 hypercube 退化回 Train_default 并打印提示",
+  "foot": "并行训练不能吞异常",
+  "n": "ProductQuantizer.cpp train"},
+ {"t": "3. 编码：compute_code",
+  "c": ["对每个子空间 m 取 xsub = x + m*dsub，用 fvec_L2sqr_ny_nearest 找最近质心 idxm",
+        "PQEncoder 按 nbits 写码：nbits = 8 用 PQEncoder8、16 用 PQEncoder16，其余 PQEncoderGeneric",
+        "compute_1_code 故意分配 std::vector<float> distances 缓存中间距离 —— baseline is faster because of the vectorization"],
+  "mid": "解码是逆操作：PQDecoder 逐段取质心索引，memcpy 回 x + m*dsub",
+  "foot": "批量 decode 用 omp parallel for if (n > 100)",
+  "n": "ProductQuantizer.cpp"},
+ {"t": "4. IndexPQ 的四种搜索模式",
+  "c": ["ST_PQ（默认）：L2 用 pq.search 加 float_maxheap_array_t，IP 用 pq.search_ip 加 minheap —— 查表累加",
+        "ST_polysemous / ST_polysemous_generalize：search_core_polysemous 先汉明粗筛，只要求 METRIC_L2",
+        "ST_SDC：查询也编码，pq.search_sdc 算 code-to-code；encode_signs：把查询各维符号位打包"],
+  "mid": "polysemous_ht = nbits*M + 1；get_FlatCodesDistanceComputer 走 with_simd_level 派发",
+  "foot": "IndexPQ 构造时 is_trained=false、search_type=ST_PQ",
+  "n": "IndexPQ.cpp"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
