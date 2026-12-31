@@ -3,7 +3,7 @@ project: kafka
 feature: producer-batching
 title: 生产者累加器与批发送
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: clients/src/main/java/org/apache/kafka/clients/producer/internals/RecordAccumulator.java
     symbols: [RecordAccumulator, append, ready]
@@ -12,6 +12,67 @@ refs:
   - path: clients/src/main/java/org/apache/kafka/clients/producer/internals/Sender.java
     symbols: [Sender, runOnce]
 ---
+
+<figure class="wiki-viz" data-viz="kafka-d01-producer-batching" data-kind="flow-chart" data-title="Kafka 生产者累加器与批发送：batchSize/lingerMs、BufferPool 与在途批"></figure>
+
+## 先讲个场景
+
+### 场景一：按分区分队列
+
+每个 TopicPartition 一个双端队列 —— 新批尾加、发送头取。
+
+### 场景二：两个触发条件
+
+batchSize 满 或 lingerMs 等够 —— 任一满足即发。
+
+### 场景三：内存池不是每次 malloc
+
+BufferPool free.allocate(size, maxTimeToBlock) —— 池化。
+
+### 场景四：Sender 一次循环
+
+ready → 转请求 → 交给 NetworkClient。
+
+### 场景五：一队多批
+
+尾部在填、头部待发 —— 不冲突。
+
+### 场景六：lingerMs 是显式旋钮
+
+设 0 有就发，设 10-100ms 攒一攒 —— 按 SLA 调。
+
+### 场景七：内存耗尽就等
+
+max.block.ms —— 应用线程阻塞。
+
+### 场景八：两层批处理
+
+同分区合成批、同 broker 合成请求。
+
+### 场景九：异步语义
+
+send 只保证入队 —— 一个事实。
+
+### 场景十：批与请求两层
+
+两层批处理是吞吐根基 —— 一个结论。
+
+### 场景十一：没有最优 lingerMs
+
+按业务 SLA 调 —— 一个调参点。
+
+### 场景十二：池大小要调
+
+内存池大小 —— 一个参数。
+
+### 场景十三：背压是天然机制
+
+速率受池限制 —— 一现象。
+
+### 场景十四：批与请求都合起来
+
+两层次 —— 一层不够。
+
 ## 一句话职责
 
 生产者侧的批处理分三块：`RecordAccumulator` 把应用 `send()` 的消息按分区分队列攒进批，`ProducerBatch` 负责「这条消息能不能塞进这个批」，`Sender` 负责「哪些批已经可以发了」并把它们交给网络层。三者不涉及 broker 存储与事务语义。
@@ -90,3 +151,416 @@ refs:
 3. **内存池 + 阻塞分配 = 天然背压。** 比无界队列健康得多。**主核的写入缓冲若也用池，必须明确「池耗尽时是阻塞还是报错」**。
 4. **内存所有权转移要写注释。** `Set buffer to null, so that deallocate doesn't return it back to free pool` 这一行注释避免了多少 use-after-free。**主核里任何「所有权转移」的地方都应有同等注释**。
 5. **重试与并发的组合会产生乱序，必须显式解决。** 幂等生产者用「id + 序列号」在 broker 侧去重保序。**主核若做「异步写入 + 重试」，同样需要这个机制**，否则「先写后到」会覆盖正确数据。
+
+## 数据结构长什么样
+
+### RecordAccumulator
+
+持有 BufferPool free、topicInfo.batches（按 tp 的 Deque<ProducerBatch>）。
+
+### ProducerBatch
+
+tryAppend 判断能否塞进；recordsBuilder、maxRecordSize。
+
+### Sender 与 inFlightBatches
+
+在途批表 —— 超时检测与重试。
+
+### ReadyCheckResult
+
+可发分区集合、是否还有未满批、最早到期时间。
+
+### 为什么用 ArrayDeque
+
+双端队列 —— 尾进头出。
+
+### 为什么有 topicInfo
+
+按 topic 分组 —— 一结构。
+
+### 为什么有 buffer
+
+一块可复用内存 —— 一对象。
+
+### 为什么有 recordsBuilder
+
+构 MemoryRecords —— 一 builder。
+
+### 为什么有 maxRecordSize
+
+单条上限 —— 一值。
+
+### 为什么有 inFlightBatches
+
+在途跟踪 —— 一表。
+
+### 为什么 await 的是 Future
+
+结果延后 —— 一对象。
+
+### 为什么有 RecordAppendResult
+
+追加结果 —— 一结构。
+
+### 为什么 buffer 置 null
+
+所有权转移 —— 一个动作。
+
+### 为什么有 maxTimeToBlock
+
+阻塞时间 —— 一值。
+
+### 为什么有 batchSize
+
+批阈值 —— 一值。
+
+### 为什么有 max.block.ms
+
+应用等待上限 —— 一值。
+
+### 为什么有 metadata
+
+主题路由 —— 一对象。
+
+### 为什么有 partition
+
+分区 —— 一值。
+
+### 为什么有 compression
+
+压缩 —— 一选项。
+
+### 为什么有 acks
+
+确认级别 —— 一值。
+
+### 为什么有 retries
+
+重试 —— 一值。
+
+### 为什么有 dq.peekLast
+
+填尾部 —— 一调用。
+
+### 为什么有 dq.poll
+
+发送头 —— 一调用。
+
+### 为什么 computeIfAbsent
+
+懒建队列 —— 一方法。
+
+### 为什么用 Map
+
+按 tp —— 一映射。
+
+### 为什么需要线程安全
+
+多线程 —— 一约束。
+
+### 为什么有 sender 实例
+
+网络线程 —— 一对象。
+
+### 为什么有 batch 对象而非字节
+
+要追踪元数据 —— 一对象。
+
+### 为什么有 attempt
+
+重试次数 —— 一值。
+
+### 为什么有 retry 记录
+
+知重试 —— 一状态。
+
+### 为什么有 done
+
+完成标记 —— 一值。
+
+### 为什么有 nodes
+
+递归节点 —— 一参数。
+
+### 为什么有 route
+
+路由到 leader —— 一信息。
+
+### 为什么有 ProduceRequest
+
+按 broker 聚合 —— 一请求。
+
+### 为什么有 TopicPartition
+
+分区键 —— 一对象。
+
+### 为什么有 records
+
+记录集合 —— 一列表。
+
+### 为什么有 serializedSize
+
+序列化大小 —— 一值。
+
+### 为什么有 creationTime
+
+创建时间 —— 一值。
+
+### 为什么有 expired
+
+过期 —— 一判断。
+
+### 为什么有 leaderEpoch
+
+一致性 —— 一值。
+
+
+### 为什么 batch 要能自检
+
+tryAppend 判断 —— 一个方法。
+
+### 为什么 ready 要返回最早到期
+
+精确唤醒 —— 一个时间。
+
+### 为什么有 credits
+
+流控 —— 一个值。
+
+### 为什么有 max_record_size
+
+限制 —— 一个值。
+
+### 为什么有 append 的返回值
+
+成功与否 —— 一个结果。
+
+
+### 为什么有 ProducerBatch 级别的记录
+
+一个批含多条 —— 一批记录。
+
+### 为什么 MemoryRecords 要 builder
+
+逐步构造 —— 一 builder。
+
+### 为什么批有 baseOffset
+
+定位 —— 一个值。
+
+### 为什么批有 partition
+
+归属 —— 一个值。
+
+### 为什么批有 topic
+
+归属 —— 一个值。
+
+### 为什么批有 epoch
+
+写序 —— 一值。
+
+### 为什么批有 onComplete
+
+回调 —— 一函数。
+
+
+### 为什么批的完成要广播
+
+allComplete —— 一状态。
+
+### 为什么批大小会增长
+
+累积 —— 一动作。
+
+### 为什么批有序列
+
+追踪 —— 一个值。
+
+## 一次操作里数据怎么变
+
+### 一次 一次 send
+
+KafkaProducer.send → append → peekLast().tryAppend → 失败则从池分配 buffer 建新批入队尾。
+
+### 一次 一次 ready
+
+遍历分区队列判头部批满或等够 —— 加入可发列表并算最早到期。
+
+### 一次 一次发送聚合
+
+同 broker 多分区批打包成一个 ProduceRequest —— 第二层批。
+
+### 一次 一次响应清理
+
+maybeRemoveFromInflightBatches —— 成功失败都走。
+
+### 一次 一次 tryAppend
+
+塞得进 true、塞不进 false —— 两分支。
+
+### 一次 一次建新批
+
+从池分配 buffer、建 ProducerBatch、入队尾 —— 一链。
+
+### 一次 一次唤醒网络线程
+
+发送通知 —— 一次。
+
+### 一次 一次超时检测
+
+getExpiredInflightBatches(now) —— 一次。
+
+### 一次 一次重试
+
+重试或回调失败 —— 一两路。
+
+### 一次 一次幂等模式
+
+在途 ≤5 —— 一个约束。
+
+### 一次 一次分配失败
+
+池满等 max.block.ms —— 一极限。
+
+### 一次 一次得到结果
+
+回调 —— 一对象。
+
+### 一次 一次 order 保证
+
+幂等保序 —— 一机制。
+
+### 一次 一次失败回调
+
+通知应用 —— 一步。
+
+### 一次 一次响应到达
+
+清理在途 —— 一步。
+
+### 一次 一次循环 runOnce
+
+三次调用 —— 一顺序。
+
+### 一次 一次 ready 返回
+
+ReadyCheckResult —— 一对象。
+
+### 一次 一次转请求
+
+按 broker 聚合 —— 一动作。
+
+### 一次 一次交给网络
+
+NetworkClient —— 一调用。
+
+### 一次 一次等响应
+
+inFlight —— 一状态。
+
+### 一次 一次超时
+
+重试或失败 —— 一分支。
+
+### 一次 一次批满触发
+
+batchSize 满 —— 标记可发。
+
+### 一次 一次时间到
+
+lingerMs 到 —— 标记可发。
+
+### 一次 一次两者都到
+
+任一即可 —— 一个二选一。
+
+### 一次 一次发送失败
+
+重试或回调 —— 一分支。
+
+### 一次 一次全部完成
+
+异步通知 —— 一事件。
+
+### 一次 一次内存归还
+
+批完成后归还 —— 一动作。
+
+### 一次 一次聚合到 broker
+
+按 broker 分组 —— 一步。
+
+### 一次 一次发送到 leader
+
+route 到分区 leader —— 一步。
+
+### 一次 一次等待回执
+
+inFlight 跟踪 —— 一状态。
+
+### 一次 一次可能截断
+
+请求大小受限制 —— 一约束。
+
+### 一次 一次响应归一
+
+成功失败 —— 一分支。
+
+### 一次 一次清理完成
+
+移出 inFlight —— 一步。
+
+
+### 一次 一次算出到期时间
+
+下一批何时到期 —— 一个值。
+
+### 一次 一次挂起等唤醒
+
+等这个时间 —— 一动作。
+
+### 一次 一次到期就发
+
+不再等 —— 一分支。
+
+### 一次 一次全部就绪
+
+一次发多个 —— 一动作。
+
+## 边界与常见误解
+
+- 不是 send 返回即成功：只是入队。
+- 不是 lingerMs 为 0 就没有延迟：仍有批与网络开销。
+- 不是 lingerMs 固定最优：按 SLA 调。
+- 不是队列只有一个批：一队多批，尾部在填、头部待发。
+- 不是 buffer 不置 null 没事：会 use-after-free。
+- 不是幂等是可选增益：它强制在途 ≤5。
+
+- 不是队列里的批都一样：有在填有已满。
+- 不是 tryAppend 永远成功：可能失败。
+- 不是池不够就报错：会阻塞等。
+- 不是 inFlight 漏清理没事：会卡住。
+- 不是重试保序：可能乱序。
+
+- 不是每个 send 只有一个回调。
+- 不是池会自动扩容：固定上限。
+- 不是 ready 一次就够：循环判。
+- 不是超时就不重试：可重试。
+- 不是幂等默认开：可配。
+
+- 不是 runOnce 只做一件事：三件。
+- 不是批必满才发：等够也发。
+- 不是 ready 免费：遍历分区数。
+- 不是响应必然成功：错误也走清理。
+
+- 不是批内存能直接还给池：要先完成。
+- 不是再分配一定成功：可能超时。
+- 不是发送立刻拿响应：异步。
+- 不是最大批数固定：看配置。
+
+- 不是分区 leader 永远在：会变。
+- 不是响应必来：可能超时。
+- 不是批能无限攒：有上限。
+- 不是每个批都成功：失败要处理。
+- 不是内存足够大最好：溢出风险。

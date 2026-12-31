@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Kafka 生产者累加器与批发送：batchSize/lingerMs、BufferPool 与在途批</title>
+<!-- viz: project=kafka feature: d01-producer-batching
+ source: clients/src/main/java/org/apache/kafka/clients/producer/internals/RecordAccumulator.java#RecordAccumulator
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">KAFKA / PRODUCER / BATCHING</div>
+<h1>生产者累加器与批发送：按分区分队列攒批</h1>
+<p class="sub">RecordAccumulator 按分区分队列攒批，ProducerBatch 判断能否塞进，Sender 决定哪些批可以发并交给网络层。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. 三块：累加器、批、发送器",
+  "c": ["RecordAccumulator 把应用 send() 的消息按分区分队列攒进批",
+        "ProducerBatch 负责「这条消息能不能塞进这个批」—— tryAppend",
+        "Sender 负责「哪些批已经可以发了」并把它们交给网络层",
+        "三者不涉及 broker 存储与事务语义",
+        "append 里 Deque<ProducerBatch> dq = topicInfo.batches.computeIfAbsent(tp, k -> new ArrayDeque<>()) —— 每个 TopicPartition 一个双端队列"],
+  "mid": "双端队列：新批从尾部加，发送时从头部取 —— 天然 FIFO",
+  "foot": "队列里通常只有 1 个「正在填」的批（尾部），其余已满或已超时等发送",
+  "n": "RecordAccumulator.append"},
+ {"t": "2. batchSize 与 lingerMs：两个触发条件",
+  "c": ["batchSize：The size to use when allocating MemoryRecords instances",
+        "lingerMs：An artificial delay time to add before declaring a records instance that isn't full ready for sending",
+        "「满」或「等够时间」任一满足就可以发 —— 吞吐与延迟的直接权衡旋钮",
+        "注释自己写明代价：Setting a non-zero lingerMs will trade off some ... 延迟",
+        "源码里承认这个折中，而不是把它藏起来 —— 设 0 表示有就发、设 10-100ms 表示攒一攒再发"],
+  "mid": "lingerMs 没有最优值，必须按业务 SLA 调",
+  "foot": "读者要把「满」与「等够时间」当成两个并列的 ready 条件",
+  "n": "RecordAccumulator.batchSize / lingerMs"},
+ {"t": "3. 内存池与所有权转移：buffer 置 null",
+  "c": ["RecordAccumulator 持有 private final BufferPool free，append 里 buffer = free.allocate(size, maxTimeToBlock)",
+        "池化避免了「每条消息一次分配」的开销，且能显式表达「内存耗尽时的阻塞时间」（maxTimeToBlock）",
+        "append 里一行注释：Set buffer to null, so that deallocate doesn't return it back to free pool, since it's used in the batch",
+        "批持有了这块内存，池的 deallocate 不能回收它 —— 这是内存所有权转移的关键一步，写错就是 use-after-free",
+        "内存压力下阻塞等待：free.allocate(size, maxTimeToBlock) 在池里没有可用内存时会等，最多等 max.block.ms",
+        "阻塞发生在应用线程上 —— 发送速率被内存池反压，这是 Kafka 生产者的天然背压机制"],
+  "mid": "池化 + 阻塞分配比「无界队列 + OOM」健康得多",
+  "foot": "代价是「池大小」成为需要调的参数",
+  "n": "RecordAccumulator.append / BufferPool.free"},
+ {"t": "4. Sender 循环：ready、两层批处理、在途与幂等",
+  "c": ["Sender.runOnce 做三件事：调 accumulator.ready 取可发批、把可发的批转成请求、把请求交给 NetworkClient",
+        "ready 的判定：遍历所有分区队列，看头部批是否「已满」或「已等够 linger」—— 遍历全部队列是 O(分区数)，分区多时是 Sender 循环主要开销",
+        "ReadyCheckResult 含可发的分区集合、是否还有未满的批、以及「最早什么时候会有批到期」—— 让网络线程精确设置下次唤醒时间而不是固定轮询",
+        "发送时按目的地 broker 聚合：同 broker 的多个分区批打包成一个 ProduceRequest —— 这是第二层批处理",
+        "inFlightBatches 记录已发出但未收到响应的批；max.in.flight.requests.per.connection 限制每个连接上最多几个未响应请求",
+        "getExpiredInflightBatches(now) 做超时检测（重试或失败回调）；maybeRemoveFromInflightBatches 在响应到达时清理，成功与失败都走这里；enable.idempotence=true 时该值被强制 ≤5 且 broker 侧去重"],
+  "mid": "两层批处理是 Kafka 高吞吐的核心 —— 代价是延迟：要等批满、还要等同 broker 其它分区有批可发",
+  "foot": "在途批限制与重试的组合会产生乱序：重试打破了「先发先到」的假设",
+  "n": "Sender.runOnce / inFlightBatches"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
