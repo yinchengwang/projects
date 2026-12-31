@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>d02-concurrent-build</title>
+<!-- viz: project=diskann feature: d02-concurrent-build
+ source: diskann/src/graph/index.rs#multi_insert
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">DISKANN / FEATURE</div>
+<h1>d02-concurrent-build</h1>
+<p class="sub">d02-concurrent-build</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. multi_insert 三阶段：Set Elements、Candidate Generation、graph update",
+  "c": ["diskann/src/graph/index.rs 的 DiskANNIndex::multi_insert 把批量插入拆成三阶段：(1) Set Elements (2) Candidate Generation (3) graph update", "第一阶段并行把外部 ID 写进 DataProvider 并收集内部 ID", "第二阶段做图搜索 + 剪枝，若 intra_batch_candidates 非零则先把批内候选加进来", "第三阶段聚合反向边、更新图、必要时二次剪枝", "注释：This phase is partitioned so each parallel task updates a disjoint set of elements", "并发写的不相交分区是正确性的关键"],
+  "mid": "不相交分区是正确性的关键 —— 每个任务写不同的元素",
+  "foot": "三阶段：写元素 → 生成候选 → 更新图",
+  "n": "diskann/src/graph/index.rs / multi_insert"},
+ {"t": "2. 两个并发旋钮与经验值",
+  "c": ["max_minibatch_par 限制同时 spawns 的任务数（puts an upper bound on the extracted parallelism），超过该数的向量会被切成多轮", "intra_batch_candidates 控制批内候选数", "批大或 Self-similarity 高时设成 32 左右", "设 0 时若 unique back edge sources 少于 batch size 的 8 倍仍会启用 bootstrap", "「8」是为初始建图阶段挑的启发式阈值", "经验值是写进文档的 —— 不是只藏在某处常量里"],
+  "mid": "8 是为初始建图阶段挑的启发式阈值 —— 一个具体数字的来历",
+  "foot": "批大或自相似高时 intra_batch_candidates 设为 32 左右",
+  "n": "max_minibatch_par / intra_batch_candidates"},
+ {"t": "3. 原地删除：inplace_delete 与 IP-DiskANN",
+  "c": ["inplace_delete：deletes a vertex without needing to loop over the entire graph to find its out-neighbors", "需配合后台 drop_deleted_neighbors 使用", "给出论文链接 https://arxiv.org/abs/2502.13826（IP-DiskANN）", "ConsolidateKind / InplaceDeleteMethod 提供策略选择，consolidate_vector 做后续整理", "这套设计直接对应 README 里「no merges, rebuilds, patches needed」的承诺", "无需全局重建或合并 —— 这就是实时图更新的目标"],
+  "mid": "no merges, rebuilds, patches needed —— README 的承诺落到删除路径上",
+  "foot": "不扫整图找邻点 —— 原地删的核心",
+  "n": "inplace_delete / drop_deleted_neighbors / IP-DiskANN"},
+ {"t": "4. 动态负载均衡：DynamicBalancer 与 tokio::spawn",
+  "c": ["num_tasks = config.max_minibatch_par()；set_elements(context, &vectors, &ids, num_tasks) 并行写入并返回 guards", "DynamicBalancer::new(guards.iter().map(|g| g.id())) 动态分配任务 —— 单项处理耗时数百微秒，远大于原子自增的同步开销", "num_tasks.get() - 1 个任务通过 tokio::spawn 后台跑，最后一个任务在当前线程执行 —— 减少一次任务切换", "Arc<DynamicBalancer> 让空闲任务动态偷取剩余工作，避免静态切分导致的长尾", "graph/glue.rs 的策略体系：SearchStrategy → SearchAccessor → 贪心搜索 → SearchPostProcess 级联后处理", "InsertStrategy 先 SetElement 再做图搜索，剪枝委托给 PruneStrategy；InplaceDeleteStrategy 同构"],
+  "mid": "动态偷取剩余工作 —— 避免静态切分导致长尾",
+  "foot": "最后一个任务在当前线程执行 —— 省一次任务切换",
+  "n": "DynamicBalancer / Arc<DynamicBalancer> / SetElement"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
