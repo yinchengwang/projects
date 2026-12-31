@@ -3,13 +3,74 @@ project: kafka
 feature: quorum-controller
 title: QuorumController 的元数据事件写入
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: metadata/src/main/java/org/apache/kafka/controller/QuorumController.java
     symbols: [QuorumController, appendWriteEvent]
   - path: metadata/src/main/java/org/apache/kafka/image/MetadataImage.java
     symbols: [MetadataImage]
 ---
+
+<figure class="wiki-viz" data-viz="kafka-c01-quorum-controller" data-kind="flow-chart" data-title="Kafka QuorumController 元数据事件写入：单线程队列、三个偏移与不可变镜像"></figure>
+
+## 先讲个场景
+
+### 场景一：元数据权威只有一个
+
+KRaft 下 QuorumController 是唯一权威 —— 变更加包入队。
+
+### 场景二：单线程事件队列
+
+ControllerEventManager 排队执行 —— 不用考虑并发改同一 topic。
+
+### 场景三：先写日志后改内存
+
+先算会写几条 Raft 记录 → 追加 → 提交后应用。
+
+### 场景四：三个偏移
+
+nextWriteOffset、lastCommittedOffset、lastStableOffset。
+
+### 场景五：两层抽象
+
+appendWriteEvent 面向业务、appendRaftEvent 面向 Raft 记录。
+
+### 场景六：延迟事件不轮询
+
+deferredEventQueue 等镜像推进 —— 批量放行。
+
+### 场景七：任期切换后从日志末端重来
+
+claim 对齐 logEndOffset —— Raft 保证。
+
+### 场景八：脏状态要清
+
+deactivate 清空队列与偏移。
+
+### 场景九：元数据频率低
+
+每秒数百 vs 数据面每秒百万 —— 单线程划算。
+
+### 场景十：与 ZK 的差异
+
+controller 专用进程 —— 不被数据面挤占。
+
+### 场景十一：事件队列有序
+
+所有元数据写串行 —— 一个顺序。
+
+### 场景十二：故障恢复靠回放
+
+按日志重放即可 —— 同一个纯函数。
+
+### 场景十三：控制器不碰数据
+
+只管元数据 —— 一个边界。
+
+### 场景十四：回放与实时同源
+
+同一份纯函数 —— 一个好处。
+
 ## 一句话职责
 
 `QuorumController` 是 KRaft 模式下唯一的元数据权威：它把每个元数据变更（建 topic、改配置、迁分区）包装成一个 `ControllerWriteEvent`，串行地送进 Raft 日志，等提交后再应用到内存镜像。它不负责 Raft 共识本身（那是 `KafkaRaftClient`），也不碰数据面的分区读写。
@@ -85,3 +146,359 @@ refs:
 3. **「已提交」与「可安全读」要分开成两个偏移。** `lastCommittedOffset` 与 `lastStableOffset` 的区分，本质上与主核的「xid 已提交」与「快照可见」是同构的。
 4. **不可变镜像 + 纯函数变更 = 回放与实时共用代码。** 这个模式让崩溃恢复不需要额外逻辑。**主核的 catalog 缓存若也做成不可变快照，同样能简化恢复**。
 5. **任期切换时要「对齐到本地日志末端」而非「上次提交位置」。** 这要求「新 leader 日志包含全部已提交记录」，而这是选主算法的保证。**主核若做选主，必须明确这个前提**。
+
+## 数据结构长什么样
+
+### ControllerWriteEvent
+
+操作名、ControllerOp、标志位 —— 一个写事件。
+
+### OffsetControl 的三偏移
+
+nextWriteOffset / lastCommittedOffset / lastStableOffset。
+
+### MetadataImage
+
+不可变镜像：FeaturesImage、ClusterImage、TopicsImage、ConfigurationsImage 等打包。
+
+### EMPTY 初始值
+
+public static final MetadataImage EMPTY = new MetadataImage(MetadataProvenance.EMPTY, FeaturesImage.EMPTY, ...)。
+
+### MetadataProvenance
+
+记录镜像来源 —— 哪个偏移、哪个 epoch。
+
+### 为什么是 ControllerWriteEvent
+
+操作名 + op + flags —— 一个结构。
+
+### 为什么 OffsetControl 第三个偏移最重要
+
+lastStableOffset 表「可安全读」—— 一个边界。
+
+### 为什么 EMPTY 要递归构造
+
+每个子镜像也有 EMPTY —— 一致。
+
+### 为什么需要 MetadataProvenance
+
+判断是否最新 —— 一个来源。
+
+### 为什么 writes 是记录列表
+
+一次操作可写多条 —— 一个列表。
+
+### 为什么每个镜像有 withXxx
+
+纯函数返回新实例 —— 一方法。
+
+### 为什么 ControllerOp 是接口
+
+各操作实现 process —— 一个契约。
+
+### 为什么按名字查 op
+
+日志里记录操作名 —— 一个键。
+
+### 为什么 flags 存在
+
+区分事件类型 —— 一个位。
+
+### 为什么记录偏移有范围
+
+一个操作多条记录 —— 一段区间。
+
+### 为什么 lastStableOffset 叫 stable
+
+完整可读 —— 一个词。
+
+### 为什么 nextWriteOffset 叫 next
+
+下一条 —— 一个约定。
+
+### 为什么 MetadataImage 要打包
+
+全部元数据一次给 —— 一致快照。
+
+### 为什么子镜像各自 EMPTY
+
+初始值一致 —— 每个子类。
+
+### 为什么来源字段放在最前
+
+构造第一参 —— 约定。
+
+### 为什么 WriteEvent 带 deadline
+
+请求超时 —— 一个时间。
+
+### 为什么 op 要能算结束偏移
+
+报告区间 —— 一个方法。
+
+### 为什么队列名为 deferred
+
+延迟完成 —— 一个词。
+
+### 为什么名字里带 Quorum
+
+来自 Raft quorum —— 一个来源。
+
+### 为什么 MetadataImage 要 provenance
+
+跨节点比较 —— 一个字段。
+
+### 为什么每个 op 知道自己的偏移
+
+processBatchEndOffset —— 一个方法。
+
+### 为什么写 offset 要先减一
+
+nextWriteOffset - 1 —— 一个边界。
+
+### 为什么事件名要传
+
+日志标识 —— 一个字符串。
+
+### 为什么 flags 传参
+
+区分场景 —— 一个位。
+
+
+### 为什么 MetadataImage 要带 provenance 第一个参数
+
+构造顺序约定 —— 来源先行。
+
+### 为什么子镜像互相独立
+
+各自在各自包里 —— 解耦。
+
+### 为什么 ControllerOp 处理完要报告
+
+知道变了多少 —— 一个统计。
+
+### 为什么 OffsetControl 独立成类
+
+偏移管理是一组操作 —— 一个类。
+
+### 为什么 stable 与 committed 分开
+
+完整性与提交是两个维度 —— 两个偏移。
+
+### 为什么日志按操作记录名
+
+便于诊断 —— 一个名字。
+
+### 为什么有事件标志位
+
+不同写法走不同路径 —— 一个 flags。
+
+
+### 为什么镜像生成是纯函数
+
+旧镜像加变更得新镜像 —— 可回放。
+
+### 为什么每次变更整份替换
+
+读者拿一致快照 —— 无锁。
+
+
+### 为什么写入偏移要从 Raft 末端对齐
+
+新任期从自己日志末端 —— Raft 保证。
+
+## 一次操作里数据怎么变
+
+### 一次 一次写事件
+
+RPC → ControllerOp → appendWriteEvent → ControllerWriteEvent 入队 → 执行 → appendRaftEvent。
+
+### 一次 一次提交回调
+
+Raft 提交 → 应用操作 → 新 MetadataImage → lastCommittedOffset 推进。
+
+### 一次 一次延迟事件放行
+
+completeUpTo(lastStableOffset) —— 等镜像推进。
+
+### 一次 一次任期切换
+
+claim(epoch, newNextWriteOffset) → Activate 到 logEndOffset。
+
+### 一次 一次算记录数
+
+先算这次会写几条 —— 一条判断。
+
+### 一次 一次追加
+
+appendRaftEvent → raftClient.append。
+
+### 一次 一次回调推进
+
+onCommit → 应用变了。
+
+### 一次 一次完成偏移记录
+
+processBatchEndOffset(nextWriteOffset - 1)。
+
+### 一次 一次完成延迟事件
+
+镜像推进到偏移后放行。
+
+### 一次 一次失去 leadership
+
+deactivate —— 清空。
+
+### 一次 一次过期写被丢
+
+isActiveController 假 → 丢。
+
+### 一次 一次提交后推进
+
+lastCommittedOffset 变。
+
+### 一次 一次稳定推进
+
+lastStableOffset 变。
+
+### 一次 一次镜像换新
+
+新 MetadataImage。
+
+### 一次 一次队列空
+
+等待新事件 —— 挂起。
+
+### 一次 一次 offsetControl.activate
+
+新任期起点 —— 对齐。
+
+### 一次 一次写事件过期
+
+deadline 到 —— 超时。
+
+### 一次 一次完成失败
+
+Raft 拒绝 —— 上报错误。
+
+### 一次 一次应用成功
+
+镜像替换 —— 一对象。
+
+### 一次 一次 new 镜像
+
+withXxx 构造 —— 纯函数。
+
+### 一次 一次多记录
+
+一次操作多条 —— 一个批次。
+
+### 一次 一次 offset 推进
+
+offsetControl 推进 —— 一个值。
+
+### 一次 一次置入队列
+
+ControllerWriteEvent 入队 —— 一次。
+
+### 一次 一次取出执行
+
+事件管理器取 —— 一次。
+
+### 一次 一次 appendRaftEvent
+
+记录写入 —— 一次。
+
+### 一次 一次提交回调
+
+onCommit —— 一次。
+
+### 一次 一次偏移前进
+
+lastCommittedOffset —— 一次。
+
+### 一次 一次响应返回
+
+客户端收到 —— 一次。
+
+
+### 一次 一次应用前检查
+
+isActiveController —— 一步。
+
+### 一次 一次操作后的区间
+
+processBatchEndOffset 记录 —— 一段。
+
+### 一次 一次延迟队列检查
+
+completeUpTo —— 一个调用。
+
+### 一次 一次失权清理
+
+deactivate —— 清空与重置。
+
+### 一次 一次未提交的写
+
+在队列里被丢 —— 丢弃。
+
+
+### 一次 一次镜像被替换
+
+新的 MetadataImage 生效。
+
+### 一次 一次读到新镜像
+
+消费者拿到一致快照。
+
+### 一次 一次旧的镜像
+
+仍可读 —— 快照不失效。
+
+### 一次 一次事件结束
+
+下一个事件接着跑。
+
+
+### 一次 一次 offsetControl 前进
+
+完成一条记录就推进一个偏移。
+
+
+### 一次 一次收到 RPC 请求
+
+请求先到 controller —— 转成操作。
+
+## 边界与常见误解
+
+- 不是所有偏移一样：已提交 != 可安全读，中间有 lastStableOffset。
+- 不是镜像可原地改：每变更生成新实例。
+- 不是 claim 对齐上次提交：对齐到 logEndOffset。
+- 不是 deactivate 可省：残留状态会污染新任期。
+- 不是 isActiveController 可省：应用层先拦一道。
+- 不是 controller 管数据面：它只管元数据。
+
+- 不是所有提交都可读：lastStableOffset 之前才完整。
+- 不是事件可并行：单线程串行。
+- 不是旧 leader 还能写：isActiveController 拦。
+- 不是镜像可修改：换新实例。
+- 不是恢复另写一套：纯函数回放。
+
+- 不是所有写事件都能执行：非 leader 丢弃。
+- 不是事件可以跳过顺序：队列有序。
+- 不是 lastCommittedOffset 即 stable：还要等完整。
+- 不是 controller 直接写日志文件：走 Raft。
+- 不是每个事件只写一条：可写多条。
+
+- 不是事件可以并发应用：一个队列。
+- 不是镜像共享可变引用：新实例。
+- 不是 offset 一步到位：分三个。
+- 不是所有写都成功：可能有错误响应。
+- 不是延时事件能立即完成：等偏移。
+
+- 不是所有操作都写 Raft：只元数据写。
+- 不是每个 event 都能完成：可超时。
+- 不是镜像所有子镜像都变：只变的换。
+- 不是 offset 永远前进：claim 可重设。
+- 不是队列可跨任期保留：清空。

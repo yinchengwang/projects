@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Kafka QuorumController 元数据事件写入：单线程队列、三个偏移与不可变镜像</title>
+<!-- viz: project=kafka feature: c01-quorum-controller
+ source: metadata/src/main/java/org/apache/kafka/controller/QuorumController.java#QuorumController
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">KAFKA / KRaft / CONTROLLER</div>
+<h1>QuorumController 的元数据事件写入：先写日志后改内存</h1>
+<p class="sub">QuorumController 是 KRaft 唯一的元数据权威：把变更包装成 ControllerWriteEvent 串行送进 Raft 日志，提交后应用到内存镜像。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. QuorumController：KRaft 下唯一的元数据权威",
+  "c": ["把每个元数据变更（建 topic、改配置、迁分区）包装成一个 ControllerWriteEvent，串行地送进 Raft 日志，等提交后再应用到内存镜像",
+        "内部有 ControllerEventManager，所有写事件排队执行 —— 单线程事件队列",
+        "这是 KRaft 相对 ZooKeeper 的核心改进之一：controller 是专用进程，事件队列只有元数据操作",
+        "appendWriteEvent(name, deadlineNs, op, flags) 是统一入口，内部 new ControllerWriteEvent<>(name, op, flags) 后入队",
+        "不负责 Raft 共识本身（KafkaRaftClient），也不碰数据面的分区读写"],
+  "mid": "代价是吞吐上限 = 单核处理速度，但元数据变更频率远低于数据面（每秒数百 vs 每秒百万）",
+  "foot": "串行化后不需要考虑「两个操作并发修改同一 topic」这类竞态",
+  "n": "metadata/.../controller/QuorumController.java"},
+ {"t": "2. 先写日志、后改内存；三个偏移管进度",
+  "c": ["事件开始执行时先算出这次操作会写多少个 Raft 记录，追加到日志；等 Raft 提交后再应用到内存状态",
+        "顺序保证「内存状态一定对应已提交的日志」—— 反过来崩溃会丢失内存里已应用但未落日志的变更",
+        "OffsetControl 管三个偏移：nextWriteOffset（下一条要写）、lastCommittedOffset（Raft 已提交）、lastStableOffset（所有未完成事件都能安全读到的偏移）",
+        "第三个偏移存在是因为「事件可能包含多次写入」：一个建 topic 操作可能写 3 条记录，只有 3 条都提交才能读",
+        "op.processBatchEndOffset(offsetControl.nextWriteOffset() - 1) 记录这次操作的结束偏移 —— 让「等某个变更生效」变成「等镜像推进到那个偏移」"],
+  "mid": "「已提交」不等于「可安全读」—— 前 2 条提交时镜像只应用了一半",
+  "foot": "appendWriteEvent 面向业务操作，appendRaftEvent 面向 Raft 记录 —— 两层抽象",
+  "n": "OffsetControl / appendRaftEvent / processBatchEndOffset"},
+ {"t": "3. MetadataImage：不可变内存镜像与纯函数生成",
+  "c": ["把全部元数据（FeaturesImage、ClusterImage、TopicsImage、ConfigurationsImage、ClientQuotasImage、ProducerIdsImage…）打包成一个对象，变更时生成新实例",
+        "读方拿到的是某个偏移对应的一致快照，不需要加锁",
+        "EMPTY 是镜像的初始值：public static final MetadataImage EMPTY = new MetadataImage(MetadataProvenance.EMPTY, FeaturesImage.EMPTY, ...)",
+        "每个 *Image 有自己的 withXxx 方法返回新实例 —— 「旧镜像 + 变更」的纯函数",
+        "纯函数风格让「回放日志重建镜像」与「实时应用变更」走同一份代码 —— 这就是崩溃恢复的实现方式",
+        "MetadataProvenance 记录镜像来源（哪个偏移、哪个 epoch）—— 镜像带出处才能安全地跨节点比较"],
+  "mid": "写时复制、读拿快照 —— 与主核的 MVCC 快照思路完全一致",
+  "foot": "从零开始不需要特殊分支 —— 初始状态就是一份空镜像",
+  "n": "MetadataImage / MetadataProvenance"},
+ {"t": "4. 任期切换与延迟事件：claim、deactivate、deferredEventQueue",
+  "c": ["新 leader 上任要 claim(epoch, newNextWriteOffset)：调 offsetControl.activate(newNextWriteOffset) 对齐到 Raft 的 logEndOffset()",
+        "旧 leader 可能写了未提交的记录，新 leader 要从自己的日志末端重新开始，而不是从旧 leader 的位置",
+        "以本地日志末端为准要求「新 leader 的日志一定包含所有已提交记录」—— 由 Raft 选举保证",
+        "isActiveController() 是每个写事件的前置检查：不是 leader 就丢弃 —— 应用层先拦一道",
+        "deactivate() 在失去 leadership 时调用：清空事件队列、重置偏移、丢弃未提交的操作 —— 残留状态会污染新任期",
+        "deferredEventQueue.completeUpTo(offsetControl.lastStableOffset()) 是延迟事件的放行条件 —— 等镜像推进到某偏移再完成，避免轮询"],
+  "mid": "这个队列把「事件完成」与「镜像推进」解耦",
+  "foot": "下台清理必须彻底 —— 否则残留状态会污染新任期",
+  "n": "QuorumController.claim / deactivate / deferredEventQueue"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
