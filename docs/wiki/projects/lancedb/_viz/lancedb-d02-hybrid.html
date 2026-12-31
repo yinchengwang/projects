@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>d02-hybrid</title>
+<!-- viz: project=lancedb feature: d02-hybrid
+ source: rust/lancedb/src/query/hybrid.rs#query_schemas
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">LANCEDB / FEATURE</div>
+<h1>d02-hybrid</h1>
+<p class="sub">d02-hybrid</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. 触发条件：向量查询上叠加 full_text_search 就进入 hybrid",
+  "c": ["混合检索的触发条件在 VectorQuery 的 current_request / execute：当 base.full_text_search.is_some() 时转入 execute_hybrid 路径", "用户只需在向量查询上叠加 full_text_search，不必显式声明「这是混合查询」", "execute_hybrid / run_hybrid 第一步：构造两路查询 —— 向量腿保留 query_vector、清掉 full_text_search；全文腿用 full_text_search 查询", "两路共享一个 eligibility plan（share_subquery_filter_with），保证子查询过滤在两条腿上一致", "源码有校验：if base.prefilter != fts.prefilter … 不一致就报错", "两路结果分别执行后，用 hybrid::query_schemas 统一 schema"],
+  "mid": "子查询过滤在两条腿上必须一致 —— 不一致就报错",
+  "foot": "不必显式声明「这是混合查询」 —— 叠一个条件即可",
+  "n": "VectorQuery.execute_hybrid / share_subquery_filter_with"},
+ {"t": "2. 归一化到可比较的尺度：RANK 还是 normalize_scores",
+  "c": ["若配置了 norm=RANK，就 hybrid::rank(vec_results, DIST_COL, None) / rank(fts_results, SCORE_COL, None) 把分数转成排名", "否则 normalize_scores 把分数归一化到 0..1", "向量腿的分数是距离（DIST_COL），全文腿是 BM25 分（SCORE_COL）—— 尺度不同", "两路召回归一化到可比较的尺度，再用 RRF 等重排器融合成单一排序", "RANK 把这些「不可比」的分数换成「可比」的名次", "normalize_scores 走另一条：把各自分布映射到 0..1 再加权"],
+  "mid": "距离与 BM25 分不可比 —— 归一化或转排名，二选一",
+  "foot": "DIST_COL 与 SCORE_COL 这两种分数口径必须分开记",
+  "n": "hybrid::rank / normalize_scores / RRF"},
+ {"t": "3. 两路各自执行、统一 schema、再融合",
+  "c": ["向量腿保留 query_vector、清掉 full_text_search —— 避免重复走 hybrid", "全文腿用 full_text_search 查询 —— 它只走倒排", "两路结果分别执行后，用 hybrid::query_schemas 统一 schema", "共享一个 eligibility plan —— 保证子查询过滤一致", "先归一化、再 RRF 重排 —— 融合是个两步过程", "融合后给出单一排序 —— 调用方只看到一份结果"],
+  "mid": "两路各自执行 —— 各自的最优路径不互通",
+  "foot": "统一 schema 后融合 —— 两种结果的行结构要能对齐",
+  "n": "run_hybrid / query_schemas / norm=RANK"},
+ {"t": "4. 与过滤的组合：prefilter 必须一致",
+  "c": ["base.prefilter != fts.prefilter 就报错 —— 预过滤开关两路必须一致", "子查询过滤通过 share_subquery_filter_with 共享 —— 不是复制两份", "eligibility plan 的存在是为了「两路看到的候选集是同一个」", "不共享过滤会导致两路召回范围不同 —— 融合结果就不公平", "norm 参数的两种取值（RANK 与默认）决定分数如何对齐", "这是混合检索最容易被忽略的一致性约束"],
+  "mid": "不共享过滤，两路候选范围就不同 —— 融合结果不公平",
+  "foot": "prefilter 开关一致才允许执行 —— 一个显式校验",
+  "n": "prefilter 一致性 / eligibility plan"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
