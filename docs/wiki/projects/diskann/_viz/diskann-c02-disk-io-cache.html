@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>c02-disk-io-cache</title>
+<!-- viz: project=diskann feature: c02-disk-io-cache
+ source: diskann-disk/src/search/provider/disk_sector_graph.rs#DiskSectorGraph
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">DISKANN / FEATURE</div>
+<h1>c02-disk-io-cache</h1>
+<p class="sub">c02-disk-io-cache</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. 扇区组织：DiskSectorGraph 把文件看成扇区数组",
+  "c": ["diskann-disk 的查询侧不是「随机读一个邻接表」，而是一套按扇区组织的加载器", "DiskSectorGraph（search/provider/disk_sector_graph.rs）把磁盘文件看成扇区数组：每个扇区装 num_nodes_per_sector 个节点", "节点布局是 {full precision vector:[T; DIM]}{num_nbrs: u32}{neighbors: [u32; num_nbrs]}", "节点 i 所在扇区是 i / num_nodes_per_sector，扇区内偏移是 (i % num_nodes_per_sector) * node_len", "也有「一个节点跨多个扇区」的布局：i * max_node_len.div_ceil(block_size)", "DEFAULT_DISK_SECTOR_LEN = 4096，当 header 版本 (0,0) 或 block_size == 0 时回退到这个值 —— 布局版本决定寻址公式"],
+  "mid": "布局版本决定寻址公式 —— 同一份数据两种读法",
+  "foot": "节点布局 = 向量 + 邻居数 + 邻居数组",
+  "n": "search/provider/disk_sector_graph.rs / DiskSectorGraph"},
+ {"t": "2. AlignedFileReader：三重对齐与平台工厂",
+  "c": ["AlignedFileReader trait 要求所有读取请求满足三重对齐：buffer 指针、buffer 长度、磁盘偏移", "注释写明直接 IO（O_DIRECT / FILE_FLAG_NO_BUFFERING）设设备扇区大小（通常 512 字节），buffered reader 用 A1", "AlignedFileReaderFactory 按平台选实现：Linux 用 LinuxAlignedFileReader（io_uring），Windows 用 WindowsAlignedFileReader（IOCP）", "macOS 与 miri 回退到 StorageProviderAlignedFileReader", "平台差异被收进工厂，上层只看到 trait", "三重对齐是 O_DIRECT 的硬要求 —— 不对齐就失败"],
+  "mid": "平台差异被收进工厂 —— 上层只看到 trait",
+  "foot": "三重对齐 —— O_DIRECT 的硬要求",
+  "n": "AlignedFileReader / Alignment / AlignedFileReaderFactory"},
+ {"t": "3. DiskVertexProvider：先批量 load，再批量查",
+  "c": ["DiskVertexProvider 是扇区图之上的顶点视图：持有 vector_buf（最多 max_batch_size * dim 个元素）、cached_adjacency_list、cached_associated_data", "loaded_nodes: HashMap<id, Offsets> —— get_vector / get_adjacency_list 只从 loaded_nodes 里查，找不到返回 IndexError（vertex id is out-of-bounds）", "它不是「按需单读」，而是「先 load_vertices 一批，再批量查」", "centroid_vertex_id 单独保存，作为搜索入口", "批加载避免每访一个点读一次盘 —— 把随机读变成批量读", "loaded_nodes 是 HashMap → 批量查询是 O(1) 命中"],
+  "mid": "先 load_vertices 一批，再批量查 —— 把随机读变成批量读",
+  "foot": "centroid_vertex_id 单独保存，作为搜索入口",
+  "n": "DiskVertexProvider / loaded_nodes / load_vertices"},
+ {"t": "4. CachedDiskVertexProvider 与 PQ scratch",
+  "c": ["CachedDiskVertexProvider 在 DiskVertexProvider 外面套一层共享缓存：cache: Arc<Cache<Data>>", "get_vector 先查 cache，命中直接返回，未命中才下沉到 vector_provider", "PQScratch（search/pq/pq_scratch.rs）带 aligned_pqtable_dist_scratch 与 aligned_pq_coord_scratch", "查询时按需把节点拉进内存并用 PQ scratch 加速距离计算", "共享缓存让多次查询复用已加载的顶点 —— 缓存是跨查询的", "aligned 的 scratch 是为了 SIMD 对齐访问"],
+  "mid": "缓存跨查询共享 —— 命中就不下沉到 provider",
+  "foot": "aligned scratch 为 SIMD 对齐而分配",
+  "n": "CachedDiskVertexProvider / Arc<Cache<Data>> / PQScratch"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
