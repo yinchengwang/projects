@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>锁管理器与死锁检测</title>
+<!-- viz: project=postgres feature: a05-lock-manager-deadlock
+ source: src/backend/storage/lmgr/lock.c#LockAcquireExtended
+ kind: flow-chart
+ steps: 5 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">POSTGRES / LMGR / DEADLOCK</div>
+<h1>锁管理器与死锁检测</h1>
+<p class="sub">常规锁的三层结构（本地 LOCK / 共享 LOCK·PROCLOCK / 死锁检测）、快速路径与超时驱动的等待图检查。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[{"t": "1. 两把尺子：共享锁表与每个后端的本地锁表", "c": ["LockAcquireExtended 先在每个后端的 LockMethodLocalHash 里找 LOCALLOCK（一个后端自己关心的锁对象+模式）", "LOCALLOCK 记着 nLocks（本地已持有次数）与 lockOwners（按 ResourceOwner 分账）—— 重复请求只在本地下账", "真正互斥的信息在共享侧：LOCK（按 locktag 一个对象一条）与 PROCLOCK（对象 × 持有者一条）", "LOCK.tag 是 LOCKTAG，它的锁方法是 locktag_lockmethodid；LOCKMODE 共 MAX_LOCKMODES = 10 种", "conflictTab[lockmode] & lock->waitMask 先看「我请求的模式和等待者的模式冲不冲突」", "再看 LockCheckConflicts 与已授予的 grantMask 比对 —— 等待者优先，避免饿死"], "mid": "先本地后共享、先等者后持者 —— 两个判断次序都写在注释里", "foot": "LOCALLOCK 是进程私有的账本，LOCK/PROCLOCK 是共享内存里的关系", "n": "src/backend/storage/lmgr/lock.c#LockAcquireExtended"}, {"t": "2. 快速路径：关系级锁先不碰共享哈希表", "c": ["EligibleForRelationFastPath(locktag, lockmode)：强冲突模式（如 AccessExclusiveLock）不走这条", "FastPathLocalUseCounts[FAST_PATH_REL_GROUP(locktag->locktag_field2)] 里有槽位，且 FastPathStrongRelationLocks 分区为 0 才允许", "FastPathGrantRelationLock 把锁登记到 MyProc 的 fpInfo 里，GrantLocalk 之后直接 return LOCKACQUIRE_OK", "成功走快速路径时把 locallock->lock 与 proclock 置为 NULL —— 共享表里根本没有这条", "有人要拿会与快速路径锁冲突的模式时：BeginStrongLockAcquire + FastPathTransferRelationLocks 把已有的搬进共享表", "被迫走共享表时拿 LockHashPartitionLock(hashcode) 的排他锁，SetupLockInTable 建 LOCK/PROCLOCK"], "mid": "快速路径的锁在共享表里不存在 —— 所以有强锁冲突时要先把它们搬过去", "foot": "locallock 的指针为 NULL 就是「这条是快速路径」「这条在共享表」「这条没拿到」三种状态里的一种", "n": "EligibleForRelationFastPath / FastPathGrantRelationLock / BeginStrongLockAcquire"}, {"t": "3. 等锁：先把自己挂上队列，再睡", "c": ["有冲突就 JoinWaitQueue：把自己挂到 lock->waitProcs 上，并把 lock->waitMask 置上自己请求的模式", "如果 dontWait 为真且不能立即授予，返回 PROC_WAIT_STATUS_ERROR，再把刚才在共享表做的改动全部撤销", "撤销细节：从 proclock 的两个链表摘掉、hash_search_with_hash_value(... HASH_REMOVE ...)、lock->nRequested-- 并改 requested[lockmode]", "proc->waitLock 指向被等的 LOCK，proc->waitStatus 由别的后端授予时改成 OK", "waitResult == PROC_WAIT_STATUS_WAITING 时调用 WaitOnLock；DeadLockReport 则直接 no return", "快速路径的锁若被迁到共享表，BeginStrongLockAcquire 会给 FastPathStrongRelationLocks 分区计数加一"], "mid": "dontWait 的请求也要先挂队 —— 因为等队列里的锁可能立刻可授予", "foot": "挂上队才睡：所以被唤醒时先看 waitStatus，不是轮询", "n": "JoinWaitQueue / WaitOnLock / PROC_WAIT_STATUS_WAITING / DeadLockReport"}, {"t": "4. 死锁检测靠超时驱动：等到时间点才查", "c": ["ProcSleep 进入等待前用 enable_timeout_after(DEADLOCK_TIMEOUT, DeadlockTimeout) 安排一次性超时（默认 postgresql.conf 的 deadlock_timeout = 1s）", "等待循环里只有 got_deadlock_timeout 为真才调用 CheckDeadLock()", "CheckDeadLock 按分区号递增拿全部 NUM_LOCK_PARTITIONS 个分区锁（拿锁顺序与别人一致，避免 LWLock 自锁）", "先看 dlist_node_is_detached(&MyProc->waitLink)：已经被别人唤醒就别查了", "DeadLockCheck(MyProc) → DeadLockCheckRecurse 在等待图里找软边，能重排等待队列就重排", "拿到 DS_HARD_DEADLOCK 就 RemoveFromWaitQueue(MyProc, ...)，它会把 waitStatus 置成 PROC_WAIT_STATUS_ERROR"], "mid": "死锁检查有代价：要拿全部分区锁、做一次等待图搜索，所以只在超时后才做", "foot": "被唤醒与超时可能撞在一起：先查 waitLink 是否已被摘掉", "n": "proc.c#ProcSleep / CheckDeadLock / DEADLOCK_TIMEOUT"}, {"t": "5. 等待图与三类结果：软死锁、硬死锁、被 autovacuum 挡住", "c": ["EDGE = {waiter, blocker, lock, pred, link}：等待图的一条边，waiter/blocker 都是锁组 leader", "FindLockCycle(proc, softEdges, &nSoftEdges) 找环；如果环上的边允许重排，把候选记进 possibleConstraints", "DeadLockCheckRecurse 递归地「加一条约束再查」；无解返回 true，找到可解配置返回 false", "软死锁：nWaitOrders > 0，按 waitOrders 重新排等待队列并 ProcLockWakeup", "硬死锁：FindLockCycle 再跑一遍把 deadlockDetails 记下，返回 DS_HARD_DEADLOCK", "还有 DS_BLOCKED_BY_AUTOVACUUM：blocking_autovacuum_proc 不为空时让调用方考虑取消 autovacuum", "DEADLOCK_INFO 只存 locktag / lockmode / pid —— 因为报告要在放掉分区锁之后才打印"], "mid": "死锁检查不是只找环：先尝试重排等待顺序把环解开，解不开才判硬死锁", "foot": "报告要在放锁之后打印，所以只留了三个可打印字段", "n": "deadlock.c#DeadLockCheck / FindLockCycle / DS_HARD_DEADLOCK / WAIT_ORDER"}];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
