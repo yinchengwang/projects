@@ -3,13 +3,82 @@ project: kafka
 feature: group-coordinator
 title: 消费组协调者与 rebalance
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: group-coordinator/src/main/java/org/apache/kafka/coordinator/group/GroupCoordinatorService.java
     symbols: [GroupCoordinatorService, joinGroup]
   - path: group-coordinator/src/main/java/org/apache/kafka/coordinator/group/GroupMetadataManager.java
     symbols: [GroupMetadataManager]
 ---
+
+<figure class="wiki-viz" data-viz="kafka-e01-group-coordinator" data-kind="flow-chart" data-title="Kafka 消费组协调者与 rebalance：CompletableFuture 挂起、客户端分配与三级超时"></figure>
+
+## 先讲个场景
+
+### 场景一：两个角色
+
+GroupCoordinatorService 是 RPC 入口，GroupMetadataManager 维护元数据 —— 分工。
+
+### 场景二：四类组
+
+classic、consumer、share、streams —— 共用一个管理器。
+
+### 场景三：joinGroup 是异步的
+
+返回 CompletableFuture —— 可挂起。
+
+### 场景四：分配由客户端 leader 做
+
+协调者只中继订阅、收回方案。
+
+### 场景五：三个问题
+
+成员有谁、分区怎么分、位点提交到哪 —— 职责。
+
+### 场景六：rebalance 触发三种
+
+加入、离开、订阅变化 —— 收敛成一次。
+
+### 场景七：两个超时
+
+session 判活、rebalance 防卡死 —— 两值。
+
+### 场景八：位点也有超时
+
+offset.retention —— 第三个。
+
+### 场景九：分配策略可插拔
+
+range、roundrobin、sticky、cooperative-sticky —— 四种。
+
+### 场景十：组按名字哈希到分区
+
+扩展上限—— 一分区数。
+
+### 场景十一：预期数算错会卡
+
+rebalance 停 —— 一 bug。
+
+### 场景十二：一次扫描得全
+
+恢复简单 —— 一好处。
+
+### 场景十三：分配可插拔
+
+新增策略不改协调者 —— 一好处。
+
+### 场景十四：二阶段同步
+
+join 与 sync 分离 —— 一设计。
+
+### 场景十五：校验并转
+
+入口校验 —— 一步。
+
+### 场景十六：非空校验
+
+请求合法 —— 一步。
+
 ## 一句话职责
 
 `GroupCoordinatorService` 是消费组协议的 RPC 入口，`GroupMetadataManager` 维护组元数据并驱动 rebalance。两者共同回答三个问题：这个组的成员有谁、这轮 rebalance 的分区怎么分、成员各自的位点提交到哪。它们不负责消费者本地拉取，也不存消息。
@@ -85,3 +154,465 @@ refs:
 2. **把「可插拔策略」放在客户端，能避免服务端膨胀。** Kafka 的分配策略在客户端，协调者只中继。**主核若要做「数据分布策略」，同样可以考虑让调用方决定而服务端只执行**。
 3. **异步 future 让「等待不占线程」，但超时路径必须完整。** 任何 `CompletableFuture` 挂起的地方，都要有「超时完成」的兜底，否则会永久泄漏。
 4. **多级超时要分开定义。** session（判活）、rebalance（防卡死）、retention（控存储）服务不同目的，合并会导致「调一个坏另一个」。**主核的锁超时、语句超时、连接超时同样是三级，不能合并**。
+
+## 数据结构长什么样
+
+### 四类组的 Key/Value
+
+GroupMetadataKey / ConsumerGroupMetadataKey / ShareGroupMetadataKey / StreamsGroupMetadataKey。
+
+### 成员状态机
+
+Empty → PreparingRebalance → CompletingRebalance → Stable，异常进 Dead。
+
+### 三级超时
+
+session.timeout.ms（判活）、rebalance.timeout.ms（防卡死）、offset.retention（控存储）。
+
+### 共享内部 topic
+
+__consumer_offsets —— 组元数据与位点都在。
+
+### 为什么组要持久化
+
+崩溃不丢 —— 一日志。
+
+### 为什么有预期成员数
+
+决定何时推进 —— 一快照值。
+
+### 为什么有 leader 成员
+
+分配者 —— 一角色。
+
+### 为什么有协议类型
+
+兼容 —— 一字段。
+
+### 为什么有成员 id
+
+身份 —— 一值。
+
+### 为什么有订阅列表
+
+分配依据 —— 一列表。
+
+### 为什么有协议类型
+
+兼容 —— 一字段。
+
+### 为什么有组 id
+
+身份 —— 一值。
+
+### 为什么有 generation
+
+轮次 —— 一值。
+
+### 为什么有 assignment 类
+
+分配结果 —— 一对象。
+
+### 为什么有 member 类
+
+成员 —— 一对象。
+
+### 为什么有 coordinator 类
+
+协调者 —— 一对象。
+
+### 为什么有 MemberAssignment
+
+结果 —— 一结构。
+
+### 为什么有 MemberMetadata
+
+订阅 —— 一结构。
+
+### 为什么有 ConsumerProtocol
+
+兼容 —— 一协议。
+
+### 为什么有 group State
+
+组态 —— 一对象。
+
+### 为什么有 retry
+
+重试 —— 一状态。
+
+### 为什么有 members 列表
+
+组员 —— 一列表。
+
+### 为什么有 expected
+
+预期 —— 一数。
+
+### 为什么有 timer
+
+计时器 —— 一对象。
+
+### 为什么有 pending
+
+待完成 —— 一集合。
+
+### 为什么有 session 超时
+
+判活 —— 一值。
+
+### 为什么有 generation
+
+轮次 —— 一值。
+
+### 为什么有 group state
+
+组态 —— 一对象。
+
+### 为什么有 coordinator 定位
+
+路由 —— 一哈希。
+
+### 为什么有 assignment
+
+结果 —— 一结构。
+
+### 为什么有 MemberAssignment
+
+最终 —— 一结构。
+
+### 为什么有 subscribe
+
+订阅列表 —— 一字段。
+
+### 为什么有 protocol
+
+协议 —— 一字段。
+
+### 为什么有 coordinator
+
+定位 —— 一值。
+
+### 为什么有 assignment error
+
+错误 —— 一字段。
+
+### 为什么有 heartbeat
+
+心跳 —— 一消息。
+
+### 为什么有 generation id
+
+轮次 —— 一值。
+
+### 为什么有 member id
+
+成员 —— 一值。
+
+### 为什么有 protocol type
+
+协议 —— 一值。
+
+### 为什么有 leader id
+
+leader —— 一值。
+
+### 为什么有 group 状态
+
+组态 —— 一对象。
+
+### 为什么有目标协议
+
+升级 —— 一字段。
+
+### 为什么有 offset 元数据
+
+位点 —— 一对象。
+
+### 为什么有 retention
+
+保留 —— 一值。
+
+### 为什么有版本号
+
+格式 —— 一值。
+
+### 为什么有协议名
+
+选择 —— 一值。
+
+
+### 为什么要有订阅元数据
+
+分配算 —— 一数据。
+
+### 为什么有分配结果
+
+返回 —— 一数据。
+
+### 为什么有组成员列表
+
+快照 —— 一列表。
+
+### 为什么有组 id 映射
+
+路由 —— 一映射。
+
+### 为什么有版本
+
+兼容 —— 一字段。
+
+### 为什么有状态机
+
+推进 —— 一机制。
+
+### 为什么有协议协商
+
+选策略 —— 一动作。
+
+### 为什么有多类组
+
+各场景 —— 几类。
+
+
+### 为什么位点在独立 RPC
+
+与 join 分开 —— 一接口。
+
+### 为什么有 generation 递增
+
+区分轮次 —— 一值。
+
+
+### 为什么记录要分类型
+
+四类组各有格式 —— 一个 Key。
+
+## 一次操作里数据怎么变
+
+### 一次 一次 join
+
+JoinGroupRequest → 校验 → 转 GroupMetadataManager → 组不存在则创建（Empty→PreparingRebalance）。
+
+### 一次 一次挂起与收敛
+
+所有预期成员 join 或超时 → 选 leader → 发全集订阅 → leader 回分配 → SyncGroupResponse。
+
+### 一次 一次稳定
+
+组进 Stable —— 完成。
+
+### 一次 一次位点提交
+
+OffsetCommitRequest → __consumer_offsets。
+
+### 一次 一次选 leader
+
+选出 —— 一步。
+
+### 一次 一次发订阅
+
+给 leader —— 一步。
+
+### 一次 一次回分配
+
+解包 —— 一步。
+
+### 一次 一次写 SyncGroupResponse
+
+分配写进 —— 一步。
+
+### 一次 一次进 Stable
+
+稳定 —— 一状态。
+
+### 一次 一次超时
+
+结束本轮 —— 一动作。
+
+### 一次 一次创建组
+
+Empty → PreparingRebalance。
+
+### 一次 一次等待
+
+挂起 —— 请求等。
+
+### 一次 一次超时
+
+rebalance.timeout —— 结束。
+
+### 一次 一次完成
+
+Complete —— 一动作。
+
+### 一次 一次写 offset commit
+
+写 topic —— 一步。
+
+### 一次 一次恢复
+
+扫 topic —— 一步。
+
+### 一次 一次重试
+
+Grapes —— 一步。
+
+### 一次 一次成员离开
+
+触发 rebalance —— 一步。
+
+### 一次 一次成员加入
+
+触发 —— 一步。
+
+### 一次 一次订阅变
+
+触发 —— 一步。
+
+### 一次 一次心跳
+
+不触发 rebalance —— 一区别。
+
+### 一次 一次稳定后
+
+Stable —— 一状态。
+
+### 一次 一次去重
+
+收敛 —— 一步。
+
+### 一次 一次应答
+
+响应 —— 一步。
+
+### 一次 一次取结果
+
+得到 —— 一动作。
+
+### 一次 一次确认
+
+同步完成 —— 一步。
+
+### 一次 一次完成 future
+
+让挂起恢复 —— 一动作。
+
+### 一次 一次返回
+
+给客户端 —— 一步。
+
+### 一次 一次加入
+
+成员加入 —— 一动作。
+
+### 一次 一次离开
+
+成员离开 —— 一动作。
+
+### 一次 一次重置
+
+重置 —— 一动作。
+
+### 一次 一次收到心跳
+
+不重置 —— 一区别。
+
+### 一次 一次一周期
+
+周期时间 —— 一值。
+
+### 一次 一次最终
+
+完成 —— 一状态。
+
+
+### 一次 一次收到 join
+
+处理 —— 一步。
+
+### 一次 一次组织等待
+
+挂起 —— 一步。
+
+### 一次 一次计算分配
+
+回传 —— 一步。
+
+### 一次 一次落结果
+
+返回 —— 一步。
+
+### 一次 一次记录完成
+
+通知 —— 一步。
+
+### 一次 一次更新状态
+
+状态 —— 一动作。
+
+### 一次 一次写入位点
+
+写 —— 一动作。
+
+### 一次 一次重启恢复
+
+读 —— 一动作。
+
+
+### 一次 一次状态迁移
+
+依次 —— 一动作。
+
+### 一次 一次挂起结束
+
+恢复 —— 一动作。
+
+### 一次 一次 complete
+
+future —— 一动作。
+
+### 一次 一次返回响应
+
+给调用方 —— 一步。
+
+### 一次 一次清理
+
+清理 —— 一动作。
+
+## 边界与常见误解
+
+- 不是协调者做分配：客户端 leader 做。
+- 不是 join 立即返回：可挂起。
+- 不是三级超时可合并：目的不同。
+- 不是组状态只存内存：要日志持久化。
+- 不是每个触发各做一次 rebalance：收敛成一个。
+- 不是成员 id 只有一种来源：老协议协调者分配、KIP-848 客户端生成。
+
+- 不是 join 只是登记：会等。
+- 不是 rebalance 由协调者分配：客户端。
+- 不是组状态只有内存：有日志。
+- 不是超时全都踢：分三级。
+- 不是成员 id 一种来源：两模式。
+
+- 不是分配结果由协调者决定：客户端。
+- 不是协议只有一种：多类并存。
+- 不是超时全部同一：三级。
+- 不是位点在别处存：同一 topic。
+
+- 不是心跳就 rebalance：不触发。
+- 不是成员不变就稳定：还要 sync。
+- 不是 group 只有一个成员：多。
+- 不是位点过期一下就没：有 retain 时间。
+
+- 不是等待要占线程：future 挂起。
+- 不是分配可预判：在客户端。
+- 不是同步没有成本：两阶段。
+- 不是组数无上限：受分区数。
+- 不是过期比 session 快：各自独立。
+
+- 不是所有成员同一时刻 join。
+- 不是周期内必须稳定：可震荡。
+- 不是全部任务一个未来。
+- 不是所有请求都会挂起。
+- 不是成员数静态：会增减。
