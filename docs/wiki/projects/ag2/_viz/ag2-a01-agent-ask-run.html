@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>AG2 Agent 的 ask 与 run 双入口：回合状态机与 per-stream 锁</title>
+<!-- viz: project=ag2 feature: a01-agent-ask-run
+ source: ag2/agent.py#Agent
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">AG2 / AGENT / TURN</div>
+<h1>Agent 的 ask/run 双入口与回合状态机</h1>
+<p class="sub">两种入口都把一个事件喂进同一条异步回合流水线，_drive_scope 装配后由 _execute 推进到完成。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. ask/run 双入口汇入单一回合状态机",
+  "c": ["ask(*msg) 传若干 SendableMessage | Input，run(*events) 传 BaseEvent",
+        "两者最终都经 _make_run 构造一个 AgentRun 句柄",
+        "AgentRun（可观察的运行句柄）：stream() 拿事件流、enqueue() 追加后续输入、start() / result() 控制推进",
+        "_execute 是阻塞回合：打开 _turn_scope 后立即 drive() 到完成",
+        "_drive_scope 把「打开作用域」与「推进回合」拆开 —— 让 AgentRun 的调用方先订阅事件再 drive"],
+  "mid": "Agent 是 class Agent(PluginTarget, Generic[TResult]) —— ag2/agent.py 1775 行",
+  "foot": "本仓不是经典 AutoGen：ConversableAgent / GroupChat / UserProxyAgent 已迁到 ag2-classic",
+  "n": "ag2/agent.py"},
+ {"t": "2. _prepare_turn：配置 / 提示词 / 客户端",
+  "c": ["先 config or self.config，没有就 raise ConfigNotProvidedError()",
+        "context.dependencies[MODEL_CONFIG_CONTEXT_DEPENDENCY_KEY] = config",
+        "context.prompt 为空时追加 _system_prompt，并逐个 await dp(trigger, context) 取动态提示词",
+        "config.create() 得到 LLMClient",
+        "把「配置选择、提示词注入、客户端创建」收敛在一个地方 —— ask 与 run 共用"],
+  "mid": "解析配置、注入提示词、建客户端都在 _prepare_turn —— 一个入口",
+  "foot": "_ask 的 docstring：Agent.ask() alternative method to call agent with prebuild context",
+  "n": "_prepare_turn"},
+ {"t": "3. _drive_scope：AsyncExitStack 装配",
+  "c": ["docstring：Splitting open the scope from drive the turn is what lets AgentRun be observable without a background task",
+        "逐 ScopedMiddlewareFactory 进入作用域、解析 response_schema、聚合 self.tools 与 additional_tools",
+        "resolve_tools(all_tools, context) 得到确定的 schema 列表（ToolSearchToolSchema 单独处理、最后追加）",
+        "实例化中间件、把 client 包成 LLMCall、经 _wrap_in_middleware 逐层包裹 agent_turn 与 llm_call",
+        "先用 AsyncExitStack 管理整回合资源"],
+  "mid": "订阅者先注册、再 drive —— 事件在回合运行时 inline 流出",
+  "foot": "先订阅后推进，比后台任务方案少一层竞态",
+  "n": "_drive_scope"},
+ {"t": "4. per-stream 串行锁与委派",
+  "c": ["docstring：The per-stream lock serialises turns on a shared stream",
+        "Tool executor subscribers register on the stream while the scope is open",
+        "若两个回合共享一个流并重叠：订阅者会看到彼此事件 → 重复工具执行、set_result 竞争、孤儿 tool_use 记录破坏 Anthropic 回合",
+        "锁是懒创建的 per-stream asyncio.Lock —— 新单回合流几乎零开销",
+        "委派 worker 跑在独立流上，不与父回合争锁；as_tool 包成 FunctionTool（名 task_{agent.name}，参数 objective 必填 + context 可选）"],
+  "mid": "委派是显式构造 worker 并传 worker.as_tool(...) —— 父工具不自动继承",
+  "foot": "run_task 给子智能体独立 MemoryStream —— 父流不被污染",
+  "n": "per-stream lock / as_tool"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
