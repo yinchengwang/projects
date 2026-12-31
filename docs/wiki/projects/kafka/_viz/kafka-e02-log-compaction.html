@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Kafka 日志压缩与 Cleaner：稀疏哈希表、两遍扫描与墓碑宽限期</title>
+<!-- viz: project=kafka feature: e02-log-compaction
+ source: storage/src/main/java/org/apache/kafka/storage/internals/log/LogCleaner.java#LogCleaner
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">KAFKA / STORAGE / COMPACTION</div>
+<h1>日志压缩与 Cleaner：按 key 去重的两遍扫描</h1>
+<p class="sub">日志压缩针对 cleanup.policy=compact 的分区：按 key 去重，只保留每个 key 的最新值以及墓碑，把重写后的段替换旧段。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. 压缩的判定依据：SkimpyOffsetMap 稀疏哈希表",
+  "c": ["不是「存所有 key」而是「存 key 的哈希 + 它最新对应的偏移」",
+        "Javadoc：每个条目占 the number of bytes in the hash plus an 8 byte offset",
+        "用哈希而非原文，是为了让内存占用可控 —— 存原文的话一个 1KB 的 key 就要 1KB 内存",
+        "接受 hashAlgorithm 参数（MD2/MD5/SHA-1/SHA-256/SHA-384/SHA-512）",
+        "碰撞的后果是「误以为某条记录是最新的」—— 保留了旧值删了某个新值，这是压缩的正确性风险",
+        "只能靠「表足够大 + 好哈希」降低概率 —— 把权衡暴露给使用者"],
+  "mid": "存原文能 100% 准确但内存爆炸；用哈希内存可控但可能碰撞",
+  "foot": "参数耦合：dedupeBufferSize / numThreads → 增大线程数会减小每线程哈希表 → 碰撞概率上升",
+  "n": "SkimpyOffsetMap / CleanerConfig"},
+ {"t": "2. 两遍扫描：先建表，再重写",
+  "c": ["第一遍 buildOffsetMap 扫脏区间全量记录，把每个 key 的最新偏移填进 SkimpyOffsetMap（后写覆盖先写）",
+        "第二遍 cleanSegments 再扫一遍，用 shouldRetainRecord(map, ...) 判断这条记录是否该保留",
+        "两遍扫描是因为「必须知道某个 key 的最终偏移才能决定早期副本是否该删」—— 一遍扫不出来",
+        "代价是 IO 翻倍，但压缩是后台任务，可以接受",
+        "buildOffsetMap(log, cleanable.firstDirtyOffset(), upperBoundOffset, offsetMap, stats) 是第一遍",
+        "cleanSegments(log, group, offsetMap, currentTime, stats, transactionMetadata, legacyDeleteHorizonMs) 是第二遍"],
+  "mid": "看到第一条时不知道后面还有没有同 key 的 —— 单遍无法解决",
+  "foot": "写新段时保持原偏移（不重新编号），这样消费者的位点仍然有效",
+  "n": "Cleaner.buildOffsetMap / cleanSegments"},
+ {"t": "3. shouldRetainRecord 的三个条件与墓碑宽限期",
+  "c": ["条件一：map.get(key) 等于这条记录的偏移（即它就是最新那条）",
+        "条件二：这条记录是墓碑（delete marker）且在 deleteHorizonMs 之内",
+        "条件三：它是事务标记 —— 三个条件是或的关系，任一满足即保留",
+        "shouldRetainDeletes = batch.deleteHorizonMs().isEmpty() || currentTime < batch.deleteHorizonMs().getAsLong()",
+        "宽限期让消费者有机会看到「这个 key 被删了」，否则消费者会一直以为这个 key 还有值",
+        "retainLegacyDeletesAndTxnMarkers 是开关，控制是否保留旧式删除标记与事务标记，用于兼容老版本"],
+  "mid": "若立刻删掉墓碑，消费者只看到 key 消失 —— 不知道它被删了",
+  "foot": "两遍都是 Cleaner 内部方法；shouldRetainRecord 的实现在内部类里",
+  "n": "Cleaner.shouldRetainRecord / shouldRetainDeletes"},
+ {"t": "4. 分组、资源分配与原子替换",
+  "c": ["groupSegmentsBySize(...) 把相邻段合成一组，保证一组的源数据不超过 Integer.MAX_VALUE（Java 数组/缓冲限制）",
+        "new SkimpyOffsetMap((int) Math.min(config.dedupeBufferSize / config.numThreads, Integer.MAX_VALUE), config.hashAlgorithm()) —— 除的是 numThreads",
+        "ioBufferSize / config.numThreads / 2 是每个线程的 IO 缓冲，再除 2 是因为读缓冲 + 写缓冲各占一半",
+        "maxMessageSize 限制单条记录大小 —— 超过的记录读不进缓冲，无法被压缩",
+        "新段替换旧段走原子提交：一次编辑把「删旧段 + 加新段」打包提交；中途失败则新段是孤儿，旧段仍是权威",
+        "脏区间是增量压缩的基础：firstDirtyOffset 是上次压缩的水位，代价与新增脏数据量成正比而不是总数据量",
+        "压缩后的段在偏移上稀疏 —— 读的时候要处理「这个偏移不存在」"],
+  "mid": "maxMessageSize 是一条隐式的「最大消息尺寸」约束",
+  "foot": "所有资源都是「总量 / 线程数」的分配模式 —— 这个除法链要看清",
+  "n": "LogCleaner / groupSegmentsBySize / Cleaner.clean"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
