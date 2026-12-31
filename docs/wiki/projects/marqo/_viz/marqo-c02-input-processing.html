@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>c02-input-processing</title>
+<!-- viz: project=marqo feature: c02-input-processing
+ source: src/marqo/processing/text.py#split_text
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">MARQO / FEATURE</div>
+<h1>c02-input-processing</h1>
+<p class="sub">c02-input-processing</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. split_text：文本切分入口的七步",
+  "c": ["split_text(text, split_by='sentence', split_length=2, split_overlap=1, language='english', custom_seperator=None) 是文本切分入口", "split_length == 0 抛 ValueError(\"split length must be > 0\")", "check_make_string_valid(text, coerce=True) 把空串/None/全空格统一成 \" \"，非 str 抛 TypeError", "len(text) <= 1 直接返回 [text] —— 短文本不切", "选分隔符：custom_seperator 优先，否则 '' if split_by == 'character' else ' '", "segments = list(windowed(split_text, n=split_length, step=split_length - split_overlap))；再 _reconstruct_multi_list 拼回去"],
+  "mid": "空文档不会被切成空列表 —— 保证 bulk 写入时至少有一个块",
+  "foot": "set(text) == set(\" \") 把全空格压成一个空格 —— 空串归一化是关键一步",
+  "n": "src/marqo/processing/text.py"},
+ {"t": "2. _splitting_functions 的 MAPPING 四种切法",
+  "c": ["MAPPING = {'character': list, 'word': partial(word_tokenize, language=language), 'sentence': partial(sent_tokenize, language=language), 'passage': lambda x: x.split(\"\\n\\n\")}", "选函数前检查 nltk.data.find(\"tokenizers/punkt\")，缺失就 nltk.download(\"punkt\") —— 与 Client._ensure_nltk_setup() 重复了一道保险", "不在 MAPPING 里的值抛 KeyError(\"unexpected split_by type of ...\") —— 注释说 can also have a custom split but leave that for now", "windowed 来自 more_itertools；用窗口实现 overlap = 相邻窗口重叠 split_overlap 个 token", "overlap 等于 split_length 时 step 为 0，会报错 —— 代码没有校验这个边界", "_reconstruct_multi_list 用统一分隔符重建 —— 注释承认 potential for a lossy process here as we assume a uniform seperator"],
+  "mid": "用 token 窗口实现 overlap，重建时统一分隔符会丢失原文标点与空白差异",
+  "foot": "对精确引用不友好 —— 这是「块」的固有代价",
+  "n": "_splitting_functions / windowed / _reconstruct_multi_list"},
+ {"t": "3. chunk_image：三种方法，no-op 是默认",
+  "c": ["chunk_image(image, device, method='simple') 是图像处理入口", "method in [None, 'none', '', \"None\", ' '] 是 no-op：字符串原样返回 [image], [image]；PIL 图像返回 [image], [(0,0,w,h)]", "method == 'simple' 用 PatchifySimple(size=(512,512), hn=3, wn=3)；'fastercnn'/'frcnn' 用 PatchifyPytorch(device=device, size=240×240)；其它抛 ValueError", "PatchifySimple.infer() 用 format_and_load_CLIP_image() 统一输入类型，resize 到 512×512，generate_boxes 按网格切 3×3", "process() 在框列表前插入原图框 (0,0,512,512) —— 注释 we add the original unchanged so that it is always in the index", "保证原图一定在索引里 —— 整图语义与局部语义同时可检索"],
+  "mid": "no-op 分支让调用方可以不切图直接向量化 —— patch_method=None 是默认设置",
+  "foot": "默认行为是最保守的整图编码",
+  "n": "processing/image.py chunk_image / PatchifySimple"},
+ {"t": "4. PatchifyPytorch：Faster R-CNN + 过滤 + NMS",
+  "c": ["PatchifyPytorch 用 Faster R-CNN 依据图像内容得到框，size=get_default_size() 默认 240×240", "经 filter_boxes()（面积 > 40×40、长宽比 < 4）与 torchvision.ops.nms(..., 0.6) 过滤后，同样前置原图框", "两者最后都用 patchify_image() 把框应用到图像上 —— 得到 image_chunks 与对应的 ranges", "文本与图像两条路径都返回两份并行列表，让下游 vectorise() 与 chunk 元数据一一对应", "regex/windowed 的边界：split_overlap 等于 split_length 时 step 为 0 会报错，但代码没校验", "空串归一化后 len(text) <= 1 返回 [\" \"] —— 下游不会拿到空列表"],
+  "mid": "两份并行列表 —— 一份给向量化，一份给元数据，必须一一对应",
+  "foot": "filter_boxes 与 NMS 把检测框限制在「合理」范围内 —— 防止碎片化 patch",
+  "n": "PatchifyPytorch / filter_boxes / nms"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
