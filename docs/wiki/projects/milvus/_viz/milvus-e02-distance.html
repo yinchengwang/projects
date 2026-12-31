@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Milvus 距离计算与校验：L2、IP、Cosine 的纯 Go 实现与并发矩阵</title>
+<!-- viz: project=milvus feature: e02-distance
+ source: pkg/util/distance/calc_distance.go#CalcFloatDistance
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">MILVUS / DISTANCE / VALIDATE</div>
+<h1>距离计算：三种度量的纯 Go 实现与批量矩阵</h1>
+<p class="sub">calc_distance.go 提供 L2/IP/Cosine 的纯 Go 标量实现、度量字符串校验与批量距离计算：先严格检查维度与向量长度，再按每个左向量启动一个 goroutine 并发算完整距离矩阵。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. 三种度量的纯 Go 实现",
+  "c": ["L2ImplPure(a, b) 累加 (a[i]-b[i])*(a[i]-b[i])，返回平方欧氏距离，不开根",
+        "IPImplPure 累加 a[i]*b[i]", "CosineImplPure 一趟循环同时累加 sum、normA、normB，返回 sum / sqrt(normA*normB)"],
+  "mid": "三个函数变量 L2Impl / IPImpl / CosineImpl 默认指向 Pure 实现",
+  "foot": "允许构建标签或初始化路径换成 SIMD 与汇编，上层只认这些变量",
+  "n": "pkg/util/distance/calc_distance.go"},
+ {"t": "2. 不是主路径，是聚类用的小工具",
+  "c": ["顶部注释：Delete in #25663 Remove calc_distance / Add back partially as clustering feature needs to calculate distance between search vector and clustering center",
+        "它不是查询主路径的高性能内核", "实现刻意保持纯与可读"],
+  "mid": "纯 Go 标量实现：直白循环，无 SIMD 依赖",
+  "foot": "度量常量只有 L2、IP、COSINE 三个全大写字符串",
+  "n": "calc_distance.go 文件头"},
+ {"t": "3. ValidateMetricType：规范化输入",
+  "c": ["先拒绝空串：metric type is empty", "strings.ToUpper 归一化后检查三者", "成功返回大写形式，失败返回原名与 invalid metric type"],
+  "mid": "大小写不敏感、结果规范化",
+  "foot": "与查询路径的度量枚举保持一致",
+  "n": "ValidateMetricType"},
+ {"t": "4. CalcFloatDistance：七个步骤",
+  "c": ["dim <= 0 报 invalid dimension；strings.ToUpper 校验度量；左右数组各自 ValidateFloatArrayLength（length != 0 且 length % dim == 0）",
+        "算 leftNum = len(left)/dim、rightNum = len(right)/dim，分配 distArray := make([]float32, leftNum*rightNum)",
+        "对 i in [0,leftNum) 每个左向量启动一个 goroutine，CalcFFBatch 写 distArray[i*rightNum+j]",
+        "waitGroup.Wait() 后返回；注释 TODO: avoid too many go routines —— 并发度是左向量数而不是 CPU 核数"],
+  "mid": "每个 goroutine 写自己独占的一段，没有数据竞争",
+  "foot": "错误全部用 merr.WrapErrParameterInvalidMsg，归类为参数错误",
+  "n": "CalcFloatDistance"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
