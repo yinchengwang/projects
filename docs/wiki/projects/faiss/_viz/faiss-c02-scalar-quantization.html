@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Faiss 标量量化与 Lloyd-Max 码本：8bit、4bit、fp16 与逐维量化</title>
+<!-- viz: project=faiss feature: c02-scalar-quantization
+ source: faiss/impl/ScalarQuantizer.cpp#ScalarQuantizer::train
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">FAISS / SQ / LLoyd-MAX</div>
+<h1>标量量化：每个维度独立量化成 8bit/4bit/fp16</h1>
+<p class="sub">逐维量化：码本小、训练快、解码简单。正态分布的 Lloyd-Max 码本是预计算的常量表，四种 qtype 开箱即训练；搜索复用 IVF 的桶扫描器，平坦 SQ 也能走 scan_codes。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. SQ 与 PQ 的区别在粒度",
+  "c": ["SQ 逐维度独立量化 —— 码本小、训练快、解码简单", "PQ 把若干维度当整体量化 —— 压缩比更高",
+        "kLloydMaxCentroids1/2/3/4/8 与 kLloydMaxBoundaries1/2 是标准正态的预先算好的最优码本"],
+  "mid": "Gaussian Lloyd-Max optimal quantizer centroids and boundaries for N(0,1)",
+  "foot": "所以相应 qtype 不需要训练",
+  "n": "ScalarQuantizer.cpp"},
+ {"t": "2. 哪些 qtype 开箱即训练",
+  "c": ["IndexScalarQuantizer 构造函数：is_trained = qtype == QT_fp16 || QT_8bit_direct || QT_bf16 || QT_8bit_direct_signed",
+        "其余（QT_8bit、QT_4bit 等）需要 sq.train(n, x) 从数据学出范围与码本",
+        "code_size = sq.code_size —— 它是 IndexFlatCodes 的子类，复用定长码数组容器"],
+  "mid": "四种 qtype 开箱即训练，其余要 train",
+  "foot": "复用 sa_encode / sa_decode 的容器逻辑",
+  "n": "IndexScalarQuantizer.cpp"},
+ {"t": "3. 搜索复用 IVF 的桶扫描器",
+  "c": ["IndexScalarQuantizer::search 不自己算距离：omp parallel 里每个线程拿一个 sq.select_InvertedListScanner(metric_type, nullptr, true, sel)",
+        "设 list_no = 0（directly the list number），maxheap_heapify / minheap_heapify 初始化堆",
+        "set_query、scan_codes(ntotal, codes.data(), ...)、maxheap_reorder / minheap_reorder"],
+  "mid": "平坦 SQ 搜索复用了 IVF 的桶扫描器抽象",
+  "foot": "一个不显眼但重要的复用",
+  "n": "IndexScalarQuantizer.cpp"},
+ {"t": "4. 训练与派发",
+  "c": ["ScalarQuantizer::train 对非预定义 qtype 走 scalar_quantizer/training.h，按数据类型算边界与质心，训练后 is_trained = true",
+        "compute_codes 把 fp32 逐维映射到最近的量化区间，decode 反向还原",
+        "THE_LEVEL_TO_DISPATCH 定义 NONE 然后 include sq-dispatch.h；运行时 with_simd_level 选 AVX2 / AVX512 变体"],
+  "mid": "常量表用 clang-format off 保护 —— 精度敏感常量不交给格式化器",
+  "foot": "get_distance_computer 返回 SQDistanceComputer；IndexIVFScalarQuantizer 是 IVF 加 SQ 的组合",
+  "n": "ScalarQuantizer.cpp"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
