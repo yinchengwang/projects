@@ -3,11 +3,72 @@ project: kafka
 feature: kraft-raft
 title: KRaft 共识与日志复制
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: raft/src/main/java/org/apache/kafka/raft/KafkaRaftClient.java
     symbols: [KafkaRaftClient, poll, handleFetchRequest]
 ---
+
+<figure class="wiki-viz" data-viz="kafka-c02-kraft-raft" data-kind="flow-chart" data-title="Kafka KRaft 共识与日志复制：五种 RPC、单线程 poll 与 observer 扩容"></figure>
+
+## 先讲个场景
+
+### 场景一：Kafka 风格的 Raft
+
+类注释自称 a Kafkaesque version of the Raft protocol —— 用 Kafka 自己的 RPC。
+
+### 场景二：五种 RPC
+
+Vote / BeginQuorumEpoch / EndQuorumEpoch / Fetch / FetchSnapshot。
+
+### 场景三：voter 与 observer
+
+observer 只收日志不投票 —— 扩容两阶段。
+
+### 场景四：poll 单线程驱动
+
+处理超时、入站请求、入站响应 —— 一条执行路径。
+
+### 场景五：请求与响应分开处理
+
+请求要回包、响应要推进本地状态 —— 两条路。
+
+### 场景六：主动退位快
+
+不等超时 —— 一次往返。
+
+### 场景七：快照给落后 follower 出路
+
+FetchSnapshot 跳过日志 —— 日志压缩。
+
+### 场景八：共识层不懂元数据
+
+只保证一致 —— 语义在 controller。
+
+### 场景九：标准 Raft 不用主动退位
+
+等超时即可 —— Kafka 增补。
+
+### 场景十：数据面用 ISR 不是 Raft
+
+避高频共识开销 —— 一个差异。
+
+### 场景十一：commitIndex 要等多数
+
+不是写即提交 —— 一个边界。
+
+### 场景十二：快照让追赶更快
+
+不必重放全部 —— 一个好处。
+
+### 场景十三：选主比较保证安全
+
+新 leader 必含已提交 —— 一个不变量。
+
+### 场景十四：大概速率换并行
+
+单线程 —— 一个代价。
+
 ## 一句话职责
 
 `KafkaRaftClient` 是 KRaft controller quorum 的共识实现：它驱动投票选主、向 follower 复制日志、按多数派推进提交偏移，并在写满时打快照。它只负责「这些记录在 quorum 里达成一致」这件事，不理解记录里的元数据语义。
@@ -83,3 +144,380 @@ refs:
 3. **把「额外检查」捎带进已有 RPC，能显著减少往返。** KRaft 把截断检测放进 fetch。**主核的协议设计里，任何「每次都要做的检查」都应考虑合并进主路径**。
 4. **observer 角色让「扩容」安全。** 新节点先追数据再获得投票权。**主核若支持动态加入节点，同样需要这个「预热期」**。
 5. **常量要按「最坏资源占用」来定。** 8MB × 10 批 = 80MB 是一次 fetch 的上界，必须与堆匹配。**主核的缓冲区常量组合同样要算这个上界**。
+
+## 数据结构长什么样
+
+### 五种 RPC
+
+Vote、BeginQuorumEpoch、EndQuorumEpoch、Fetch、FetchSnapshot。
+
+### 三个常量
+
+MAX_BATCH_SIZE_BYTES=8MB、MAX_NUMBER_OF_BATCHES=10、MAX_FETCH_WAIT_MS=500。
+
+### 角色
+
+voter 与 observer —— 一个边界。
+
+### 谁到期谁处理
+
+选举、心跳、fetch 超时各有计时器 —— 没有独立定时器线程。
+
+### 为什么 RPC 分五种
+
+各有语义 —— 五个 case。
+
+### 为什么 Vote 带最后日志偏移
+
+判断谁更新 —— 一个比较。
+
+### 为什么 Fetch 也带 offset
+
+拉日志 —— 一个游标。
+
+### 为什么 MAX_FETCH_WAIT_MS 是 500
+
+平衡延迟与空转 —— 一个值。
+
+### 为什么有 MAX_NUMBER_OF_BATCHES
+
+限制请求量 —— 一个上限。
+
+### 为什么有 MAX_BATCH_SIZE_BYTES
+
+限制单批 —— 一个上限。
+
+### 为什么 epoch 参与比较
+
+新任期 —— 一个版本。
+
+### 为什么分区复制也用 Fetch
+
+但不必截断 —— 一个区别。
+
+### 为什么有 handleResponse
+
+对称处理 —— 一个方法。
+
+### 为什么选主比日志
+
+保证新 leader 含已提交 —— 一个规则。
+
+### 为什么有快照概念
+
+跳过日志 —— 一个出口。
+
+### 为什么 quorum 只有 3 到 5 节点
+
+规模小 —— 一个配置。
+
+### 为什么 Voter 有配额
+
+成员集合 —— 一个集合。
+
+### 为什么 observer 不投票
+
+只读 —— 一个角色。
+
+### 为什么 handleRequest 用枚举
+
+五种 RPC —— 一个开关。
+
+### 为什么有 poll
+
+驱动状态机 —— 一个主循环。
+
+### 为什么有 submitRequest
+
+接收请求 —— 一个入口。
+
+### 为什么有 pollTimeout
+
+超时管理 —— 一个值。
+
+### 为什么日志要带 epoch
+
+判一致 —— 一个标签。
+
+### 为什么每条日志有偏移
+
+定位 —— 一个序号。
+
+### 为什么有 leaderEpoch 字段
+
+选主 —— 一个版本。
+
+### 为什么有 inProgress 概念
+
+未决 —— 一个状态。
+
+### 为什么有 response 队列
+
+异步返回 —— 一个队列。
+
+### 为什么 fetchedOffset 要带
+
+从哪拉 —— 一个位置。
+
+### 为什么 leader 要记进度
+
+多数派判断 —— 一个表。
+
+### 为什么有 epochStartOffset
+
+分叉点 —— 一个值。
+
+### 为什么有 lastFetchEpoch
+
+上一轮快照 —— 一个值。
+
+### 为什么消息带时间戳
+
+判活 —— 一个字段。
+
+### 为什么有 quorum 状态
+
+选主状态机 —— 一个对象。
+
+### 为什么 Vote 响应带 term
+
+任期 —— 一个版本。
+
+### 为什么 Fetch 响应带多段
+
+分批 —— 一个列表。
+
+### 为什么 LogOffsetMetadata
+
+偏移加元数据 —— 一个结构。
+
+### 为什么 LeaderAndEpoch
+
+身份与任期 —— 一对值。
+
+### 为什么有 epoch
+
+判断新 —— 一个数。
+
+### 为什么有 offset
+
+位置 —— 一个数。
+
+### 为什么消息有大小
+
+限制 —— 一个数。
+
+
+### 为什么请求有 deadline
+
+超时取消 —— 一个时间。
+
+### 为什么响应分两类
+
+成功/错误 —— 一个分类。
+
+### 为什么状态是状态机
+
+选主与复制 —— 一个循环。
+
+### 为什么有 in-flight
+
+在途 —— 一个状态。
+
+### 为什么日志要分段
+
+管理 —— 一个结构。
+
+
+### 为什么 Fetch 要带分区
+
+一次拉多个 —— 一个列表。
+
+## 一次操作里数据怎么变
+
+### 一次 一次写路径
+
+raftClient.append → leader 追加 → 向 followers 发 Fetch 响应 → 多数派确认 → commitIndex 推进。
+
+### 一次 一次 follower 侧
+
+发 Fetch 带 fetchOffset → leader 校验 → 返回记录 → 追加 → 更新 LEO。
+
+### 一次 一次选主比较
+
+epoch 大的赢，相同则偏移大的赢 —— 保证新 leader 含所有已提交。
+
+### 一次 一次截断
+
+响应里带上一 epoch 的 leader 与偏移 → 不一致就截断到分叉点。
+
+### 一次 一次 append
+
+记录到本地日志 —— 一步。
+
+### 一次 一次响应发出
+
+向 follower 发 —— 一步。
+
+### 一次 一次多数派确认
+
+commitIndex 推进。
+
+### 一次 一次回调
+
+通知调用方 —— 一步。
+
+### 一次 一次超时
+
+poll 检查到期 —— 触发。
+
+### 一次 一次响应到达
+
+handleResponse —— 推进。
+
+### 一次 一次 Vote 到达
+
+候选人比较 —— 一个分支。
+
+### 一次 一次 BeginEpoch
+
+认新 leader —— 一步。
+
+### 一次 一次 EndEpoch
+
+准备重选 —— 一步。
+
+### 一次 一次 FetchSnapshot
+
+拉快照 —— 一个请求。
+
+### 一次 一次截断执行
+
+按分叉点截 —— 一步。
+
+### 一次 一次心跳超时
+
+poll 触发 —— 一个计时器。
+
+### 一次 一次记录提交
+
+commitIndex 变 —— 一个值。
+
+### 一次 一次本地日志
+
+LEO 前进 —— 一个值。
+
+### 一次 一次 follower 追平
+
+LEO 相同 —— 一个状态。
+
+### 一次 一次截断后
+
+LEO 后退 —— 真取消。
+
+### 一次 一次 Fetch 请求
+
+follower 发 —— 一个请求。
+
+### 一次 一次响应
+
+数据 + 截断信息 —— 一个返回。
+
+### 一次 一次追加
+
+follower 收到后写 —— 一步。
+
+### 一次 一次更新
+
+LEO 更新 —— 一个值。
+
+### 一次 一次 election 超时
+
+投票开始 —— 一个状态。
+
+### 一次 一次 leader 心跳
+
+还活着 —— 一个信号。
+
+### 一次 一次 fetch 超时
+
+poll 检查 —— 一个触发。
+
+### 一次 一次到达 500ms
+
+返回空 —— 一个结果。
+
+### 一次 一次 leader 发心跳
+
+poll 发 —— 一个动作。
+
+### 一次 一次 follower 收
+
+认 —— 一个响应。
+
+### 一次 一次截断确认
+
+回 ack —— 一个响应。
+
+### 一次 一次状态回写
+
+保存 —— 一个动作。
+
+
+### 一次 一次记录写入日志
+
+append 后 —— 一个值。
+
+### 一次 一次多数派确认
+
+commitIndex 前进。
+
+### 一次 一次选举开始
+
+投票 —— 一个状态。
+
+### 一次 一次 leader 切换
+
+新 epoch —— 一个值。
+
+### 一次 一次快照生成
+
+日志写满 —— 一个动作。
+
+## 边界与常见误解
+
+- 不是教科书 Raft：有 EndQuorumEpoch 与 observer。
+- 不是 poll 有独立定时线程：全靠 poll 驱动。
+- 不是 fetch 只拉数据：还带截断检测。
+- 不是 commitIndex 立即推进：要多数派确认。
+- 不是新节点直接投票：先 observer 再 voter。
+- 不是单批无限大：8MB × 10 批 = 80MB 上界。
+
+- 不是提交即时：要多数派。
+- 不是所有节点都投票：observer 不投。
+- 不是单线程会卡：元数据频率低。
+- 不是 fetch 只拉数据：还判截断。
+- 不是 election 秒级：可更快。
+
+- 不是所有 follower 都是 voter：observer 只收。
+- 不是每轮 fetch 都全量：有批数上限。
+- 不是都有 quorum 成员：observer 不算。
+- 不是日志永存：可快照。
+- 不是超时都马上：由 poll 统一查。
+
+- 不是每次都全量确认：多数派即可。
+- 不是日志永不清：快照后会清。
+- 不是 poll 会阻塞：单趟驱动。
+- 不是每次 Vote 都有效：看 epoch 与偏移。
+- 不是 observer 有投票权：没有。
+
+- 不是每次投票都成功：需要多数。
+- 不是选主不看重日志：比 epoch 与偏移。
+- 不是日志可无限增：快照会截。
+- 不是所有节点都收日志：只有 voter 与 observer。
+
+- 不是所有请求立即响应：可等待。
+- 不是每次投票都发：有超时。
+- 不是只有一方算 leader：任期区分。
+- 不是日志内容由 Raft 看：只保证顺序。
+- 不是快照随时打：写满才打。

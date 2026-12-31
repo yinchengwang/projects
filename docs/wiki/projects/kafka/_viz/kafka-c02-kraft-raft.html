@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Kafka KRaft 共识与日志复制：五种 RPC、单线程 poll 与 observer 扩容</title>
+<!-- viz: project=kafka feature: c02-kraft-raft
+ source: raft/src/main/java/org/apache/kafka/raft/KafkaRaftClient.java#KafkaRaftClient
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">KAFKA / KRaft / RAFT</div>
+<h1>KRaft 共识与日志复制：Kafka 风格的 Raft</h1>
+<p class="sub">KafkaRaftClient 驱动投票选主、日志复制、按多数派推进提交偏移，并在写满时打快照 —— 不理解记录里的元数据语义。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. Kafkaesque Raft：五种 RPC 各管一段语义",
+  "c": ["类注释：This class implements a Kafkaesque version of the Raft protocol",
+        "五种 RPC：Vote（拉票，携带最后日志偏移）、BeginQuorumEpoch（我赢得 epoch，请认我）、EndQuorumEpoch（我要退位）、Fetch（follower 拉日志，捎带截断检测）、FetchSnapshot（拉快照）",
+        "区分 voter 与 observer —— observer 只收日志不投票",
+        "poll() 单线程驱动整个状态机：处理到期超时、接收入站请求、处理入站响应",
+        "handleRequest 按 RPC 类型分派（FETCH→handleFetchRequest、VOTE→handleVoteRequest、BEGIN_QUORUM_EPOCH→…、END_QUORUM_EPOCH→…、FETCH_SNAPSHOT→…）；响应走对称的 handleResponse"],
+  "mid": "请求与响应语义不同：请求要回包、响应要推进本地状态",
+  "foot": "单线程驱动避免了 Raft 实现里最常见的锁问题 —— 状态机只有一条执行路径",
+  "n": "raft/src/main/java/org/apache/kafka/raft/KafkaRaftClient.java"},
+ {"t": "2. Kafka 相对标准 Raft 的增补：EndQuorumEpoch 与 Fetch 截断",
+  "c": ["EndQuorumEpoch：标准 Raft 里 leader 不需要主动退位（follower 等超时即可），Kafka 用它在快速转移 leadership",
+        "主动退位比等超时快得多 —— 对 controller 这种「希望快速恢复可用性」的场景很有价值",
+        "Fetch 捎带截断检测：Unlike partition replication, we also piggyback truncation detection on this API",
+        "leader 在响应里告知「上一个 epoch 的 leader 是谁、从哪个偏移开始」—— follower 在该偏移处不一致就截断到分叉点",
+        "解决「旧 leader 写入未提交记录」的问题 —— 那些记录必须被丢弃，否则与新 leader 的记录冲突",
+        "把「追数据」与「发现分叉」合成一个动作，省了一个 RPC"],
+  "mid": "若单独做「一致性检查」RPC，每次 follower 追数据都要多一次往返",
+  "foot": "数据面分区复制也有 fetch，但 controller quorum 的 fetch 额外承担截断职责",
+  "n": "KafkaRaftClient.handleFetchRequest / handleEndQuorumEpochRequest"},
+ {"t": "3. 三个常量：单批 8MB、10 批、挂起 500ms",
+  "c": ["MAX_BATCH_SIZE_BYTES = 8 * 1024 * 1024 —— 单批上限",
+        "MAX_NUMBER_OF_BATCHES = 10 —— 单次 fetch 最多取 10 批",
+        "MAX_FETCH_WAIT_MS = 500 —— follower 请求没数据时最多等 500ms",
+        "两个上限分别控制「单批大小」与「单次请求量」，避免一次 fetch 拉走过多内存",
+        "三者共同决定一次 fetch 的最坏资源占用 = 80MB —— 这个上界必须与堆大小和期望的分区数匹配",
+        "MAX_FETCH_WAIT_MS 决定「写延迟」与「空转开销」的平衡：太小频繁轮询，太大 follower 追得慢"],
+  "mid": "常量要按「最坏资源占用」来定，而不是按单次典型值",
+  "foot": "8MB × 10 批 = 80MB 是一次 fetch 的上界",
+  "n": "KafkaRaftClient 常量"},
+ {"t": "4. 写路径、选主与 observer 扩容",
+  "c": ["写路径：QuorumController 调 raftClient.append → leader 追加到本地日志 → 向 followers 发 Fetch 响应 → 收集多数派确认 → 推进 commitIndex → 回调通知",
+        "follower 侧：周期性发 Fetch 带 fetchOffset → leader 校验范围 → 返回记录 → follower 追加 → 更新 logEndOffset",
+        "选主靠 Vote 的「谁更新」比较：epoch 大的赢，相同则偏移大的赢 —— 保证新 leader 一定包含所有已提交记录",
+        "快照：FetchSnapshot 让落后 follower 跳过日志直接拉快照 —— 日志压缩在 Raft 层的实现",
+        "observer 不投票但收日志：新节点先以 observer 追日志，追上后再提升为 voter —— 扩容不影响 quorum 可用性",
+        "poll() 的超时处理是「谁到期谁处理」：选举、心跳、fetch 超时各有计时器，没有独立定时器线程"],
+  "mid": "两阶段加入避免了「新节点加入立即影响 quorum 可用性」",
+  "foot": "commit 延迟下界是「一次网络往返 + 最慢的多数派成员」",
+  "n": "KafkaRaftClient.poll / handleVoteRequest"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
