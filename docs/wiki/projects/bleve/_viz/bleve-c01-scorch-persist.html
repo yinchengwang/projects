@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Bleve Scorch 持久化：zap 段文件 + root.bolt 快照谱系</title>
+<!-- viz: project=bleve feature: scorch-persist
+ source: index/scorch/persister.go#persisterLoop
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">BLEVE / SCORCH / PERSIST</div>
+<h1>持久化：段文件写 zap，快照谱系写 root.bolt</h1>
+<p class="sub">.zap 段文件由段插件写，内容对 Scorch 不可见；root.bolt（bbolt）保存快照谱系：一个 snapshots bucket 下按纪元建子 bucket，每个含 meta / internal / 各段一个子 bucket。回滚只操作 root.bolt。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {t:'1. 两种持久化对象',c:['段文件 .zap：由段插件（zapx）写，内容对 Scorch 不可见','root.bolt（bbolt）：保存快照谱系 —— snapshots bucket 下按纪元建子 bucket','每个纪元子 bucket 里三块：meta（段类型/版本/文件读写器 id/写入时间戳）、internal（SetInternal 键值 + 累计写入字节数）、每个段一个子 bucket（段文件名、删除位图等）'],mid:'「索引由哪些段构成」本身是可回滚的，而不是只有一个当前状态',foot:'文件名是纪元十六进制零填充：%012x.zap —— 排序即时间序',n:'persister.go 的 persistSnapshot / zapFileName / prepareBoltSnapshot'},
+ {t:'2. persistSnapshot：先试内存合并再落盘',c:['若 NumEventsBlocking() 小于 MemoryPressurePauseThreshold（默认 math.MaxUint64，几乎不触发）','先试 persistSnapshotMaybeMerge：把多个未落盘的内存段先在内存里合并再落一个文件，减少文件数','否则或合并失败 → persistSnapshotDirect：逐段直落'],mid:'持久化的工作单元是一个 IndexSnapshot',foot:'内存段合并后再落盘能显著减少文件数',n:'persistSnapshotMaybeMerge 与 persistSnapshotDirect 两条路'},
+ {t:'3. 回滚点：只动元数据',c:['rollback.go：RollbackPoints 列举所有可回滚点（新纪元在前）','Rollback 把目标纪元之后的快照 bucket 全删掉','两者都只操作 root.bolt，不动段文件 —— 段文件仍由引用计数决定能否删除'],mid:'回滚是「快照谱系」的回滚，不是「数据」的回滚',foot:'被回滚掉纪元引用的段若还有别人引用就不会被删',n:'回滚点按时间排：新的在前'},
+ {t:'4. 清理旧数据',c:['removeOldBoltSnapshots：删掉太老的快照 bucket','purgeOldData：清理不再被任何快照引用的段文件','loadFromBolt：启动时从 root.bolt 读回快照谱系重建根快照'],mid:'保留若干个可回滚的历史快照（按时间间隔）',foot:'清理的判据是是否被引用，不是是否太老',n:'zapFileName 生成段文件名；prepareBoltSnapshot 准备写入'}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
