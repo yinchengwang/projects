@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>AG2 函数工具注册与 schema 生成：FunctionTool 与反射</title>
+<!-- viz: project=ag2 feature: b01-function-tool
+ source: ag2/tools/final/function_tool.py#FunctionTool
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">AG2 / TOOLS / FUNCTION</div>
+<h1>函数工具：反射生成 schema 与中间件挂载</h1>
+<p class="sub">把普通 Python 函数包装成 FunctionTool：用 fast_depends 反射签名生成 JSON Schema，把依赖注入、超时与中间件挂在工具上。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. Tool 基类：声明能力与挂载处理器分离",
+  "c": ["所有工具都继承抽象基类 Tool（ag2/tools/tool.py 的 class Tool(ABC)）",
+        "两个方法：schemas(context) 与 register(stack, context, middleware=...)",
+        "经典 AutoGen 的 register_function 在本仓不存在 —— v1 是「装饰器 + 显式传参」",
+        "@tool 把函数变成 FunctionTool，由 Agent(tools=[...]) 或 AgentRun 的 additional_tools 带入回合"],
+  "mid": "声明能力与挂载运行时处理器是两件事 —— 分开",
+  "foot": "工具注册项只在运行时对象里 —— 不可枚举",
+  "n": "ag2/tools/tool.py"},
+ {"t": "2. FunctionTool：元信息 + 可调用模型",
+  "c": ["FunctionToolSchema(ToolSchema)：type=\"function\"（init=False，不可覆盖）、function: FunctionDefinition、defer_loading",
+        "FunctionDefinition.__post_init__ 弹出 parameters[\"title\"] —— 顶层 title 对工具参数没有意义",
+        "FunctionTool.__init__ 接收 CallModel（fast_depends.core 已编译的调用模型）、name / description / schema / timeout / middleware",
+        "source 属性拼出 function:{module}:{qualname}:{name} —— 稳定标识，审批中间件用它做 always 授权的粒度"],
+  "mid": "元信息给模型看，可调用模型给运行时用 —— 一个对象两副面",
+  "foot": "source 是稳定标识 —— 授权按它做粒度",
+  "n": "ag2/tools/final/function_tool.py"},
+ {"t": "3. tool() 装饰器与 _normalize_parameters",
+  "c": ["先查 type(f).__ag2_tool_refusal__ —— 可调用但不想被当工具的对象显式拒绝，报错给出修复提示",
+        "build_model(f, sync_to_thread=..., serialize_result=False) 编译调用模型",
+        "name or f.__name__、description or f.__doc__ or \"\"、_normalize_parameters(schema, call_model)",
+        "_normalize_parameters：显式 schema 原样用；否则 get_schema(call_model, exclude=(CONTEXT_OPTION_NAME,)) —— 把注入用 context 参数从对外 schema 排除",
+        "无参函数生成 {\"type\": \"null\"} 对部分供应商非法 → 退回 {\"type\": \"object\", \"properties\": {}}",
+        "**kwargs 被 fast-depends 当普通字段会生成多余属性 → generated[\"properties\"].pop(kwargs_name) 并设 additionalProperties=True"],
+  "mid": "无参退回空 object —— 正确性与可调用性冲突时优先可调用",
+  "foot": "schema 从代码派生 —— 避免手写漂移",
+  "n": "tool / _normalize_parameters"},
+ {"t": "4. 中间件 deepcopy 与 register",
+  "c": ["with_middleware 用 deepcopy(self) 返回新工具并把中间件前插 —— docstring：Does not modify the original tool",
+        "middleware 的 docstring 警告：Registering a tool deep-copies it, which duplicates a class-based hook while leaving a plain function shared",
+        "State that several tools must share belongs in context.dependencies, not on the hook",
+        "register 把工具挂到 ToolExecutor 的事件订阅：ToolCallEvent（按 name 匹配）由 call() 处理，发 ToolResultEvent / ToolErrorEvent",
+        "timeout 由 _validate_timeout 校验，覆盖函数与依赖解析；到期返回 ToolErrorEvent；取消同步工具的 await 不会停掉 worker 线程"],
+  "mid": "中间件状态共享要用 context，不能靠对象 —— deepcopy 会让类 hook 变成副本",
+  "foot": "深拷贝工具、共享用 context —— 跨工具状态走显式通道",
+  "n": "with_middleware / register"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
