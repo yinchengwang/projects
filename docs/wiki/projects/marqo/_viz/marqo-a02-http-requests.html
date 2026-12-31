@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Marqo HTTP 请求与错误归一：白名单、TLS 决策与 MarqoApiError</title>
+<!-- viz: project=marqo feature: a02-http-requests
+ source: src/marqo/_httprequests.py#HttpRequests
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">MARQO / HTTP / ERRORS</div>
+<h1>HTTP 请求与错误归一：把所有 OpenSearch 交互收拢到一个门面</h1>
+<p class="sub">统一构造请求、按远近决定 TLS 校验，并把网络与 HTTP 异常翻译成 marqo 自己的错误类型。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. HttpRequests：把所有 OpenSearch 交互收拢到一个门面",
+  "c": ["模块顶部两个常量：ALLOWED_OPERATIONS = {requests.delete, requests.get, requests.post, requests.put} 与 OPERATION_MAPPING 字符串到函数的映射", "前者是白名单用于运行时校验，后者供调用方按名字取方法", "HttpRequests.__init__ 只保存 config 与一个空 headers dict —— 真正的逻辑都在 send_request(http_method, path, body=None, content_type=None)", "先取 to_verify = self.config.cluster_is_remote —— 远程集群校验证书，本地集群不校验", "若 http_method not in ALLOWED_OPERATIONS，抛 ValueError(\"{} not an allowed operation {}\")", "copy.deepcopy(self.headers) 复制请求头，避免调用间串味；有 content_type 才写入 Content-Type"],
+  "mid": "用函数对象做白名单，比字符串比较更严 —— 伪造一个不在集合里的 callable 会被拦下",
+  "foot": "request_path = self.config.url + '/' + path，最后统一 return self.__validate(response)",
+  "n": "src/marqo/_httprequests.py"},
+ {"t": "2. body 分派与异常翻译：三条路、两条翻译",
+  "c": ["按 body 类型分三路：bytes / str 走 data=body，其它走 data=json.dumps(body) if body else None", "异常翻译只有两条：Timeout → MarqoTimeoutError(str(err))，ConnectionError → MarqoCommunicationError(str(err))，都用 raise ... from err 保留原始栈", "__validate 先 request.raise_for_status() 再 __to_json(request)；HTTPError 被转成 MarqoApiError", "MarqoApiError 解析响应 JSON：status 存进 self.status_code / self.code，从 json_data[\"error\"][\"root_cause\"][0][\"type\"] 提取 self.type", "这让上层能判断 index_not_found_exception 这类具体错误 —— 错误类型成为控制流的一部分", "四个公开方法都是薄封装：get/post/put/delete；GET 也能带 body 是刚需（_msearch / _search）"],
+  "mid": "错误类型成为控制流的一部分 —— 上层做「404 且 index_not_found_exception 就建索引」的决策",
+  "foot": "传输层 generalization 换取调用层简洁 —— GET 携带 JSON body 依赖服务端接受",
+  "n": "_httprequests.send_request / __validate / MarqoApiError"},
+ {"t": "3. Config.set_url：用 URL 子串推断远近与 TLS",
+  "c": ["url.lower() 含 localhost 或 0.0.0.0 视为本地并 urllib3.disable_warnings()", "否则 warnings.resetwarnings()、cluster_is_remote = True，若还含 s2search.io 则 cluster_is_s2search = True", "Config.__init__ 里 warnings.filterwarnings(\"ignore\")，注释写 suppress warnings until we figure out the dependency issues —— 临时压制策略", "indexing_device / search_device 未给定时都取 enums.Devices.cpu", "用 URL 子串推断 TLS 行为是启发式：一个经内网代理的远端地址若恰好含 localhost，校验就会被关掉", "to_verify = self.config.cluster_is_remote 控制 verify=，白名单校验放在发请求之前"],
+  "mid": "远程集群校验证书、本地集群不校验 —— 一行布尔决定整条链路的安全性",
+  "foot": "启发式判断的代价是边界模糊：代理、别名、自定义域名都可能让它失准",
+  "n": "src/marqo/config.py / Config.set_url"},
+ {"t": "4. 与主核的错误分类对比：稳定编号 vs 远端 JSON",
+  "c": ["主核用 E_* 内部码映射到 DB_E_* 公开码，错误有稳定编号 —— 跨版本可预期", "marqo 的 MarqoApiError 直接把远端 JSON 塞进 self.message，self.link = ''、self.type 可能为空", "同一故障在不同 OpenSearch 版本里的表现可能不同 —— 诊断依赖远端文案", "错误类型成为控制流的一部分，意味着「错误解析失败」会直接变成「控制流走错」", "白名单校验放在发请求之前 —— 把非法操作挡在网络之外", "沉下心看：传输层 generalization（GET 带 body）换取调用层简洁"],
+  "mid": "同一故障在不同版本里表现不同 —— 这是把诊断外包给远端文案的代价",
+  "foot": "错误有稳定编号 —— 才谈得上「按错误类型做恢复策略」",
+  "n": "MarqoApiError / 主核 E_* 映射"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
