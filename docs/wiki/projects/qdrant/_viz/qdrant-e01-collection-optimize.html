@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Qdrant 集合状态与 Segment 合并优化：State 快照与贪心分批</title>
+<!-- viz: project=qdrant feature: e01-collection-optimize
+ source: lib/shard/src/optimizers/segment_optimizer.rs#SegmentOptimizer
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">QDRANT / COLLECTION / OPTIMIZE</div>
+<h1>集合状态与 Segment 合并：快照与后台优化器</h1>
+<p class="sub">把集合的完整状态（配置、shard、转移、索引 schema）持久化成 State，并在后台按阈值把小 segment 合并成更大的优化后 segment。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. State：集合的完整快照",
+  "c": ["六个字段：config: CollectionConfigInternal、shards: AHashMap<ShardId, ShardInfo>、resharding: Option<ReshardState>、transfers: HashSet<ShardTransfer>、shards_key_mapping、payload_index_schema",
+        "ShardInfo 只含 replicas: HashMap<PeerId, ReplicaState>",
+        "注释强调整个结构是 Serialize + Deserialize + Clone + PartialEq —— 共识状态机里可复制可比较的一等对象",
+        "transfers 与 payload_index_schema 都带 #[serde(default)] —— 向后兼容旧快照"],
+  "mid": "Raft snapshot 就是它的序列化结果",
+  "foot": "collection_state.rs 只有 30 行",
+  "n": "lib/collection/src/collection_state.rs"},
+ {"t": "2. 优化器骨架：SegmentOptimizer trait",
+  "c": ["docstring：provides functions which allow to re-build specified segments into a new, better one",
+        "Process of the optimization is same for all optimizers —— 候选选择与结果配置由具体实现决定",
+        "具体优化器只需实现 name()、plan_optimizations()、配置访问器",
+        "公共的 temp_segment()、optimized_segment_builder()、num_indexing_threads() 由 trait 默认方法提供"],
+  "mid": "segment_optimizer.rs 有 509 行 —— 公共流程占大头",
+  "foot": "真正实现在 lib/shard/src/optimizers/，collection 里的多是 pub use 再导出",
+  "n": "lib/shard/src/optimizers/segment_optimizer.rs"},
+ {"t": "3. MergeOptimizer 的贪心分批",
+  "c": ["可合并 segment 按大小排序，贪心按阈值分批 [A B C D] [E F G] [H I J]，合并后变成 ∅ X Y Z（∅ 是新 appendable segment）",
+        "last_candidate = (expected_segments_number + 2) - default_segments_number",
+        "scan(0, ...) 累加大小，*size_sum < threshold 才纳入批次",
+        "首批只有 2 个（batch.len() < 3）先存进 first_batch 不提交，等找到第二批再一起 plan"],
+  "mid": "注释：[A B] → ∅ X 数量不变（bad）；[A B C] 或 [A B] [C D] 才减少（good）",
+  "foot": "保证 segment 数真的减少，而不是越合越多",
+  "n": "MergeOptimizer::plan_optimizations"},
+ {"t": "4. 规划一致性、向量合并与原子替换",
+  "c": ["plan_optimizations_for_test：对每批把已选 segment 从 remaining 移除后重新规划，断言剩余结果等于原结果尾部",
+        "merge 特例：[A B] [C D] 允许但单独 [C D] 不允许 —— 前缀不变性",
+        "optimized_segment_builder：按 vector name 统计字节数，按向量名分别合并（S1 text 10000 / image 100 的例子）",
+        "num_indexing_threads 取所有向量配置里最大的 max_indexing_threads，无向量则 auto",
+        "temp_segment(save_version) 在 temp 目录建新段，返回 NewSegmentToken；优化期间写入走 proxy segment，建好后原子替换，读请求不中断"],
+  "mid": "indexing_optimizer 把 plain 索引转 HNSW、vacuum_optimizer 清删除点、config_mismatch_optimizer 配置变更后重建",
+  "foot": "temp_segment 让优化期间的读写不中断",
+  "n": "plan_optimizations_for_test / optimized_segment_builder / temp_segment"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
