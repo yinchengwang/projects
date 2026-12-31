@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Qdrant Segment 存储抽象与可追加边界：三层 trait 与枚举分派</title>
+<!-- viz: project=qdrant feature: a02-segment-storage
+ source: lib/segment/src/entry/entry_point.rs#SegmentEntry
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">QDRANT / SEGMENT / STORAGE</div>
+<h1>Segment 存储：三层 trait 把能力切在编译期</h1>
+<p class="sub">用只读、不可追加、可追加三层 trait 把 segment 的能力切分，让索引构建、向量读写和优化器各有稳定的接口边界。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. 三层 trait：能力在类型系统里",
+  "c": ["StorageSegmentEntry：最底层，管理 op_num（序列号）、版本与持久化路径",
+        "NonAppendableSegmentEntry（entry_point.rs）：能删除点、建/删字段索引，但不能 upsert 向量",
+        "SegmentEntry：继承前者，增加 upsert_point / update_vector 等可追加操作",
+        "docstring 明确写 Assume all operations are idempotent —— 同一 op_num 重复执行结果相同"],
+  "mid": "一个 shard 里通常只有一个可追加 segment，其余是不可追加 —— 编译期表达，不是运行时标记",
+  "foot": "幂等 + 版本号是 WAL 重放正确性的前提",
+  "n": "lib/segment/src/entry/entry_point.rs"},
+ {"t": "2. 向量侧：只读 / 可写 / 枚举分派",
+  "c": ["VectorStorageRead（vector_storage_base.rs 75 行）只读；VectorStorage（245 行）可写",
+        "VectorStorageEnum（629 行）是几十种具体存储的枚举分派器：DenseVolatile、DenseMemmap、DenseGraphInline、DenseUring、SparseVolatile、MultiDenseAppendableMemmap、DenseTurbo*",
+        "hnsw_graph() 对大多数变体返回 None，只对 DenseGraphInline / DenseTurboGraphInline 返回 Some",
+        "枚举替代 trait object：match self 列举每个变体，编译器保证穷尽，零虚调用"],
+  "mid": "内联图存储：图邻接表直接塞进向量文件省一次随机 IO，代价是图要跟着向量一起重建",
+  "foot": "for_each_record_range<P: AccessPattern> 用泛型区分同步/异步读取路径",
+  "n": "lib/segment/src/vector_storage/vector_storage_base.rs"},
+ {"t": "3. 幂等的落点：create_field_index",
+  "c": ["先 delete_field_index_if_incompatible，再 build_field_index，结果用 BuildFieldIndexResult 四分支",
+        "SkippedByVersion / AlreadyExists 返回 Ok(false)；IncompatibleSchema 视为服务错误（注释：We should have just removed the old index）",
+        "只有 Built 才 apply_field_index —— 重复调用不会重复建索引",
+        "delete_point 与 upsert_point 都接收 op_num: SeqNumberType；id tracker 用版本号判断是否比已应用的更新，旧版本直接跳过"],
+  "mid": "不再自动推断 schema：注释 Legacy case ... We don't do this anymore, as it is not reliable，缺 schema 直接返回 TypeInferenceError",
+  "foot": "hnsw_graph() 的返回值被 HNSWIndex::open 使用：内联图就克隆句柄，不重新打开 links.bin",
+  "n": "create_field_index / BuildFieldIndexResult"},
+ {"t": "4. 快捷通路：存储层到索引层",
+  "c": ["HnswIndexOpenArgs 同时传入 vector_storage 与 path —— 两条路都留着",
+        "若存储内联了图，就直接克隆图句柄而不是重新打开 links.bin",
+        "这种分层让优化器能静态地知道哪些 segment 可以就地写入、哪些必须整体重建",
+        "VectorStorageEnum 的 cfg 控制：uring 变体带 #[cfg(target_os = \"linux\")]"],
+  "mid": "能力在类型系统里，不在运行时 if 里",
+  "foot": "枚举分派用代码膨胀换零虚调用与穷尽性检查，对热路径上的向量读取值得",
+  "n": "HNSWIndex::open / VectorStorageEnum"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
