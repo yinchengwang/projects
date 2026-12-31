@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Faiss k-means 聚类与粗量化器训练：niter、nredo 与 Lloyd 迭代</title>
+<!-- viz: project=faiss feature: b02-clustering-kmeans
+ source: faiss/Clustering.cpp#Clustering::train_impl
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">FAISS / KMEANS / TRAIN</div>
+<h1>k-means：用 Index 当分配器，Lloyd 迭代到底</h1>
+<p class="sub">把训练集聚成 k 个质心 —— 既给 IVF 切桶，也给 PQ 子空间生成码本。分配器可插拔，nredo 多跑取最优，边界（nx == k、NaN）显式处理。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. 用 Index 当分配器",
+  "c": ["Clustering.h 的 docstring：the clustering is based on an Index object that assigns training points to the centroids",
+        "每轮把 k 个质心 index.add，训练点用 index.search(nx, x, 1, dis, assign) 找最近质心",
+        "换分配器就能换聚类行为：Flat 精确分配、HNSW 近似分配、PQ 码本训练"],
+  "mid": "质心塞进 Index，训练点靠 search 找最近质心",
+  "foot": "聚类算法与距离计算解耦：算法框架不知道底层怎么算距离",
+  "n": "Clustering.cpp"},
+ {"t": "2. ClusteringParameters：旋钮集中",
+  "c": ["niter=25、nredo=1、spherical、int_centroids、frozen_centroids",
+        "min_points_per_centroid=39（少于警告）、max_points_per_centroid=256（超过下采样）",
+        "seed=1234、init_method（RANDOM / KMEANS_PLUS_PLUS / AFK_MC2）、afkmc2_chain_length=50",
+        "update_index（每轮重训分配器）、early_stop_threshold、use_super_kmeans"],
+  "mid": "每个默认值都有工程理由；use_faster_subsampling 注释坦白 faster but may pick duplicate points",
+  "foot": "nredo 多次重跑取目标值最优 —— 用计算换质量",
+  "n": "Clustering.h"},
+ {"t": "3. 主循环：Lloyd 迭代",
+  "c": ["每轮 index.reset() 后 index.add(k, centroids)，再 search 分配到最近质心",
+        "按 assign 累加坐标与计数，除回去更新质心；编码输入按 decode_block_size 分块解码",
+        "每轮记 ClusteringIterationStats：obj、time、time_search、imbalance_factor、nsplit",
+        "nredo 大于 1 时保留目标值最优的一组质心与统计"],
+  "mid": "初始化两条路径：RANDOM 用 rand_perm；KMEANS_PLUS_PLUS / AFK_MC2 用 initializer",
+  "foot": "种子 = actual_seed + 1 + redo * 15486557 —— 每次 redo 换种子保证多样性",
+  "n": "train_impl"},
+ {"t": "4. 边界：nx 与 k 的三种关系",
+  "c": ["nx == k：不迭代，直接把训练集当质心，塞一个假统计 {0,0,0,1,0} 后返回",
+        "nx > k * max_points_per_centroid：subsample_training_set 下采样",
+        "nx < k * min_points_per_centroid：只打 warning；nx < k 直接抛异常",
+        "check_input_data_for_NaNs：fp16 用 fp16_all_finite，fp32 用 std::isfinite"],
+  "mid": "post_process_centroids：spherical 归一化、int_centroids 取整",
+  "foot": "IndexIVFFlat 消费聚类结果：by_residual=false，add_core 按 list_no % nt == rank 分桶给线程",
+  "n": "Clustering.cpp / IndexIVFFlat.cpp"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
