@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Qdrant 稀疏向量与倒排索引：posting list、max_next_weight 剪枝</title>
+<!-- viz: project=qdrant feature: c02-sparse-inverted-index
+ source: lib/sparse/src/index/inverted_index/mod.rs#InvertedIndex
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">QDRANT / SPARSE / INVERTED</div>
+<h1>稀疏向量：维度 id 到 posting list 的倒排表</h1>
+<p class="sub">用「维度 id 到 posting list」的倒排表存稀疏向量，给每个 posting 元素附带权重与后续最大权重以支持提前剪枝；查询多路归并加提前终止。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. 倒排索引：维度 id 到 posting list",
+  "c": ["InvertedIndex trait（inverted_index/mod.rs，174 行）", "INDEX_FILE_NAME = inverted_index.dat —— 旧格式没有版本文件，改名以区分旧格式与写了一半的新格式",
+        "is_cold()：索引是否冷打开（留在磁盘上按需换入）；open_ro / open_rw 两个入口，后者可能做迁移写",
+        "get_batch 按一批 (user_data, DimOffset) 取 posting list 迭代器，配合 Blink arena 批量访问"],
+  "mid": "稀疏向量只有少量非零维度 —— 走完全不同的路径，不是 HNSW",
+  "foot": "四种实现：InvertedIndexRam、CompressedImmutableRam、CompressedMmap、ram_builder",
+  "n": "lib/sparse/src/index/inverted_index/mod.rs"},
+ {"t": "2. InvertedIndexRam 与内存布局",
+  "c": ["把 posting 列表拍平成一个 Vec<PostingList>，空缺维度填空列表",
+        "预计算 vector_count（避免遍历 posting 统计）与 total_sparse_size",
+        "save() / open_rw_impl() 直接 panic —— InvertedIndexRam is never persisted",
+        "from_ram_index_impl 对 RAM 版只是 ram_index.into_owned() —— 零拷贝"],
+  "mid": "Cow 已拥有时不复制",
+  "foot": "持久化版本（InvertedIndexCompressedMmap）才真正写 inverted_index.dat",
+  "n": "inverted_index_ram.rs"},
+ {"t": "3. PostingElement 与 max_next_weight",
+  "c": ["PostingElement：record_id 加 weight", "PostingElementEx：多一个 max_next_weight —— 稀疏搜索剪枝的关键",
+        "max_next_weight 初始化为 DEFAULT_MAX_NEXT_WEIGHT = f32::NEG_INFINITY（Needs to be updated at insertion time）",
+        "插入新元素时回溯更新前面元素的 max_next_weight，保证它是后缀最大值"],
+  "mid": "用写入时多花一点换查询时大量剪枝",
+  "foot": "当前累积分数低于剩余最大可能贡献就可以停止扫描",
+  "n": "posting_list_common.rs"},
+ {"t": "4. PostingList 与 PostingListIter trait",
+  "c": ["PostingList（675 行）：元素按 record_id 升序，upsert / delete 与 PostingListIterator",
+        "PostingListIter：peek、skip_to(record_id)（跳到 >= id，找不到就前移到第一个更大 id）、skip_to_end、len_to_end、current_index",
+        "for_each_till_id(id, ctx, f)、reliable_max_next_weight()（能否相信 max_next_weight）",
+        "查询时对每个非零维度各开一个迭代器，用 skip_to 同步推进到相同 record_id，累加 weight 乘积",
+        "remove 用 saturating_sub 更新 total_sparse_size 与 vector_count —— 删一个不存在的向量不会下溢"],
+  "mid": "多路归并 + 提前终止：稀疏搜索热路径的全部原语",
+  "foot": "SparseMatrix / posting 的读路径由 trait 统一",
+  "n": "posting_list.rs"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
