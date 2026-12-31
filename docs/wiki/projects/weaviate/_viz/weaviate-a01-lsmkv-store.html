@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>a01-lsmkv-store</title>
+<!-- viz: project=weaviate feature: a01-lsmkv-store
+ source: adapters/repos/db/lsmkv/store.go#Store
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">WEAVIATE / FEATURE</div>
+<h1>a01-lsmkv-store</h1>
+<p class="sub">a01-lsmkv-store</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. lsmkv：一个 shard 目录由多个 bucket 组成",
+  "c": ["Weaviate 的存储核心是自研 LSM 引擎 lsmkv（adapters/repos/db/lsmkv/）", "Store 文档注释：groups multiple buckets together, it *owns* one folder on the file system", "一个 shard 目录由若干 bucket 组成：对象 bucket、属性 bucket、倒排 bucket、向量 bucket", "同一套 memtable→WAL→segment 机制服务不同数据类型，靠的是策略枚举（strategies.go）", "StrategyReplace：一键一值、幂等 PUT，用于对象主数据；StrategySetCollection：一键多无序值", "StrategyMapCollection：一键多键值对（旧版 BM25 倒排）；StrategyRoaringSet / StrategyRoaringSetRange：位图与范围过滤索引"],
+  "mid": "同一逻辑索引可以落在不同物理策略上 —— 由迁移状态决定",
+  "foot": "DefaultSearchableStrategy(useInvertedSearchable bool) 在 StrategyInverted 与 StrategyMapCollection 之间选默认全文策略",
+  "n": "adapters/repos/db/lsmkv/store.go"},
+ {"t": "2. 读路径的生命周期固定：显式 pin",
+  "c": ["Store.AcquireBucketForRead 用 bucketAccessLock.RLock() 找 bucket，再拿 b.lifetimeLock.RLock()，返回释放函数", "AcquireBucketConsistentViewForRead 进一步把 segment 视图与 bucket pin 合成一个 view，释放时一起 drop", "读固定视图用显式 pin 换取无锁一致性 —— 代价是释放契约必须由调用者遵守", "Store 的 teardown 注释：no teardown path may hold bucketAccessLock across a draining bucket.Shutdown", "deregister first, then drain outside the lock, or the whole store deadlocks —— 真实死锁的防御", "lifetimeLock 让一次读 pin 住 bucket；Shutdown 先拿 Lock() 排空所有 pin 再 unmap segment"],
+  "mid": "timeout-then-free would SEGFAULT a reader —— 宁可阻塞也不能让 reader 访问已 unmap 的内存",
+  "foot": "deregister first, then drain outside the lock —— 否则整个 store 死锁",
+  "n": "Store.AcquireBucketForRead / AcquireBucketConsistentViewForRead"},
+ {"t": "3. Bucket 的两条不变量与锁序",
+  "c": ["锁序是「lifetimeLock OUTER, flushLock INNER」—— 时不能加 drain 超时，注释明确说 timeout-then-free would SEGFAULT a reader", "flushAndSwitchMu 串行化 FlushAndSwitch：两个调用者重叠时，第二个的 atomicallySwitchMemtable 看到 active.Size() == 0 早退，第一个仍在刷 b.flushing，随后的 CursorOnDisk 就会漏数据（GH issue 212）", "锁序「flushAndSwitchMu MUST be acquired BEFORE flushLock」", "Bucket（bucket.go，3148 行）的结构体注释给出这两条不变量", "策略分支散落热路径 —— 源码多次为 inlining budget 拆慢路径", "strategyUsesSharedIndexWriter 让 RoaringSet/Inverted 不走二级索引 writer"],
+  "mid": "并发刷盘不串行化就会漏数据 —— 一个真实的 GH issue 212",
+  "foot": "锁序写进注释并测试，是这份代码里最值得学的纪律",
+  "n": "bucket.go / flushAndSwitchMu / lifetimeLock"},
+ {"t": "4. commitlogger：WAL 的懒初始化与可查询性",
+  "c": ["接口 memtableCommitLogger 定义 writeEntry / put / append / add / walPath / flushBuffers / sync", "lazyCommitLogger 第一次写时才 mayInitCommitLogger() 调 newCommitLogger(path, strategy, 0)，文件不存在时创建", "walPath(path) 简单拼 path + \".wal\"", "写先落 WAL，再进 memtable；flush 把 memtable 变成 segment 后 WAL 可回收", "主核有 pg_stat_replication 的 sent_lsn / replay_lsn、pg_current_wal_lsn()；Weaviate 的 WAL 没有系统视图回答「刷到哪里、还差多少」", "正确性优先于可用性 —— 不设 drain 超时说明宁可阻塞也不能让 reader 访问已 unmap 的内存"],
+  "mid": "WAL 恢复逻辑正确但没有系统视图 —— 刷到哪只能靠日志猜",
+  "foot": "多种数据类型可共用一套 durable log —— agent 工程同样适用",
+  "n": "commitlogger.go / lazyCommitLogger / walPath"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
