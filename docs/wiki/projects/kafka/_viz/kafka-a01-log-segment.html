@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Kafka 日志段与偏移/时间双索引：8 字节与 12 字节的取舍</title>
+<!-- viz: project=kafka feature: a01-log-segment
+ source: storage/src/main/java/org/apache/kafka/storage/internals/log/LogSegment.java#LogSegment
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">KAFKA / STORAGE / LOG SEGMENT</div>
+<h1>日志段与双索引：一个段是三份并列文件</h1>
+<p class="sub">LogSegment 是分区日志的物理切分单元：一个段对应 .log / .index / .timeindex 三份文件，负责追加记录、按偏移或时间戳定位、以及崩溃后恢复。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. LogSegment：一个段是三份并列文件",
+  "c": ["一个段对应一组文件：.log 数据文件、.index 偏移索引、.timeindex 时间索引，三者文件名前缀相同（baseOffset）只后缀不同",
+        "LogFileUtils 提供三个文件名与后缀的构造规则，保证命名一致",
+        "删段时三个一起删、移动段时三个一起移 —— 任何一次只处理 .log 的操作都会让段进入不一致状态",
+        "手工只删 .log 留下孤立索引 → broker 启动后发现索引指向不存在的字节，整个段被标记为损坏"],
+  "mid": "先删 .log 留下孤立索引是最常见的运维事故",
+  "foot": "baseOffset 是段的身份 —— 文件名里带基偏移，加载时不必打开文件就知道覆盖范围",
+  "n": "LogSegment / LogFileUtils"},
+ {"t": "2. 两套索引：条目大小不同，因为要存的东西不同",
+  "c": ["OffsetIndex.ENTRY_SIZE = 8 字节：4 字节相对偏移（相对段基偏移 baseOffset）+ 4 字节文件物理位置",
+        "TimeIndex.ENTRY_SIZE = 12 字节：8 字节时间戳 + 4 字节偏移",
+        "用相对偏移而不是绝对偏移，是索引能塞进 8 字节的原因 —— 段内偏移跨度有限，4 字节（int，21 亿）足够",
+        "索引是稀疏的：LogSegment.append 里 bytesSinceLastIndexEntry 累加字节数，超过 indexIntervalBytes 才写一条索引并清零",
+        "索引文件预分配到固定最大条目数并内存映射 —— 查找零系统调用，代价是磁盘上始终占满最大尺寸"],
+  "mid": "indexIntervalBytes 是「索引大小」与「读放大」之间的旋钮",
+  "foot": "稀疏索引：先粗定位到索引条目，再在 .log 里顺序扫到命中",
+  "n": "OffsetIndex / TimeIndex / LogSegment"},
+ {"t": "3. 追加路径：先写数据再写索引，顺序不能反",
+  "c": ["append(largestOffset, largestTimestamp, ...) 把 record batch 字节写进 .log",
+        "bytesSinceLastIndexEntry += sizeInBytes；超过 indexIntervalBytes 则调 offsetIndex.append 与 timeIndex.maybeAppend 写索引并清零累加器",
+        "数据先落 .log、拿到物理位置，索引条目才带上这个位置写进 .index —— 索引不能指向还不存在的物理位置",
+        "timeIndex.maybeAppend 的 maybe 有条件：只在「新时间戳 ≥ 上一条索引的时间戳」时才追加（时间索引要求单调递增）",
+        "乱序写入的时间戳更小的数据不会进时间索引，只能靠偏移索引或全扫定位",
+        "OffsetIndex.append 超过最大条目数会触发 resize(offsetIndex.maxIndexSize()) —— 发生在追加路径上，频繁 resize 会拖慢写入"],
+  "mid": "索引指向的物理位置必须已经存在 —— 顺序即正确性",
+  "foot": "maxIndexSize 要配足 —— 否则写入路径上频繁重分配",
+  "n": "LogSegment.append"},
+ {"t": "4. 查找与恢复：二分粗定位 + 顺序扫，recover 截断半截写入",
+  "c": ["OffsetIndex.lookup(targetOffset)：二分找到「不大于目标偏移的最后一个索引条目」拿物理位置，然后从该位置顺序读 .log 直到命中",
+        "TimeIndex.lookup(targetTimestamp) 返回 TimestampOffset，语义是「第一条时间戳不小于目标的位置」；lastEntry 缓存最后一条，用于查最新时间的快路径",
+        "LogSegment.recover 处理崩溃后的半截写入：扫描段尾部找到最后一条完整记录的位置并截断",
+        "recover 与正常读取共用同一套解析逻辑 —— 逐条解析 record batch 长度头直到解析失败，把有效位置作为段的真实结束",
+        ".log 的读取按批为单位：一个 record batch 内可能含多条消息，读取时整批返回，上层再解析单条 —— 批是存储与传输的共同单位"],
+  "mid": "批读写决定了 Kafka 的读写放大是「按批」而不是「按条」",
+  "foot": "recover 不做的话后续读取会解析出错 —— 追加写加崩溃的必备步骤",
+  "n": "OffsetIndex.lookup / LogSegment.recover"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
