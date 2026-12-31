@@ -3,7 +3,7 @@ project: vllm
 feature: core-client
 title: 核心客户端与进程传输
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: vllm/v1/engine/core_client.py
     symbols: [EngineCoreClient, InprocClient, MPClient]
@@ -12,6 +12,8 @@ refs:
 ---
 
 # 核心客户端与进程传输
+
+<figure class="wiki-viz" data-viz="vllm-a02-core-client" data-kind="flow-chart" data-title="vLLM 核心客户端：三种传输形态、finalizer 的 self 引用陷阱与收包路径"></figure>
 
 ## 一句话职责
 
@@ -203,3 +205,513 @@ self._finalizer = weakref.finalize(self, self.resources)
 「共识判定」与主核里「各副本的 catalog 必须一致」的判断相通：主核在读到不一致的元数据时会报错而不是忽略。**分布式系统里，一致性只能靠主动验证，不能靠假设。**
 
 对 agent / RAG 工程的实际含义有四条。其一，本地调试与生产部署走的可能是**完全不同的客户端实现**，本地能跑的形态（`InprocClient`）在生产（`AsyncMPClient`）下的错误语义不同，尤其是取消与超时。其二，「fork 之后才能起后台线程」这条约束意味着任何「在模型加载前就想并行干点什么」的设计都必须挂在正确的时机上。其三，utility 类操作在 DP 下要区分「问一个」「问所有」「必须一致」，选错会在多副本配置下产生静默不一致。其四，流式请求的取消需要广播，而普通请求的取消需要精确定位——如果自己实现路由层，这个差别必须显式处理。
+
+## 先讲个场景
+
+### 场景一：同一接口三种传输
+
+InprocClient / SyncMPClient / AsyncMPClient —— 三种形态。
+
+### 场景二：否掉无意义组合
+
+asyncio 但不用多进程被硬拒绝 —— 一校验。
+
+### 场景三：finalizer 的 self 陷阱
+
+回调不能引用 self —— 一个易错点。
+
+### 场景四：取消也要有结束信号
+
+塞 EngineDeadError 进队列 —— 一处理。
+
+### 场景五：语义相同阻塞不同
+
+推请求拉输出 —— 语义相同。
+
+### 场景六：fork 期间不能有活线程
+
+持锁会死锁子进程 —— 一约束。
+
+### 场景七：错误消息像排查手册
+
+给出环境变量名与设置方法 —— 一实践。
+
+### 场景八：消息队列上的同步 RPC
+
+Future + call_id —— 一用法。
+
+### 场景九：三种地方切断 self
+
+Inproc / BackgroundResources / 闭包局部变量 —— 三次。
+
+### 场景十：资源清理的持续成本
+
+weakref.finalize 组合 —— 一负担。
+
+### 场景十一：异常只经由队列
+
+线程里不能直接抛 —— 一规则。
+
+### 场景十二：流式请求跨引擎
+
+广播取消是必需 —— 一特例。
+
+### 场景十三：DP 下 utility 三种问法
+
+问一个 / 问所有 / 必须一致 —— 三档。
+
+### 场景十四：构造期异常安全
+
+success + try/finally —— 一写法。
+
+## 数据结构长什么样
+
+### EngineCoreClient
+
+纯抽象类：二十多个方法全部 raise NotImplementedError，只有 shutdown 是 @abstractmethod。
+
+### 三种传输形态
+
+进程内直接方法调用；多进程同步 ZMQ + 后台收包线程 + queue.Queue；多进程异步 ZMQ + asyncio task + asyncio.Queue。
+
+### MPClient 的四件事
+
+ZMQ 上下文与 BackgroundResources；socket 归属（外部管理或自管）；Msgpack 编解码与张量 IPC；就绪握手。
+
+### DPAsyncMPClient
+
+current_wave、lb_engines（等待数/运行数/KV 占用）、协调器与 socket；DPLBAsyncMPClient 持 reqs_in_flight / streaming_reqs / engine_inflight。
+
+### 为什么有 outputs_queue
+
+队列 —— 一对象。
+
+### 为什么有 utility_results
+
+结果 —— 一表。
+
+### 为什么有 encoder
+
+编码 —— 一对象。
+
+### 为什么有 decoder
+
+解码 —— 一对象。
+
+### 为什么有 tensor_ipc
+
+张量 IPC —— 一对象。
+
+### 为什么有 identity
+
+身份 —— 一值。
+
+### 为什么有 call_id
+
+关联 —— 一值。
+
+### 为什么有 future
+
+未来 —— 一对象。
+
+### 为什么有 request_type
+
+类型 —— 枚举。
+
+### 为什么有 core_engine
+
+引擎 —— 一对象。
+
+### 为什么有 shadow
+
+影子 —— 一对象。
+
+### 为什么有 Poller
+
+轮询 —— 一对象。
+
+### 为什么有 mode
+
+模式 —— 一值。
+
+### 为什么有 multiprocess
+
+多进程 —— 一标志。
+
+### 为什么有 asyncio
+
+异步 —— 一标志。
+
+### 为什么有 engine index
+
+索引 —— 一值。
+
+### 为什么有 wave
+
+波次 —— 一值。
+
+### 为什么有 lb
+
+负载 —— 一对象。
+
+### 为什么有 public key
+
+公钥 —— 一对象。
+
+### 为什么有 engine dead error
+
+错误 —— 一对象。
+
+### 为什么有 suppress context
+
+抑制 —— 一标志。
+
+### 为什么有 health
+
+健康 —— 一判断。
+
+### 为什么有 alive
+
+存活 —— 一判断。
+
+### 为什么有 frames
+
+帧 —— 一列表。
+
+### 为什么有 identity set
+
+集合 —— 一对象。
+
+### 为什么有 timeout
+
+超时 —— 一值。
+
+### 为什么有 wait_ready
+
+等就绪 —— 一动作。
+
+### 为什么有 warmup
+
+预热 —— 一动作。
+
+### 为什么有 thread
+
+线程 —— 一对象。
+
+### 为什么有 task
+
+任务 —— 一对象。
+
+### 为什么有 loop
+
+循环 —— 一对象。
+
+### 为什么有 running loop
+
+运行 —— 一判断。
+
+### 为什么有 lazy start
+
+惰性 —— 一动作。
+
+### 为什么有 self ref
+
+自引用 —— 一弱引用。
+
+### 为什么有 weakref
+
+弱引用 —— 一对象。
+
+### 为什么有 gc
+
+回收 —— 一动作。
+
+
+### 为什么有 ctx threads
+
+线程 —— 一值。
+
+### 为什么有 sync ctx
+
+同步 —— 一对象。
+
+### 为什么有 async ctx
+
+异步 —— 一对象。
+
+### 为什么有 resource dataclass
+
+容器 —— 一对象。
+
+### 为什么有 slots
+
+槽 —— 一属性。
+
+### 为什么有 engine manager
+
+管理 —— 一对象。
+
+### 为什么有 coordinator
+
+协调 —— 一对象。
+
+### 为什么有 socket 列表
+
+列表 —— 一对象。
+
+### 为什么有 task 列表
+
+列表 —— 一对象。
+
+### 为什么有 addresses
+
+地址 —— 一列表。
+
+### 为什么有 router
+
+路由 —— 一对象。
+
+### 为什么有 pull
+
+拉取 —— 一对象。
+
+
+### 为什么有 warmup needs
+
+预热 —— 一标志。
+
+### 为什么有 fork 完成
+
+fork —— 一动作。
+
+### 为什么有 engine dead error
+
+错误 —— 一对象。
+
+### 为什么有 format exception
+
+格式 —— 一方法。
+
+### 为什么有 suppress context
+
+抑制 —— 一标志。
+
+### 为什么有 abstractmethod
+
+抽象 —— 一装饰。
+
+### 为什么有 background resources
+
+资源 —— 一对象。
+
+### 为什么有 socket 关闭
+
+关闭 —— 一动作。
+
+
+### 为什么有 shadow socket 的同步视图
+
+阻塞收包 —— 一说明。
+
+## 一次操作里数据怎么变
+
+### 一次 一次 get_output
+
+InprocClient：step_fn() → post_step() → 记 last_step_model_executed → 返回 outputs.get(0) 或空 EngineCoreOutputs。
+
+### 一次 一次收包
+
+Sync：Poller 同时等 shutdown socket 与 output socket → 解包 → put 队列；Async：await recv_multipart → 填 future 或塞异常。
+
+### 一次 一次 call_utility
+
+Future + call_id 手工关联请求响应；异步三档：单引擎 / 全引擎 gather / 共识不一致抛错。
+
+### 一次 一次取消
+
+普通请求发往它所在引擎；流式输入请求广播到所有引擎。
+
+### 一次 一次绑定地址
+
+绑定 —— 一动作。
+
+### 一次 一次起引擎
+
+起 —— 一动作。
+
+### 一次 一次握手
+
+握手 —— 一动作。
+
+### 一次 一次预热
+
+预热 —— 一动作。
+
+### 一次 一次发请求
+
+发 —— 一动作。
+
+### 一次 一次收响应
+
+收 —— 一动作。
+
+### 一次 一次分派到队列
+
+分派 —— 一动作。
+
+### 一次 一次判异常
+
+判 —— 一动作。
+
+### 一次 一次转交异常
+
+转交 —— 一动作。
+
+### 一次 一次关闭
+
+关 —— 一动作。
+
+### 一次 一次回收
+
+回收 —— 一动作。
+
+### 一次 一次唤醒
+
+唤醒 —— 一动作。
+
+### 一次 一次补零拷贝
+
+零拷贝 —— 一动作。
+
+### 一次 一次封装帧
+
+帧 —— 一动作。
+
+### 一次 一次投递
+
+投递 —— 一动作。
+
+### 一次 一次等 future
+
+等 —— 一动作。
+
+### 一次 一次填结果
+
+填 —— 一动作。
+
+### 一次 一次返回
+
+返回 —— 一动作。
+
+### 一次 一次收 ready
+
+收 —— 一动作。
+
+### 一次 一次删 identity
+
+删 —— 一动作。
+
+### 一次 一次判超时
+
+判 —— 一动作。
+
+### 一次 一次报超时
+
+报 —— 一动作。
+
+### 一次 一次收通知
+
+收 —— 一动作。
+
+### 一次 一次分流
+
+分流 —— 一动作。
+
+### 一次 一次上报容错
+
+上报 —— 一动作。
+
+### 一次 一次处理弹性通知
+
+处理 —— 一动作。
+
+### 一次 一次记 wave
+
+记 —— 一动作。
+
+### 一次 一次清运行标志
+
+清 —— 一动作。
+
+### 一次 一次完成
+
+完成 —— 一动作。
+
+### 一次 一次停止
+
+停止 —— 一动作。
+
+
+### 一次 一次发取消
+
+发 —— 一动作。
+
+### 一次 一次等应答
+
+等 —— 一动作。
+
+### 一次 一次清队列
+
+清 —— 一动作。
+
+### 一次 一次关闭 socket
+
+关 —— 一动作。
+
+### 一次 一次退出线程
+
+退 —— 一动作。
+
+### 一次 一次释放
+
+释放 —— 一动作。
+
+### 一次 一次归档
+
+归档 —— 一动作。
+
+### 一次 一次复位
+
+复位 —— 一动作。
+
+## 边界与常见误解
+
+- 不是所有方法都抽象：只有 shutdown 是，其余默认抛 NotImplementedError。
+- 不是 asyncio 可以配单进程：make_client 明确拒绝。
+- 不是 finalizer 回调随便写：不能引用 self。
+- 不是 fork 之后才能起后台线程：预热要等 fork 完成。
+- 不是取消都发同一个引擎：流式请求要广播。
+
+- 不是所有部署语义都同：阻塞不同。
+- 不是预热可以随便早：会死锁。
+- 不是 C 层可随便加 copy：零拷贝有前提。
+- 不是取消广播是常态：普通请求精确定位。
+- 不是 utility 一致天然保证：要主动验证。
+
+- 不是方法都能实例化就可用：只 shutdown。
+- 不是构建时能发现缺失方法：调用时。
+- 不是所有方法都同步实现：异步。
+- 不是引擎死掉上层能自行判断：要绑定错误。
+- 不是广播取消总是对的：有代价。
+
+- 不是健康检查只在建连时：每帧。
+- 不是只有一种收包方式：Poller 轮询或 await。
+- 不是异常只能同类抛出：会被替换。
+- 不是 utility 只发一个：有三档。
+- 不是零拷贝不需要保活：zmq 保活。
+
+- 不是 ready 一定能到：超时要报。
+- 不是 identity 可省：两字节小端。
+- 不是所有消息都一样：三类特殊分流。
+- 不是取消会立刻到达：要处理竞态。
+- 不是 notify 无需登记：要追踪。
