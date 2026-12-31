@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>虚拟文件描述符与 fd 缓存</title>
+<!-- viz: project=postgres feature: a06-fd-cache-file-io
+ source: src/backend/storage/file/fd.c#PathNameOpenFile
+ kind: flow-chart
+ steps: 5 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">POSTGRES / VFD / FD CACHE</div>
+<h1>虚拟文件描述符与 fd 缓存</h1>
+<p class="sub">File 是数组下标，fd 只是缓存：Vfd 的字段、LRU 回收与重开、max_safe_fds 与 pg_fsync。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[{"t": "1. 三层句柄：File → Vfd → OS fd", "c": ["调用者拿到的是 File：VfdCache 数组的下标；OS 的 fd 藏在 Vfd.fd 里，可能是 VFD_CLOSED (-1)", "FileIsValid(file) = (file > 0 && file < SizeVfdCache && VfdCache[file].fileName != NULL)", "FileIsNotOpen(file) = (VfdCache[file].fd == VFD_CLOSED) —— 两种「打开」是分开的状态", "Vfd 的字段有 fd、fdstate、resowner、nextFree、lruMoreRecently、lruLessRecently、fileSize、fileName、fileFlags、fileMode", "VfdCache[0] 不是可用的 VFD，只是 LRU 环的表头 —— 环形双链表", "因此 file 一旦分配就稳定；fd 可以被关掉再在下次访问时重开"], "mid": "file 稳定、fd 可变 —— 这是 VFD 全部设计的一句话", "foot": "File 是数组下标，不是操作系统文件描述符", "n": "fd.c#FileIsValid / FileIsNotOpen / struct Vfd"}, {"t": "2. 分配与回收：空闲链表与 LRU 环", "c": ["AllocateVfd 从 VfdCache[0].nextFree 取一个空闲槽位，取到就改 nextFree", "nextFree 为空（空闲链表空）就把数组翻倍（realloc），新元素逐个接进空闲链表，初始 fd 为 VFD_CLOSED", "Insert(file) 把一个 VFD 插到 LRU 环的「最新」一端（表头之后）", "LruDelete(file) 把最旧的从环上摘掉并关掉它的 OS fd —— ReleaseLruFile 就是 LruDelete(VfdCache[0].lruMoreRecently)", "ReleaseLruFiles 循环：while (nfile + numAllocatedDescs + numExternalFDs >= max_safe_fds) ReleaseLruFile()", "FreeVfd 把槽位放回 fil 空闲链表；Vfd 的 fileName 是 strdup 出来的，释放时要 free"], "mid": "空闲链表管「槽位」，LRU 环管「谁该被关掉」—— 两张链表各管一件事", "foot": "max_safe_fds 是阈值，port 与外部 fd 都算进去", "n": "fd.c#AllocateVfd / Insert / LruDelete / ReleaseLruFiles"}, {"t": "3. 打开一个文件：PathNameOpenFile 只是薄壳", "c": ["PathNameOpenFile(fileName, fileFlags) 就是 PathNameOpenFilePerm(fileName, fileFlags, pg_file_create_mode)", "PathNameOpenFilePerm 先 strdup(fileName)，再 AllocateVfd() 拿到 file", "ReleaseLruFiles() 先把 fd 数降到 max_safe_fds 以下；然后 fileFlags |= O_CLOEXEC", "BasicOpenFilePerm 失败：FreeVfd(file) + free(fnamecopy)，还原 errno，返回 -1", "成功：nfile++；记下 fileName 与 fileFlags = fileFlags & ~(O_CREAT|O_TRUNC|O_EXCL) 供重开", "Insert(file) 放在 LRU 环头部，返回 file——调用者之后只认 File"], "mid": "失败时把刚分到的槽位还回空闲链表、把 strdup 的字符串释放掉 —— 不留半条记录", "foot": "存进 Vfd 的 fileFlags 去掉了 O_CREAT/O_TRUNC/O_EXCL —— 重开不该再创建或截断", "n": "fd.c#PathNameOpenFilePerm / BasicOpenFilePerm / O_CLOEXEC"}, {"t": "4. 读写前先确认 fd 还在：FileAccess → LruInsert", "c": ["FileAccess(file) 先 Assert(FileIsValid(file))；随后调 LruInsert 确保 fd 是开的", "LruInsert：若 FileIsNotOpen -> ReleaseLruFiles() -> BasicOpenFilePerm(fileName, fileFlags, fileMode)；失败返回 -1", "重开成功后 ++nfile；然后 Insert(file) 把它挪到 LRU 环最新端", "写回时的 pg_fsync(fd) 在启用 writethrough 的平台上走 pg_fsync_writethrough，否则 pg_fsync_no_writethrough", "pg_fsync_no_writethrough 里 enableFsync 为假就直接返回 0；fsync 遇 EINTR 会 retry", "pg_fsync 在断言构建下还会检查 fd 的打开模式与对象类型是否匹配（目录只读打开）"], "mid": "每次文件操作都要过 FileAccess：fd 可能是关着的，LRU 环保证它随时能回来", "foot": "EINTR 会重试 —— fsync 的短循环写在 pg_fsync_no_writethrough 里", "n": "fd.c#FileAccess / LruInsert / pg_fsync"}, {"t": "5. 关闭与删除是两件事：FileClose 的三个动作", "c": ["FileClose 先 close(fd) 并 --nfile、fd = VFD_CLOSED、Delete(file) 从 LRU 环摘掉", "只有 fdstate 有 FD_DELETE_AT_CLOSE 才 unlink —— 否则只是关文件，不删文件", "FD_TEMP_FILE_LIMIT 的 VFD 关闭时要把 fileSize 从 temporary_files_size 里扣掉", "unlink 前先 stat 拿大小并 ReportTemporaryFileUsage；unlink 失败只 elog LOG", "最后若 resowner 非空就 ResourceOwnerForgetFile，并 FreeVfd(file) 把槽位还给空闲链表", "OpenTemporaryFile 生成的临时名是 <tablespace tempdir>/PG_TEMP_FILE_PREFIX<pid>.<counter>"], "mid": "FD_DELETE_AT_CLOSE 这一位决定「关」是否等于「删」", "foot": "资源所有者的记账也在关闭路径上一起撤销", "n": "fd.c#FileClose / FD_DELETE_AT_CLOSE / FreeVfd"}];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
