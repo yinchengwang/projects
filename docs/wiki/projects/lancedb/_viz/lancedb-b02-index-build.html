@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>b02-index-build</title>
+<!-- viz: project=lancedb feature: b02-index-build
+ source: rust/lancedb/src/table/create_index.rs#build_index
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">LANCEDB / FEATURE</div>
+<h1>b02-index-build</h1>
+<p class="sub">b02-index-build</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. 建索引拆两段：prepare 校验、build 构建并发布",
+  "c": ["索引创建在 rust/lancedb/src/table/create_index.rs 里被拆成两段", "prepare_index 做纯校验与解析，build_index 做实际构建与发布", "这种拆分让「输入错误」在启动后台任务前就被拦住（测试 test_execute_async_validates_fts_input_before_starting_job）", "self.dataset.ensure_mutable()? —— 历史版本/只读句柄不能建索引", "opts.exist_ok && opts.name 命中已有索引名就直接 Ok(None) 跳过", "opts.columns.len() != 1 报「Multi-column (composite) indices are not yet supported」—— 复合索引尚未实现"],
+  "mid": "校验与构建拆开 —— 输入错误在起后台任务前就被拦住",
+  "foot": "只读句柄不能建索引 —— ensure_mutable 是第一道门",
+  "n": "rust/lancedb/src/table/create_index.rs"},
+ {"t": "2. 字段路径解析：FTS 的 ListElement 与大小写不敏感",
+  "c": ["FTS 走 resolve_lance_fts_field_path，支持嵌套字段路径与 ListElement 粒度", "若路径没有 List 层却要求 ListElement，报 FTS field path has no List layer and cannot use ListElement document granularity", "其他索引走 resolve_index_field：parse_field_path 校验语法（非法报 Invalid field path）", "schema.resolve_case_insensitive(column) 做大小写不敏感解析，找不到报 Field path not found in schema. Available field paths: …", "把可用字段列表写进错误信息 —— 自解释的错误", "format_field_path 生成 canonical path —— 路径归一化后再使用"],
+  "mid": "把可用字段列表写进错误信息 —— 用户不用猜字段名",
+  "foot": "canonical path 先归一化 —— 不然后面比较会出错",
+  "n": "resolve_lance_fts_field_path / resolve_index_field / parse_field_path"},
+ {"t": "3. 默认命名与冲突：guarded_index_name 与幂等",
+  "c": ["guarded_index_name(opts, column) 负责默认命名与冲突避免", "exist_ok 时按规则生成名字：FTS 或含点的嵌套路径用原始 column 字符串，普通字段用点分段 join", "后缀是 _list_element_idx（ListElement FTS）或 _idx", "build_index 在真正构建前再查一次名字，若另一个并发创建已抢先完成就直接返回成功", "这是幂等的第二道防线", "第一道防线是 prepare_index 的 Ok(None) 跳过"],
+  "mid": "两道防线保证幂等 —— 先查一次、建前再查一次",
+  "foot": "名字规则按「是否嵌套路径」分叉 —— 不是一刀切",
+  "n": "guarded_index_name / _idx / _list_element_idx"},
+ {"t": "4. Auto 分派与类型映射",
+  "c": ["Index::Auto 的分派在 make_index_params：向量列默认 IvfPq（L2 距离、IvfBuildParams::default()、PQBuildParams::new(num_sub_vectors, 8)）", "标量列默认 BTree（ScalarIndexParams::for_builtin(BuiltinIndexType::BTree)）", "get_index_type_for_field 把 AutoIndex::IvfPq 映射为 IndexType::Vector、AutoIndex::BTree 映射为 IndexType::BTree", "Index::FTS 映射为 IndexType::Inverted", "make_index_params 生成 Lance 的 IndexParams —— 用户枚举翻译成 Lance 参数", "Auto 的存在让「不想选算法」的人也有合理默认"],
+  "mid": "用户枚举翻译成 Lance 参数 —— 这一层就是 create_index 的全部工作",
+  "foot": "Auto 给合理默认：向量 IvfPq、标量 BTree",
+  "n": "make_index_params / get_index_type_for_field / Index::Auto"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
