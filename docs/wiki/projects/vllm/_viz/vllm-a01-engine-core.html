@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>vLLM 引擎核心与调度循环：step() 心跳、执行与采样分离与四套缓存重置</title>
+<!-- viz: project=vllm feature: a01-engine-core
+ source: vllm/v1/engine/core.py#EngineCore
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">VLLM / ENGINE / SCHEDULING</div>
+<h1>引擎核心与调度循环：在批里维护一堆错峰进出的请求</h1>
+<p class="sub">把一堆等着的请求变成一批批喂给 GPU 的 token：排批次、起异步执行、等结果、分派回各请求。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. 引擎核心：在批里维护一堆错峰进出的请求",
+  "c": ["vllm 的引擎核心不是「调用模型」，而是「在批里维护一堆错峰进出的请求」：排批、起异步执行、等结果、把输出分派回各请求",
+        "毫秒级：这一批放哪些请求、每条请求切几个 token；十毫秒级：模型前向跑完、拿到 logits；秒到分钟级：请求跑完要摘出去、把 KV cache 还回去",
+        "一个请求的生命周期横跨三个时间尺度，而 GPU 的批必须同频 —— 这是引擎核心的全部复杂度来源",
+        "批里有 256 个请求，其中 255 个已经跑完只剩最后一个还在生成：等它就闲 GPU；不等就把它摘出来另开一批",
+        "重开一批的代价（KV cache 搬移、CUDA graph 重新绑定）可能比空转还贵 —— 「等还是不等」没有普适答案",
+        "结论：vllm 把「等还是不等」做成可配的调度策略，而不是一个固定行为",
+        "任何「把请求塞进模型跑一次」的原型都缺这一层 —— 把 GPU 喂满的前提是批里错峰进出的请求能被同时推进"],
+  "mid": "等还是不等 —— 推理引擎的本体问题不是算得准，是排得稳",
+  "foot": "在批里维护一堆错峰进出的请求：这一层是所有推理调度的根基",
+  "n": "vllm/v1/engine/core.py"},
+ {"t": "2. step() 的心跳：排批、起异步、等结果、先处理取消",
+  "c": ["step() 返回 (outputs, model_executed) —— 第二个值告诉调用方「这一步模型到底跑了没有」",
+        "scheduler.schedule(self._should_throttle_prefills()) 排出 scheduler_output；total_num_scheduled_tokens > 0 才增计数",
+        "future = model_executor.execute_model(scheduler_output, non_block=True) —— 立刻返回一个 Future，不等模型",
+        "grammar_output = scheduler.get_grammar_bitmask(scheduler_output) —— 先把约束位算好，再等结果",
+        "grammar 位掩码必须和本次采样的 logits 对齐 —— 若在模型执行期间才去算，就可能算到下一批的约束上",
+        "model_output is None 时走独立路径 sample_tokens(grammar_output) —— 执行与采样是可分离的两个动作",
+        "_wait_for_output 在等结果的同时 _handle_inputs_while_waiting —— 用 GPU 的等待时间填 CPU 的空闲时间"],
+  "mid": "执行与采样是可分离的两个动作 —— 支持多种推理策略的结构前提",
+  "foot": "_wait_for_output：Wait for a step's model output, meanwhile handling inputs if possible",
+  "n": "EngineCore.step / _wait_for_output / non_block"},
+ {"t": "3. 取消先于输出：prefill 限流与四套缓存重置",
+  "c": ["_process_aborts_queue 在 update_from_output 之前调用 —— Before processing the model output, process any aborts that happened during the model execution",
+        "_should_throttle_prefills 判据：interval > 1 and num_executed_steps % interval != 0",
+        "它是限流而非公平：PP 且有空闲批次槽时 wait on the oldest batch，但一旦有新请求加入就立刻返回 True",
+        "用「间隔」而不是「配额」是因为调度器看不到未来 —— 代价是延迟不可预测、换来批形态更规整",
+        "取消是运行期间的新事实、输出是运行前的旧事实 —— 先处理新事实才能让本步就该结束的请求立即释放 KV cache",
+        "缓存重置四个入口：reset_mm_cache / reset_prefix_cache / reset_encoder_cache 与 _finish_pause(clear_cache, reset_connector)"],
+  "mid": "取消先于输出处理 —— 否则已取消的请求会占着 KV cache 到本步结束",
+  "foot": "这类顺序错误不会报错、只会让资源被多占几毫秒，所以必须靠注释把它钉住",
+  "n": "_process_aborts_queue / _should_throttle_prefills / reset_*_cache"},
+ {"t": "4. 进程形态与关停状态：EngineCoreProc 与 DPEngineCoreProc",
+  "c": ["EngineCoreProc 是常规形态，DPEngineCoreProc 是数据并行形态 —— DP 下多个 rank 各有核心，需要对齐某些决策",
+        "DP 引擎核心里还嵌了 MoE 相关的 actor：EngineCoreActorMixin 与 DPMoEEngineCoreActor",
+        "EngineShutdownState 说明关停不是一个布尔量 —— 「关停中」被建模成一个显式状态机",
+        "关停要处理：正在跑的请求（要不要等）、GPU 显存（要不要释放）、子进程（会不会变孤儿）、分布式组（会不会挂住）",
+        "四种缓存重置分开是因为代价与语义不同 —— 清前缀缓存会让所有已缓存 token 重新计算，清编码器缓存只影响多模态请求",
+        "前缀缓存按内容哈希复用 —— 与主核 buffer pool 按页号复用是本质差别：后者按「同一页被谁访问过」，前者按「同样的内容出现过」"],
+  "mid": "关停被建模成显式状态，而不是 if shutting_down: return —— 让关停路径可与正常路径共存",
+  "foot": "推理引擎的关停语义更接近数据库的正常关闭而非崩溃恢复 —— 重跑 LLM 请求远贵于重放 WAL",
+  "n": "EngineCoreProc / DPEngineCoreProc / EngineShutdownState"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>

@@ -3,7 +3,7 @@ project: vllm
 feature: engine-core
 title: 引擎核心与调度循环
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: vllm/v1/engine/core.py
     symbols: [EngineCore, EngineCoreOutput, EngineCoreProc]
@@ -12,6 +12,8 @@ refs:
 ---
 
 # 引擎核心与调度循环
+
+<figure class="wiki-viz" data-viz="vllm-a01-engine-core" data-kind="flow-chart" data-title="vLLM 引擎核心与调度循环：step() 心跳、执行与采样分离与四套缓存重置"></figure>
 
 ## 一句话职责
 
@@ -131,3 +133,524 @@ vllm 的引擎核心与主核（多模态数据库内核）在**「批处理与�
 **「GPU 等待时间填 CPU 空闲」vs 数据库的「IO 等待时间填 CPU 空闲」。** 数据库的 `prefetch`、vllm 的 `_handle_inputs_while_waiting` 是同一个手法：**把不可避免的等待变成有用工作的窗口**。差别在于数据库等的是磁盘（延迟可预测、有队列），vllm 等的是 GPU 计算（延迟随 batch 形状变化）。**等待时间越不可预测，这个优化越难做**——所以 vllm 里 `_handle_inputs_while_waiting` 的基类实现直接返回 `False`（什么都不做），只有特定场景才覆盖它。
 
 对 agent 工程最直接的价值有五条。其一：**agent 的「模型调用 + 工具调用」本身就是一个批调度问题**，多个并发会话时，agent 引擎要处理同样的「错峰进出的请求」。其二：**等 LLM 的时候是免费的 CPU 时间**，可以拿来准备工具参数、跑鉴权、写状态。其三：**执行与采样分离**可以直接支撑 agent 的「先出结构化草稿，再验证」策略。其四：**KV cache 按内容哈希复用**是 agent 共享系统提示词场景下的天然加速点——同一个系统提示在所有会话里都相同，按前缀哈希复用能省掉大量 prefill。其五：**取消要先于输出处理**，agent 里的「用户中止」必须立刻释放上下文与配额。
+
+## 先讲个场景
+
+### 场景一：三个时间尺度
+
+毫秒级排批、十毫秒级前向、秒到分钟级摘批 —— 三尺度。
+
+### 场景二：等还是不等
+
+255 个跑完只剩一个 —— 一个困境。
+
+### 场景三：GPU 同步点是免费 CPU 时间
+
+一边等 GPU 一边收输入 —— 一手法。
+
+### 场景四：执行与采样分离
+
+non_block=True 立刻返回 Future —— 一拆分。
+
+### 场景五：prefill 饿死 decode
+
+放任 prefill 无限优先会饿死已开始的 decode —— 一问题。
+
+### 场景六：延迟不可预测
+
+用间隔不用配额 —— 一代价。
+
+### 场景七：DP 要对齐决策
+
+多 rank 各有核心 —— 一形态。
+
+### 场景八：关停显式建模
+
+走关停路径还能共存正常路径 —— 一理由。
+
+### 场景九：批形态稳定换公平
+
+简单规则换稳定性 —— 一取舍。
+
+### 场景十：四套缓存代价不同
+
+前缀缓存最贵 —— 一区别。
+
+### 场景十一：模型越小收益越大
+
+GPU 等待占比越高 —— 一观察。
+
+### 场景十二：等待逻辑与调度耦合
+
+一边等结果一边收新请求 —— 一代价。
+
+## 数据结构长什么样
+
+### EngineCore
+
+step() 返回 (outputs, model_executed)；has_requests()、_should_throttle_prefills()、_wait_for_output()、_process_aborts_queue()。
+
+### EngineCoreOutputs
+
+每步产出的分派结果 —— 按请求 ID 组织的输出集合。
+
+### EngineShutdownState
+
+关停状态机：等请求、释放显存、收子进程、退分布式组。
+
+### 四套缓存入口
+
+reset_mm_cache / reset_prefix_cache / reset_encoder_cache / _finish_pause(clear_cache, reset_connector)。
+
+### 为什么有 step 的签名
+
+tuple[dict[int, EngineCoreOutputs], bool] —— 一返回值。
+
+### 为什么有 model_executed
+
+告诉调用方「模型到底跑了没有」 —— 一布尔。
+
+### 为什么有 _wait_for_output
+
+等结果同时处理输入 —— 一方法。
+
+### 为什么有 has_requests
+
+有无请求 —— 一判断。
+
+### 为什么有 num_executed_steps
+
+步数 —— 一计数。
+
+### 为什么有 log_error_detail
+
+错误细节 —— 一上下文。
+
+### 为什么有 _handle_inputs_while_waiting
+
+等时收输入 —— 一方法。
+
+### 为什么有 throttle
+
+限流 —— 一方法。
+
+### 为什么有 aborts queue
+
+取消队列 —— 一队列。
+
+### 为什么有 scheduler
+
+调度器 —— 一对象。
+
+### 为什么有 model_executor
+
+执行器 —— 一对象。
+
+### 为什么有 logits
+
+结果 —— 一对象。
+
+### 为什么有 EngineCoreActorMixin
+
+MoE actor —— 一混入。
+
+### 为什么有 DPMoEEngineCoreActor
+
+DP MoE —— 一对象。
+
+### 为什么有 EngineCoreProc
+
+进程形态 —— 一对象。
+
+### 为什么有 DPEngineCoreProc
+
+DP 进程形态 —— 一对象。
+
+### 为什么有 shutdown state
+
+关停 —— 一状态。
+
+### 为什么有 include cache
+
+缓存 —— 一标志。
+
+### 为什么有 outputs 字典
+
+按请求 ID 组织 —— 一结构。
+
+### 为什么有 EngineCoreOutput
+
+输出 —— 一对象。
+
+### 为什么有 finished
+
+完成 —— 一标志。
+
+### 为什么有 kv cache
+
+缓存 —— 一资源。
+
+### 为什么有 block
+
+块 —— 一对象。
+
+### 为什么有 prefix
+
+前缀 —— 一值。
+
+### 为什么有 async
+
+异步 —— 一性质。
+
+### 为什么有 future
+
+未来 —— 一对象。
+
+### 为什么有 wait
+
+等待 —— 一动作。
+
+### 为什么有 non block
+
+非阻塞 —— 一标志。
+
+### 为什么有 interval
+
+间隔 —— 一值。
+
+### 为什么有 mod
+
+取模 —— 一运算。
+
+### 为什么有 _reset_caches
+
+重置 —— 一方法。
+
+### 为什么有 reset_mm_cache
+
+多模态 —— 一方法。
+
+### 为什么有 reset_encoder_cache
+
+编码器 —— 一方法。
+
+### 为什么有 reset_prefix_cache
+
+前缀 —— 一方法。
+
+### 为什么有 _finish_pause
+
+暂停 —— 一方法。
+
+### 为什么有 clear_cache 参数
+
+清缓存 —— 一参数。
+
+### 为什么有 reset_connector 参数
+
+连接器 —— 一参数。
+
+### 为什么有 KV 块
+
+块 —— 一对象。
+
+### 为什么有 prefix hash
+
+哈希 —— 一值。
+
+### 为什么有 request id
+
+请求 —— 一值。
+
+
+### 为什么有 throttle interval
+
+间隔 —— 一值。
+
+### 为什么有 oldest batch
+
+最老批次 —— 一值。
+
+### 为什么有 free slot
+
+空闲槽 —— 一值。
+
+### 为什么有 OF 的值
+
+等待 —— 一动作。
+
+### 为什么有 DP rank
+
+rank —— 一值。
+
+### 为什么有 actor mixin
+
+混入 —— 一对象。
+
+### 为什么有 ppl
+
+流水线 —— 一值。
+
+### 为什么有 vpp
+
+虚拟流水 —— 一值。
+
+### 为什么有 error detail
+
+错误 —— 一值。
+
+### 为什么有 context manager
+
+上下文 —— 一对象。
+
+### 为什么有 perf
+
+性能 —— 一值。
+
+### 为什么有 metrics
+
+指标 —— 一对象。
+
+
+### 为什么有 negative steps
+
+步数 —— 一值。
+
+### 为什么有 should throttle
+
+判断 —— 一方法。
+
+### 为什么有 get_grammar_bitmask
+
+位掩码 —— 一方法。
+
+### 为什么有 handle inputs
+
+处理 —— 一方法。
+
+### 为什么有 abort queue
+
+队列 —— 一对象。
+
+### 为什么有 step 循环
+
+循环 —— 一动作。
+
+## 一次操作里数据怎么变
+
+### 一次 一次 step
+
+排批 → execute_model(non_block=True) → get_grammar_bitmask → 等输出（同时处理输入）→ 处理 abort → update_from_output。
+
+### 一次 一次 sample_tokens
+
+model_output is None 时走独立路径 —— 采样成为一个可单独触发的动作。
+
+### 一次 一次取消
+
+_process_aborts_queue 在 update_from_output 之前 —— 先处理取消再处理输出。
+
+### 一次 一次限流
+
+_should_throttle_prefills 判 interval > 1 and num_executed_steps % interval != 0。
+
+### 一次 一次有请求否
+
+has_requests —— 一判断。
+
+### 一次 一次排批
+
+schedule —— 一动作。
+
+### 一次 一次起执行
+
+execute_model —— 一动作。
+
+### 一次 一次取位掩码
+
+get_grammar_bitmask —— 一动作。
+
+### 一次 一次等输出
+
+_wait_for_output —— 一动作。
+
+### 一次 一次分派
+
+update_from_output —— 一动作。
+
+### 一次 一次预填充
+
+prefill —— 一阶段。
+
+### 一次 一次解码
+
+decode —— 一阶段。
+
+### 一次 一次grammar
+
+语法 —— 一动作。
+
+### 一次 一次限制
+
+限流 —— 一动作。
+
+### 一次 一次清缓存
+
+清 —— 一动作。
+
+### 一次 一次关停
+
+关停 —— 一动作。
+
+### 一次 一次摘请求
+
+摘 —— 一动作。
+
+### 一次 一次还 cache
+
+还 —— 一动作。
+
+### 一次 一次分派
+
+分派 —— 一动作。
+
+### 一次 一次等待
+
+等 —— 一动作。
+
+### 一次 一次唤醒
+
+唤醒 —— 一动作。
+
+### 一次 一次返回
+
+返回 —— 一动作。
+
+### 一次 一次看是否有请求
+
+看 —— 一动作。
+
+### 一次 一次建调度输出
+
+建 —— 一动作。
+
+### 一次 一次记步数
+
+记 —— 一动作。
+
+### 一次 一次提交异步
+
+提交 —— 一动作。
+
+### 一次 一次拿位掩码
+
+拿 —— 一动作。
+
+### 一次 一次等结果
+
+等 —— 一动作。
+
+### 一次 一次处理 aborts
+
+处理 —— 一动作。
+
+### 一次 一次更新输出
+
+更新 —— 一动作。
+
+### 一次 一次释放 KV
+
+释放 —— 一动作。
+
+### 一次 一次发出
+
+发出 —— 一动作。
+
+### 一次 一次结束
+
+结束 —— 一动作。
+
+### 一次 一次复位
+
+复位 —— 一动作。
+
+
+### 一次 一次拿 token
+
+拿 —— 一动作。
+
+### 一次 一次出分派
+
+出 —— 一动作。
+
+### 一次 一次核数量
+
+核 —— 一动作。
+
+### 一次 一次定是否执行
+
+定 —— 一动作。
+
+### 一次 一次保序
+
+保序 —— 一动作。
+
+### 一次 一次调优先级
+
+调 —— 一动作。
+
+### 一次 一次更新状态
+
+更新 —— 一动作。
+
+### 一次 一次结束
+
+结束 —— 一动作。
+
+### 一次 一次回收
+
+回收 —— 一动作。
+
+### 一次 一次复位
+
+复位 —— 一动作。
+
+### 一次 一次停止
+
+停止 —— 一动作。
+
+### 一次 一次唤醒
+
+唤醒 —— 一动作。
+
+## 边界与常见误解
+
+- 不是「调用模型」：引擎核心本质是批内错峰请求的调度。
+- 不是执行完必须立刻采样：model_output is None 是独立路径。
+- 不是每步都允许 prefill：PP 下按间隔限流。
+- 不是所有等待都处理输入：_handle_inputs_while_waiting 基类返回 False。
+- 不是关停一个布尔量：EngineShutdownState 是状态机。
+
+- 不是采样总在模型内：可分离。
+- 不是位掩码可后算：要一起。
+- 不是关停零风险：有子进程与分布式组。
+- 不是限流公平：间隔表达。
+- 不是每步都跑模型：可能 model_output 为 None。
+
+- 不是所有请求同步：异步。
+- 不是每次都能等结果：有 Future。
+- 不是缓存只有一个：四套。
+- 不是取消无代价：要排序。
+- 不是调度器看得到未来：看不到。
+
+- 不是每批都同等大小：形状会变。
+- 不是限流即公平：不是。
+- 不是缓存可清两次：有代价。
+- 不是所有输出都立刻可见：分派后。
+- 不是清理不需要同步：要。
+
+- 不是取消可以晚处理：要先于输出。
+- 不是每步都限流：看 interval。
+- 不是 prefill 与 decode 同价：计算量不同。
+- 不是缓存共享无代价：内容哈希链。
+- 不是进程模型唯一：有 DP 形态。
