@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>a02-version-time-travel</title>
+<!-- viz: project=lancedb feature: a02-version-time-travel
+ source: rust/lancedb/src/table.rs#TableDelta
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">LANCEDB / FEATURE</div>
+<h1>a02-version-time-travel</h1>
+<p class="sub">a02-version-time-travel</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. 版本是用户可见的数据模型，不是实现细节",
+  "c": ["Every operation that modifies the table increases version", "As long as a version hasn't been deleted you can checkout that version to view the data at that point", "In addition, you can restore the version to replace the current table with a previous version —— table.rs 的 docstring", "版本不是内部实现细节，而是用户可见的数据模型", "把每次写入产生的版本变成可列举、可签出、可按时间戳定位、可恢复并可计算差异的一等公民", "三个操作构成时间旅行的骨架：checkout / restore / list_versions"],
+  "mid": "checkout 是只读语义的切换，不改最新版本的指向",
+  "foot": "restore 会把旧版本写成新的最新版本 —— 改写语义",
+  "n": "rust/lancedb/src/table.rs docstring"},
+ {"t": "2. checkout / restore / list_versions 三件套",
+  "c": ["checkout(version)：把当前句柄钉到指定版本，之后所有读操作都看到该版本的数据", "restore()：把当前签出的版本写成新的最新版本（源码注释：will overwrite the latest version of the table with a previous version）", "list_versions()：列出所有保留版本（每个 Version 带提交时间等元信息）", "checkout_as_of(timestamp) 调用 version_as_of(self.list_versions().await?, timestamp)", "从版本列表里挑出「提交时间不晚于 timestamp 的最高版本」，再 checkout(version)", "这是一条从时间维度到版本维度的映射 —— 「上周三的数据长什么样」成为可表达的查询"],
+  "mid": "时间到版本的映射 —— 这是时间旅行查询的全部逻辑",
+  "foot": "restore 会覆盖最新版本 —— 改写前要想清楚",
+  "n": "checkout / restore / list_versions / checkout_as_of"},
+ {"t": "3. tag 与 branch：可读名字与跟随语义",
+  "c": ["create_tag / delete_tag / update_tag 让人可读的名字指向版本", "create_branch(from, …) 从版本/tag/分支创建分支", "checkout_branch(name, version) 在「跟随分支最新」与「钉住分支某版本」之间切换", "源码注释：版本为 None 时跟踪分支最新且可写，Some(v) 时钉住版本", "分支上可写 —— 与 checkout 的只读语义不同", "tag 是可读名字，branch 是可演进的名字 —— 同一个「名字→版本」机制两种用法"],
+  "mid": "分支可写 vs checkout 只读 —— 两种钉住语义的差别",
+  "foot": "版本为 None 跟随分支最新；Some(v) 钉住某版本",
+  "n": "create_tag / create_branch / checkout_branch"},
+ {"t": "4. TableDelta：两个版本之间的差异对象",
+  "c": ["TableDelta 持 begin/end 两个钉住的 Dataset、begin_version/end_version、Lance 的 DatasetDelta 以及 Vec<Transaction>", "inserted_rows() / updated_rows() / upserted_rows() / deleted_row_ids() 输出行级变更流", "list_transactions() 输出事务序列", "checkout 在句柄层走 DatasetConsistencyWrapper.as_time_travel(target)：设 pinned_version 并替换 dataset，同时 query_snapshot 置 false", "as_latest() 反过来清除 pin，重新跟随分支最新；time_travel_version() 返回当前 pin 的版本号", "new_time_travel(dataset, interval) 用 dataset.version().version 直接 pin —— this pins without re-resolving"],
+  "mid": "差异对象是显式的 —— 不是让调用方自己 diff 两个快照",
+  "foot": "new_time_travel 不重新解析 —— dataset 必须已经在目标版本上",
+  "n": "TableDelta / from_visible_snapshot / as_time_travel"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
