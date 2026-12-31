@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Milvus DDL 回调注册：广播 WAL 的 ack 回调、三组锁与缓存失效</title>
+<!-- viz: project=milvus feature: d02-ddl-callbacks
+ source: internal/rootcoord/ddl_callbacks.go#RegisterDDLCallbacks
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">MILVUS / DDL / CALLBACKS</div>
+<h1>DDL 回调：广播到 WAL 等 ack，再执行本地副作用</h1>
+<p class="sub">ddl_callbacks.go 把 rootcoord 的 DDL ack 回调按资源族注册进 broadcaster，并提供按 RBAC、数据库、集合加锁广播、等待 schema drop 就绪、按缓存失效描述批量过期三组协调原语。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. DDL 走广播：回调挂 registry",
+  "c": ["RegisterDDLCallbacks(core *Core) 构造 DDLCallback{Core: core}",
+        "顺序调用 registerCollectionCallbacks、registerPartitionCallbacks、registerRBACCallbacks、registerDatabaseCallbacks、registerAliasCallbacks",
+        "另外注册 add/remove file resource 的 ack 回调"],
+  "mid": "根因：DDL 是消息广播到 WAL、等各通道 ack 后执行本地副作用",
+  "foot": "同一类 DDL 需要统一入口把回调挂到 registry 上",
+  "n": "internal/rootcoord/ddl_callbacks.go"},
+ {"t": "2. 谁注册了什么",
+  "c": ["RBAC 11 个：alter/drop user、alter/drop role、alter/drop user role、alter/drop privilege、alter/drop privilege group、restore RBAC",
+        "Database：create/alter/drop database；Alias：alter/drop alias；Partition：create/drop partition",
+        "Collection：create/alter/drop collection 与 truncate 两种回调（V2AckCallback 与 V2AckOnceCallback）"],
+  "mid": "V1 / V2 / AckOnce 命名直接对应消息版本与幂等语义",
+  "foot": "collection 级 DDL 只能用 collection 名本身、不能用别名",
+  "n": "registerRBACCallbacks 等"},
+ {"t": "3. 三个加锁 helper",
+  "c": ["startBroadcastWithRBACLock：message.NewExclusivePrivilegeResourceKey()",
+        "startBroadcastWithDatabaseLock：message.NewExclusiveDBNameResourceKey(dbName)",
+        "Core.startBroadcastWithCollectionLock：NewSharedDBNameResourceKey(dbName) 加 NewExclusiveCollectionNameResourceKey(dbName, collectionName)",
+        "startBroadcastWithAliasOrCollectionLock：先 GetCollectionByName 解析真实名字再加锁"],
+  "mid": "锁的层次由资源键表达：RBAC / 数据库 / 集合",
+  "foot": "别名入口先解析成真实名字再加锁",
+  "n": "ddl_callbacks.go"},
+ {"t": "4. 缓存失效与 schema drop 等待",
+  "c": ["CacheExpirationsGetter 是接口；expireCaches 还接受 *message.CacheExpirations 与 *ce.CacheExpirationsBuilder（调 Build()），否则 panic",
+        "expireCache：ts == 0 时先 tsoAllocator.GenerateTSO(1)，失败返回 failed to generate timestamp",
+        "目前只处理 *messagespb.CacheExpiration_LegacyProxyCollectionMetaCache，调用 ExpireMetaCache，其余类型忽略",
+        "waitUntilSchemaDropReady：balance.GetWithContext(ctx) 拿 balancer 再 WaitUntilSchemaDropReady"],
+  "mid": "waitUntilSchemaDropReady 用 cockroachdb errors 包装为 failed to wait until schema drop ready",
+  "foot": "回调的实际工作分文件：例如 broadcastDropCollectionV1 里 startBroadcastWithCollectionLock、defer broadcaster.Close()、MustBuildBroadcast、Broadcast",
+  "n": "expireCaches / waitUntilSchemaDropReady"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
