@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>a02-capacity-growth</title>
+<!-- viz: project=usearch feature: a02-capacity-growth
+ source: include/usearch/dense/ram_index.hpp#reserve
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">USEARCH / FEATURE</div>
+<h1>a02-capacity-growth</h1>
+<p class="sub">a02-capacity-growth</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. geometry_t 固定几何，旋钮全部独立成结构",
+  "c": ["geometry_t 只有两个字段：dimensions 与 connectivity", "注释：Vector dimensions and neighbor slots per node, fixed when a dense index is constructed —— 构造后不可变", "insert_config_t 只有一个 expansion_factor，注释 zeros mean 'derive from connectivity'，默认 twice the connectivity", "search_config_t 含 expansion_factor、synchronization、traversal、cache_bytes 四个字段", "refine_config_t 增加 memory_limit 与 cache_bytes；reshard_config_t 再包一层 refine 并加 shard_capacity、seed", "所有调优旋钮都单独成结构 —— 不是塞进一个巨型 config"],
+  "mid": "几何构造后不可变，旋钮各自独立 —— 突变与调参分家",
+  "foot": "search_config 的 synchronization 与 traversal 是优化开关",
+  "n": "geometry_t / insert_config_t / search_config_t"},
+ {"t": "2. 幂次分块增长：chunk_schedule<10, 23>",
+  "c": ["dense_ram_index_malloc 一节：Chunks grow through power-of-two sizes up to 2^23-row slabs, amortizing allocations between insertions instead of re-padding one huge matrix", "类内 using chunk_schedule_t = chunk_schedule<10, 23>; 正是这条策略的编码", "首块 2^10 = 1024 行，最大 2^23 = 8388608 行", "2^10~2^23 的幂次分块增长承载容量预留", "把一次大重新分配摊到多次小分配上 —— amortizing", "最大 slab 是 838 万行 —— 一个具体的上界"],
+  "mid": "幂次分块让扩容摊到多次 —— 而不是重填一个巨大的矩阵",
+  "foot": "chunk_schedule<10, 23> —— 上界就是 2^23 行",
+  "n": "dense_ram_index_malloc / chunk_schedule<10, 23>"},
+ {"t": "3. reserve：ceiling_nodes_ 与 last_allocated_id_ 的原子操作",
+  "c": ["reserve(reserve_capacity_t config) 的关键点：atomic_ref<std::size_t>(ceiling_nodes_).store_min(config.ceiling, relaxed)", "while (true)：total_nodes = capacity()；if (total_nodes >= config.capacity) return {total_nodes, success_k}", "claimed_entries = atomic_ref<node_id_t>(last_allocated_id_).load(acquire)", "ceiling_nodes_ 用 store_min —— 只降不升的上限", "last_allocated_id_ 用 acquire —— 读端的内存序保证", "reserve 是「预留容量」：设定上限，循环扩容到够用"],
+  "mid": "ceiling_nodes_ 用 store_min —— 上限只降不升",
+  "foot": "capacity() >= config.capacity 就返回 —— 循环的出口",
+  "n": "reserve / ceiling_nodes_ / last_allocated_id_"},
+ {"t": "4. immutable_k 与并发消原子",
+  "c": ["注释说 immutable_k or stronger - drops every atomic in the traversal when the caller certifies no concurrent mutators", "调用方承诺无并发修改者，遍历里就可以去掉所有原子操作", "synchronization 字段就是这个开关的入口", "并发保证由调用方提供 —— 库只负责利用", "这与「并发默认安全」是相反的取舍 —— 默认走带原子的路径", "几何固定 + 旋钮独立 + 幂次分块 —— 三件事拼出可预测的内存开销"],
+  "mid": "调用方承诺无并发修改者 —— 遍历里才能去掉原子",
+  "foot": "immutable_k 是优化开关，不是安全保证",
+  "n": "immutable_k / synchronization / traversal"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
