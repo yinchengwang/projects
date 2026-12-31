@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Kafka 消费者拉取与位点管理：三层拉取、三个状态机与两套位点</title>
+<!-- viz: project=kafka feature: d02-consumer-fetch
+ source: clients/src/main/java/org/apache/kafka/clients/consumer/internals/Fetcher.java#Fetcher
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">KAFKA / CONSUMER / FETCH</div>
+<h1>消费者拉取与位点管理：请求/缓冲/解析三层</h1>
+<p class="sub">Fetcher 按已分配分区向 broker 发 fetch 并解析成记录，ConsumerSubscriptionState 管订阅、分配与位点。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. 拉取分三层：请求、缓冲、解析",
+  "c": ["sendFetches 发请求、FetchBuffer 缓存已返回但未解析的响应、FetchCollector.collectFetch 按需解析",
+        "三层的价值在于「网络往返」与「记录消费」解耦 —— 应用调 poll() 时可以一次解析多条已缓存的记录",
+        "FetchBuffer 持有 private CompletedFetch nextInLineFetch（当前正在解析的那个）与一个队列（未解析的响应）",
+        "nextInLineFetch 单独提出来：一条响应可能包含多条记录，要跨多次 poll 才消费完 —— 解析到一半的批要能续上",
+        "collectFetch 里 final Queue<CompletedFetch> pausedCompletedFetches = new ArrayDeque<>() 收集属于暂停分区的响应，稍后放回"],
+  "mid": "网络层面拉得多提高吞吐，应用层面消费得少避免内存压力",
+  "foot": "暂停分区后不消费它的数据，但响应不会丢",
+  "n": "clients/.../consumer/internals/Fetcher.java"},
+ {"t": "2. rebalance 后清理缓冲是正确性问题",
+  "c": ["retainAll(partitions)：clearBufferedDataForUnassignedPartitions 调 fetchBuffer.retainAll(new HashSet<>(assignedPartitions))",
+        "把不属于自己的缓冲丢掉 —— 若不清理，会消费到不属于自己的数据",
+        "这是正确性问题，不是性能优化",
+        "initialize(completedFetch) 是「解析一个响应」的入口：把原始字节按协议解析成 CompletedFetch，fetchBuffer.setNextInLineFetch(...) 存回去",
+        "「初始化」这个命名表达的是「从字节到可迭代记录的转换」",
+        "sendFetches 按 broker 聚合：同 broker 的多个分区只在一次请求里问 —— 与生产者的按 broker 聚合批对称"],
+  "mid": "读写两侧都在减少网络往返",
+  "foot": "collectFetch 的处理：解析失败且整个响应都没解析出记录时才移除它；部分成功保留剩余部分继续试",
+  "n": "Fetcher.clearBufferedDataForUnassignedPartitions / FetchCollector.initialize"},
+ {"t": "3. 位点管理是三个状态机",
+  "c": ["subscribe(Set<String> topics) —— 订阅一组 topic（topic 级）",
+        "assignFromSubscribed(assignments) —— 把订阅结果转成具体分区分配（分区级）",
+        "position(tp, position) —— 记录某个分区读到哪了（位点级）",
+        "三级分离对应「我要什么 / 我分到什么 / 我读到哪」三个不同的问题",
+        "assignFromSubscribed 的注释特意区分它与另一个方法：note this is different from {@link #assignFromSubscribed(Collection)}",
+        "position(TopicPartition tp, FetchPosition position) 内部走 seekValidated(tp, new FetchPosition(offset)) —— 校验位点是否合法（不能小于 logStartOffset、不能是负数）"],
+  "mid": "名字像但语义不同的方法最容易误用 —— 注释在这里是必要的",
+  "foot": "FetchPosition 不只是一个偏移，还带 epoch —— KIP-320 的落地",
+  "n": "ConsumerSubscriptionState.subscribe / assignFromSubscribed / position"},
+ {"t": "4. 拉取路径、两套位点与越界 reset",
+  "c": ["poll() → sendFetches() 对每个有分配分区的 broker 构造 FetchRequest（带各分区的位点与 maxBytes）→ 响应进 FetchBuffer → collectFetch 取一条 → initialize → 逐条解析返回，位点随消费推进",
+        "位点推进有两套：position 是「本地读到哪」（每消费一条就更新，只在内存）；committed 是「提交到协调者的位点」（周期性或手动提交）",
+        "两者分离让「重复消费」成为可控行为 —— 崩溃后从未提交的位点重读，就是「至少一次」语义",
+        "位点越界：小于 logStartOffset 或超出 LEO → broker 返回 OFFSET_OUT_OF_RANGE → 客户端按 auto.offset.reset 重置到最早或最新",
+        "只记偏移无法区分「同一个偏移在不同 epoch 下是不同数据」—— 带 epoch 能检测失效并要求重新定位",
+        "nextInLineFetch 的续接是跨 poll 的：一次拉大批与小步消费不矛盾"],
+  "mid": "「至少一次」与「恰好一次」之间是提交与处理是否原子的差别",
+  "foot": "这是「消费者跟不上日志保留」时的兜底",
+  "n": "Fetcher.sendFetches / FetchPosition / auto.offset.reset"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>

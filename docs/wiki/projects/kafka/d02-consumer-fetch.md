@@ -3,13 +3,82 @@ project: kafka
 feature: consumer-fetch
 title: 消费者拉取与位点管理
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: clients/src/main/java/org/apache/kafka/clients/consumer/internals/Fetcher.java
     symbols: [Fetcher, collectFetch, sendFetches]
   - path: clients/src/main/java/org/apache/kafka/clients/consumer/internals/ConsumerSubscriptionState.java
     symbols: [ConsumerSubscriptionState, subscribe, assignFromSubscribed]
 ---
+
+<figure class="wiki-viz" data-viz="kafka-d02-consumer-fetch" data-kind="flow-chart" data-title="Kafka 消费者拉取与位点管理：三层拉取、三个状态机与两套位点"></figure>
+
+## 先讲个场景
+
+### 场景一：三层拉取
+
+sendFetches 发、FetchBuffer 缓存、FetchCollector 解析 —— 网络与消费解耦。
+
+### 场景二：一个响应跨多次 poll
+
+nextInLineFetch 单独提出来 —— 续接。
+
+### 场景三：rebalance 要清缓冲
+
+retainAll(new HashSet<>(assignedPartitions)) —— 正确性问题。
+
+### 场景四：位点是三个状态机
+
+subscribe / assignFromSubscribed / position —— 我要什么、我分到什么、我读到哪。
+
+### 场景五：sendFetches 按 broker 聚合
+
+同 broker 多个分区一次请求 —— 与生产者对称。
+
+### 场景六：两套位点
+
+position 与 committed —— 本地与提交。
+
+### 场景七：越界 reset
+
+OFFSET_OUT_OF_RANGE —— auto.offset.reset。
+
+### 场景八：解析异常策略
+
+部分成功就保留剩余 —— 不退整批。
+
+### 场景九：不涉及分配决策
+
+组内分配是 coordinator 的事 —— 一个边界。
+
+### 场景十：rebalance 协议不在它
+
+只管拉与位点 —— 一个分工。
+
+### 场景十一：epoch 变了位点或失效
+
+要重新定位 —— 一原因。
+
+### 场景十二：拉大批小步吃
+
+网络与消费解耦 —— 一好处。
+
+### 场景十三：越界就 reset
+
+继续读已删数据 —— 抱错。
+
+### 场景十四：提交位点是外化的
+
+可转移 —— 一性质。
+
+### 场景十五：一次只返若干
+
+小步返回 —— 一限制。
+
+### 场景十六：内存压力靠小步
+
+避免压力 —— 一好处。
+
 ## 一句话职责
 
 `Fetcher` 负责「按已分配的分区向 broker 发 fetch 请求、把返回的字节解析成可迭代的记录」；`ConsumerSubscriptionState` 负责「我订阅了哪些 topic、被分配了哪些分区、每个分区的消费位点在哪」。两者不涉及组内分配决策（那是 group coordinator），也不涉及 rebalance 协议本身。
@@ -86,3 +155,419 @@ refs:
 3. **rebalance 后的缓冲清理是正确性问题。** 主核若做分片迁移，同样要清理「已预取但不属于新分片」的数据，否则会读到不该读的。
 4. **本地位点与提交位点分离，是「至少一次」的实现基础。** 追求「恰好一次」需要把提交与处理原子化（事务或幂等）。**主核若做「断点续传」，同样要区分「处理到哪」与「确认到哪」**。
 5. **版本号（epoch）要跟着位点一起走。** 只记偏移无法区分「同一偏移在不同 epoch 下是不同数据」。**主核的 WAL 位置若也用于续读，同样应带「时间线 id」或「段 id」**。
+
+## 数据结构长什么样
+
+### FetchBuffer 与 nextInLineFetch
+
+private CompletedFetch nextInLineFetch + 一个队列（未解析响应）。
+
+### CompletedFetch
+
+一条已初始化响应 —— 含分区完整信息。
+
+### FetchPosition
+
+offset 加 epoch —— KIP-320 的落地。
+
+### pausedCompletedFetches
+
+final Queue<CompletedFetch> pausedCompletedFetches = new ArrayDeque<>() —— 暂停分区的响应暂存。
+
+### 为什么有三个层级
+
+请求、缓冲、解析 —— 三层。
+
+### 为什么 nextInLineFetch 要单独字段
+
+续接 —— 一个状态。
+
+### 为什么 FetchBuffer 用队列
+
+响应 —— 一队列。
+
+### 为什么 CompletedFetch 要含分区信息
+
+起来 —— 一结构。
+
+### 为什么位点带 epoch
+
+KIP-320 —— 一个字段。
+
+### 为什么 seekValidated 要校验
+
+合法性 —— 一个范围。
+
+### 为什么有 FetchBuffer
+
+未解析响应 —— 一缓冲。
+
+### 为什么有 FetchCollector
+
+解析器 —— 一对象。
+
+### 为什么有 ConsumerSubscriptionState
+
+订阅与位点 —— 一状态。
+
+### 为什么有 assignedPartitions
+
+已分配 —— 一集合。
+
+### 为什么有 topic 级订阅
+
+模式匹配 —— 一集合。
+
+### 为什么有 maxBytes
+
+单次读上限 —— 一值。
+
+### 为什么有 暂停的分区集合
+
+paused —— 一集合。
+
+### 为什么有 leaderEpoch
+
+判有效 —— 一值。
+
+### 为什么有 FetchRequest
+
+跨网络 —— 一对象。
+
+### 为什么有订阅模式
+
+patterns —— 一集合。
+
+### 为什么有 offset
+
+位置 —— 一值。
+
+### 为什么有 pausedCompletedFetches
+
+暂停响应 —— 一队列。
+
+### 为什么有 FetchPosition
+
+offset 与 epoch —— 一对值。
+
+### 为什么有 seekValidated
+
+校验 —— 一方法。
+
+### 为什么有 validate 范围
+
+合法 —— 一检查。
+
+### 为什么有 assignments
+
+分配 —— 一列表。
+
+### 为什么有 coordinator
+
+另层 —— 一组件。
+
+### 为什么有 FetchSession
+
+增量 —— 一会话。
+
+### 为什么有 FetchRequest.Builder
+
+构造 —— 一 builder。
+
+### 为什么有 maxBytes
+
+限制 —— 一值。
+
+### 为什么有 nextInLine
+
+续 —— 一状态。
+
+### 为什么有 parse 异常处理
+
+坏记录 —— 一策略。
+
+### 为什么有 buffer queue
+
+响应队列 —— 一结构。
+
+### 为什么按分区排队
+
+缓冲按 —— 一结构。
+
+### 为什么队列内部无序
+
+按到达 —— 一顺序。
+
+### 为什么有 FetchCollector
+
+解析 —— 一对象。
+
+### 为什么有 CompletedFetch
+
+解析后的结果 —— 一对象。
+
+### 为什么有 assignment 管理
+
+分配 —— 一集合。
+
+### 为什么有 position map
+
+每分区 —— 一映射。
+
+
+### 为什么位点是复合值
+
+offset 加 epoch —— 一个整体。
+
+### 为什么 FetchPosition 不在 buffer
+
+是位点非批 —— 一分类。
+
+### 为什么有 logStartOffset 校验
+
+越界判断 —— 一依据。
+
+### 为什么有 reset 策略
+
+自动纠正 —— 一策略。
+
+### 为什么订阅有 topic 级
+
+先订阅 —— 一分层。
+
+### 为什么分配是分区级
+
+后分配 —— 一分层。
+
+### 为什么位点是第三级
+
+最后读 —— 一分层。
+
+### 为什么三者顺序固定
+
+先订、再分、后读 —— 一链。
+
+
+### 为什么 FetchBuffer 要能 retainAll
+
+保留已分配 —— 一集合操作。
+
+### 为什么 completed 要可迭代
+
+逐条解析 —— 一接口。
+
+### 为什么批内有偏移
+
+定位 —— 一值。
+
+### 为什么 position 是 FetchPosition
+
+复合 —— 一对象。
+
+### 为什么校验用 seekValidated
+
+统一入口 —— 一方法。
+
+### 为什么缓冲按分区
+
+归属 —— 一映射。
+
+## 一次操作里数据怎么变
+
+### 一次 一次 poll
+
+sendFetches → 响应进 FetchBuffer → collectFetch → initialize → 逐条解析返回。
+
+### 一次 一次位点推进
+
+position 每消费一条更新；committed 周期性或手动提交。
+
+### 一次 一次越界
+
+OFFSET_OUT_OF_RANGE → 按 auto.offset.reset 重置到最早或最新。
+
+### 一次 一次解析异常
+
+整个响应都没解析出记录才移除 —— 部分成功保留剩余。
+
+### 一次 一次 buffer 为空
+
+FetchCollector 就等 —— 一状态。
+
+### 一次 一次响应到达
+
+进队列 —— 一步。
+
+### 一次 一次取一条
+
+collectFetch —— 一调用。
+
+### 一次 一次 initialize
+
+字节 → CompletedFetch —— 一转。
+
+### 一次 一次逐条解析
+
+返回记录 —— 一步。
+
+### 一次 一次位点随消费更新
+
+position 变 —— 一值。
+
+### 一次 一次批中取部分
+
+一次只返回若干 —— 一限制。
+
+### 一次 一次剩余留缓冲
+
+nextInLineFetch —— 一状态。
+
+### 一次 一次下次续读
+
+接着上次 —— 一动作。
+
+### 一次 一次位点越界
+
+reset —— 一动作。
+
+### 一次 一次提交
+
+committed —— 一值。
+
+### 一次 一次回退
+
+重新拉 —— 一分支。
+
+### 一次 一次消费每条
+
+位点 ++ —— 一动作。
+
+### 一次 一次轮询返回
+
+一批记录 —— 一结果。
+
+### 一次 一次 batch 边界
+
+批为单位 —— 一结构。
+
+### 一次 一次异常记录
+
+坏记录 —— 一情况。
+
+### 一次 一次retainAll
+
+清掉 —— 一动作。
+
+### 一次 一次恢复
+
+继续 —— 一动作。
+
+### 一次 一次检查范围
+
+- 小于 logStartOffset 或超 LEO —— 一错。
+
+### 一次 一次重置
+
+最早或最新 —— 二选一。
+
+### 一次 一次取批
+
+批 —— 一对象。
+
+### 一次 一次更新位置
+
+位置 —— 一值。
+
+### 一次 一次结束
+
+返回应用 —— 一步。
+
+### 一次 一次清空
+
+rebalance 时 —— 一动作。
+
+### 一次 一次收到位置
+
+返回位置 —— 一值。
+
+### 一次 一次检查合法
+
+在范围内 —— 一判断。
+
+### 一次 一次读完批
+
+消费完 —— 一动作。
+
+### 一次 一次释放批
+
+回收 —— 一动作。
+
+### 一次 一次 pending
+
+待处理 —— 一状态。
+
+### 一次 一次累计
+
+累计 —— 一值。
+
+
+### 一次 一次初始化后
+
+可解析 —— 一状态。
+
+### 一次 一次第一批读完
+
+留给下批 —— 一动作。
+
+### 一次 一次位置更新后
+
+可见性 —— 一动作。
+
+### 一次 一次再读合法
+
+继续 —— 一分支。
+
+### 一次 一次消费停止
+
+不再读 —— 一状态。
+
+### 一次 一次恢复读
+
+从位置 —— 一动作。
+
+## 边界与常见误解
+
+- 不是位点只有偏移：还带 epoch（KIP-320）。
+- 不是 rebalance 不用清缓冲：会读到不属于自己的。
+- 不是 position 等于 committed：一个本地一个提交。
+- 不是解析失败就丢整批：部分成功保留。
+- 不是暂停分区会丢响应：pausedCompletedFetches 暂存。
+- 不是 position 不校验：走 seekValidated。
+
+- 不是每次 poll 都等网络：有缓冲。
+- 不是缓冲不会脏：rebalance 要清。
+- 不是位点只有偏移：带 epoch。
+- 不是解析失败丢整批：部分保留。
+- 不是两套位点一样：本地与提交。
+
+- 不是上一批没取完就拿新：要先续。
+- 不是批一定小：可能上千条。
+- 不是选分区由 Fetcher：是 coordinator。
+- 不是 commit 自动：可手动。
+
+- 不是位点能任意设：要校验。
+- 不是消费就提交：先本地。
+- 不是 poll 必得数据：可能空。
+- 不是 pause 丢数据：会暂存。
+- 不是 epoch 无关紧要：影响有效性。
+
+- 不是数据已删还能读：越界报错。
+- 不是每次消费都写盘：只在内存。
+- 不是无 epoch 也能定位：有失效可能。
+- 不是缓冲永不错：要 retain。
+
+- 不是队列有序保证：按到达。
+- 不是每次拉满：maxBytes 限制。
+- 不是返回全部：只部分。
+- 不是位置越界可忽略：报错。
+- 不是按批读后自动提交。
