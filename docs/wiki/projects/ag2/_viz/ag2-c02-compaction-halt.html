@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>AG2 历史压缩与 Halt 终止：CompactStrategy、切点与 HaltCheckMiddleware</title>
+<!-- viz: project=ag2 feature: c02-compaction-halt
+ source: ag2/compact.py#CompactStrategy
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">AG2 / COMPACT / HALT</div>
+<h1>压缩与终止：历史太长与必须立刻停</h1>
+<p class="sub">CompactStrategy 在事件/令牌上限逼近时把历史压成更短的列表，HaltCheckMiddleware 在 HaltEvent 后短路本回合的模型调用。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. 压缩：尊重约束的操作",
+  "c": ["compact.py 模块 docstring：Compaction protects runtime stability. It is the constraint-respecting operation: triggered when measurable limits (event count, token count) are approached",
+        "Compaction removes. Aggregation creates. They are separate concerns.",
+        "CompactStrategy 是 Protocol，compact(events, context, store) -> list[BaseEvent] 三参数",
+        "store 用于 persisting dropped content，None 表示没配置 —— 丢弃的内容可以先持久化再丢"],
+  "mid": "压缩是删、聚合是造 —— 刻意分开，不混一个抽象",
+  "foot": "CompactTrigger 三字段：max_events / max_tokens / chars_per_token",
+  "n": "ag2/compact.py"},
+ {"t": "2. 两种策略与确定性触发",
+  "c": ["TailWindowCompact(target)：Keep the last N events. Drop the rest. Zero LLM cost. Simplest strategy.",
+        "SummarizeCompact(target, config)：Summarize old events into a CompactionSummary event, keep recent. Uses an LLM call. Costs one LLM call per compaction.",
+        "CompactTrigger：Compaction fires when ANY condition is exceeded —— 任一超限即触发，0 表示禁用",
+        "CompactionSummary(BaseEvent)：Synthetic event replacing a sequence of compacted events"],
+  "mid": "任何人超限就触发 —— 确定性条件",
+  "foot": "两种策略取向不同：一个零成本、一个 LLM 摘要",
+  "n": "TailWindowCompact / SummarizeCompact"},
+ {"t": "3. 切点：按语义计数、按因果对齐",
+  "c": ["_cut_for_target(events, target)：Index such that events[cut:] holds the last target conversational events",
+        "Interleaved telemetry rides along free (kept for UsageReport)；fewer than target conversational events → returns 0",
+        "cut = snap(events, cut) —— 把切点对齐到事件边界，避免把 ToolCallEvent 与它的 ToolResultEvent 拆开",
+        "CompactStrategy 的 docstring：Must preserve causal ordering of retained events.",
+        "store 非空时 EventLogWriter(store).persist_dropped(context.stream.id, dropped) —— 先落盘再丢"],
+  "mid": "只数对话类事件，遥测免费带走 —— 解耦语义计数与物理位置",
+  "foot": "切点必须在因果完整的位置 —— 不拆调用与结果",
+  "n": "_cut_for_target / snap"},
+ {"t": "4. 摘要压缩与 HaltCheckMiddleware",
+  "c": ["SummarizeCompact 额外一次 LLM 调用：ModelRequest.ensure_request([...]) + render_for_prompt 拼提示词",
+        "self._config.create() 得到客户端在一次性 MemoryStream() 上跑 —— The summarization call runs on a throwaway stream",
+        "UsageEvent(kind=compaction, model=..., provider=...) 回发到真实智能体流 —— 开销不丢",
+        "HaltCheckMiddleware 42 行：on_turn 里 context.stream.where(HaltEvent).subscribe(self._on_halt)，try/finally 保证 unsubscribe",
+        "on_llm_call 一旦 _halted 为真直接 return ModelResponse(message=ModelMessage(content=f\"HALTED: {self._halt_reason}\"))",
+        "docstring：Register after AssemblerMiddleware so a FATAL alert emitted by AlertPolicy stops the same model call"],
+  "mid": "HaltEvent：Emitted when a FATAL alert triggers execution halt —— Severity 四级 INFO/WARNING/CRITICAL/FATAL",
+  "foot": "注册顺序是隐式约束 —— 必须在 AssemblerMiddleware 之后",
+  "n": "HaltCheckMiddleware / events/alert.py"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
