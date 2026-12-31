@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>本地缓冲池：temp_buffers 与 per-backend 缓存</title>
+<!-- viz: project=postgres feature: a02-local-buffer-pool
+ source: src/backend/storage/buffer/localbuf.c#LocalBufferAlloc
+ kind: flow-chart
+ steps: 5 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">POSTGRES / LOCALBUF / TEMP</div>
+<h1>本地缓冲池：temp_buffers 与 per-backend 缓存</h1>
+<p class="sub">临时表不走共享缓冲池：每个后端有自己的一份描述符、映射表与 clock sweep 表针，pin 计数只活在进程里。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[{"t": "1. 本地缓冲：一套属于「我」的插槽", "c": ["LocalBufferAlloc(smgr, forkNum, blockNum, &foundPtr) 的注释：API is similar to bufmgr.c's BufferAlloc, except that we do not need to do any locking since this is all local", "每个后端有 NLocBuffer 个本地帧（由 temp_buffers 决定，默认 8*1024/8KB=8 个 8KB 页），外加一张本地哈希表 LocalBufHash", "本地 buffer 的编号是负的：BufferDescriptorGetBuffer 给出 -buf_id-1，与共享 buffer 的正编号区分开", "GetLocalBufferDescriptor(bufid) 直接下标取 LocalBufferDescriptors，没有共享内存、没有分区锁", "临时关系不走共享缓冲表：LocalBufferAlloc 不做 BufMappingPartitionLock 那一套", "唯一的取舍在注释里：We support only default access strategy (hence, usage_count is always advanced)"], "mid": "本地 buffer 编号是负的 —— -buf_id-1，一眼看出是哪个后端的临时页", "foot": "没有锁，因为这套数组只有本进程看得见", "n": "localbuf.c#LocalBufferAlloc"}, {"t": "2. 四个数组 + 一张哈希：本地缓冲的全部家当", "c": ["nLocBuffer = temp_buffers 换算出来的页数；LocalBufferDescriptors 是数组，元素是 BufferDesc", "LocalBufferBlockPointers 是页内存指针数组，LocalRefCount 是每个槽的本地 pin 计数（int32）", "LocalBufHash 是内存里的 HTAB，键是 BufferTag，值是 LocalBufferLookupEnt{BufferTag key; int id}", "LocalBufferLookupEnt 只存 tag 和 id —— 页内容不在这张表里", "LocalBufHdrGetBlock(bufHdr) = LocalBufferBlockPointers[-((bufHdr)->buf_id + 2)] —— 又一个下标算式", "NLocalPinnedBuffers 是「至少被 pin 过一次的槽位」的计数，用来算 pin 上限"], "mid": "LocalBufferLookupEnt 只存 tag 和 id —— 页内容在指针数组里，表只管「哪一个」", "foot": "LocalBufHdrGetBlock 的下标算式再一次说明本地缓冲的编号是负的", "n": "localbuf.c：LocalBufferDescriptor / LocalBufferBlockPointers / LocalRefCount / LocalBufHash"}, {"t": "3. 缺页：本地 clock sweep 与懒分配", "c": ["GetLocalVictimBuffer 里 trycounter = NLocBuffer，从 nextFreeLocalBufId 开始转圈，位次用完回到 0", "LocalRefCount[victim_bufid] == 0 才看它：usage_count 大于 0 就减一，为 0 才 PinLocalBuffer 占它", "如果这个槽被 pin 着（LocalRefCount 非 0），trycounter 减完之后报 could not find an unpinned local buffer", "LocalBufHdrGetBlock(bufHdr) == NULL 时懒分配，用 GetLocalBufferStorage 要一块 BLCKSZ 的内存", "脏的旧帧在改用前 FlushLocalBuffer(bufHdr, NULL) —— 本地页也要写回临时文件", "用完还要 InvalidateLocalBuffer(bufHdr, false) 把旧槽从本地哈希表里摘掉"], "mid": "本地也有 clock sweep，但省掉了原子 CAS：数组只有本进程看得见", "foot": "脏旧帧先 FlushLocalBuffer 再换标签 —— 本地缓冲不等于内存表", "n": "GetLocalVictimBuffer / FlushLocalBuffer / InvalidateLocalBuffer"}, {"t": "4. pin 与 unpin：LocalRefCount 就是全部", "c": ["PinLocalBuffer(buf_hdr, adjust_usagecount)：LocalRefCount 为 0 时 NLocalPinnedBuffers++ 并把 state 里的 refcount 加一", "pin 的第二次（本地计数非 0）只动 LocalRefCount，不动共享的 state", "返回值 buf_state & BM_VALID：调用方靠它知道这页内容是否已经在内存里", "UnpinLocalBufferNoOwner 在本地计数归零时 NLocalPinnedBuffers-- 并把 state 里的 refcount 减一", "check_temp_buffers：确实已经初始化后不能再改 temp_buffers，GUC 会拒绝", "AtEOXact_LocalBuffers / AtProcExit_LocalBuffers 只做 CheckForLocalBufferLeaks 的断言"], "mid": "本地计数管「本后端的 pin 数」，state 里的 refcount 管「还有没有人在用」", "foot": "temp_buffers 一经使用就不能再改 —— check_temp_buffers 直接拒绝", "n": "PinLocalBuffer / UnpinLocalBufferNoOwner / check_temp_buffers"}, {"t": "5. 写回：FlushLocalBuffer 不做 WAL", "c": ["FlushLocalBuffer 从 StartLocalBufferIO 开始；!= BUFFER_IO_READY_FOR_IO 就直接 elog ERROR", "reln 为空时 smgropen(..., MyProcNumber) —— 本地缓冲按进程号开 smgr", "PageSetChecksum(localpage, bufHdr->tag.blockNum) 后 smgrwrite 写出", "统计是 IOOBJECT_TEMP_RELATION / IOCONTEXT_NORMAL / IOOP_WRITE，不是 shared_blks_written 而是 local_blks_written", "TerminateLocalBufferIO(bufHdr, true, 0, false) 清 BM_DIRTY 并结束", "全程没有 XLogFlush，也没有 StartSharedBufferIO 的那套 retry"], "mid": "本地写回没有 XLogFlush：临时关系不写 WAL，日志上就没有可追的 LSN", "foot": "统计走 local_blks_written，与共享写的 shared_blks_written 分开", "n": "FlushLocalBuffer / StartLocalBufferIO / TerminateLocalBufferIO / local_blks_written"}];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
