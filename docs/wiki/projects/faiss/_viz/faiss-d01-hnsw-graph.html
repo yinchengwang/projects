@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Faiss HNSW 分层可导航小世界图：offsets/neighbors、随机层数与束搜索</title>
+<!-- viz: project=faiss feature: d01-hnsw-graph
+ source: faiss/impl/HNSW.cpp#HNSW::search_level_0
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">FAISS / HNSW / GRAPH</div>
+<h1>HNSW：多层近邻图，从入口点贪心跳到最近邻</h1>
+<p class="sub">整个多层图压进 offsets 与 neighbors 两个数组；层数按几何分布随机采样；efConstruction 与 efSearch 分别管构建与查询的预算；shrink_neighbor_list 用启发式决定留哪些邻居。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. 多层图压进两个数组",
+  "c": ["nb_neighbors(layer_no) = cum_nneighbor_per_level[layer_no+1] - cum_nneighbor_per_level[layer_no]",
+        "neighbor_range(no, layer_no, &begin, &end) 用 offsets[no] + cum_nb_neighbors(layer_no) 定位一段",
+        "整个图就是 offsets[] 加 neighbors[] 两个连续数组，节点号是数组下标，没有指针"],
+  "mid": "上层稀疏连边跨度大负责接近，底层全节点负责精确定位",
+  "foot": "查询从最高层入口贪心下降，第 0 层做束搜索",
+  "n": "HNSW.cpp neighbor_range"},
+ {"t": "2. 层数来自随机采样",
+  "c": ["set_default_probas(M, levelMult=1/log(M))：proba = exp(-level/levelMult) * (1 - exp(-1/levelMult))，直到 proba < 1e-9",
+        "cum_nneighbor_per_level 第 0 层累计 M*2 个邻居，上层每层 M 个",
+        "random_level() 用 rng.rand_float() 落在哪层返回哪层 —— 几何分布；HNSW(int M) 固定 rng(12345)"],
+  "mid": "M 越大层数期望越小；固定种子让构建可复现",
+  "foot": "层数与 M 在构造期就定下",
+  "n": "HNSW.cpp set_default_probas"},
+ {"t": "3. 两个预算：efConstruction 与 efSearch",
+  "c": ["构建期：add_links_starting_from 在候选集里保留至多 efConstruction 个更近邻",
+        "查询期：efSearch 是束宽，可被 SearchParametersHNSW 的 hnsw_params->efSearch 覆盖",
+        "greedy_update_nearest 用 distances_batch_4 一次算 4 个距离"],
+  "mid": "构建期固化结构，查询期可调预算",
+  "foot": "批量距离计算是 HNSW 构建的性能关键",
+  "n": "IndexHNSW.cpp / HNSW.cpp"},
+ {"t": "4. shrink_neighbor_list 的启发式",
+  "c": ["从近到远枚举候选，只有不存在「更靠近 v1 的已保留邻居」才留下它",
+        "若 Comp::cmp(dist_v1_q, dist_v1_v2) 成立（v2 比查询点更近 v1）则 v1 冗余",
+        "keep_max_size_level0 保证第 0 层邻居数不少于 2*M —— 为 GpuIndexCagra::copyFrom 互操作保留的下界",
+        "prune_headroom = max_size - max_size * clamp(headroom, 0, 0.5)"],
+  "mid": "候选集由 MinimaxHeapT 维护：candidates 按距离最小 pop_min，results 存前 ef 个",
+  "foot": "裁剪留余量，而不是裁到正好",
+  "n": "HNSW.cpp shrink_neighbor_list"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
