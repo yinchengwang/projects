@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>b02-filtered-search</title>
+<!-- viz: project=diskann feature: b02-filtered-search
+ source: diskann-label-filter/src/parser/query_parser.rs#parse_query_filter
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">DISKANN / FEATURE</div>
+<h1>b02-filtered-search</h1>
+<p class="sub">b02-filtered-search</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. 标签过滤三段：谓词解析、倒排索引、搜索时过滤",
+  "c": ["diskann-label-filter 把标签过滤拆成三段：谓词解析（parser/query_parser.rs）、倒排索引（kv_index/ + stores/bftree_store.rs）、搜索时过滤（inline_beta_search/）", "parse_query_filter(filter: &Value) 把 JSON 对象转成 ASTExpr，支持 $and / $or / $not 与比较操作（CompareOp），多字段隐式 AND", "ALLOWED_DEPTH_LIMIT = 2 硬限制嵌套深度，超深直接返回 QueryFilterError::NestingTooDeep { max_depth }", "把不可控的谓词复杂度挡在解析阶段", "get_value_by_path 用点号路径（如 specs.cpu）从嵌套 JSON 取值，遇到非对象返回 None", "QueryFilterError 区分 UnsupportedLogicalOperator / UnsupportedComparisonOperator / InvalidValueType / ParseFailure —— 错误消息可定位到具体算子"],
+  "mid": "深度上限 2 —— 把不可控的谓词复杂度挡在解析阶段",
+  "foot": "错误消息可定位到具体算子 —— 不是一句 parse failed",
+  "n": "diskann-label-filter / parse_query_filter / ALLOWED_DEPTH_LIMIT=2"},
+ {"t": "2. 倒排索引的 KV 化：posting list + 反向映射",
+  "c": ["GenericIndex::insert 对每个 (field, value) 调 KeyCodec::encode_field_value_key，取回该 key 的 PostingList，插入 doc_id 后序列化写回 KvStore", "同时写一条 reverse_key(doc_id) → 所有 key 列表的反向映射", "delete 时据此逐条从 posting list 移除；空 posting list 直接 del(key)", "这是标准倒排索引的 KV 化实现 —— 上层只依赖 KvStore / PostingList / KeyCodec 三个 trait，后端可替换", "bftree_store.rs 是默认的 KV 实现", "反向映射让删除无需扫描全部 posting list"],
+  "mid": "反向映射让删除不必扫描全部 posting list",
+  "foot": "空 posting list 直接删 key —— 不留空壳",
+  "n": "GenericIndex / PostingList / KeyCodec / reverse_key"},
+ {"t": "3. inline beta：把匹配的候选距离乘 0.5",
+  "c": ["InlineBetaStrategy 包装任意 SearchStrategy，把 inner accessor 包成 EncodedDocumentAccessor", "InlineBetaComputer::apply：谓词匹配就把距离乘 beta_value（默认 FILTER_BETA = 0.5），不匹配保持原距离", "谓词求值失败时 tracing::warn! 后按「未指定谓词」处理", "inline beta 让图搜索中直接偏向匹配过滤条件的候选 —— 不是先全搜再过滤", "另一条路是后处理过滤：FilterResults 对候选逐个求谓词、只转发匹配者", "inline 更省但可能漏；后处理更稳但要先搜够多"],
+  "mid": "inline beta 让图搜索直接偏向匹配的候选 —— 不是先全搜再过滤",
+  "foot": "默认 beta 0.5 —— 匹配者距离减半",
+  "n": "InlineBetaStrategy / InlineBetaComputer / FILTER_BETA=0.5 / FilterResults"},
+ {"t": "4. ASTLabelIdMapper：把谓词映射到整数 ID",
+  "c": ["ASTLabelIdMapper 实现 ASTVisitor，把 ASTExpr 转成 ASTIdExpr<u64>", "对不使用关系运算符（< <= > >=）的谓词子集，可以把属性映射到唯一 ID —— 搜索时比较数字而不是「字段名+值」组合", "属性→ID 的映射由 RoaringAttributeStore 在插入时维护、AttributeEncoder 在搜索时读取（Arc<RwLock<AttributeEncoder>>）", "查询里有、数据集里没有的属性，返回 ANNError::message：{field}+{op} present in the query does not exist in the dataset", "不匹配不是静默空结果，而是显式错误", "整数比较比字符串组合比较快 —— 代价是只适用于等值子集"],
+  "mid": "不匹配是显式错误 —— 不是静默空结果",
+  "foot": "搜索时比较数字而不是字符串组合",
+  "n": "ASTLabelIdMapper / RoaringAttributeStore / AttributeEncoder"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
