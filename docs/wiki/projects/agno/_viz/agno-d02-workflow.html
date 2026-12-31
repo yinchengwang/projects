@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Agno 工作流编排：Workflow、Step 包装与暂停续跑</title>
+<!-- viz: project=agno feature: d02-workflow
+ source: libs/agno/agno/workflow/workflow.py#Workflow
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">AGNO / WORKFLOW / STEPS</div>
+<h1>工作流编排：步骤链、HITL 暂停与续跑</h1>
+<p class="sub">把若干 Step 串成可暂停、可续跑、可持久化的流程，每步可包装 Agent、Team、函数甚至嵌套 Workflow。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. Workflow：步骤链的拥有者",
+  "c": ["workflow/workflow.py（12165 行）—— 步骤链的拥有者",
+        "steps 可以是列表，也可以是一个 callable（callable 时走自定义执行器）",
+        "as_tool 让整个工作流变成一个工具；store_executor_outputs / session_state / media_storage 控制执行细节",
+        "每步可包装 Agent、Team、函数甚至嵌套 Workflow"],
+  "mid": "Workflow 是真正的编排层 —— Agent/Team/函数只是可插拔单元",
+  "foot": "initialize_workflow / _execute 是入口与同步执行器",
+  "n": "libs/agno/agno/workflow/workflow.py"},
+ {"t": "2. _execute：两条大路",
+  "c": ["先把 workflow_run_response.status 设为 running",
+        "steps 是 callable：检查 iscoroutinefunction / isasyncgenfunction —— 同步路径遇到异步函数直接 ValueError(Cannot use async function with synchronous execution)",
+        "生成器函数则逐块消费、拼 content",
+        "steps 是列表：for i, step in enumerate(self.steps)，每步前 raise_if_cancelled",
+        "_create_step_input 构造带前序输出的 StepInput；检查 HITL（step_pause_status），必要时 apply_pause_state + save_paused_session 并 return"],
+  "mid": "暂停即落盘 —— 长流程抗中断，代价是每次暂停写一次 session",
+  "foot": "docstring：Execute a specific pipeline by name synchronously",
+  "n": "Workflow._execute"},
+ {"t": "3. Step：单步的通用包装",
+  "c": ["workflow/step.py（3874 行）—— 单步的通用包装",
+        "_executor_type 区分 function / agent / team / workflow 等",
+        "Step.execute 返回 StepOutput，支持 execute_stream / aexecute / aexecute_stream 四种形态",
+        "run_context = copy(run_context) —— 注释：Shallow-copy run_context so options resolved here don't leak into the next step",
+        "session_state 有意共享引用；嵌套工作流的 session_state 参数用 deepcopy —— 同一流程内共享、跨流程隔离"],
+  "mid": "浅拷贝 context + 深拷贝跨流程 state —— 精确划定隔离边界，避免全局深拷贝的性能损耗",
+  "foot": "_execute_nested_workflow 与 _create_executor_step_requirement（HITL 需求）",
+  "n": "libs/agno/agno/workflow/step.py"},
+ {"t": "4. 错误策略、HITL 与媒体流",
+  "c": ["except Exception as step_error 分支按 _step_on_error / _check_failed_step / _record_failed_step 处理",
+        "UnresolvableCallableError 单独重抛 —— 注释：skipping would silently complete a run that could not do its work",
+        "Router 步骤除普通 pause 检查外还调 step_pause_status(..., for_route_selection=True) —— 检查路由选择确认",
+        "暂停时 apply_pause_state 记录当前步骤索引与已收集输出，save_paused_session 落盘，等 continue_run",
+        "_execute 维护 shared_images/videos/audio/files 与 output_* 两组列表；_record_input_media 记录输入媒体",
+        "Step.execute 用 _rehydrate_step_input_media 与 _resolve_media_storage 处理媒体重载"],
+  "mid": "失败策略显式（重试 / 跳过 / 中止）—— 别静默完成",
+  "foot": "暂停点覆盖步骤与路由 —— HITL 不只管执行",
+  "n": "_step_on_error / apply_pause_state"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
