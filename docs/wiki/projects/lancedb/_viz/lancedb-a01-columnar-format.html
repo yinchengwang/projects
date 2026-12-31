@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>a01-columnar-format</title>
+<!-- viz: project=lancedb feature: a01-columnar-format
+ source: rust/lancedb/src/table.rs#DatasetConsistencyWrapper
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">LANCEDB / FEATURE</div>
+<h1>a01-columnar-format</h1>
+<p class="sub">a01-columnar-format</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. 表是一串版本化快照，不是可变的文件",
+  "c": ["LanceDB 的表不是「一个可变文件」，而是一串版本化的数据集快照", "每次写入都会产生新的 manifest，manifest 里记录 schema、fragments（分片）、indices 与统计信息", "查询与写入并不直接持有 Dataset，而是持有 DatasetConsistencyWrapper —— 一个可廉价克隆的句柄", "源码注释：This can be cloned cheaply. Callers get an Arc<Dataset> from get() and call update() after writes to store the new version", "包装器内部是 Arc<Mutex<DatasetState>>", "让上层读写不必关心 manifest 的刷新时机 —— 句柄包起了刷新策略"],
+  "mid": "句柄包起了刷新时机 —— 调用方不必想「manifest 什么时候刷」",
+  "foot": "DatasetConsistencyWrapper 可廉价克隆 —— 多个调用方各持一份",
+  "n": "lance 数据集 / DatasetConsistencyWrapper"},
+ {"t": "2. DatasetState 五个关键字段",
+  "c": ["dataset: Arc<Dataset>：当前看到的数据集版本", "tracking_branch: Option<String>：句柄跟随的分支，与钉住的快照分支独立", "tracking_branch_identifier: Arc<OnceCell<refs::BranchIdentifier>>：在时光旅行替换 dataset 之前捕获的分支身份", "pinned_version: Option<u64>：Some(v) 表示钉在版本 v，None 表示跟随最新", "query_snapshot: bool：区分用户可见的时间旅行与内部只读查询快照", "五个字段各管一件事：版本、分支、分支身份、钉住与否、快照用途"],
+  "mid": "pinned_version 与 tracking_branch 独立 —— 钉住版本还能继续跟踪分支",
+  "foot": "query_snapshot 区分用户可见的时间旅行与内部只读快照",
+  "n": "DatasetState / pinned_version / query_snapshot"},
+ {"t": "3. ConsistencyMode 三档：Lazy / Strong / Eventual",
+  "c": ["new_latest(dataset, read_consistency_interval) 按入参选择一致性策略", "None → Lazy：读时直接返回缓存的 dataset，不主动检查新版本", "Some(0) → Strong：每次 get() 都 refresh_latest", "Some(d>0) → Eventual(BackgroundCache)：TTL 内直接返回缓存，d 到期后后台刷新", "源码把窗口写成 refresh_window = min(3s, TTL/4)", "注释里的表：t < TTL - refresh_window 直接返回；t < TTL 后台刷新并返回；t >= TTL 同步刷新"],
+  "mid": "把一致性策略做成句柄状态，而不是调用参数 —— 同一张表上可各持一种策略",
+  "foot": "refresh_window = min(3s, TTL/4) —— 窗口取 TTL 的四分之一，封顶 3 秒",
+  "n": "ConsistencyMode / new_latest / refresh_latest"},
+ {"t": "4. 一致性策略放在句柄里的后果",
+  "c": ["同一张表的不同调用方可以各持一个不同策略的句柄，互不干扰", "策略是句柄的创建参数，不是每次调用的参数 —— 调用签名更干净", "Strong 每次 get() 都 refresh_latest —— 最贵但最新", "Lazy 不主动检查新版本 —— 最快但可能看到旧数据", "Eventual 用 refresh_window 做后台预刷新，把同步点摊平", "这是「把策略做成对象状态」的设计 —— 而不是「把策略做成方法参数」"],
+  "mid": "把一致性策略做成句柄状态 —— 不同调用方看到不同的新鲜度",
+  "foot": "Strong 最贵但最新，Lazy 最快但可能旧 —— 三档就是这三个取舍",
+  "n": "new_latest 的三条分支 / get 与 update"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
