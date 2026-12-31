@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>AG2 类型化事件流与条件订阅：MemoryStream、条件与收件箱</title>
+<!-- viz: project=ag2 feature: a02-event-stream
+ source: ag2/stream.py#MemoryStream
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">AG2 / STREAM / EVENT BUS</div>
+<h1>类型化事件流：订阅、条件与快照投递</h1>
+<p class="sub">所有智能体循环内的通信都以 BaseEvent 发布，MemoryStream 按注册顺序分发并支持条件过滤与 sub_scope 临时订阅。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. Stream 是事件总线协议",
+  "c": ["AGENTS.md：all agent-loop communication flows through the Stream as typed events",
+        "ag2/context.py 里的 Stream Protocol 定义统一契约：history、pending_messages、send、enqueue、spawn_background、where、join、subscribe、unsubscribe、sub_scope、get",
+        "MemoryStream 是内存实现，SubStream 是带条件的视图（共享父流 history）",
+        "不是回调式框架 —— 是事件驱动框架"],
+  "mid": "订阅生命周期绑定到执行作用域 —— 与 a01 的 AsyncExitStack 同一套资源管理风格",
+  "foot": "Stream 注释：Every event sent on this stream, and the storage backing them",
+  "n": "ag2/stream.py"},
+ {"t": "2. 订阅两类：interrupters 先于普通订阅",
+  "c": ["MemoryStream.subscribe(func, interrupt=False, condition=None, timeout=None, sync_to_thread=True)",
+        "订阅进 _subscribers 或 _interrupters 两个字典",
+        "send 先按注册顺序跑 _interrupters —— 任一返回假值就 return，事件不再下发",
+        "中断者可改写事件（返回新事件赋值 event = e），普通者只接收",
+        "delivery_of(event) 给出 validate 钩子，投递前逐订阅者校验"],
+  "mid": "这就是拦截/改写与观察的分层 —— 但注册顺序成为隐式契约",
+  "foot": "send 把 validate() 放在 condition 判断之前",
+  "n": "MemoryStream.subscribe / send"},
+ {"t": "3. BaseEvent：字段描述符与条件匹配",
+  "c": ["ag2/events/base.py 定义 Field 描述符（default_factory、__set__）",
+        "_ConditionMeta 元类让 EventType.field == value 生成 Condition",
+        "BaseEvent：source_event、to_dict / from_dict、__repr__ 截断",
+        "events/conditions.py 的 Condition 支持 & / | / ~ 组合",
+        "Stream.where(condition) 返回过滤视图 —— ToolExecutor 用 stream.where(ToolCallsEvent).sub_scope(...) 注册处理器"],
+  "mid": "事件是类型化的，过滤条件是声明式的",
+  "foot": "EventType.field == value 生成 Condition —— 元类的用法",
+  "n": "ag2/events/base.py"},
+ {"t": "4. 瞬态事件、收件箱与快照投递",
+  "c": ["__init__ 默认订阅 EventHandler(_FilteredStorage(storage).save_event)：除 persist_all=True 外，带 __transient__ 的事件不落历史",
+        "pending_messages 是跨 ask 存活的收件箱：enqueue() 只把 Input 归一后追加 ModelRequest(parts, origin=origin)，不通知任何人",
+        "Stream 协议注释：后台任务完成后入队的事件会由下一次 ask 合并进初始请求",
+        "send 对订阅者字典取 tuple(...) 快照 —— TODO：protected by copy",
+        "_InjectedCall(build_model(...)) 做依赖注入；timeout 覆盖依赖解析、处理与清理，超时抛 TimeoutError 并停止后续投递"],
+  "mid": "实时产物被最终产物取代，不该污染回放 —— 所以瞬态事件不落历史",
+  "foot": "异步结果不打断当前回合 —— 收件箱等下一次 ask",
+  "n": "MemoryStream.__init__ / enqueue / send"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
