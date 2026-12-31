@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>后端进程槽：PGPROC 的初始化、复用与退出</title>
+<!-- viz: project=postgres feature: a07-backend-proc-slots
+ source: src/backend/storage/lmgr/proc.c#InitProcess
+ kind: flow-chart
+ steps: 5 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">POSTGRES / PROC / PGPROC</div>
+<h1>后端进程槽：PGPROC 的初始化、复用与退出</h1>
+<p class="sub">PGPROC 的字段分组、五种空闲链表、初始化与重置、两阶段进入 ProcArray，以及退出时的清理。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[{"t": "1. 每个后端都有一个 PGPROC：共享进程状态槽", "c": ["PGPROC 在 src/include/storage/proc.h 里定义，开头 alignas(PG_CACHE_LINE_SIZE) —— 按缓存行对齐，避免伪共享", "第一组字段是 back 身份：pid、backendType、databaseId、roleId、tempNamespaceId、pgxactoff、statusFlags", "第二组是事务与快照：vxid（procNumber + lxid）、xid、xmin、subxidStatus、subxids", "第三组是进程间信号：procLatch、sem（每个后端只有一个信号量）", "还有等待状态：waitStatus、waitLock、waitLink、lwWaitMode、lwWaiting", "procgloballist / freeProcsLink 是这条记录挂在哪个空闲链表上 —— 五种池子按进程类型分"], "mid": "一个 PGPROC 就是「这个后端」在共享内存里的全部身份 —— 锁管理器、procarray、信号都从它出发", "foot": "alignas(PG_CACHE_LINE_SIZE) 写在结构体开头：别的后端会高频读它", "n": "src/include/storage/proc.h#PGPROC"}, {"t": "2. 五种空闲链表：按进程类型分池", "c": ["InitProcess 里选链表：AmAutoVacuumWorkerProcess() || AmSpecialWorkerProcess() → autovacFreeProcs", "AmBackgroundWorkerProcess() → bgworkerFreeProcs；AmWalSenderProcess() → walsenderFreeProcs；否则 → freeProcs", "遍历 ProcGlobal 的这条链表，拿 SpinLockAcquire(&ProcGlobal->freeProcsLock)，再 dlist_pop_head_node", "还顺手 set_spins_per_delay(ProcGlobal->spins_per_delay) —— 把全局的自旋重试估计拷进本地", "空了就 FATAL：walsender 报 exceeds max_wal_senders，其余报 sorry, too many clients already", "MyProcNumber = GetNumberFromPGProc(MyProc)，并 Assert(MyProc->procgloballist == procgloballist) 校验没归错池"], "mid": "槽位按进程类型分池 —— 后台工作者不会抢走普通后端的 PGPROC", "foot": "链表为空时的那条 FATAL 就是「连接太多」的真实出处", "n": "proc.c#InitProcess / ProcGlobal->freeProcs / GetNumberFromPGProc"}, {"t": "3. 清零与重置：复用的槽位不能带前任的残留", "c": ["InitProcess 把刚拿到的 PGPROC 逐项重置：waitStatus = PROC_WAIT_STATUS_OK、fpVXIDLock=false、xid/xmin=Invalid", "pid = MyProcPid；vxid.procNumber = MyProcNumber；vxid.lxid = InvalidLocalTransactionId", "waitLock = NULL；dlist_node_init(&MyProc->waitLink)；waitProcLock = NULL；waitStart 原子写 0", "还有 syncRepLinks、clogGroupMember*、procArrayGroupMember*、lwWaiting/lwWaitMode、pendingRecoveryConflicts", "OwnLatch(&MyProc->procLatch) 后 SwitchToSharedLatch() —— 进程的等待点从此指向共享内存", "PGSemaphoreReset(MyProc->sem)：复用到的信号量可能还留有上一任的计数"], "mid": "复用槽位的前提是全部重置 —— 尤其是信号量与 waitLink 这种「上一次等待的痕迹」", "foot": "OwnLatch 把等待点从进程本地切到共享内存里的那个 latch", "n": "proc.c#InitProcess / OwnLatch / PGSemaphoreReset"}, {"t": "4. 退出与第二阶段：ProcKill 与 ProcArrayAdd", "c": ["InitProcess 尾部 on_shmem_exit(ProcKill, 0) 登记退出清理：进程死时把槽位还回原链表", "InitDeadLockChecking() 在拿到 PGPROC 之后才做 —— 死锁检测需要持锁管理器分区锁", "InitLWLockAccess() 初始化本地 LWLock 状态；EXEC_BACKEND 下还要 AttachSharedMemoryStructs()", "InitProcessPhase2 单独成阶段：ProcArrayAdd(MyProc) 把 MyProc 加进共享的 PGPROC 数组", "并 on_shmem_exit(RemoveProcFromArray, 0)：退出时从 ProcArray 摘掉", "注释说为什么要分两阶段：没有 PGPROC 就不能拿 LWLock，而 EXEC_BACKEND 下 ProcArrayAdd 还要先 Attach"], "mid": "两阶段是为顺序：先有槽位才能拿 LWLock，再谈 ProcArray 可见", "foot": "InitDeadLockChecking 在 InitProcess 里就调了 —— 死锁检查依赖持锁", "n": "proc.c#InitProcess / InitProcessPhase2 / ProcKill"}, {"t": "5. 辅助进程：InitAuxiliaryProcess 是另一个入口", "c": ["InitAuxiliaryProcess 注释：让 bgwriter 一类进程有一个「足够真实」的 MyProc，以便等 LWLock", "它从 AuxiliaryProcs 里取，不是五种 freeProcs 链表", "不会加进 ProcArray、不参加 sinval 消息、也不分配 VXID —— 因为只有锁管理器锁的持有者才用得上 VXID", "注释里点名 Startup 进程：它确实用锁但从不按普通后端的方式等锁，也不读 sinval 队列", "InitAuxiliaryProcess 不做死锁检查设置", "AuxiliaryProcs 与普通 PGPROC 是分开的两个数组；InitProcess 与它互斥"], "mid": "辅助进程只需要「能等 LWLock」—— 所以它的 PGPROC 不进 ProcArray、不拿 VXID", "foot": "辅助进程的 PGPROC 来自 AuxiliaryProcs，不是 freeProcs", "n": "proc.c#InitAuxiliaryProcess / AuxiliaryProcs"}];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
