@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ClickHouse 分布式写入：分片取模、异步目录队列与线程池取消纪律</title>
+<!-- viz: project=clickhouse feature: e01-distributed-insert
+ source: src/Storages/Distributed/DistributedSink.h#DistributedSink
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">CLICKHOUSE / DISTRIBUTED / INSERT</div>
+<h1>分布式写入的分片选择与异步目录队列：把队列放进文件系统</h1>
+<p class="sub">把一条 INSERT 的每个 Block 按分片键切分后同步或异步送到远端分片；异步时先落本地目录，再由后台线程逐目录发送。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. 同步 vs 异步：一条 INSERT 的两种投递方式",
+  "c": ["If insert_sync_ is true, the write is synchronous. Uses insert_timeout_ if it is not zero.",
+        "Otherwise, the write is asynchronous - the data is first written to the local filesystem, and then sent to the remote servers.",
+        "异步：数据先落盘再发，写入调用方不必等网络 —— 进程崩溃不丢数据（数据还在目录里）",
+        "网络抖动只影响延迟、不影响持久性 —— 把队列放进文件系统，不需要外部队列系统就能获得至少一次投递",
+        "每分片一个目录，块按 Native 格式写成压缩文件；每目录一个线程，后台持续扫描并发送",
+        "「发送」不是一次 RPC 而是一个持久化的队列：数据已落本地磁盘，发送线程反复尝试直到成功"],
+  "mid": "「把队列放进文件系统」是经典做法 —— 代价是目录会堆积、需要去重",
+  "foot": "崩溃不丢、网络抖动不掉 —— 至少一次投递的语义来自磁盘",
+  "n": "src/Storages/Distributed/DistributedSink.h"},
+ {"t": "2. 分片键决定切分：按权重取模 + 列式 Selector",
+  "c": ["Sharding key is an arbitrary expression from the columns. For example, rand() or UserID.",
+        "When writing, the data block is split by the remainder of the division of the sharding key by the total weight of the shards",
+        "createSelector 用分片键表达式生成「行到分片」的映射；splitBlock 按列 cloneEmpty 再逐列赋值",
+        "列式切分必须按列 cut 而不是按行搬 —— 把 Selector 应用在每一列的连续内存上",
+        "insert_distributed_one_random_shard 打开且表没有分片键时，每个 Block 整个扔给一个随机分片 —— 不切分",
+        "只有一个分片时不需要切分（cluster->getShardsInfo().size() > 1 这个条件很重要）"],
+  "mid": "「我不在乎哪条数据去哪，只要均匀分布就行」—— 随机分片模式的语义",
+  "foot": "先 cloneEmpty 再按列填充 —— 每列一次 cut，而不是每行一次搬动",
+  "n": "DistributedSink.createSelector / splitBlock"},
+ {"t": "3. 写下去的三条路：本地快捷 / 远端目录 / 线程池",
+  "c": ["writeToLocal 走本地分片捷径：不出网络，直接建嵌套 pipeline 写进本机目标表",
+        "writeToShard 走远端：先把块写进以目标地址命名的目录 dir_names，再由后台线程送出",
+        "本地分片快捷路径是重要的性能与正确性优化：不需要 Native 序列化、不需要落临时文件、也不需要重试",
+        "initWritingJobs 在第一个块到达时才启动写任务（分片结构此时才确定），runWritingJob 返回 JobReplica，waitForJobs 在 onFinish 时等全部结束",
+        "cancelExecutors()：Cancels the executor of every writing job. Requires execution_mutex to be held",
+        "An executor may only be touched by the thread that owns it —— 取消变成置标志、由拥有者自己检查"],
+  "mid": "用标志位 + 拥有者轮询代替外部强杀 —— 避免「executor 正被使用却被另一线程销毁」的经典竞态",
+  "foot": "只在第一个块时检查延迟 —— distributed_background_insert_sleep_time 的语义",
+  "n": "DistributedSink.cpp / writeToLocal / writeToShard"},
+ {"t": "4. consume 入口：延迟检查 + 同步异步分叉 + 三条异步分支",
+  "c": ["consume(Chunk & chunk) 第一件事是延迟检查：只在 is_first_chunk 时调 delayInsertOrThrowIfNeeded",
+        "检查的回调同时看「本次写入是否被取消」与「查询是否被 KILL」，延迟期间用户取消能立刻生效",
+        "往本地分片写时跑在「KILL 不会取消」的嵌套管道里，用 CurrentThread::tryGetQueryContext() 兜底找回 query status",
+        "if (insert_sync) writeSync(ordinary_block); else writeAsync(ordinary_block);",
+        "writeAsync 三条路径：random_shard_insert → 随机分片；有分片键且多分片 → writeSplitAsync；否则 writeAsyncImpl",
+        "writeSplitAsync 直接 return 而不 ++inserted_blocks —— 切分后每片各自计数，不在这里算一次块"],
+  "mid": "延迟要整条 INSERT 一起延迟 —— 若每块都检查，一条大 INSERT 会被切成许多段，语义既不确定也不公平",
+  "foot": "insert_shard_id 是 1-based 而内部是 0-based —— 所以有那个 - 1",
+  "n": "DistributedSink.consume / writeAsync"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
