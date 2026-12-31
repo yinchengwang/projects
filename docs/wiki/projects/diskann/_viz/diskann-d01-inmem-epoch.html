@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>d01-inmem-epoch</title>
+<!-- viz: project=diskann feature: d01-inmem-epoch
+ source: diskann-inmem/src/epoch.rs#Registry
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">DISKANN / FEATURE</div>
+<h1>d01-inmem-epoch</h1>
+<p class="sub">d01-inmem-epoch</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. Representation trait：拥有邻接表与向量数据的内存图表示",
+  "c": ["diskann-inmem/src/lib.rs 把核心导出收敛为 Provider / Context / Strategy 三件套", "内部模块包括 epoch、freelist、neighbors、prefetch、tag 与 repr / store", "repr/mod.rs 定义 Representation trait：一个内存图表示「拥有邻接表与向量数据」，用 0..id_limit() 的 u32 ID 索引、capacity() 个可写槽位", "方法包含 retire(i)（retired ID 最终会被回收复用）、is_readable(i)、read_guard()（防止 ID 被回收的读保护）", "RepresentationConfig 把大结构的分配推迟到 build() —— Provider::new 可以先构造再分配", "服务于「先建索引对象后加载数据」的流程"],
+  "mid": "先构造对象再分配数据 —— 分配推迟到 build()",
+  "foot": "retire 让新读者不再通过安全检查，但旧读者可能还在访问",
+  "n": "diskann-inmem/src/lib.rs / Representation trait"},
+ {"t": "2. epoch-based reclamation：retire 与 reclaim 分开",
+  "c": ["epoch.rs 的模块文档用整段解释 EBR 要解决的问题：读者要能以「只产生 CPU cache 读流量」的方式问「我能安全读这份数据吗」，而写者要知道何时可以安全覆写", "EBR 把「退休（retire）」与「回收（reclaim）」分开：retire 只是让新读者不再通过安全检查，已通过检查的旧读者可能还在访问", "用单调递增的 epoch 证明安全 —— 若条目在 epoch N 被退休，只有所有读者都进入 N+1 或更高时才能回收", "文档坦承后果：misbehaving (e.g. long-lived) readers can delay reclamation indefinitely", "读保护在热路径上不触发堆分配 —— 这正是「只为读」的目标", "长读者会无限延迟回收 —— 明确写进文档的代价"],
+  "mid": "只有所有读者都进入 N+1 才能回收 epoch N 的条目",
+  "foot": "长读者延迟回收 —— 明确写进文档的代价",
+  "n": "epoch.rs / EBR / ReadGuard / WriteGuard"},
+ {"t": "3. 原语分工：read_guard、write_guard、retire、try_advance",
+  "c": ["Registry::read_guard / write_guard 返回 ReadGuard / WriteGuard，保护其创建 epoch 的数据", "Registry::retire 返回 Retire，通过它退休的条目会缓冲到「所有可能观察到它的 guard 都被销毁」", "Registry::try_advance 成功后返回 Drain，调用方处理可回收条目", "ReadGuard::share 像 Arc 一样可原子引用计数共享，但 reference count lives inside the Registry 且 does not require an initial allocation", "热路径上共享读保护不触发堆分配", "RegistryHandle::assert_guard_belongs 可校验 guard 是否属于同一 registry"],
+  "mid": "热路径上共享读保护不触发堆分配 —— 引用计数在 Registry 里",
+  "foot": "try_advance 成功返回 Drain —— 可回收条目由调用方处理",
+  "n": "Registry / ReadGuard::share / try_advance / Drain"},
+ {"t": "4. Worker Exclusion 与窄化的 deferred-drop",
+  "c": ["Worker Exclusion 提供 try_exclude_workers / try_exclude_writers：等待当前某类 worker 完成并阻塞新注册，用于需要一致性快照的场景", "文档明确这只是等待/阻塞机制：It's the responsibility of the user of the Registry to register read-only workers and writers in a way that takes advantage of this functionality", "原语不替调用方保证正确性 —— 注册是调用方的责任", "retired payload 固定为 u32 ID（通常解释为外部存储下标），不是通用 deferred-drop EBR", "这是针对向量索引场景的刻意窄化", "起始点位置：By default, start points get located at the beginning of the physical slot space"],
+  "mid": "原语不替调用方保证正确性 —— 注册是调用方的责任",
+  "foot": "固定 u32 ID 的 retired —— 为向量索引刻意窄化",
+  "n": "try_exclude_workers / try_exclude_writers / payload u32"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
