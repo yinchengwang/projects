@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>AG2 工具执行器与代码执行沙箱：dbc 事件结算、gather 与 LocalSandbox</title>
+<!-- viz: project=ag2 feature: b02-tool-execution
+ source: ag2/tools/executor.py#ToolExecutor
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">AG2 / TOOLS / EXECUTOR</div>
+<h1>工具执行器：并行 gather 结算与代码沙箱</h1>
+<p class="sub">ToolExecutor 把模型返回的一批工具调用并行执行成事件结算，LocalSandbox 把代码执行收敛到子进程与受限工作目录。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. 执行不是回调，是事件结算",
+  "c": ["ToolExecutor.register 在回合作用域里订阅 context.stream.where(ToolCallsEvent).sub_scope(EventHandler(self.execute_tools))",
+        "每个工具各自注册自己的 ToolCallEvent",
+        "_tool_not_found(known_tools) 兜底订阅者 —— 未知工具名也能产事件",
+        "「谁响应哪个事件」由事件类型与条件决定 —— 没有中心化分发表"],
+  "mid": "ToolCallEvent 发出去，再等 parent_id 匹配的三类结果事件之一 —— 工具执行是事件往返",
+  "foot": "_execute_call 是「发一个 ToolCallEvent，再 context.stream.get(...) 等结果」",
+  "n": "ag2/tools/executor.py"},
+ {"t": "2. execute_tools：并发与三支归并",
+  "c": ["对 event.calls 逐个 asyncio.ensure_future(_execute_call(...)) 再 asyncio.gather —— 一批调用并行",
+        "ClientToolCallEvent → client_calls",
+        "ToolErrorEvent → 收进 results",
+        "ToolResultEvent 若 result.final 为真 → 整回合提前收尾",
+        "final 要求 len(result.parts) == 1，否则 ValueError(ToolResult with final=True must have exactly one part)"],
+  "mid": "final 分支：先 history.append 再 context.send(ModelResponse(..., response_force=True)) —— 不触发另一轮模型调用",
+  "foot": "Record the whole batch before its final reply, so a later turn replays every call with its result",
+  "n": "ToolExecutor.execute_tools"},
+ {"t": "3. 异常分支：整批取消与结算",
+  "c": ["except (HumanInputError, asyncio.CancelledError)：先 for task in tasks: task.cancel()",
+        "再 await asyncio.gather(*tasks, return_exceptions=True) 把整批结算掉，然后 raise",
+        "gather 只传播第一个失败，其余兄弟任务会带着副作用继续跑",
+        "同一批兄弟工具的取消是普通 CancelledError（不是 Exception），下游不会把它变成 ToolErrorEvent",
+        "边界声明：A sync tool is the limit of this —— 同步工具跑 worker 线程，线程不可取消",
+        "Do not read the settling below as a guarantee that every side effect was stopped; it guarantees that none of them is still owed a result"],
+  "mid": "承认同步工具的取消边界 —— 老实说清楚能保证什么",
+  "foot": "HumanInputError 必须 re-raise：an approval that was never asked for must not read as one",
+  "n": "execute_tools 异常分支"},
+ {"t": "4. LocalSandbox 与 CodeExecutionTool",
+  "c": ["_resolve_workdir_path docstring：绝对路径被拒绝，写入限制在 host_workdir，符号链接逃逸通过 resolve 与 is_relative_to 检查阻断",
+        "_kill 在 POSIX 上 os.killpg(process.pid, signal.SIGKILL) —— 杀整个进程组",
+        "_run_subprocess 接受 timeout 与 max_output，被取消时通过 _ExecCancelledError 通知工作线程",
+        "CodeExecutionTool 的 docstring：Provider-neutral code execution capability. Each LLM client's mapper is responsible for converting this schema into the correct provider-specific API format.",
+        "client_calls 分支把模型原始调用的 provider 字段与中间件批准的 name/arguments 合并：_client_call_for_response 复制 call 再覆写 name/arguments 并清空 _serialized_arguments 缓存"],
+  "mid": "「声明」与「执行」在不同层 —— 工具只声明，真正跑代码是供应商侧或沙箱侧",
+  "foot": "_tool_not_found 的注释：Build via from_call so the event always carries a populated result",
+  "n": "LocalSandbox / CodeExecutionTool"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
