@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Kafka 分区状态机与高水位推进：ISR、AlterPartition 与 HW 持久化</title>
+<!-- viz: project=kafka feature: b01-partition-replication
+ source: core/src/main/scala/kafka/cluster/Partition.scala#Partition
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">KAFKA / REPLICATION / PARTITION</div>
+<h1>分区状态机与高水位推进：ISR 与 HW 的动态可见性</h1>
+<p class="sub">Partition 维护 leader/follower 身份、ISR 与 HW，决定写入走 leader 还是 follower 路径，并在 ISR 变化时更新 HW。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. Partition：分区状态机与不可变快照",
+  "c": ["Partition 维护「我是 leader 还是 follower」、ISR 集合、高水位（HW）与 leader epoch",
+        "PartitionState 是不可变状态快照：leader 是谁、ISR 有哪些、leader epoch、partition epoch 打包成一个对象",
+        "每次变更生成新实例并整体替换引用 —— 读方拿到某个时刻的快照，不会看到 ISR 改了一半",
+        "不可变 + 整体替换，让读路径不需要加锁",
+        "它决定一次写入走 leader 路径还是 follower 路径，并在 ISR 变化时更新 HW —— 跨分区均衡与元数据提交不归它"],
+  "mid": "状态快照 + 原子替换，缓解高频数据面与低频控制面的锁需求冲突",
+  "foot": "实际实现里仍要同时处理 fetch/append 与 ISR 变更 —— 这是这个类复杂度的主要来源",
+  "n": "core/src/main/scala/kafka/cluster/Partition.scala"},
+ {"t": "2. ISR 与 HW：跟得上的副本集合，不是全部副本",
+  "c": ["ISR 是「跟得上的副本集合」——默认 replica.lag.time.max.ms 内的 follower 才算在 ISR 里",
+        "HW 的定义是「ISR 中所有副本都已复制的偏移」—— 是 ISR 而非全部副本",
+        "一个慢副本被踢出 ISR 后，HW 可以继续前进 —— 宁可少一个副本认可，也不让整个分区卡住",
+        "代价是「被踢出的副本恢复后需要先截断再接上」；ISR 缩到 1 时退化为单副本",
+        "ISR 缩容触发是超时：leader 周期检查每个 follower 的最后 fetch 时间，超过 replica.lag.time.max.ms 就认为落后",
+        "用「最后 fetch 时间」而非「LEO 差值」：差值无法区分「落后但正在追」与「卡死」"],
+  "mid": "时间维度天然表达「活性」—— 心跳类机制的共同思路",
+  "foot": "写入完成时与 fetch 完成时都重算 HW：取 ISR 中所有副本 LEO 的最小值",
+  "n": "Partition.highWatermark / ReplicaManager.alterPartitionManager"},
+ {"t": "3. ISR 变更要经 controller 批准，三回调分开计数",
+  "c": ["Partition.scala 实现 isrChangeListener，覆写 markIsrExpand() / markIsrShrink() / markFailed() 三个方法",
+        "分别记录 isrExpandRate / isrShrinkRate / failedIsrUpdatesRate 三个指标 —— 扩容与缩容分开计数",
+        "KRaft 模式下 broker 想踢出 ISR 必须发 AlterPartition 请求给 controller，controller 提交元数据变更后才生效",
+        "ISR 是集群级事实，不能由单个 broker 单方面决定 —— 否则各 broker 视图不同、HW 无法一致",
+        "AlterPartitionManager 封装发 AlterPartition 请求的全部细节，Partition 只需表达意图"],
+  "mid": "单一事实源的代价：每次 ISR 变化都要一次网络往返",
+  "foot": "频繁缩容说明有副本持续落后 —— 运维含义完全不同",
+  "n": "AlterPartitionListener / AlterPartitionManager"},
+ {"t": "4. 写入路径与 HW 持久化、两套 epoch",
+  "c": ["ReplicaManager.appendRecords → 按分区找 Partition → leader 调 appendRecordsToLeader → appendToLocalLog 写 UnifiedLog → 更新 LEO → 尝试推进 HW",
+        "follower 的 fetch 带回「我追到哪了」：leader 从请求里读 follower LEO，更新该 follower 的进度再重算 HW —— 不需要额外心跳",
+        "HighWatermarkFilename = replication-offset-checkpoint 定期把每个分区的 HW 落盘 —— 否则重启时 HW 退回 0 导致消费者重复消费",
+        "leaderEpoch 每次选主递增，服务「follower 判断日志是否与当前 leader 一致」（KIP-101 用 epoch 替代 HW 做截断依据）",
+        "partitionEpoch 每次分区元数据变更递增，用于 controller 侧的乐观并发 —— 一个服务数据面复制，一个服务控制面元数据"],
+  "mid": "混用一个版本号会导致「元数据变更让数据面误判」",
+  "foot": "HW 写入频率要权衡：太频繁拖慢写，太久则崩溃丢更多进度",
+  "n": "ReplicaManager.appendRecords / appendToLocalLog"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
