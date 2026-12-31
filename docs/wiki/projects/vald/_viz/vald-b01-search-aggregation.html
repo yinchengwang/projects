@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Vald 搜索聚合与 quorum 提前终止：四种聚合器、子集广播与 NaN 安全排序</title>
+<!-- viz: project=vald feature: b01-search-aggregation
+ source: pkg/gateway/lb/handler/grpc/aggregation.go#Aggregator
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">VALD / GATEWAY / AGGREGATION</div>
+<h1>搜索聚合与 quorum 终止：法定人数够了就不再等</h1>
+<p class="sub">把一次搜索广播到多个 agent，按距离合并 top-k，用 quorum 与子集回退在副本容错和延迟之间取平衡。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. Aggregator：四种实现，按算法字段选",
+  "c": ["Aggregator 是搜索合并的抽象接口：Send(ctx, data) 收一个 agent 的响应，Result() 返回合并结果", "GetNum()/GetFnum() 汇报 top-k 与转发 top-k；hasResults()/uniqueCount() 判断是否需要回退", "四种实现：valdStdAggr（newStd 标准堆）、valdPairingHeapAggr（newPairingHeap）、valdSliceAggr（newSlice）、valdPoolSliceAggr（newPoolSlice）", "selectAggregator 根据 payload.Search_AggregationAlgorithm 选择", "Unknown / ConcurrentQueue → 标准堆；SortSlice、SortPoolSlice、PairingHeap 各对应一种", "把一次搜索广播到多个 agent，按距离合并 top-k"],
+  "mid": "聚合算法是可选的 —— 堆、切片、配对堆各一种",
+  "foot": "Unknown 与 ConcurrentQueue 都落到标准堆",
+  "n": "Aggregator / valdStdAggr / selectAggregator"},
+ {"t": "2. 法定人数提前终止：agents - replica + 1",
+  "c": ["searchQuorum(agents) 返回 agents - replica + 1", "只要这么多 agent 带结果回答，就必然覆盖每个向量至少一个副本", "达到 quorum 后启动 time.AfterFunc(searchQuorumGrace, bcancel(errSearchQuorumReached))", "grace 期后取消剩余调用，已收到的结果全部保留", "quorumError 作为 cancel cause 让 context.Cause 区分「主动取消」与「真实失败」", "已收到的结果全部保留 —— 取消是优雅的，不是丢弃"],
+  "mid": "达到法定人数后再等一个 grace 期，然后取消剩余——已收到的都保留",
+  "foot": "context.Cause 能区分主动取消与真实失败",
+  "n": "searchQuorum / searchQuorumGrace / quorumError"},
+ {"t": "3. 子集广播 + 回退 + 轮转",
+  "c": ["searchSubsetCount 在 replica > 1 && ratio == nil 时算出 agents - replica + 1 个目标", "线性搜索多给一个额外副本覆盖", "BroadCastSlice 先只打这一批；若出现不可容忍的失败、wave1Incomplete、结果数不足 num 或去重数不足 minNum，就用 READ_PRIMARY 广播剩余地址", "NextRotateOffset 轮转起点，让不同请求覆盖不同 agent 子集", "先打一小批，不够再补 —— 延迟与容错的折中", "轮转起点让子集不是固定的 —— 负载均衡"],
+  "mid": "先打一小批，不够再补 —— 延迟与容错的折中",
+  "foot": "NextRotateOffset 轮转起点 —— 不同请求覆盖不同子集",
+  "n": "searchSubsetCount / BroadCastSlice / READ_PRIMARY / NextRotateOffset"},
+ {"t": "4. NaN 安全的距离排序与 top-k 计算",
+  "c": ["DistPayload 把 float32 距离提升到 float64（精确转换）", "cmpDist 用 cmp.Compare 升序；rankable 跳过 NaN 结果", "注释写明旧的 big.NewFloat(NaN) 比较会 panic，恢复的 panic 会丢掉该 agent 剩余结果并让广播出错", "float32 → float64 是精确转换 —— 不引入误差", "prepareSearch 从配置算 top-k：calculateNum(num, ratio, agents) 用 minRatio = replica/agents 插值", "ratio <= 0 时取 ceil(num * minRatio)，并保证至少 sn 个、至多 n-1 个；结果作为 fnum 转发给 agent"],
+  "mid": "NaN 会 panic —— rankable 跳过它而不是让崩溃吃掉剩余结果",
+  "foot": "fnum 转发给 agent —— 转发的 k 与合并的 k 可以不同",
+  "n": "DistPayload / cmpDist / rankable / calculateNum"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
