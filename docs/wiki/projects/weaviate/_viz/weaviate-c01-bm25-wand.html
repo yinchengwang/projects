@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>c01-bm25-wand</title>
+<!-- viz: project=weaviate feature: c01-bm25-wand
+ source: adapters/repos/db/inverted/bm25_searcher.go#BM25Searcher
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">WEAVIATE / FEATURE</div>
+<h1>c01-bm25-wand</h1>
+<p class="sub">c01-bm25-wand</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. BM25Searcher：共享对象与会话级状态",
+  "c": ["bm25_searcher.go（996 行）的 BM25Searcher 持有 config schema.BM25Config（k1/b）、store *lsmkv.Store、propLenTracker、stopwordProvider", "两个迁移相关 resolver：tokResolver（tokenization 覆盖）与 bucketPinResolver（one consistent (tokenization, bucket) snapshot, pinned for the whole query）", "pinnedSearchableBuckets 是 per-query 的：byProp map 与 releases 列表", "release() 幂等且 nil-safe；生成失败时 defer 立即释放，成功时调用方负责释放", "注释说它 Per-query, never stored on the shared BM25Searcher —— 避免共享状态竞态", "per-query pin 避免共享搜索器的竞态，代价是每次查询的分配与释放开销"],
+  "mid": "查询状态禁止放共享对象 —— 每次查询自己 pin 一份",
+  "foot": "release 幂等且 nil-safe —— 失败路径 defer 释放，成功路径调用方释放",
+  "n": "adapters/repos/db/inverted/bm25_searcher.go"},
+ {"t": "2. BM25F 入口：四步与双路径切换",
+  "c": ["先检查每个 keywordRanking.Properties 必须 PropertyHasSearchableIndex，否则返回 MissingSearchableIndexError（WEAVIATE-471）", "按 os.Getenv(\"USE_BLOCKMAX_WAND\") == \"false\" 选择 wand() 或 wandBlock() —— 环境变量是 TODO（move this to the global config）", "用 AnnotateSlowQueryLog 记 kwd_filter_size / kwd_method / kwd_time", "两条路径都失败时 errors.Wrap(err, method)", "queryStats.allBucketsAreInverted 注释：false when any searched bucket is non-inverted, which forces the legacy WAND path instead of BlockMaxWAND", "双 WAND 路径让新倒排格式可灰度，代价是两条路径都要维护、查询时要判断桶策略"],
+  "mid": "环境变量切路径是 TODO —— 一个临时的开关",
+  "foot": "桶策略决定走哪条路径 —— 不是只看配置开关",
+  "n": "BM25F / USE_BLOCKMAX_WAND / AnnotateSlowQueryLog"},
+ {"t": "3. 两遍扫描与 block 级剪枝",
+  "c": ["generateQueryTermsAndStats（241 行）两遍扫描：第一遍确定需要哪些 tokenization key（avoids eagerly tokenizing the query for all possible tokenizations）", "第二遍按属性组生成 queryTermsByTokenization / duplicateBoostsByTokenization / propertyBoosts", "处理 SearchOperatorAndCross 的 crossPropQueryTerms（仅当所有属性 tokenization 一致时生效）", "bm25_searcher_block.go（584 行）的 createBlockTerm 为每个属性创建 [][]*lsmkv.SegmentBlockMax", "wandBlock 在 block 粒度用 SegmentBlockMax 的上界剪枝", "combineResults / combineResultsForMultiProp 处理多属性聚合；sortResultsByScore / sortResultsByExternalId 双排序稳定输出"],
+  "mid": "避免为所有可能的 tokenization 提前 tokenize 查询 —— 两遍扫描的意义",
+  "foot": "block 粒度剪枝 —— WAND 在段上而不是在词项上",
+  "n": "generateQueryTermsAndStats / createBlockTerm / wandBlock"},
+ {"t": "4. 长度统计与可观测性：JsonShardMetaData 与近似 N",
+  "c": ["JsonShardMetaData 替代旧的 PropertyLengthTracker —— fixes a bug and provides a simpler, easier to maintain implementation. The format is future-proofed", "ShardMetaData{BucketedData, SumData, CountData, ObjectCount} 按 64 个 bucket 分桶统计属性长度", "PropertyMean 供 BM25 的 averagePropLength；dirty/unsynced 区分「写到文件」与「fsync」—— 只有 Close 做 fsync", "n 是集合文档总数（BM25 的 N），来自 objectsBucket.CountApproximate() —— 近似值，但 terms.Idf 会 clamp 保证不出现负 idf", "分桶长度统计 + future-proof JSON 让统计文件可演进，代价是 fsync 只在 Close —— 崩溃时统计可能落后", "PG 有 EXPLAIN ANALYZE 显示实际行数、pg_statistic 存直方图、pg_class.reltuples 提供近似 N"],
+  "mid": "近似 N + clamp —— 用少量精度换免全表计数，保证分数不为负",
+  "foot": "慢查询注解 kwd_filter_size / kwd_method / kwd_time —— 最小可观测性",
+  "n": "new_prop_length_tracker.go / JsonShardMetaData / MAX_BUCKETS=64"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
