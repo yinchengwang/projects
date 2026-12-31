@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Agno 会话状态与记忆：AgentSession、agentic 记忆与深拷贝读取</title>
+<!-- viz: project=agno feature: c02-session-memory
+ source: libs/agno/agno/session/agent.py#AgentSession
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">AGNO / SESSION / MEMORY</div>
+<h1>会话与记忆：run 快照与 agentic 记忆抽取</h1>
+<p class="sub">AgentSession 以 run 为单元保存会话快照，MemoryManager 用 agentic 工具调用从对话里抽取用户记忆并支持语义检索。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. 会话与记忆：两个不同生命周期的系统",
+  "c": ["session/agent.py（297 行）的 AgentSession 是 stored in the database 的会话对象",
+        "字段：session_id、agent_id、team_id、user_id、workflow_id、session_data、agent_data、runs、summary、created_at / updated_at",
+        "runs: List[Union[RunOutput, TeamRunOutput]] —— 运行历史是 session 的一部分，不是外挂日志",
+        "MemoryManager（memory/manager.py 1595 行）是 agentic 的：把记忆操作包装成工具交给模型"],
+  "mid": "它不做简单「读最后 N 条消息存进去」—— 模型调工具做增删改",
+  "foot": "会话是快照历史，记忆是长期事实 —— 两套生命周期",
+  "n": "libs/agno/agno/session/agent.py"},
+ {"t": "2. upsert_run：按 run_id 幂等替换 + 粘性字段",
+  "c": ["遍历 self.runs，找到相同 run_id 就替换，否则 append",
+        "queue_attempt 是粘性字段：注释原文 —— the generation stamp lives on the stored row (written by the queue worker's fenced patch), and a whole-run save from execution — which never knows its attempt — must not erase it",
+        "get_run 返回深拷贝 —— docstring：each caller gets a run of its own",
+        "原因：后台 continue 改 status、HITL 写 answers，直接返回共享对象会在没落盘前就发布给其他读者"],
+  "mid": "queue_attempt 粘性 = 并发写入下的字段所有权纪律：谁写的字段谁负责",
+  "foot": "upsert_run 第 111-117 行注释写明；get_run 每个调用者拿自己的副本",
+  "n": "AgentSession.upsert_run / get_run"},
+ {"t": "3. MemoryManager：把记忆操作变成工具",
+  "c": ["_get_db_tools 生成 add / update / delete / clear 工具",
+        "determine_tools_for_model 决定本次开放哪些",
+        "create_or_update_memories 构造 system message + 现有记忆 + 对话消息，让模型调工具做增删改",
+        "deepcopy(self.model) 避免污染主模型 —— 第 1073 行",
+        "model_copy.response(messages=..., tools=_tools) 跑工具循环；有 tool_calls 就置 memories_updated = True"],
+  "mid": "accumulate_tool_loop_metrics(..., ModelType.MEMORY_MODEL, run_metrics) —— 记忆模型的开销单独记账",
+  "foot": "update_memory_task 读—改—回读：db 读出 → [memory_id, memory] 给模型 → 再 read_from_db 刷新",
+  "n": "libs/agno/agno/memory/manager.py"},
+ {"t": "4. 过滤与检索：get_messages / MemorySearchResponse",
+  "c": ["get_messages 支持 agent_id / team_id / last_n_runs / limit / skip_roles / skip_statuses / skip_history_messages",
+        "默认跳过 HISTORY_SKIP_STATUSES，并过滤 parent_run_id is not None 的 run —— Skip any messages that might be part of members of teams",
+        "MemorySearchResponse 只含 memory_ids —— search_user_memories 让模型输出最相关的 ID",
+        "update_memory_task 对 AsyncBaseDb 抛 ValueError —— 同步/异步边界用类型检查强制",
+        "检索决策变成结构化输出，而非文本"],
+  "mid": "避免把团队成员的内部消息混入父会话上下文",
+  "foot": "结构化输出让「哪些相关」可机读",
+  "n": "get_messages / MemorySearchResponse"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
