@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>b01-wal3-log</title>
+<!-- viz: project=chroma feature: b01-wal3-log
+ source: rust/wal3/src/lib.rs#LogWriter
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">CHROMA / FEATURE</div>
+<h1>b01-wal3-log</h1>
+<p class="sub">b01-wal3-log</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. WAL3 不是本地文件：S3 上的 parquet fragment + manifest",
+  "c": ["WAL3 不是本地日志文件，而是「S3 上的 parquet fragment 序列 + 一个 manifest」", "rust/wal3/src/lib.rs 第 44-47 行 re-export Manifest / ManifestBounds / Snapshot / SnapshotPointer", "第 51 行 re-export LogWriter / now_micros / MarkDirty，第 49 行 LogReader 与 scan_from_manifest，第 48 行 write_quorum", "错误枚举 Error（第 57 行）把日志语义表达得很细：UninitializedLog、AlreadyInitialized、GarbageCollected", "LogContentionDurable/Retry/Failure、LogFull、LogClosed、EmptyBatch、AdmissionRejected、Backoff、CorruptManifest/CorruptFragment/CorruptCursor", "光看这组错误就能读出设计意图：日志争用是三态的，不是简单的成功/失败"],
+  "mid": "日志语义写在错误枚举里 —— 三态争用是设计的核心",
+  "foot": "manifest + fragment 让日志不依赖本地磁盘",
+  "n": "rust/wal3/src/lib.rs"},
+ {"t": "2. LogWriter 门面与 epoch 世代模型",
+  "c": ["LogWriter 是带泛型的门面，参数 P: FragmentPointer、FP: FragmentManagerFactory、MP: ManifestManagerFactory", "内部持 options、writer、new_fragment_publisher、new_manifest_publisher、inner: Mutex<EpochWriter<...>>、reopen_protection: tokio::sync::Mutex<()>、cmek", "注释解释 epoch 的生命周期：Every epoch exists. An epoch goes unused→used→discarded", "epoch 用来判断何时该因争用创建新 writer", "OnceLogWriter 才是真正干活的世代；EpochWriter（writer.rs 第 37 行）持 epoch: u64 与 writer: Option<Arc<OnceLogWriter<...>>>", "每次争用通过 shutdown_epoch 把旧世代标记为 done，下一次 ensure_open 发现 done 就 inner.epoch += 1 并重建"],
+  "mid": "日志写入器可按世代回收 —— epoch 就是回收的依据",
+  "foot": "unused→used→discarded —— 世代的三段生命周期",
+  "n": "LogWriter / EpochWriter / OnceLogWriter"},
+ {"t": "3. 打开与追加链路：两次 3 次循环与 pin 的硬边界",
+  "c": ["initialize 用 Manifest::new_empty(writer) 调 init_manifest；open 只调 ensure_open()，未初始化返回 UninitializedLog", "open_or_initialize 循环最多 3 次，UninitializedLog 时尝试 initialize（AlreadyInitialized 视为可接受），LogContentionRetry 时重试", "append(message) → append_with_options(message, None) → append_many_with_options(vec![message], options, None)", "retry_contention_internally = pin.is_none() && options.required_fragment_start.is_none()", "传入 pin 会消耗它并禁用透明争用重试 —— 因为 pin 无法转移到恢复后的 writer 世代", "这是很硬的语义边界：有 pin 的写不能悄悄换世代重试"],
+  "mid": "pin 无法转移到恢复后的 writer 世代 —— 所以有 pin 时禁用透明重试",
+  "foot": "3 次循环在 writer 里反复出现 —— 一个经验上界",
+  "n": "open_or_initialize / append_with_options / pin"},
+ {"t": "4. 三态争用的落点：handle_errors_and_contention",
+  "c": ["handle_errors_and_contention 循环 3 次：LogContentionDurable 时 shutdown 当前 epoch，再 ensure_open()", "ensure_open() 成功则返回 LogContentionDurable —— 数据已落盘但 manifest 还没更新", "LogContentionRetry 时重试，LogContentionFailure 时失败", "三态让「数据已落盘但 manifest 未更新」这种中间态有名字，不会被视为失败", "Caller 不需要自己处理「写了一半」的情况 —— 状态机替它做了决定", "代价：三态错误枚举让上层也要懂日志的世代模型"],
+  "mid": "数据已落盘但 manifest 还没更新 —— 这个中间态必须有名字",
+  "foot": "三态错误让调用方要懂世代模型 —— 抽象泄漏的代价",
+  "n": "handle_errors_and_contention / LogContentionDurable / shutdown_epoch"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
