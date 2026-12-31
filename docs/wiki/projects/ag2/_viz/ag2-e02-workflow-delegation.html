@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>AG2 TransitionGraph 编排与子智能体委派：可序列化转移图与独立流委派</title>
+<!-- viz: project=ag2 feature: e02-workflow-delegation
+ source: ag2/network/transitions.py#TransitionGraph
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">AG2 / WORKFLOW / DELEGATION</div>
+<h1>TransitionGraph 编排与 run_task 委派</h1>
+<p class="sub">TransitionGraph 把下一个谁说话写成可序列化数据，WorkflowAdapter.fold 每次收包折叠出新状态，run_task 负责子任务委派与事件上溯。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. TransitionGraph：可序列化的发言选择",
+  "c": ["四字段：initial_speaker（起手）、transitions: list[Transition]（有序规则）、default_target（兜底，默认 TerminateTarget()）、max_turns（可选上限）",
+        "Transition 是 when + then + priority 三元组：Lower priority checks first; ties resolve in list order.",
+        "本仓没有 GroupChat / GroupChatManager，也没有 SpeakerSelectionMethod（round_robin / auto / manual / random）",
+        "TransitionTarget 是 Protocol：Pure resolver — no I/O, no awaitables；内置 AgentTarget / RoundRobinTarget / StayTarget / RevertToInitiatorTarget / TerminateTarget",
+        "TransitionCondition 是 Protocol：Pure predicate — no I/O；内置 Always / FromSpeaker / ToolCalled（读 event_data routing.tool）/ ContextEquals（缺键当 None）"],
+  "mid": "两侧都做成 Protocol 而不是枚举 —— 状态与条件都可扩展",
+  "foot": "to_dict() / dumps() / loads() 经 TransitionRegistry 命名表反序列化，能存进 ChannelMetadata.knobs graph",
+  "n": "ag2/network/transitions.py"},
+ {"t": "2. 纯函数要能跑，上下文得先进状态",
+  "c": ["resolve / evaluate 只接 (state, envelope)，不接 metadata",
+        "docstring：WorkflowState carries participant_order and creator_id so transitions can be evaluated inside WorkflowAdapter.fold, which has no metadata",
+        "WorkflowState 的 fold deserialises it on each call (cheap; the graph is small) so the adapter stays stateless across channels",
+        "RoundRobinTarget.resolve：order 为空返回 TransitionDecision(next_speaker=None, close_reason=no_participants)；锚点不在 order 里时 next_idx = 0 —— 锚点丢失从头开始不抛异常"],
+  "mid": "规则求值需要的上下文全部搬进状态 —— 纯函数才成立",
+  "foot": "适配器跨频道无状态 —— 图每次反序列化，便宜",
+  "n": "WorkflowAdapter.fold / WorkflowState"},
+ {"t": "3. fold 的顺序：先应用 context_updates 再选人",
+  "c": ["先 EV_CONTEXT_SET 旁路：Context-variable mutations don't advance turn bookkeeping —— auxiliary metadata, applied before the substantive gate",
+        "_is_substantive 过滤非实质事件",
+        "在 select_next 之前先应用包里 context_updates：Approve context mutations carried on the packet BEFORE select_next so a ContextEquals rule can match values the same packet just set（原子状态更新 + 发言推进）",
+        "构造「记账已推进」的新状态（last_speaker_id、turn_count + 1）—— 规则看到含本包的回合数",
+        "三段路由：finish → expected_next_speaker=None 且 pending_close_reason；handoff 且带 target → 信任工具选择；否则 _select 走静态规则"],
+  "mid": "同包内的上下文更新先于规则求值 —— 原子性靠顺序不靠事务",
+  "foot": "a tool that returned Finish is the most explicit intent the agent can express",
+  "n": "WorkflowAdapter.fold / _select"},
+ {"t": "4. run_task：子智能体委派与事件上溯",
+  "c": ["给 worker 开独立 MemoryStream（stream or MemoryStream(storage=parent_context.stream.history.storage)）—— 共享存储但独立流",
+        "构造 Forwarder 注册进 DelegationRegistry，用 _inherited_dependencies 继承父依赖，再 await agent.ask(prompt, stream=task_stream, dependencies=..., variables=derive_child_variables(...))，返回 TaskResult",
+        "依赖继承语义：请求级依赖（ask(dependencies=...) 或运行期设置）覆盖 worker 自己的；父配置只补缺且标记为 configuration",
+        "CancelledError：forwarder.reject(exc)、取 origin.reason 与 PARENT_CANCELLED 兜底、usage 照取；不是真取消就返回 TaskResult(..., cancelled=True)",
+        "HumanInputError 必须 re-raise；其他异常包成 TaskResult(error=exc)；finally 里 forwarder.close() 与 registry.unregister(task_id) 配对"],
+  "mid": "隔离可见范围，不隔离数据底座",
+  "foot": "TaskResult.cumulative stream snapshot for inspection, never an additive record",
+  "n": "ag2/tools/subagents/run_task.py"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
