@@ -3,7 +3,7 @@ project: clickhouse
 feature: processor-pipeline
 title: processor 图与流水线执行器
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/Processors/IProcessor.h
     symbols: [IProcessor, Status, prepare, work, UpdatePipeline, CancelReason]
@@ -13,6 +13,75 @@ refs:
     symbols: [QueryPipeline, complete, pulling, pushing, setStepProfiler]
 ---
 
+<figure class="wiki-viz" data-viz="clickhouse-b01-processor-pipeline" data-kind="flow-chart" data-title="ClickHouse processor 图与流水线执行器：六态机、Owning 与三种拓扑形态"></figure>
+
+## 先讲个场景
+
+### 场景一：端口比 processor 更基本
+
+数据从 OutputPort 推到 InputPort —— 一单位。
+
+### 场景二：三种形态
+
+pulling / pushing / completed —— 一拓扑。
+
+### 场景三：同步与异步分开
+
+prepare / work / schedule —— 三段。
+
+### 场景四：运行中可以改图
+
+UpdatePipeline 状态 —— 一状态。
+
+### 场景五：多进多出是一等形态
+
+Resize / Union / Split —— 一形态。
+
+### 场景六：端口带类型信息
+
+列名与类型 —— 构图期可校验。
+
+### 场景七：prepare 串行 work 并行
+
+一条公理 —— 一并发模型。
+
+### 场景八：取消带原因
+
+PartialResult 是成功 —— 一语义。
+
+### 场景九：三种拓扑形态
+
+pulling 拉、pushing 推、completed 跑一次 —— 三形。
+
+### 场景十：端口结构静态可校验
+
+列名与类型 —— 构图期拒绝。
+
+### 场景十一：执行图是一台状态机
+
+按块流动 —— 一模型。
+
+### 场景十二：端口兼容性构图期检查
+
+而不是运行时 —— 一好处。
+
+### 场景十三：Await 线程池
+
+一个池推几百个查询 —— 一规模。
+
+### 场景十四：dump 图进异常
+
+诊断 —— 一做法。
+
+
+### 场景十五：同步只用 CPU
+
+不许 sleep —— 一条约束。
+
+
+### 场景十六：processor 图上跑状态机
+
+按块流动 —— 一条模型。
 
 ## 一句话职责
 
@@ -183,3 +252,514 @@ ClickHouse 的 processor 图与主核 `engine/db/` 的 `exec_batch` 路径，是
 **其四，「拓扑形态显式化」。** pulling / pushing / completed 三种形态在类型层面区分，能避免「推拉混用」这类难查的 bug。agent 的数据流同样应当区分「谁驱动谁」。
 
 **其五，「每步骤耗时」必须内建。** 观测不是事后补的；`EXPLAIN ANALYZE` 的能力来自每个 processor 天生带计时字段。
+
+## 数据结构长什么样
+
+### Status 六态
+
+NeedData、PortFull、Finished、Ready、Async、UpdatePipeline。
+
+### ExecStatus 四态
+
+Idle / Preparing / Executing / Finished —— 含 Owning 语义。
+
+### 两种边
+
+Edges direct_edges（输出端口侧）与 back_edges（输入端口侧）。
+
+### Queue
+
+using Queue = DevectorQueueWithMemoryTracking<IProcessor *>。
+
+### CancelReason
+
+CancelledByUser、CancelledByTimeout、PartialResult、Exception。
+
+### 为什么有 IProcessor
+
+基本单元 —— 一接口。
+
+### 为什么有 Status
+
+六态 —— 一枚举。
+
+### 为什么有 ExecStatus
+
+四态 —— 一枚举。
+
+### 为什么有 Owning
+
+所有权 —— 一语义。
+
+### 为什么有 direct_edges
+
+输出侧 —— 一集合。
+
+### 为什么有 back_edges
+
+输入侧 —— 一集合。
+
+### 为什么有 Port
+
+端口 —— 一对象。
+
+### 为什么有 InputPort
+
+输入 —— 一对象。
+
+### 为什么有 OutputPort
+
+输出 —— 一对象。
+
+### 为什么有 Processor
+
+处理器 —— 一对象。
+
+### 为什么有 Block
+
+块 —— 一对象。
+
+### 为什么有 Pipeline
+
+管道 —— 一对象。
+
+### 为什么有 Ready
+
+就绪 —— 一状态。
+
+### 为什么有 NeedData
+
+需要 —— 一状态。
+
+### 为什么有 PortFull
+
+端口满 —— 一状态。
+
+### 为什么有 Async
+
+异步 —— 一状态。
+
+### 为什么有 Finished
+
+完成 —— 一状态。
+
+### 为什么有 UpdatePipeline
+
+改图 —— 一状态。
+
+### 为什么有 schedule
+
+异步 —— 一方法。
+
+### 为什么有 updatePipeline
+
+改图 —— 一方法。
+
+### 为什么有 elapsed_ns
+
+耗时 —— 一值。
+
+### 为什么有 num_executed_jobs
+
+作业数 —— 一值。
+
+### 为什么有 wait_elapsed
+
+等待 —— 一值。
+
+### 为什么有 getStats
+
+统计 —— 一方法。
+
+### 为什么有 job
+
+任务 —— 一对象。
+
+### 为什么有 task
+
+任务 —— 一对象。
+
+### 为什么有 executor
+
+执行器 —— 一对象。
+
+### 为什么有 graph
+
+图 —— 一对象。
+
+### 为什么有 state
+
+状态 —— 一对象。
+
+### 为什么有 edge
+
+边 —— 一对象。
+
+### 为什么有 AddProcessor
+
+加图 —— 一动作。
+
+### 为什么有 port 权
+
+权限 —— 一语义。
+
+### 为什么有 mutex
+
+锁 —— 一对象。
+
+### 为什么有 atomic
+
+原子 —— 一值。
+
+### 为什么有 shared_ptr
+
+共享 —— 一值。
+
+### 为什么有 vector
+
+列表 —— 一集合。
+
+### 为什么有 ProcessorPtr
+
+指针 —— 一值。
+
+### 为什么有 PipelineExecutor
+
+执行器 —— 一对象。
+
+### 为什么有 QueryPipeline
+
+管线 —— 一对象。
+
+### 为什么有 Pipeline
+
+管线 —— 一对象。
+
+### 为什么有 graph 节点
+
+节点 —— 一对象。
+
+### 为什么有执行状态
+
+状态 —— 一值。
+
+
+### 为什么有 prepare 与 work 分离
+
+把「等」与「算」分开 —— 一取舍。
+
+### 为什么有 UpdatedInputPorts
+
+增量 —— 一结构。
+
+### 为什么有 status_mutex
+
+每节点锁 —— 一对象。
+
+### 为什么有 ExecutingGraph
+
+图 —— 一对象。
+
+### 为什么有 num_threads
+
+线程数 —— 一值。
+
+### 为什么有 concurrency_control
+
+并发控制 —— 一值。
+
+### 为什么有 spill_queue
+
+内存超限落盘 —— 一结构。
+
+### 为什么有 task_queue
+
+任务队列 —— 一结构。
+
+### 为什么有 versions
+
+版本 —— 一值。
+
+### 为什么有 Ready
+
+就绪 —— 一值。
+
+
+### 为什么有 getPorts
+
+端口 —— 一方法。
+
+### 为什么有 setPort
+
+设置 —— 一方法。
+
+### 为什么有 pause
+
+暂停 —— 一方法。
+
+### 为什么有 resume
+
+恢复 —— 一方法。
+
+### 为什么有 cancelled
+
+取消 —— 一方法。
+
+### 为什么有 isCancelled
+
+判断 —— 一方法。
+
+### 为什么有 Owned
+
+拥有 —— 一值。
+
+### 为什么有 NotOwned
+
+非拥有 —— 一值。
+
+
+### 为什么有 process
+
+处理 —— 一方法。
+
+### 为什么有 execute
+
+执行 —— 一方法。
+
+### 为什么有 executeImpl
+
+实现 —— 一方法。
+
+### 为什么有 spawn
+
+启线程 —— 一动作。
+
+## 一次操作里数据怎么变
+
+### 一次 一次 prepare
+
+廉价 O(1) 检查 —— 可访问端口、必须串行。
+
+### 一次 一次 work
+
+真正 CPU 计算 —— 禁止访问端口、可并行。
+
+### 一次 一次调度
+
+ExecStatus 由 Idle 改 Preparing —— 拥有语义。
+
+### 一次 一次推进
+
+边版本号比较 → 唤醒邻居。
+
+### 一次 一次读到数据
+
+推到端口 —— 一动作。
+
+### 一次 一次端口满
+
+PortFull —— 一状态。
+
+### 一次 一次需要数据
+
+NeedData —— 一状态。
+
+### 一次 一次完成
+
+Finished —— 一状态。
+
+### 一次 一次异步
+
+Async —— 一状态。
+
+### 一次 一次改图
+
+UpdatePipeline —— 一状态。
+
+### 一次 一次拉取
+
+pull —— 一动作。
+
+### 一次 一次推送
+
+push —— 一动作。
+
+### 一次 一次完成
+
+complete —— 一动作。
+
+### 一次 一次重置
+
+reset —— 一动作。
+
+### 一次 一次等待
+
+等 —— 一动作。
+
+### 一次 一次取消
+
+取消 —— 一动作。
+
+### 一次 一次搬运
+
+搬运 —— 一动作。
+
+### 一次 一次流动
+
+流动 —— 一动作。
+
+### 一次 一次转换
+
+转换 —— 一动作。
+
+### 一次 一次聚
+
+聚合 —— 一动作。
+
+### 一次 一次分
+
+分流 —— 一动作。
+
+### 一次 一次合
+
+归并 —— 一动作。
+
+### 一次 一次处理数据
+
+处理 —— 一动作。
+
+### 一次 一次写出结果
+
+结果 —— 一动作。
+
+### 一次 一次写盘
+
+落盘 —— 一动作。
+
+### 一次 一次读入
+
+读入 —— 一动作。
+
+### 一次 一次转发
+
+转发 —— 一动作。
+
+### 一次 一次挂起
+
+挂起 —— 一动作。
+
+
+### 一次 一次算完
+
+算完 —— 一动作。
+
+### 一次 一次往下
+
+下沉 —— 一动作。
+
+### 一次 一次往上
+
+上报 —— 一动作。
+
+### 一次 一次收尾
+
+收尾 —— 一动作。
+
+### 一次 一次统计
+
+统计 —— 一动作。
+
+### 一次 一次等待端口
+
+等 —— 一动作。
+
+### 一次 一次更新
+
+更新 —— 一动作。
+
+### 一次 一次检查
+
+检查 —— 一动作。
+
+
+### 一次 一次获取
+
+获取 —— 一动作。
+
+### 一次 一次释放
+
+释放 —— 一动作。
+
+### 一次 一次等待结果
+
+等 —— 一动作。
+
+### 一次 一次通知
+
+通知 —— 一动作。
+
+### 一次 一次登记
+
+登记 —— 一动作。
+
+### 一次 一次注册
+
+注册 —— 一动作。
+
+### 一次 一次注销
+
+注销 —— 一动作。
+
+### 一次 一次结束
+
+结束 —— 一动作。
+
+
+### 一次 一次检查端口
+
+查 —— 一动作。
+
+### 一次 一次发请求
+
+发 —— 一动作。
+
+### 一次 一次等响应
+
+等 —— 一动作。
+
+### 一次 一次处理响应
+
+处理 —— 一动作。
+
+## 边界与常见误解
+
+- 不是 work 能碰端口：禁止。
+- 不是 prepare 可并行：连通分量上必须串行。
+- 不是 Owning 靠全局锁：枚举 + 每节点 mutex。
+- 不是每次遍历全图：按边版本增量唤醒。
+- 不是取消只有用户：还有超时与部分结果。
+- 不是 EXPLAIN 只给总耗时：query_plan_step 能把耗时对回步骤。
+
+- 不是每条边都等 —— 只唤醒变化。
+- 不是取消只能立即成功：可部分结果。
+- 不是 work 可以访问端口：它只读 prepare 拷好的字段。
+- 不是状态机无锁：每节点有 status_mutex。
+- 不是所有节点并行：prepare 要串行。
+
+- 不是所有形态都完整：pulling 无 input 等。
+- 不是 Completing 可以混合：拓扑互斥。
+- 不是数据流一定按块：按块。
+- 不是节点状态全局共享：每节点自锁。
+- 不是申请会立即执行：先排队。
+
+- 不是执行器只有一个：多线程。
+- 不是状态变化同步可见：靠版本。
+- 不是数据块无限大：在限制内。
+- 不是所有 processor 都改图：少数。
+- 不是错误可忽略：会 dump。
+
+- 不是图构建完全不检查：结构检查。
+- 不是流式一定有缓冲：可能直通。
+- 不是取消立即回收：可等。
+- 不是每节点一个线程：调度。
+- 不是每步都被记录：可开。

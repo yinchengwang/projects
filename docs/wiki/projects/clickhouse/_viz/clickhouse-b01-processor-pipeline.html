@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ClickHouse processor 图与流水线执行器：六态机、Owning 与三种拓扑形态</title>
+<!-- viz: project=clickhouse feature: b01-processor-pipeline
+ source: src/Processors/IProcessor.h#IProcessor
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">CLICKHOUSE / PROCESSORS / PIPELINE</div>
+<h1>processor 图与流水线执行器：端口连成的图</h1>
+<p class="sub">把一个查询的执行表示成一台台带端口的 processor 用端口连成的图，并在多个线程上按状态机推进这张图，直到数据流完。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. processor 图：端口比 processor 更基本",
+  "c": ["Processor is an element (low level building block) of a query execution pipeline. It has zero or more input ports and zero or more output ports. Blocks of data are transferred over ports. Each port has fixed structure: names and types of columns and values of constants.",
+        "端口自带固定结构（列名、类型、常量值）——「两个连在一起的端口结构必须兼容」可在图构建期检查",
+        "火山模型的接口只保证「返回一个元组槽」—— 要到运行时才炸",
+        "多进多出被当成一等形态（Resize / Union / Split）—— 火山模型里没有，MPP 执行必须有分流与归并",
+        "Processor may modify its ports (create another processors and connect to them) on the fly —— 执行期可以长出新的子图"],
+  "mid": "传统数据库是火山模型：ExecProcNode 从下层取一条元组、算一条、往上抛一条",
+  "foot": "ClickHouse 做的是「图上跑的状态机 + 按块（Block）流动」",
+  "n": "src/Processors/IProcessor.h"},
+ {"t": "2. 状态机：六态与 prepare / work / schedule 三段",
+  "c": ["enum class Status : uint8_t 六态：NeedData、PortFull、Finished、Ready、Async、UpdatePipeline",
+        "prepare() —— is responsible for all cheap (instantaneous: O(1) of data volume, no wait) calculations",
+        "work() —— cannot access any ports. It should use only data that was prepared by prepare method",
+        "Synchronous work must only use CPU - don't do any sleep, IO wait, network wait.",
+        "thread 规则：no methods of single object can be executed in parallel；work can be executed in parallel for different objects, even for connected processors；prepare cannot be executed in parallel even for different objects, if they are connected",
+        "prepare 在连通分量上必须串行、work 可以并行 —— 这是整套并发模型的公理"],
+  "mid": "把「等」从「算」里剥出来，才能用一个线程池同时推进几百个查询",
+  "foot": "代价是任何 processor 都不能在 work() 里碰端口 —— 数据必须先被 prepare 拷进成员字段",
+  "n": "IProcessor.Status / prepare / work / schedule"},
+ {"t": "3. ExecutingGraph：Owning 语义、直边与反边、版本号增量推进",
+  "c": ["enum class ExecStatus : uint8_t { Idle, Preparing, Executing, Finished }",
+        "Idle: prepare returned NeedData or PortFull. Non-owning.；Preparing: some executor is preparing or processor is in task_queue. Owning.",
+        "Executing: prepare returned Ready or Async and task is executing. Owning.；Finished: prepare returned Finished. Non-owning.",
+        "Edges direct_edges; Edges back_edges; —— Direct edges are for output ports, back edges are for input ports.",
+        "Edge version is increased when port's state is changed (e.g. when data is pushed) —— 比较 version 决定邻居是否需要重新 prepare",
+        "每个 Node 有自己的 std::mutex status_mutex；Queue = DevectorQueueWithMemoryTracking<IProcessor *>"],
+  "mid": "Owning 是把「哪个线程此刻拥有这个节点」编码进枚举 —— 比用一把锁更轻",
+  "foot": "沿真正变化的端口去唤醒邻居 —— 增量推进，而不是轮询全图",
+  "n": "ExecutingGraph.h / ExecStatus / Edges"},
+ {"t": "4. QueryPipeline：三种拓扑形态、取消与内建观测",
+  "c": ["bool pulling() const { return output != nullptr; }；bool pushing() const { return input != nullptr; }",
+        "pulling 用 PullingPipelineExecutor 一条条拉；pushing 用 PushingPipelineExecutor 往里推（INSERT 就是推）；completed 用 CompletedPipelineExecutor 跑完",
+        "complete(...) 一族重载：complete(Pipe) / complete(Chain) / complete(SinkToStorage) / complete(IOutputFormat) —— 接完后三种形态都归约成 completed",
+        "CancelReason：CancelledByUser、CancelledByTimeout、PartialResult（Consumer has enough data; stop ingress and drain compute）、Exception",
+        "getCancellationFlag() 返回 const std::atomic<bool> & —— 一般没必要查这个标志，但对长操作（如 IO）值得查",
+        "IProcessor 自带 elapsed_ns、num_executed_jobs、input_wait_elapsed_ns、output_wait_elapsed_ns；QueryPipeline::setStepProfiler 供 EXPLAIN ANALYZE 记录每步耗时",
+        "processor 持有 query_plan_step / query_plan_step_index / getPlanStepName() —— 把「我是从哪个计划步骤生成的」带在身上"],
+  "mid": "没有 query_plan_step 字段，EXPLAIN ANALYZE 就只能给出总共花了多少，给不出哪个步骤花了多少",
+  "foot": "构造图时若抛 LOGICAL_ERROR，代码会把整张图 dump 出来贴进异常 —— 图本身是诊断信息",
+  "n": "src/QueryPipeline/QueryPipeline.h / setStepProfiler"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
