@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Agno 模型适配与重试层：Model 基类、工具循环与错误分类</title>
+<!-- viz: project=agno feature: b01-model-adapter
+ source: libs/agno/agno/models/base.py#Model
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">AGNO / MODEL / RETRY</div>
+<h1>模型适配层：工具循环、确定性排序与错误分类</h1>
+<p class="sub">Model 抽象基类把各 provider 的请求、响应差异收敛到四个口，并在其上运行工具调用循环、缓存与重试。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. Model 基类与 provider 子类",
+  "c": ["models/base.py（3320 行）定义 Model(ABC)：id、name、provider、model_type（MODEL / OUTPUT_MODEL / PARSER_MODEL）",
+        "supports_native_structured_outputs、supports_json_schema_outputs、cache_response、retries、delay_between_retries、exponential_backoff、retry_with_guidance",
+        "子类（如 models/openai/chat.py）实现 invoke / ainvoke / invoke_stream / ainvoke_stream / parse_tool_calls / _format_function",
+        "四口：invoke / invoke_stream / response / aresponse —— 差异收敛到这里"],
+  "mid": "response() 不是单次请求，而是一轮工具调用循环",
+  "foot": "Agent 主循环只需一次 call_model_with_fallback —— 多轮 tool use 收敛进模型层",
+  "n": "libs/agno/agno/models/base.py"},
+ {"t": "2. response()：工具调用循环",
+  "c": ["构建 _tool_dicts = self._format_tools(tools) 与 _functions = {tool.name: tool for tool in tools if isinstance(tool, Function)}",
+        "进入 while True：压缩工具结果 → invoke → 解析 tool calls → 执行函数 → 结果格式化回 messages → 决定是否继续",
+        "break 条件：stop_after_tool_call；requires_confirmation / external_execution_required / requires_user_input（HITL）；run_response.requirements 有未解决项",
+        "tool_call_paused 事件出现时把 RunRequirement(tool_execution=...) 追加到 run_response",
+        "after_tool_results 回调：注释 Failure to checkpoint must not kill a working run —— 异常只 log"],
+  "mid": "requires_confirmation、external_execution_required、requires_user_input 都是协议字段，不是提示词约定",
+  "foot": "cont 结束（阳性）",
+  "n": "Model.response / aresponse"},
+ {"t": "3. _format_tools 与 prompt cache",
+  "c": ["Function 转成 {\"type\": \"function\", \"function\": ...}，dict 直接当内置工具透传",
+        "_tool_dicts.sort(key=self._tool_name) —— 第 602 行注释：Deterministic ordering so prompt caching gets consistent cache hits",
+        "Applies across providers — Anthropic, OpenAI, and Gemini prompt/context caching all require stable request prefixes",
+        "cache_response=True 时用 _get_model_cache_key(messages, stream, response_format, tools) 生成 key，命中就 _model_response_from_cache 直接返回"],
+  "mid": "确定性排序是 prompt cache 的前提 —— 用微小成本换大缓存收益",
+  "foot": "稳定前缀来自排序，一旦工具顺序抖动，命中率崩塌",
+  "n": "_format_tools / _get_model_cache_key"},
+ {"t": "4. 错误分类与重试",
+  "c": ["_invoke_with_retry 捕获 ModelProviderError，先 ModelProviderError.classify(e) 分类，再 _is_retryable_error 判断",
+        "ContextWindowExceededError 直接不可重试；error.status_code in NON_RETRYABLE_STATUS_CODES（400/401/403/404/413/422）不可重试",
+        "错误消息含 CONTEXT_WINDOW_PATTERNS 也不可重试（纵深防御）；429 与 5xx 可重试",
+        "RetryableModelProviderError 走「追加 guidance message 后重试一次」，计数到 retry_with_guidance_limit 后抛 ModelProviderError"],
+  "mid": "不可重试错误分类避免对 401 或 context overflow 做无意义重试",
+  "foot": "重试分类是硬编码状态码表 —— 没有可观测的重试计数视图",
+  "n": "_is_retryable_error / _invoke_with_retry"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
