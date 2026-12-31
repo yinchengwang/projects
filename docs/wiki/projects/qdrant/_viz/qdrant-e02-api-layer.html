@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Qdrant REST 与 gRPC 服务入口：query_points、横切与 Dispatcher</title>
+<!-- viz: project=qdrant feature: e02-api-layer
+ source: src/actix/api/query_api.rs#query_points
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">QDRANT / API / ENTRY</div>
+<h1>服务入口：REST 与 gRPC 两条路，一个落点</h1>
+<p class="sub">actix-web 的 REST handler 与 tonic 的 gRPC service 两条入口接收请求，校验后统一转发到 Dispatcher 上的 TableOfContent 执行。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. 两条入口，一个落点",
+  "c": ["REST：src/actix/api/ 24 个文件 —— query_api.rs、search_api.rs、update_api.rs、collections_api.rs、cluster_api.rs",
+        "gRPC：src/tonic/api/ 15 个文件 —— points_api.rs、collections_api.rs、raft_api.rs",
+        "两条路径都落到 storage::dispatcher::Dispatcher，再进 TableOfContent（lib/storage/src/content_manager/toc/）"],
+  "mid": "入口只做校验与协议转换，业务在 TOC",
+  "foot": "同一个 Dispatcher 被两种协议共享",
+  "n": "src/actix/api/query_api.rs"},
+ {"t": "2. REST：query_points 的注入与五道横切",
+  "c": ["#[post(\"/collections/{collection_name}/points/query\")] 函数名 query_points（289 行）",
+        "参数注入：Dispatcher、CollectionPath、Json<QueryRequest>、Query<ReadParams>、ServiceConfig、ActixAuth、ActixRoutingToken、InferenceApiKeys",
+        "一个请求同时过：鉴权、路由 token、推理 key、超时、硬件计数 五道横切关注点",
+        "gRPC：points_api.rs（826 行）实现 Points trait，query 在 656 行、upsert 在 67 行、search 在 387 行"],
+  "mid": "gRPC 校验：lib/api/src/grpc/validate.rs（1108 行）的 validate() 与 ValidationErrors，用 validator crate",
+  "foot": "API 契约的复杂度集中在编译生成的类型与校验里",
+  "n": "src/actix/api/query_api.rs"},
+ {"t": "3. query_points 的执行序列",
+  "c": ["解构 QueryRequest { internal, shard_key }，shard_key 决定 ShardSelectorInternal::All 还是特定 shard key",
+        "get_request_hardware_counter 建立硬件计量，Instant::now() 计时",
+        "convert_query_request_from_rest 做推理转换，inference_usage.merge_opt(usage) 累计用量",
+        "check_strict_mode 检查 strict mode；dispatcher.toc(&auth, &pass).query_batch(...) 传入集合名、请求批次、consistency、routing token、auth、timeout"],
+  "mid": ".pop() 取唯一响应（Expected at least one response for one query），ScoredPoint::from 转 REST 模型",
+  "foot": "process_response_with_inference_usage 把用量附在响应头里",
+  "n": "query_points"},
+ {"t": "4. 横切与统一校验",
+  "c": [".measured(request_hw_counter.get_counter()).await 是 AmbientFutureExt 的包装 —— 把异步执行纳入硬件计数上下文",
+        "横切指标通过 Future 包装注入，不在业务代码里到处打点",
+        "check_strict_mode 与 check_strict_mode_batch 来自 storage::content_manager::collection_verification（lib/storage 层）",
+        "toc(&auth, &pass) 返回受鉴权约束的 TableOfContent 视图 —— 权限检查发生在取 TOC 句柄时",
+        "ActixRoutingToken 把 shard 路由 token 从请求中提取，shard_key 与之配合决定读哪些 shard"],
+  "mid": "请求先过推理转换（文本或图片生成向量）再进集合",
+  "foot": "API 层承担多模态输入预处理",
+  "n": "AmbientFutureExt / collection_verification"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
