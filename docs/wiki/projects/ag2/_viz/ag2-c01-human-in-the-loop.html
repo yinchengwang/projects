@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>AG2 人类介入协议与工具审批：HumanInputRequest、wrap_hitl 与 ApprovalRequired</title>
+<!-- viz: project=ag2 feature: c01-human-in-the-loop
+ source: ag2/hitl.py#wrap_hitl
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">AG2 / HITL / APPROVAL</div>
+<h1>人类介入：请求事件与审批中间件</h1>
+<p class="sub">把向人要答案做成事件协议：HumanInputRequest 发到流上，wrap_hitl 包装用户钩子，ApprovalRequired 用同一套协议实现工具审批。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. 人类介入：请求与回答事件",
+  "c": ["HumanInputRequest 携带 content、timeout、task_id 发到流上，等待 HumanMessage 作为回答",
+        "HumanInputRequest.id 由 uuid4() 生成且 compare=False",
+        "timeout 字段注释：It rides on the event so a transport routing the question to a remote human can tell them when it stops being worth answering",
+        "超时是随事件走的，不是锁在本地等待里",
+        "经典 AutoGen 的 UserProxyAgent / human_input_mode 在本仓不存在"],
+  "mid": "请求/回答是事件 —— 远程与本地共用一套协议",
+  "foot": "回答与请求通过 parent_id 关联",
+  "n": "ag2/events/types.py"},
+ {"t": "2. wrap_hitl：把钩子包装成执行器",
+  "c": ["接受 HumanHook（同步/异步、返回 str 或 HumanMessage 都行）",
+        "build_model(func) 编译成 CallModel",
+        "内层 _call_model 通过 call_model.asolve(event, stack=stack, dependency_provider=context.dependency_provider, context=context) 调钩子",
+        "HumanMessage.ensure_message(result, parent_id=event.id) 把结果绑到请求",
+        "外层 make_hook 把每个中间件的 on_human_input 逐层 partial 包在 ask_user 外面",
+        "wrapper 做 reply = await ask_user(event, context) 再 await context.send(reply)"],
+  "mid": "回答与请求通过 parent_id 关联 —— 事件配对",
+  "foot": "default_hitl_hook 直接 raise HumanInputNotProvidedError —— 没接人要显式失败",
+  "n": "ag2/hitl.py"},
+ {"t": "3. ToolApprovalRequest 与 ApprovalRequired",
+  "c": ["ToolApprovalRequest(HumanInputRequest) 增加 tool_call_id 与 choices",
+        "ApprovalChoice 的 docstring：One answer a tool approval offers beyond a plain yes or no",
+        "ApprovalRequired 先算 grant = event.source or event.name",
+        "命中 context.variables[BYPASS_KEY] 就直通，否则构造 ToolApprovalRequest(self._prompt.format(...), tool_call_id=event.id, timeout=self._timeout) 并 await context.ask(request)",
+        "按答案分支放行或返回 ToolResultEvent.from_call(event, result=self._denied_message)"],
+  "mid": "always 的授权粒度绑在 event.source（工具实现的稳定标识），不是工具名",
+  "foot": "An always answer is granted to the tool implementation handling the call, so another tool of the same name is still asked about",
+  "n": "ag2/middleware/builtin/tools/approval.py"},
+ {"t": "4. 授权状态、超时与策略",
+  "c": ["user_result = (await context.ask(request)).lower()",
+        "if self._allow_always and user_result == always：写 context.variables[BYPASS_KEY] = {**context.variables.get(BYPASS_KEY, {}), grant: True} 再放行",
+        "elif user_result in (y, yes, 1) 放行；其余一律视为拒绝并发出 ToolResultEvent",
+        "approval_required 的 timeout 默认 None —— An approval is a question for a person, so a deadline is the caller's decision to make",
+        "BYPASS_KEY = ag:approval_required:always —— 授权状态存在 context.variables，不是中间件对象",
+        "ElicitationPolicy = Literal[ask, decline] —— 没有 auto：不能替用户编数据"],
+  "mid": "到期时回合以 HumanInputTimeoutError 结束，被门控的工具不执行",
+  "foot": "Approval state lives in context.variables, not here —— 与 b01 同一条纪律",
+  "n": "ApprovalRequired.__call__ / approval_required"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
