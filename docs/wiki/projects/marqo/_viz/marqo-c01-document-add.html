@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>c01-document-add</title>
+<!-- viz: project=marqo feature: c01-document-add
+ source: src/marqo/neural_search/neural_search.py#add_documents
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">MARQO / FEATURE</div>
+<h1>c01-document-add</h1>
+<p class="sub">c01-document-add</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. 文档写入：三个 FIXME 与五步流程",
+  "c": ["add_documents(config, index_name, docs, auto_refresh) 的 docstring 直接列出三个 FIXME", "Atomicity issue: we index parent doc OK, but run into error indexing chunks —— 父文档可搜索但 chunk 失败", "Designed for only a 1-shard index!；Appropriate error handler if chunks can't be added to index", "五步：取 index_info（404 且 index_not_found_exception 则先 create_vector_index）→ 收集 existing_fields → validate_doc → 切块与向量化 → 组装 bulk", "_id 必须是 str（否则 MarqoError(\"Document _id must be a string type!\")），无则 str(uuid.uuid4())", "每个文档先 validation.validate_doc(doc) 与逐字段 validate_field_name()"],
+  "mid": "作者明确承认原子性与分片限制 —— 这是理解这段代码的起点",
+  "foot": "父文档与 chunk 分别写入、没有事务包裹 —— 这是不可搜索父文档的根因",
+  "n": "src/marqo/neural_search/neural_search.py"},
+ {"t": "2. 切块与向量化：两条并行列表 + 长度守卫",
+  "c": ["文本走 text_processor.split_text(...)，图片或 infer_if_image 为真走 image_processor.chunk_image(...)，得到 content_chunks 与 text_chunks", "再 s2_inference.vectorise(...) 得到 vector_chunks", "检查 len(vector_chunks) != len(text_chunks) 抛 RuntimeError(\"...check the preprocessing functions and try again.\")", "逐块组装 {utils.generate_vector_name(field): vector_chunk, '__field_content': text_chunk, '__field_name': field}", "「文本块与向量块必须一一对应」是预处理函数与推理函数之间的隐式契约，用长度检查来守护", "vectorise 的 infer=infer_if_image 控制 CLIP 是否根据内容推断图像类型；normalize_embeddings 来自索引的 neural_settings"],
+  "mid": "写入端与查询端都从同一份 _meta 取 normalize_embeddings —— 保证向量空间一致",
+  "foot": "长度一致性检查把预处理与模型之间的契约显式化，但只在写入时检查",
+  "n": "text_processor / image_processor / s2_inference.vectorise"},
+ {"t": "3. bulk 写入与响应翻译",
+  "c": ["写入前调用 backend.add_customer_field_properties(...) 为新字段追加 knn 向量属性", "HttpRequests(config).post(path=\"_bulk\", body=utils.dicts_to_jsonl(bulk_parent_dicts))", "bulk_parent_dicts 是 action/meta 与 doc 交替的列表：indexing_instructions = {\"index\": {\"_index\": index_name, \"_id\": doc_id}}，紧跟 copied（已挂上 __chunks）", "auto_refresh 为真时再 POST {index}/_refresh", "translate_add_doc_response 把 took 改名为 processingTimeMs，删掉 _index / _primary_term / _seq_no / _shards / _version，加上 index_name，items 只留 index 部分", "utils.dicts_to_jsonl 用 functools.reduce 拼 JSONL，先放空字符串再 reduce —— 首行前没有多余空行，是 bulk 协议要求的精确格式"],
+  "mid": "bulk 协议对行格式很敏感 —— 一行一个 JSON，末尾换行",
+  "foot": "translate 把 OpenSearch 的响应改造成 marqo 自己的形状，上层不必懂 ES 字段",
+  "n": "HttpRequests.post(_bulk) / dicts_to_jsonl / translate_add_doc_response"},
+ {"t": "4. 读路径：_clean_doc 把内部 chunk 结构隐藏掉",
+  "c": ["get_document_by_id() 先校验 id 是 str 且非空，GET {index}/_doc/{id}，有 _source 则 _clean_doc(res[\"_source\"], doc_id=document_id)", "_clean_doc() 删掉 __doc_chunk_relation / __chunk_ids / __chunks 三个内部字段，可选地补回 _id", "读路径把内部 chunk 结构隐藏掉 —— 用户看到的是文档，不是 chunk", "delete_documents() 用 POST {index}/_delete_by_query，body 是 {\"query\": {\"terms\": {\"_id\": doc_ids}}} —— 按 ID 批量删父文档", "get_stats() 只 POST {index}/_count 取 count —— 统计口径只有文档数，没有 chunk 数", "doc_ids_to_update 被收集却没有被使用（只在 copied 里删掉 _id），是遗留变量"],
+  "mid": "真正决定覆盖还是新增的是 bulk meta 里的 _id —— OpenSearch 的同 ID 写入会覆盖",
+  "foot": "删除按 _id 的 terms 查询，auto_refresh 为真时再 POST _refresh",
+  "n": "_clean_doc / delete_documents / get_document_by_id"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
