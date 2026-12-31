@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>b02-hnsw-approx-nn</title>
+<!-- viz: project=vespa feature: b02-hnsw-approx-nn
+ source: searchlib/src/vespa/searchlib/tensor/hnsw_index.h#HnswIndex
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">VESPA / FEATURE</div>
+<h1>b02-hnsw-approx-nn</h1>
+<p class="sub">b02-hnsw-approx-nn</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. HnswIndex：单写多读无锁，靠 generation tracking",
+  "c": ["HnswIndex（hnsw_index.h 349 行，模板 template <HnswIndexType type> class HnswIndex : public NearestNeighborIndex）是 Vespa 的 ANN 核心", "实现基于 Malkov & Yashunin 的 HNSW 论文", "支持一个写线程与多个读线程且不用 mutex（靠 data store 的 generation tracking 与内存管理）", "为支持正确删除做了算法调整", "TODO: Add details on how to handle removes —— 删除处理是作者明确标注的未完待续", "单写多读无锁 —— 并发模型决定了数据结构怎么改"],
+  "mid": "单写多读无锁 —— 靠 generation tracking 与内存管理，不用 mutex",
+  "foot": "删除的处理细节被标为 TODO —— 作者自己写了",
+  "n": "hnsw_index.h / HnswIndex / HNSW 论文 / generation tracking"},
+ {"t": "2. 图的组成：entry node、层数上限、docid→nodeid 映射",
+  "c": ["图本身由 HnswGraph 管理，_graph 持有入口节点（get_entry_node() 给出 nodeid 与 level）", "HnswIndexConfig _cfg 存参数", "max_max_level = 29 是对 InvLogLevelGenerator 的层数上限钳制", "IdMapping _id_mapping 维护 docid 到 nodeid 的映射", "DocVectorAccess _vectors 提供向量读取", "29 这个上限钳制来自 InvLogLevelGenerator 的分布 —— 防止极端层数"],
+  "mid": "层数上限 29 —— 对 InvLogLevelGenerator 的钳制",
+  "foot": "docid → nodeid 的映射由 IdMapping 维护",
+  "n": "HnswGraph / get_entry_node / HnswIndexConfig / IdMapping / DocVectorAccess"},
+ {"t": "3. 搜索两层循环：逐层下降 + 第 0 层取 k 个",
+  "c": ["搜索分两层循环：外层从入口节点逐层下降，find_nearest_in_layer 在当前层贪心找最近点", "到第 0 层后 search_layer 找 k 个邻居", "search_layer_helper（hnsw_index.cpp 1138 行）有两个关键边界", "候选距离超过 (1.0 + exploration_slack) * limit_dist 就停止扩展（exploration_slack 放宽搜索范围）", "deadline->is_missed() 触发提前退出 —— 质量与延迟可以动态权衡", "向量预取由 prefetch_tensors 控制，prefetch_docid / prefetch_vector 在读邻居前发出"],
+  "mid": "超过 (1+slack)*limit_dist 就停止扩展 —— 质量与延迟的动态权衡",
+  "foot": "deadline 触发提前退出 —— 搜索可被时间打断",
+  "n": "find_nearest_in_layer / search_layer / search_layer_helper / exploration_slack"},
+ {"t": "4. 过滤两条路径与可达性量化",
+  "c": ["过滤支持两条路径：search_layer 和 search_layer_filter_first，后者用 exploration 参数先探过滤命中率", "GlobalFilterWrapper<type> 对单/多索引类型有不同实现：SINGLE 会 clamp_nodeid_limit 到 filter size", "MULTI 用 _docid_limit 且不做钳制", "ReachabilityResult 有 nodes_found / nodes_not_found / nodes_pending / completed / timeout_ms", "并计算 nodes_found_pct() / links_explored_pct() —— 图的可达性被量化，便于诊断删点后是否断链", "写入走 prepare_a……（正文到此截断）"],
+  "mid": "可达性被量化 —— 删点后是否断链可以诊断",
+  "foot": "SINGLE 钳制到 filter size，MULTI 用 _docid_limit 不钳制",
+  "n": "search_layer_filter_first / GlobalFilterWrapper / ReachabilityResult"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
