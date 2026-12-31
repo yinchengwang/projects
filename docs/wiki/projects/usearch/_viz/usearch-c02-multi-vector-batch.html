@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>c02-multi-vector-batch</title>
+<!-- viz: project=usearch feature: c02-multi-vector-batch
+ source: include/usearch/dense/ram_index.hpp#attend
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">USEARCH / FEATURE</div>
+<h1>c02-multi-vector-batch</h1>
+<p class="sub">c02-multi-vector-batch</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. a_fold 概念：每读到一个 scored quad 就调一次 absorb",
+  "c": ["a_fold 概念把游走抽象成「每读到一个 scored quad 就调用一次 absorb，返回 walk_demand_t 决定是否继续」", "三种算子只是三种 fold —— multiply / attend / maxsim", "让同一条图游走不仅返回最近邻，还能输出「稀疏乘积」「注意力加权求和」与「多 token MaxSim」等张量级算子", "fold 返回 walk_demand_t 决定是否继续 —— 游走可被 fold 叫停", "统一抽象：游走负责导航，算子负责吸收", "张量算子复用图的导航能力 —— 不需要另写一遍搜索"],
+  "mid": "游走负责导航，算子负责吸收 —— 一个 fold 抽象三件事",
+  "foot": "fold 返回 walk_demand_t 可叫停游走",
+  "n": "a_fold / absorb / walk_demand_t"},
+ {"t": "2. multiply：一次近似稀疏矩阵乘积",
+  "c": ["multiply(left, node_ids, products, config, context) 用 multiply_fold<node_id_t, dot_result_t>", "收集「每个被打分节点的 ID 与原始 dot」，返回 The pairs scored in count", "一次近似稀疏矩阵乘积 —— 游走访问到的边就是非零元", "原始 dot 不被换算成距离 —— 与距离换算分开", "返回 scored pairs 的数量 —— 可观测", "图游走天然是稀疏的 —— 只触碰被访问的节点"],
+  "mid": "游走访问到的边就是非零元 —— 近似稀疏矩阵乘",
+  "foot": "原始 dot 不被换算成距离 —— 与距离路径分开",
+  "n": "multiply / multiply_fold<node_id_t, dot_result_t>"},
+ {"t": "3. attend：按 head 分组游走，softmax 状态累积到 carry",
+  "c": ["attend(queries, head_count, value_lookup, score_scale, outputs, carry, config, context) 用 attention_rescoring 按 head 分组游走", "把每个 head 的 softmax 状态累积到 carry —— 因此可以跨 shard 合并", "索引必须 kernel_ == nk_kernel_dot_k，否则 config_mismatch_k", "head_count 必须整除 queries 行数，否则 shape_mismatch_k；outputs 必须连续，否则 unsupported_layout_k", "三类错误分别对应 kernel / shape / layout", "attend 的循环：for (std::size_t first = 0; first != rows_count; first += head_count)"],
+  "mid": "softmax 状态累积到 carry —— 所以能跨 shard 合并",
+  "foot": "三种错误：config mismatch / shape mismatch / unsupported layout",
+  "n": "attend / attention_rescoring / carry"},
+ {"t": "4. maxsim：多分片层、query_offsets 切行",
+  "c": ["maxsim 在 ram_indexes 多分片层，把「一个查询的多 token 行」按 query_offsets 切开", "每行游走后取最大相似度求和 —— 多 token MaxSim 的标准语义", "query_offsets 把一个扁平数组切成多个查询的行区间", "多分片层把单 shard 的游走并行化 —— 每行一个查询", "attend 与 maxsim 都建立在同一个 fold 机制上", "三种算子，同一条游走 —— 区别只在 absorb 的实现"],
+  "mid": "每行游走后取最大相似度求和 —— MaxSim 的标准语义",
+  "foot": "query_offsets 把一个扁平数组切成多个查询的行区间",
+  "n": "maxsim / ram_indexes / query_offsets"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
