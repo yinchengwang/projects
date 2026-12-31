@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Kafka 副本拉取与 leader/follower 角色：拉模型、purgatory 与 assignOffsets</title>
+<!-- viz: project=kafka feature: b02-replica-fetch
+ source: core/src/main/scala/kafka/server/ReplicaManager.scala#fetchMessages
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">KAFKA / REPLICATION / FETCH</div>
+<h1>副本拉取与角色：拉模型与 purgatory 挂起</h1>
+<p class="sub">副本拉取是 follower 主动向 leader 要数据的机制：周期性 fetch、purgatory 挂起等待、appendAsFollower 落地。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. 复制是「拉」不是「推」",
+  "c": ["follower 主动 fetch，leader 只响应 —— 这个选择决定了整个架构",
+        "好处：leader 不需要维护每个 follower 的连接状态与重试队列，也不怕 follower 慢（慢就拉得少）",
+        "代价是延迟：leader 有数据后不能立即送达，要等 follower 下一次 fetch",
+        "follower 侧循环：replicaFetcherManager 周期性对每个 leader 发 FetchRequest（带我的 LEO 与我的 leader epoch）",
+        "收到 FetchResponse → Partition.appendRecordsToFollower → UnifiedLog.appendAsFollower → 更新本地 LEO → 触发 HW 重算"],
+  "mid": "拉模型让 leader 无状态 —— 可扩展性的关键，代价是延迟不可控",
+  "foot": "缓解手段是 fetch.min.bytes + purgatory 让请求挂起等待",
+  "n": "ReplicaManager.fetchMessages / Partition"},
+ {"t": "2. fetchMessages 同一个入口服务两拨调用方",
+  "c": ["消费者 fetch 与副本 fetch 都走 ReplicaManager.fetchMessages，靠 FetchParams 里的 replicaId 区分（-1 表示消费者）",
+        "复用同一入口的收益是读取路径只有一份实现，代价是 FetchParams 要携带两种场景的所有参数",
+        "readFromLog 先尝试立即满足（readFromPurgatory = false），只有不满足时才放入 delayedFetchPurgatory —— 先试后等",
+        "DelayedFetch 的 purgatory 让「没数据」不空转：请求挂起，等数据到达或超时再响应",
+        "唤醒时机两个：数据到达由 Partition 调 purgatory.checkAndComplete；超时由 purgatory 的时间轮触发"],
+  "mid": "purgatory 是把轮询变成事件驱动的核心 —— 高吞吐 + 低延迟的关键设计之一",
+  "foot": "两条路径都要处理，否则「一直没数据」的请求会永久挂起",
+  "n": "ReplicaManager.readFromLog / delayedFetchPurgatory"},
+ {"t": "3. appendAsFollower：assignOffsets=false 是本质分界",
+  "c": ["UnifiedLog.appendAsFollower(records, leaderEpoch) 内部调 append(records, AppendOrigin.REPLICATION, false, leaderEpoch, ...)",
+        "第二个布尔参数 assignOffsets = false 表示「不要重新分配偏移，只校验传入的偏移合法」—— 与 leader 的 assignOffsets = true 形成对称",
+        "这个布尔参数是「谁有权定义顺序」的显式编码: leader 是权威，follower 只能接受",
+        "AppendOrigin.REPLICATION 决定配额与校验差异：不受生产者配额限制（否则副本同步会被节流），且校验 leader epoch 一致性",
+        "appendAsFollower 不检查 VerificationGuard（传 VerificationGuard.SENTINEL）—— follower 只是忠实复制 leader 的决定",
+        "只信任不验证的前提是「leader 一定正确」，由选主机制保证 —— 若 follower 也要校验事务，就要复制 leader 的事务状态机"],
+  "mid": "信任上游大幅简化 follower 的职责",
+  "foot": "PartitionState 在拉取路径上被读取以判断角色 —— 状态快照让判断不需加锁",
+  "n": "UnifiedLog.appendAsFollower / AppendOrigin.REPLICATION"},
+ {"t": "4. leader 侧：校验、读批、更新进度、重算 HW",
+  "c": ["fetchMessages → 对每个分区调 Partition.fetchRecords → 校验 fetchOffset 合法（不能小于 logStartOffset，不能大于 LEO）",
+        "从 UnifiedLog.read 读出一批 → 更新该 follower 的进度 → 重算 HW → 构造 FetchPartitionData 返回",
+        "hasDivergingEpoch 是 KIP-101 落地：follower 的 leader epoch 不一致就标记分歧点，follower 据此截断，替代旧的「按 HW 截断」",
+        "hasPreferredReadReplica（KIP-392）：消费者可从 follower 读以减少 leader 压力 —— 读写分离只对消费者生效，副本复制必须从 leader 读",
+        "但消费者从 follower 读会占用其带宽、可能拖慢追赶 —— 所以默认关闭，只在 follower 富余时启用",
+        "remoteFetchInfos 收集「需要从 tiered storage 读」的分区，交给 DelayedRemoteFetch 异步处理 —— 本地日志与远程分层在读取路径统一"],
+  "mid": "同一个「读一批数据」，在主核是一个函数调用，在 Kafka 是一个可能跨多个异步阶段的状态机",
+  "foot": "quota 参数（ReplicaQuota）限制某些副本的拉取带宽 —— 副本复制默认不计配额，但可配置",
+  "n": "Partition.fetchRecords / DelayedRemoteFetch"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
