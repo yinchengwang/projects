@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Marqo 向量索引创建与设置补全：knn 映射、_meta 与配置补全</title>
+<!-- viz: project=marqo feature: b01-index-creation
+ source: src/marqo/neural_search/neural_search.py#create_vector_index
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">MARQO / INDEX / CREATION</div>
+<h1>向量索引创建与设置补全：索引级元数据写在 _meta 里</h1>
+<p class="sub">把创建一个 Marqo 索引翻译成一份带 knn 映射、__chunks nested 字段和 _meta.neural_settings 的 OpenSearch 索引请求。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. 创建索引 = 一份带 knn 映射与 _meta 的 OpenSearch 请求",
+  "c": ["create_vector_index(config, index_name, media_type, refresh_interval=\"1s\", number_of_shards=5, neural_settings=None) 先构造 vector_index_settings 字典", "settings.index.knn = True，knn.algo_param.ef_search = 100，refresh_interval = refresh_interval，number_of_shards = 5", "mappings._meta.media_type = media_type；mappings.properties[NeuralField.chunks] 是 nested 类型", "chunks 里含 __field_name（keyword）与 __field_content（text）两个属性", "核心设计是「索引级元数据写在 _meta 里」：_meta.neural_settings 保存完整 neural 设置，_meta.model 保存模型名", "backend.get_index_info() 之后就是靠读 _meta 来判断一个 OpenSearch 索引是不是 Marqo 索引"],
+  "mid": "把模型名与预处理参数写进 _meta，等于让索引自带「如何解释自己」的说明书",
+  "foot": "写入和检索两端都从这里取参数，避免配置漂移",
+  "n": "src/marqo/neural_search/neural_search.py"},
+ {"t": "2. 设置补全：_autofill_neural_settings 四段填空",
+  "c": ["neural_settings 为 None 时用 configs.get_default_neural_index_settings() 的默认值", "默认：treat_urls_and_pointers_as_images=False、model=MlModel.bert、normalize_embeddings=True", "text_preprocessing 默认 split_length=2、split_overlap=0、split_method=SplitMethod.sentence；image_preprocessing.patch_method=None", "四段补全：缺 index_defaults 整体补默认；treat_urls_and_pointers_as_images=True 且 model 为 None 时自动改成 MlModel.clip", "遍历默认 index_defaults 的键补缺；再对 text_preprocessing 与 image_preprocessing 子字典做同样补缺", "注意 TODO: validated conflicting settings —— 冲突设置没有被校验，补全只负责填空不负责纠错"],
+  "mid": "图片开关推导 CLIP 是唯一一处「语义补全」，其余都是机械填空 —— 配置补全的边界止于显而易见的情况",
+  "foot": "A half-complete neural settings will be auto filled —— docstring 一句话说清定位",
+  "n": "_autofill_neural_settings / configs.get_default_neural_index_settings"},
+ {"t": "3. 参数分处两地：构建参数 vs 检索参数",
+  "c": ["ef_search=100 是 hnsw 的检索时参数，写在索引 settings 里", "backend.add_customer_field_properties() 另外写 ef_construction=128、m=24、space_type=innerproduct、engine=nmslib", "构建参数与检索参数分处两地 —— 读代码的人要两边对照才看得全", "Index.create() 把六个参数拼成 neural_settings={index_defaults: {...}}：sentences_per_chunk → split_length、sentence_overlap → split_overlap、split_method 固定 sentence", "HttpRequests(config).put(path=index_name, body=vector_index_settings) 发请求，然后把 IndexInfo 写进 get_cache()[index_name]", "创建索引的同一调用顺手更新客户端缓存 —— 后续检索不必再拉一次 _mapping"],
+  "mid": "创建后立刻写缓存让调用链短了一跳，但缓存与 OpenSearch 真实状态仍可能不一致",
+  "foot": "其他客户端改了映射就看不到 —— 裸 dict 缓存的固有代价",
+  "n": "ef_search=100 / ef_construction=128 / m=24 / space_type"},
+ {"t": "4. DDL 的原子性与可查询性对比",
+  "c": ["主核 CREATE INDEX 有 pg_index.indisvalid / indisready 表达构建状态，且 DDL 在事务里", "marqo 的 HttpRequests.put() 发出后只把本地 cache 写上，既不检查返回的 acknowledged，也没有索引状态视图", "没有状态视图意味着「索引建到哪一步了」只能靠再查一次 _mapping 猜", "非 neural 索引不会被放进缓存 —— populate_cache 捕获 MarqoNonNeuralIndexError 并跳过", "get_cluster_indices() 用 GET _aliases 拿所有索引名，减去 INDEX_NAMES_TO_IGNORE（{'.opendistro_security'}）", "默认 number_of_shards=5 与写入路径注释「Designed for only a 1-shard index」冲突"],
+  "mid": "发出请求不检查 acknowledged —— 相当于 DDL 没有返回值校验",
+  "foot": "要让上层能判断「建没建成」，得先有状态视图 —— 这正是主核 indisvalid 做的事",
+  "n": "HttpRequests.put / get_cache / indisvalid"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
