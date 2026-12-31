@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ClickHouse 压缩块格式与可组合编解码：16 字节校验、9 字节头与 codec 链</title>
+<!-- viz: project=clickhouse feature: c02-compression-codec
+ source: src/Compression/ICompressionCodec.h#ICompressionCodec
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">CLICKHOUSE / COMPRESSION / CODEC</div>
+<h1>压缩块格式与可组合编解码：块级是最小正确粒度</h1>
+<p class="sub">把列文件切成有界压缩块，按 codec 链逐块编码/解码，并在读路径用 CityHash128 校验磁盘上的字节就是写进去的字节。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. 压缩块格式：16 字节校验 + 9 字节头 + 载荷",
+  "c": ["前 16 字节：对块其余字节算出的 CityHash128 —— The first 16 bytes are the checksum from all other bytes of the block. Now only CityHash128 is used.",
+        "第 17 字节：压缩方法（0x82 是 LZ4/LZ4HC）",
+        "接下来 4 字节：压缩数据大小（包含 9 字节块头）；再 4 字节：解压后大小",
+        "随后：codec 的压缩载荷 —— 固定头是 9 字节，完整块 16 + 9 + payload",
+        "COMPRESSED_BLOCK_HEADER_SIZE = 9; 读取器用它在分配内存前检查大小",
+        "每一列的文件是一个压缩块序列 —— 每个块可以独立解码、独立校验、独立跳过"],
+  "mid": "SELECT avg(price) 时 name 列完全不需要被解压 —— 块级是可跳读的前提",
+  "foot": "从任意一个 mark 对应的块开始，不必从文件头解压",
+  "n": "src/Compression/CompressionInfo.h"},
+ {"t": "2. 两个上限是内存安全边界，不是性能参数",
+  "c": ["DBMS_MAX_COMPRESSED_SIZE = 0x20000000ULL（512 MiB）与 DBMS_MAX_DECOMPRESSED_SIZE（256 MiB）",
+        "解压大小来自块头，读取器会在解压前按这个数字分配",
+        "如果攻击者写一个「解压后 2TB」的头，哪怕载荷只有 1KB，也会让进程先尝试分配 2TB",
+        "因此块头声明值必须被上限拦截 —— 读路径的校验必须早于分配",
+        "setExternalDataFlag() 把解压错误码从 CORRUPTED_DATA 改成 CANNOT_DECOMPRESS",
+        "外部（网络）数据损坏与本地磁盘损坏的处置不同：前者可以重试/换副本，后者应报警并隔离磁盘"],
+  "mid": "任何「由数据自己声明的长度」都必须被硬上限拦截，然后再分配",
+  "foot": "错误码要能决定策略 —— 不是靠解析错误字符串",
+  "n": "CompressionInfo.h / ICompressionCodec.setExternalDataFlag"},
+ {"t": "3. ICompressionCodec：块级纯虚钩子与 codec 链",
+  "c": ["getMethodByte() —— 写进文件头的稳定标识，不是 C++ 类型名；换类名不能改变旧文件的读法",
+        "compress() 是 virtual（codec 可维护 state）；decompress() 非 virtual（公共层统一读头、校验大小、分配输出）",
+        "tryGetCompressedSize() 返回 std::optional<UInt32> —— 有些 codec 能 O(1) 算，有些不能",
+        "getCompressedReserveSize() 默认 header + maxCompressedDataSize；getAdditionalSizeAtTheEndOfBuffer() 处理 LZ4 这类尾部要额外字节的 codec",
+        "codec 链：ZSTD(2) 与 LZ4,LZ4HC(5) —— 后者是先 LZ4 再 LZ4HC(5)，不是二选一",
+        "链可以把「通用压缩」和「列变换」叠起来（例如 DoubleDelta, ZSTD），每个 codec 只负责自己的字节变换"],
+  "mid": "method byte 是格式契约，不是实现细节 —— codec 注册表因此是存储格式的一部分",
+  "foot": "CompressionState：One codec object serves any number of streams at once, each with its own state",
+  "n": "src/Compression/ICompressionCodec.h"},
+ {"t": "4. LZ4/LZ4HC 与读路径校验",
+  "c": ["CompressionCodecLZ4::getDescription() 返回 Extremely fast; good compression; balanced speed and efficiency.",
+        "doCompressData 直接调 LZ4_compress_default(source, dest, source_size, LZ4_COMPRESSBOUND(source_size))",
+        "CompressionCodecLZ4HC : public CompressionCodecLZ4 额外持有 const int level，调 LZ4_compress_HC(..., level)",
+        "LZ4 与 LZ4HC 写出的块格式相同 —— LZ4HC 只覆盖压缩、不覆盖解压（继承 LZ4 的 doDecompressData）",
+        "validateChecksum：CityHash_v1_0_2::CityHash128(data, size)，不等则抛 Checksum doesn't match: corrupted data.",
+        "data 是从 method byte 开始到块尾的全部字节，不包括前 16 字节 checksum —— 保证 checksum 不循环依赖",
+        "还有一个诊断分支：如果把某一 bit 翻转后 hash 对上，说明是单 bit 内存错误，增加 CompressedReadBufferChecksumDoesntMatchSingleBitMismatch 事件"],
+  "mid": "读性能相同，写时才选择质量等级",
+  "foot": "registerCodecLZ4 把 method byte（CompressionMethodByte::LZ4）与 AST 描述绑到工厂",
+  "n": "CompressionCodecLZ4.cpp / CompressedReadBufferBase.validateChecksum"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>

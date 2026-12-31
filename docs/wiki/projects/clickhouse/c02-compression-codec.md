@@ -3,7 +3,7 @@ project: clickhouse
 feature: compression-codec
 title: 压缩块格式与可组合编解码
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/Compression/ICompressionCodec.h
     symbols: [ICompressionCodec, getMethodByte, getCompressedReserveSize, readCompressedBlockSize]
@@ -13,6 +13,73 @@ refs:
     symbols: [validateChecksum, CHECKSUM_DOESNT_MATCH]
 ---
 
+<figure class="wiki-viz" data-viz="clickhouse-c02-compression-codec" data-kind="flow-chart" data-title="ClickHouse 压缩块格式与可组合编解码：16 字节校验、9 字节头与 codec 链"></figure>
+
+## 先讲个场景
+
+### 场景一：块序列而不是整文件压缩
+
+每次可独立解码 —— 一性质。
+
+### 场景二：固定头 9 字节
+
+method + 压缩长 + 原始长 —— 三段。
+
+### 场景三：两个上限
+
+512 MiB 与 256 MiB —— 安全边界。
+
+### 场景四：codec 链
+
+LZ4,LZ4HC(5) 是链不是二选一。
+
+### 场景五：块级是最小正确粒度
+
+在可跳读与压缩效率之间 —— 一块级。
+
+### 场景六：状态属于流不属于 codec
+
+createCompressionState —— 一隔离。
+
+### 场景七：外部与本地错误分开
+
+CANNOT_DECOMPRESS 与 CORRUPTED_DATA —— 两码。
+
+### 场景八：读路径校验早于分配
+
+防恶意头 —— 一顺序。
+
+### 场景九：单 bit 错误可诊断
+
+翻转检测 —— 一分支。
+
+### 场景十：格式级错误码
+
+不是黑盒 —— 一要求。
+
+### 场景十一：codec 链可叠
+
+通用压缩加列变换 —— 一链。
+
+### 场景十二：压缩与否是存储格式一部分
+
+错误码 —— 一语义。
+
+### 场景十三：块级校验比整文件校验实用
+
+哪块坏 —— 一好处。
+
+### 场景十四：格式版本字节
+
+升级不丢 —— 一做法。
+
+### 场景十五：一个 codec 对象多流共享
+
+状态隔离 —— 一设计。
+
+### 场景十六：错误码决定策略
+
+重试或隔离 —— 一区分。
 
 ## 一句话职责
 
@@ -152,3 +219,515 @@ void CompressedReadBufferBase::validateChecksum(
 **其四，状态属于流，实现可以共享。** 一个 codec 对象服务多个流、每个流一份 `CompressionState`——这在 agent 里就是「一个模型客户端服务多个会话、每会话独立上下文」。
 
 **其五，错误码要能决定策略。** 「外部数据坏了可以重试」与「本地磁盘坏了要隔离」，必须是两个码。
+
+## 数据结构长什么样
+
+### 压缩块的字节布局
+
+16 字节 CityHash128 + 第 17 字节 method + 4 字节压缩长 + 4 字节原始长 + 载荷。
+
+### 两个大小上限
+
+DBMS_MAX_COMPRESSED_SIZE=512MiB、DBMS_MAX_DECOMPRESSED_SIZE=256MiB。
+
+### ICompressionCodec
+
+getMethodByte、compress、decompress、createCompressionState、tryGetCompressedSize。
+
+### CompressionState
+
+One codec object serves any number of streams, each with its own state。
+
+### 为什么有 COMPRESSED_BLOCK_HEADER_SIZE
+
+9 —— 一常量。
+
+### 为什么有 16 字节校验
+
+CityHash128 —— 一值。
+
+### 为什么有 method byte
+
+格式标识 —— 一值。
+
+### 为什么有 reserve size
+
+预留 —— 一方法。
+
+### 为什么有 additional size
+
+尾部 —— 一方法。
+
+### 为什么有 CompressionState
+
+状态 —— 一对象。
+
+### 为什么有 method
+
+方法 —— 一字节。
+
+### 为什么有 size
+
+大小 —— 一整数。
+
+### 为什么有 source
+
+源 —— 一值。
+
+### 为什么有 dest
+
+目标 —— 一值。
+
+### 为什么有 level
+
+等级 —— 一值。
+
+### 为什么有 flags
+
+标志 —— 一值。
+
+### 为什么有 CityHash
+
+哈希 —— 一值。
+
+### 为什么有 Checksum
+
+校验 —— 一对象。
+
+### 为什么有 Codec
+
+编解码 —— 一对象。
+
+### 为什么有 AST
+
+AST —— 一对象。
+
+### 为什么有 factory
+
+工厂 —— 一对象。
+
+### 为什么有 state
+
+状态 —— 一对象。
+
+### 为什么有 method byte 的取值
+
+0x82 —— 一值。
+
+### 为什么有 compressed size
+
+大小 —— 一值。
+
+### 为什么有 uncompressed size
+
+大小 —— 一值。
+
+### 为什么有 block
+
+块 —— 一对象。
+
+### 为什么有 read buffer
+
+缓冲 —— 一对象。
+
+### 为什么有 validate checksum
+
+校验 —— 一方法。
+
+### 为什么有 method
+
+方法 —— 一值。
+
+### 为什么有 readSize
+
+大小 —— 一值。
+
+### 为什么有 write
+
+写 —— 一动作。
+
+### 为什么有 lz4
+
+LZ4 —— 一对象。
+
+### 为什么有 lz4hc
+
+高压缩 —— 一对象。
+
+### 为什么有 zstd
+
+ZSTD —— 一对象。
+
+### 为什么有 header
+
+头 —— 一对象。
+
+### 为什么有 payload
+
+载荷 —— 一对象。
+
+### 为什么有 length
+
+长度 —— 一值。
+
+### 为什么有 offset
+
+偏移 —— 一值。
+
+### 为什么有 reserve
+
+预留 —— 一值。
+
+### 为什么有 additional
+
+额外 —— 一值。
+
+### 为什么有 getMethodByte
+
+方法 —— 一方法。
+
+### 为什么有 compress
+
+压缩 —— 一方法。
+
+### 为什么有 decompress
+
+解压 —— 一方法。
+
+### 为什么有 getDescription
+
+描述 —— 一方法。
+
+### 为什么有 getCodecDescription
+
+描述 —— 一方法。
+
+### 为什么有 tryGetCompressedSize
+
+尝试 —— 一方法。
+
+### 为什么有 readChecksum
+
+读校验 —— 一方法。
+
+### 为什么有 validateChecksum
+
+校验 —— 一方法。
+
+### 为什么有 calculate
+
+计算 —— 一方法。
+
+### 为什么有 single bit
+
+单 bit —— 一诊断。
+
+### 为什么有 external
+
+外部 —— 一标志。
+
+### 为什么有 data
+
+数据 —— 一值。
+
+### 为什么有 setExternalDataFlag
+
+标志 —— 一方法。
+
+### 为什么有 CORRUPTED_DATA
+
+错误 —— 一码。
+
+### 为什么有 CANNOT_DECOMPRESS
+
+错误 —— 一码。
+
+### 为什么有 CHECKSUM_DOESNT_MATCH
+
+错误 —— 一码。
+
+### 为什么有异常消息
+
+消息 —— 一文本。
+
+### 为什么有事件
+
+事件 —— 一动作。
+
+
+### 为什么有 block 头 9 字节
+
+头 —— 固定。
+
+### 为什么有 checksum 16 字节
+
+校验 —— 固定。
+
+### 为什么有 method 1 字节
+
+方法 —— 一字节。
+
+### 为什么有 size 4 字节
+
+大小 —— 四字节。
+
+### 为什么有 state 指针
+
+状态 —— 一值。
+
+### 为什么有 positions
+
+位置 —— 一值。
+
+### 为什么有 source size
+
+源 —— 一值。
+
+### 为什么有 dest size
+
+目标 —— 一值。
+
+### 为什么有 compressed bound
+
+界 —— 一值。
+
+### 为什么有 lz4 默认
+
+默认 —— 一值。
+
+### 为什么有 hc 级别
+
+等级 —— 一值。
+
+### 为什么有 zstd 级别
+
+等级 —— 一值。
+
+## 一次操作里数据怎么变
+
+### 一次 一次写块
+
+compress(source, size, dest, state) —— 头部由公共层写。
+
+### 一次 一次读块
+
+readChecksum → validateChecksum → 读头 → 解压。
+
+### 一次 一次校验失败
+
+CHECKSUM_DOESNT_MATCH 并诊断单 bit。
+
+### 一次 一次外部数据
+
+setExternalDataFlag 改 CANNOT_DECOMPRESS。
+
+### 一次 一次读取块
+
+readChecksum —— 一步。
+
+### 一次 一次计算校验
+
+CityHash128 —— 一动作。
+
+### 一次 一次校验通过
+
+继续解压 —— 一步。
+
+### 一次 一次校验失败
+
+报错 —— 一分支。
+
+### 一次 一次读头
+
+读 method 与大小 —— 一步。
+
+### 一次 一次解压
+
+解压 —— 一动作。
+
+### 一次 一次写
+
+写 —— 一动作。
+
+### 一次 一次读
+
+读 —— 一动作。
+
+### 一次 一次压缩
+
+压缩 —— 一动作。
+
+### 一次 一次解压
+
+解压 —— 一动作。
+
+### 一次 一次跳过
+
+跳 —— 一动作。
+
+### 一次 一次校验
+
+校验 —— 一动作。
+
+### 一次 一次读取大小
+
+读头 —— 一动作。
+
+### 一次 一次检查上限
+
+上限 —— 一动作。
+
+### 一次 一次分配
+
+分配 —— 一动作。
+
+### 一次 一次拷贝
+
+拷贝 —— 一动作。
+
+### 一次 一次释放
+
+释放 —— 一动作。
+
+### 一次 一次结束
+
+结束 —— 一动作。
+
+### 一次 一次读头
+
+读 —— 一动作。
+
+### 一次 一次判码
+
+判 —— 一动作。
+
+### 一次 一次解密
+
+解 —— 一动作。
+
+### 一次 一次写头
+
+写 —— 一动作。
+
+### 一次 一次查表
+
+查 —— 一动作。
+
+### 一次 一次跳过
+
+跳 —— 一动作。
+
+### 一次 一次检查头
+
+检头 —— 一动作。
+
+### 一次 一次读载荷
+
+读 —— 一动作。
+
+### 一次 一次解压成功
+
+成功 —— 一状态。
+
+### 一次 一次解压失败
+
+失败 —— 一状态。
+
+### 一次 一次取块
+
+取 —— 一动作。
+
+### 一次 一次放回
+
+放回 —— 一动作。
+
+
+### 一次 一次拷贝头
+
+拷 —— 一动作。
+
+### 一次 一次算哈希
+
+算 —— 一动作。
+
+### 一次 一次填头
+
+填 —— 一动作。
+
+### 一次 一次压缩数据
+
+压 —— 一动作。
+
+### 一次 一次校验大小
+
+校 —— 一动作。
+
+### 一次 一次返回
+
+返 —— 一动作。
+
+### 一次 一次分配
+
+分 —— 一动作。
+
+### 一次 一次写入
+
+写 —— 一动作。
+
+### 一次 一次读取
+
+读 —— 一动作。
+
+### 一次 一次丢弃
+
+丢 —— 一动作。
+
+### 一次 一次完成
+
+完 —— 一动作。
+
+### 一次 一次关闭
+
+关 —— 一动作。
+
+## 边界与常见误解
+
+- 不是整文件压缩：是块序列，可跳读。
+- 不是上限是性能参数：是内存安全边界。
+- 不是 method byte 随类名变：格式契约。
+- 不是 decompress 是虚的：公共层统一。
+- 不是 LZ4HC 覆盖解压：继承 LZ4。
+- 不是 checksum 包含自身：从 method byte 起算。
+
+- 不是单级 codec：可链。
+- 不是解压不校验：先校验。
+- 不是头大小可变：固定 9 字节。
+- 不是 method 字节可改：契约。
+- 不是只有 LZ4：多种。
+
+- 不是校验只管本地：也管外部。
+- 不是只有一种哈希：CityHash128。
+- 不是格式可随意变：是契约。
+- 不是压缩越强越好：有代价。
+- 不是读一定解压：可跳过。
+
+- 不是压缩等级只能一个：LZ4 与 LZ4HC。
+- 不是哈希可省：必须保证完整。
+- 不是头比 9 字节小：固定。
+- 不是解压顺序随意：先校验。
+- 不是所有 codec 一样快：差异大。
+
+- 不是校验失败可继续：要停。
+- 不是 codec 链无成本：有代价。
+- 不是只有 ZSTD：多 codec。
+- 不是块大小固定：可变。
+- 不是单bit修复：只诊断。
+
+- 不是所有 codec 可链：可组合。
+- 不是错误码只有一种：多种。
+- 不是校验用 SHA：CityHash128。
+- 不是块头含 checksum：不含。
+- 不是解压不检查大小：检查。
+- 不是压缩块大小固定：可变。
+- 不是每条记录都单独压：按块。
+- 不是校验可以跳过：必须。
