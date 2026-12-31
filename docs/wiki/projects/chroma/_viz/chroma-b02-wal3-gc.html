@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>b02-wal3-gc</title>
+<!-- viz: project=chroma feature: b02-wal3-gc
+ source: rust/wal3/src/gc.rs#GarbageCollector
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">CHROMA / FEATURE</div>
+<h1>b02-wal3-gc</h1>
+<p class="sub">b02-wal3-gc</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. GC 不是删文件，而是带 token 的三阶段协议",
+  "c": ["垃圾回收在 WAL3 里不是「删文件」，而是一个带 token 的三阶段协议", "rust/wal3/src/gc.rs 第 22 行 const GARBAGE_PATH: &str = \"gc/GARBAGE\"", "第 26-31 行注释 GarbageCollectionState：Token produced by GC phase 1 and consumed by phase 3", "Pins the deletion plan and its ETag so an overlapping run cannot substitute another plan", "阶段 1 产出的 token 绑定了删除计划和 ETag，阶段 3 只认这个 token", "防止并发 GC 互相替换计划 —— token 就是那个并发护栏"],
+  "mid": "token 绑定删除计划与 ETag —— 并发 GC 无法互相替换",
+  "foot": "三阶段：reset → compute → update manifest → delete",
+  "n": "rust/wal3/src/gc.rs / gc/GARBAGE"},
+ {"t": "2. Garbage 描述删什么，State 描述谁授权删",
+  "c": ["Garbage（第 75 行）含 snapshots_to_drop、snapshots_to_make、snapshot_for_root", "fragments_to_drop_start/limit、fragments_to_drop_uuid_limit: Option<FragmentUuid>、fragments_are_uuids: bool", "setsum_to_discard: Setsum、first_to_keep: LogPosition", "setsum 是对被丢弃内容的校验和集合（来自 setsum crate）—— GC 不仅删除还记录「删掉了哪些内容」", "GarbageCollectionState 还携带「已确认收集」的 UUID 集合", "阶段 3 对这些 UUID 无条件删除，而对存储上其它未列出的 fragment 施加宽限期（grace period）"],
+  "mid": "GC 不仅删除还记录删掉了哪些内容 —— setsum 就是这个记录",
+  "foot": "宽限期是对孤儿 fragment 的专门处理",
+  "n": "Garbage / GarbageCollectionState / setsum"},
+ {"t": "3. 三阶段入口与四步严格顺序",
+  "c": ["GarbageCollector<P, FP, MP>（第 561 行）只持有 log: Arc<OnceLogWriter<...>>", "open 用 OnceLogWriter::open_for_read_only_and_stale_ops 打开只读 writer", "garbage_collect_phase0_reset_garbage（593 行）把 pending gc/GARBAGE 状态清空", "garbage_collect_phase1_compute_garbage（600 行）返回 Option<GarbageCollectionState>；phase3_delete_garbage（610 行）消费 token", "phase2 更新 manifest 的入口在 LogWriter 上（writer.rs 第 377 行）", "四步严格顺序：reset → compute → update manifest → delete"],
+  "mid": "四步严格顺序 —— 中间任何一步都不能换位置",
+  "foot": "GarbageCollector 只持 log 一个字段 —— 依赖极简",
+  "n": "GarbageCollector / phase0 / phase1 / phase3 / phase2"},
+ {"t": "4. phase1 的边界计算与仲裁写",
+  "c": ["Garbage::new 把 manifest 里的 snapshot 按 snap.limit <= first_to_keep 分丢弃、按 (start..limit).contains(first_to_keep) 分需替换", "若需替换的 snapshot 多于一个返回 Error::CorruptGarbage(\"More than one snapshot needs replacing\")", "fragment 则按 frag.limit <= first_to_keep 过滤", "from_manifest_and_garbage 在 phase2 之前从 manifest 提取 f.limit <= garbage.first_to_keep 的 fragment UUID，绑定到 token", "write_quorum(futures, min_futures_to_wait_for, timeout) -> Vec<Option<Result<S, E>>>（quorum_writer.rs 第 34 行）", "第一阶段等到 ok_count >= min_futures_to_wait_for 就停 —— 仲裁写是独立原语"],
+  "mid": "需替换的 snapshot 多于一个就报 CorruptGarbage —— 状态不合法时立刻失败",
+  "foot": "仲裁写是独立原语 —— 可复用于其它需要 quorum 的地方",
+  "n": "Garbage::new / from_manifest_and_garbage / write_quorum"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
