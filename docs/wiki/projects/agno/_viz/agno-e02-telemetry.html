@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Agno 遥测与能力画像：能力位图、三道防线与收尾埋点</title>
+<!-- viz: project=agno feature: e02-telemetry
+ source: libs/agno/agno/agent/_telemetry.py#get_telemetry_data
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">AGNO / TELEMETRY / CAPABILITY</div>
+<h1>遥测与能力画像：能力位图与失败隔离</h1>
+<p class="sub">在每次运行结束时上报一个能力位图，并严格保证遥测失败不改变运行结果。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. 遥测不是记指标，是记能力位图",
+  "c": ["agent/_telemetry.py（79 行）的 get_telemetry_data 返回一个 dict",
+        "身份类：agent_id、db_type（agent.db.__class__.__name__ 或 None）、model_provider、model_name、model_id、parser_model、output_model",
+        "能力位：has_tools、has_memory、has_learnings、has_reasoning、has_knowledge、has_input_schema、has_output_schema、has_team",
+        "运行关联：session_id、run_id（作为上报参数传入）"],
+  "mid": "has_memory = update_memory_on_run is True or enable_agentic_memory is True or memory_manager is not None",
+  "foot": "能力位图是配置快照，不是运行时指标 —— 低基数、易聚合",
+  "n": "libs/agno/agno/agent/_telemetry.py"},
+ {"t": "2. log_agent_telemetry 的三道防线",
+  "c": ["第一道：_init.set_telemetry(agent) 根据环境变量 AGNO_TELEMETRY 覆盖开关 —— agent.telemetry = telemetry_env.lower() == true",
+        "第二道：if not agent.telemetry: return",
+        "第三道：把 import 与上报整段包进 try，异常只写 log_debug(Could not create Agent run telemetry event: ...)",
+        "注释原文：Everything telemetry needs, the import included, stays inside the try: a telemetry failure must never change the outcome of the run.",
+        "把 import 也放 try 里 —— 因为 import 也可能失败"],
+  "mid": "失败隔离彻底到依赖缺失也不影响运行",
+  "foot": "遥测是旁路 —— 观测不能反噬业务",
+  "n": "log_agent_telemetry"},
+ {"t": "3. 上报走极薄 API 层",
+  "c": ["api/agent.py（14 行）只定义 create_agent_run 与 acreate_agent_run 两个函数",
+        "log_agent_telemetry 构造 AgentRunCreate(session_id=..., run_id=..., data=get_telemetry_data(agent)) 后调用它",
+        "异步版 alog_agent_telemetry 对应 acreate_agent_run",
+        "遥测路径短，失败面小"],
+  "mid": "数据是能力位图 dict —— 一次构造，一次调用",
+  "foot": "API 层只有 14 行 —— 尽力而为的上报",
+  "n": "libs/agno/agno/api/agent.py"},
+ {"t": "4. 埋点在主循环收尾",
+  "c": ["agent/_run.py 的 _run 在 cleanup_and_store 之后、log_debug(Agent Run End) 之前调用 log_agent_telemetry",
+        "调用参数：session_id=agent_session.session_id, run_id=run_response.run_id",
+        "先落盘、后上报 —— 即使上报失败也不影响已持久化的运行结果",
+        "get_telemetry_data 第 13 行返回字段含 has_tools / has_memory / has_learnings / has_reasoning / has_knowledge / has_input_schema / has_output_schema / has_team",
+        "_init.py 第 63 行 set_telemetry 用 getenv(AGNO_TELEMETRY) 覆盖；_run.py 第 674 行在 cleanup_and_store 之后调用"],
+  "mid": "先落盘后上报 —— 遥测失败不丢运行结果",
+  "foot": "环境变量覆盖让部署方统一开关 —— 无需改代码",
+  "n": "_run.py / _init.set_telemetry"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
