@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>b01-hnsw-graph</title>
+<!-- viz: project=weaviate feature: b01-hnsw-graph
+ source: adapters/repos/db/vector/hnsw/index.go#hnsw
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">WEAVIATE / FEATURE</div>
+<h1>b01-hnsw-graph</h1>
+<p class="sub">b01-hnsw-graph</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. hnsw 结构体的图状态：maximumConnections 与 entryPointID",
+  "c": ["adapters/repos/db/vector/hnsw/index.go（1292 行）的 hnsw 结构体注释逐项说明图状态", "maximumConnections：每个节点边数上限；maximumConnectionsLayerZero：0 层更高上限", "currentMaximumLayer：因层数指数衰减，当前最大层可能小于配置值", "entryPointID：最高层入口，新点更高层会成为新入口", "搜索参数 efConstruction（构建期）与 ef（查询期，另有 efMin/efMax/efFactor 只用于 ef=-1）", "ef 双阶段：构建期高质量、查询期低延迟，代价是两个参数要分别调"],
+  "mid": "currentMaximumLayer 可能小于配置值 —— 层数是指数衰减的",
+  "foot": "两个 ef 参数要分别调 —— 构建质量与查询延迟",
+  "n": "adapters/repos/db/vector/hnsw/index.go"},
+ {"t": "2. 并发防御与三把锁：initialInsertOnce / deleteLock / tombstoneLock",
+  "c": ["initialInsertOnce 注释：make sure the very first insert happens just once, otherwise we accidentally overwrite previous entrypoints on parallel imports on an empty graph", "空图并行导入时首个插入必须只做一次，否则入口点互相覆盖 —— 收窄到一个 sync.Once，代价是并行导入前期串行", "deleteLock、tombstoneLock、resetLock 三把独立锁：删除/找新入口串行，但不阻塞普通读", "墓碑清理与 reset 互斥，reset 后墓碑清理直接放弃（resetCtx）", "flatSearchCutoff 注释：on filtered searches with less than n elements, perform flat search", "过滤后候选很少时直接暴力扫 —— 承认图索引在小候选集上不划算"],
+  "mid": "算法选择要按数据规模切换 —— 过滤少时走 flat",
+  "foot": "三把锁各管一段，普通读不被删除阻塞",
+  "n": "initialInsertOnce / deleteLock / tombstoneLock / flatSearchCutoff"},
+ {"t": "3. AddBatch 六步：内存预检、维度锁定、压缩、生成层、插入",
+  "c": ["ctx.Err() 检查 + allocChecker.CheckAlloc(estimateBatchMemory(vectors)) 内存预检（失败记 MemoryAllocationRejected）", "多向量未开 Muvera 时拒绝；ids/vectors 长度不一致或空列表报错", "trackDimensionsOnce.Do 用第一个向量长度锁定维度，后续不一致就报错，h.dims.Store", "checkAndCompress()：RQ 激活时等 cache 填满后一次性建量化器、预载所有向量并 h.cache.Drop()", "generateLevel() 为每个 id 生成层，growIndexToAccomodateNodeUnderCompressLock(maxId) 扩 nodes", "逐个 normalizeVecForInsert + addOne"],
+  "mid": "维度由第一个向量锁定 —— 后续不一致直接报错",
+  "foot": "h.cache.Drop() —— 预载完就释放缓存",
+  "n": "insert.go AddBatch / trackDimensionsOnce / checkAndCompress"},
+ {"t": "4. 邻居裁剪：Algorithm 1 与全零快路径",
+  "c": ["selectNeighborsHeuristic（heuristic.go，162 行）是 Algorithm 1 邻居裁剪：候选从 max-queue 倒进 min-queue，逐个取 curr，若已有邻居 peer 满足 peerDist < distToQuery 就淘汰 curr", "压缩时用 compressor.NewBag() 取压缩距离，非压缩时 multiVectorForID 取原始向量", "allAtZero := h.distancesNonNegative && input.Len() > 0 && input.Top().Dist == 0 时跳过 O(n²) peer 循环（issue 670）", "validatePQSegments 要求 dims % pqConfig.Segments == 0 —— pq segments must be a divisor of the vector dimensions", "ValidateBeforeInsert 校验维度一致与 validatePQSegments；ValidateMultiBeforeInsert 还检查段落维度一致", "裁剪优先近邻以 O(n²) 距离计算换图质量；全零快路径避免无意义计算"],
+  "mid": "全零坐标下裁剪规则不可能触发 —— 所以跳过 O(n²) 循环（issue 670）",
+  "foot": "PQ 分段数必须整除维度 —— 一个忘记就会崩的约束",
+  "n": "selectNeighborsHeuristic / allAtZero / validatePQSegments"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
