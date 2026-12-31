@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>e01-transaction-concurrency</title>
+<!-- viz: project=lancedb feature: e01-transaction-concurrency
+ source: rust/lancedb/src/table/delta.rs#Transaction
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">LANCEDB / FEATURE</div>
+<h1>e01-transaction-concurrency</h1>
+<p class="sub">e01-transaction-concurrency</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. 写模型：提交新版本，而不是原地修改",
+  "c": ["LanceDB 的写模型建立在 Lance 的 Transaction 之上：每次修改表（插入、删除、更新、建索引、合并）都会产生一个新的 manifest 版本", "Rust 核心通过 rust/lancedb/src/table/delta.rs 的 Transaction（use lance::dataset::transaction::{Operation, Transaction}）读取版本区间内的提交序列", "TableDelta 把它封装成可枚举的事务列表", "让多次写入以「提交新版本」的方式原子发布", "并在并发签出、并发写与跨版本差异之间保持句柄一致", "每次写一个版本 —— 版本号单调递增是后面一切并发纪律的基础"],
+  "mid": "提交新版本，而不是原地修改 —— 版本化让并发有了参照点",
+  "foot": "读写都围绕 manifest —— 没有原地改",
+  "n": "rust/lancedb/src/table/delta.rs / lance Transaction"},
+ {"t": "2. 句柄层的并发纪律：ensure_mutable、update 与版本单调",
+  "c": ["ensure_mutable()：写操作前检查句柄是否处于时间旅行/只读快照状态，历史版本不能写", "update(dataset)：写后推进句柄指针，但若期间被并发 as_time_travel 或切分支，则静默忽略", "源码注释：A concurrent checkout beat us here. The write succeeded in storage, but must not replace a pin or another branch's pointer", "版本单调：dataset.manifest().version >= state.dataset.manifest().version 才替换，避免旧版本覆盖新版本", "「写成功了但句柄不换」是刻意行为 —— 存储与句柄指针是两件事", "并发签出是正常场景，不是异常 —— 所以不报错，只忽略"],
+  "mid": "写成功了但句柄不换 —— 因为别人已经签出到别处了",
+  "foot": "版本号单调才替换 —— 防止旧版本盖新版本",
+  "n": "DatasetConsistencyWrapper.update / ensure_mutable"},
+ {"t": "3. MergeInsertBuilder：事务性 Upsert 的字段表",
+  "c": ["MergeInsertBuilder 的字段：on（连接键）、when_matched_update_all、when_not_matched_insert_all、when_not_matched_by_source_delete", "还有条件过滤（MergeFilter::Sql / Expr）、timeout、retries、use_index、use_rte、validate_single_shard", "execute(new_data) 走 execute_merge_insert(table, plan, params, source)，成功后返回 MergeResult（含 version 与各类行数统计）", "MergeResult.version 注释：A version of 0 indicates compatibility with legacy servers that do not return a commit version", "num_inserted_rows / num_updated_rows / num_deleted_rows 在标准 merge_insert 路径上有不同含义（RTE/LSM 路径另有语义）", "upsert 是建在「版本 + 行」之上的 —— 不是单独的存储结构"],
+  "mid": "version 为 0 表示老服务器不回提交版本 —— 兼容约定",
+  "foot": "RTE/LSM 路径的计数语义不同 —— 同一个结果结构两种含义",
+  "n": "MergeInsertBuilder / execute_merge_insert / MergeResult"},
+ {"t": "4. 重试语义的两类与 use_index 的覆盖代价",
+  "c": ["retries 的 docstring：Override the remote transport retry budget for this operation. 0 disables retries. Ambiguous write results are never replayed", "This is independent of local transaction conflict retries —— 传输层重试与本地事务冲突重试是两回事", "timeout 默认 30 秒只在第一次尝试之后才强制（防止花太久重试解决冲突），首次写本身可以超过 30 秒；显式设置后对所有尝试生效", "use_index(true)（默认）：若操作支持索引路径且所有连接键都有可用标量索引，就用索引做 join", "代价：An indexed partial update preserves index coverage on the join keys, but indexes on the rewritten non-key columns, including vector indexes, lose coverage", "模糊的写结果绝不重放 —— 这是「重试」与「安全」之间的边界"],
+  "mid": "模糊的写结果绝不重放 —— 不知道成没成就不能重试",
+  "foot": "写索引路径会丢非键列的索引覆盖 —— 含向量索引",
+  "n": "retries / timeout / use_index / 模糊写不重放"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
