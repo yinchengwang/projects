@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>d01-search-dispatch</title>
+<!-- viz: project=marqo feature: d01-search-dispatch
+ source: src/marqo/neural_search/neural_search.py#search
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">MARQO / FEATURE</div>
+<h1>d01-search-dispatch</h1>
+<p class="sub">d01-search-dispatch</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. search 总入口：校验、分发、附元数据",
+  "c": ["search(config, index_name, text, result_count=3, highlights=True, return_doc_ids=False, search_method=SearchMethod.NEURAL, searchable_attributes=None, verbose=0, num_highlights=3)", "MAX_RESULT_COUNT = 500，result_count > 500 or < 0 抛 MarqoError(\"result count must be between 0 and 500!\")", "searchable_attributes 非 None 时逐项 validation.validate_field_name()；缓存里没有该索引则同步 backend.get_index_info() 拉一次", "无论如何都起后台线程 threading.Thread(target=index_meta_cache.refresh_index, args=(config, index_name)).start()", "按 search_method.upper() 分发：NEURAL → _vector_text_search；LEXICAL → _lexical_search；其它抛 unknown search method —— 只有两条分支，没有 hybrid", "附上 processingTimeMs / query / limit；highlights=False 时从每个 hit 删 _highlights"],
+  "mid": "只有两条分支，没有 hybrid —— 这个快照的检索方法就是二选一",
+  "foot": "索引缓存更新在检索期间后台进行 —— 注释点明的设计",
+  "n": "src/marqo/neural_search/neural_search.py"},
+ {"t": "2. 缓存与 searchable attributes 的交互差异",
+  "c": ["Lexical：搜「已存在但未缓存」的字段能返回最佳结果（未缓存字段仍被搜）；搜「所有字段」结果差（未缓存字段不会被搜）", "Vector：搜「已存在但未缓存」的字段返回空（未缓存字段不会被搜）；搜「所有字段」结果差", "两套搜索对缓存的依赖差异 —— 这正是后台刷新线程存在的原因", "若 index_name not in index_meta_cache.get_cache()，同步调 backend.get_index_info() 拉取", "然后无论如何都起 refresh_index 后台线程 —— 刷新只影响下一次请求", "docstring 顶部那段交互注释就是给「结果为什么时好时坏」的答案"],
+  "mid": "两套搜索对缓存的依赖不一样 —— 所以结果好坏取决于缓存新不新",
+  "foot": "后台刷新线程存在的理由就写在这段注释里",
+  "n": "searchable_attributes / index_meta_cache.refresh_index"},
+ {"t": "3. validation：四个校验函数与字段名约束",
+  "c": ["validate_field_name()：必须 str、非空、不以 __vector_ 开头、不以 __chunks 开头、不含 . / \\n、不能是保护字段名", "validate_doc()：len(doc) <= 0 抛 MarqoError(\"Can't index empty dict!\")，否则原样返回", "validate_vector_name()：必须以 __vector_ 开头、去前缀后非空、不能是保护名或 _id", "validate_searchable_vector_props()：给定向量属性子集必须都在已有属性里，否则报 'Searchable attribute ... not found in index.'", "get_stats() 只 POST {index}/_count 取 count —— 不是搜索统计，只是文档计数", "_clean_doc() 在两个搜索分支都被用来清掉 __doc_chunk_relation / __chunk_ids / __chunks，只在 doc_id is not None 时补回 _id"],
+  "mid": "字段名不能含黑色名单里的字符 —— 名字会拼进向量属性名和 JSON 路径",
+  "foot": "get_stats 只是文档计数 —— 「统计」这个词在这里被用得很宽",
+  "n": "src/marqo/neural_search/validation.py"},
+ {"t": "4. 两套 SearchMethod 常量与计时元数据",
+  "c": ["SearchMethods（src/marqo/enums.py）与 SearchMethod（neural_search/enums.py）是两套几乎相同的常量：LEXICAL / NEURAL", "前者给客户端 API 用，后者给内部函数用 —— 值都是字符串 NEURAL，所以能互通", "time_taken = datetime.datetime.now() - t0；search_result[\"processingTimeMs\"] = round(time_taken.total_seconds() * 1000)", "search_result[\"query\"] = text；search_result[\"limit\"] = result_count", "highlights=False 时从每个 hit 删 _highlights", "两种枚举常量重复定义 —— 值相同才能互通，是隐式契约"],
+  "mid": "值都是字符串所以能互通 —— 但这是隐式契约，不是显式设计",
+  "foot": "计时元数据在最后追加 —— 处理时间反映的是整条检索路径",
+  "n": "enums.py SearchMethods / SearchMethod / processingTimeMs"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
