@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ClickHouse 不可变 DataType 与类型工厂：is_parametric、TypeIndex 与纯虚哈希</title>
+<!-- viz: project=clickhouse feature: c01-type-system
+ source: src/DataTypes/IDataType.h#IDataType
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">CLICKHOUSE / DATATYPES / TYPE SYSTEM</div>
+<h1>不可变 DataType 与类型工厂：类型是对象不是标签</h1>
+<p class="sub">定义 SQL 里的一个类型是什么：一个完全不可变、可自由共享的对象，并提供一个按名字（含参数）造出它的工厂。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. IDataType：完全不可变、可自由共享",
+  "c": ["DataType is totally immutable object. You can always share them.",
+        "IDataType 继承 std::enable_shared_from_this<IDataType>，getPtr() 直接返回 shared_from_this()",
+        "类型对象一旦造出就永不修改 —— 可在任意线程、任意查询之间共享，不需要锁、不需要拷贝",
+        "与 MergeTreePartInfo 的不可变、part 的不可变是同一套思路：把「修改」变成「换一个新的」",
+        "列式引擎里类型要干三件行式引擎里被悄悄混在一起的事：决定列在内存里的布局、决定序列化到磁盘的字节、决定名字与哈希"],
+  "mid": "DataTypeUInt64 对应 ColumnUInt64（一段连续的 8 字节数组）；Nullable(UInt64) 要额外带一个 null map",
+  "foot": "part 的名字、checksums.txt、索引键、查询缓存键，都包含类型的身份",
+  "n": "src/DataTypes/IDataType.h"},
+ {"t": "2. 类型族、参数化与运行期类型 ID",
+  "c": ["FixedString(16) 与 FixedString(8) 是同一个族 FixedString 的两个不同实例；String 只有一种实例",
+        "static constexpr bool is_parametric = false; —— Compile time flag. If false, then if C++ types are the same, then SQL types are also the same.",
+        "is_parametric = false 是编译期承诺：序列化、比较、哈希都可以跳过参数检查 —— String 是最高频类型",
+        "virtual TypeIndex getTypeId() const = 0; 与 virtual TypeIndex getColumnType() const { return getTypeId(); }",
+        "TypeIndex 是枚举（WhichDataType 直接 constexpr WhichDataType(const IDataType & t) : idx(t.getTypeId())）—— 「这是不是数字」是一次整数比较，不是 dynamic_cast",
+        "getColumnType() 与 getTypeId() 默认相同但可不同 —— Interval 的 SQL 类型是 Interval，列里存的是 Int64"],
+  "mid": "is_parametric 让「要不要参数」在注册期就分流：注册成 simple 的，运行时根本不会去解析参数",
+  "foot": "把「类型判定」降到一次整数比较 —— 一个执行器里这类判断可能每条数据块都做",
+  "n": "IDataType.is_parametric / getTypeId / getColumnType"},
+ {"t": "3. updateHashImpl 是纯虚，工厂按名字造类型",
+  "c": ["virtual void updateHashImpl(SipHash & hash) const = 0; —— 每种类型必须回答「我如何贡献到哈希」",
+        "纯虚等于让编译器检查每个新类型有没有实现它 —— 漏掉一个类型就会产生「不同列被当成同一列」的静默错误",
+        "DataTypeFactory final：单例 static DataTypeFactory & instance(); 加名字到创建函数的字典",
+        "三个重载语义差别：get(full_name) 吃完整字符串（解析期）；get(family_name, parameters) 吃已解析的族名与参数 AST；get(ast) 吃一个类型 AST 节点",
+        "tryGet 返回 nullptr（Return nullptr in case of error.），get 抛异常 —— getImpl<nullptr_on_error> 模板参数化，要不要抛是编译期开关",
+        "注册分两类：registerDataType(family_name, creator, Case, Documentation) 与 registerSimpleDataType(name, SimpleCreator, ...) —— SimpleCreator 是 std::function<DataTypePtr()>，无参数"],
+  "mid": "「要不要抛」不是两段代码，而是一个编译期开关 —— 与 selectPartsToMerge 用 std::expected 是同一族思路",
+  "foot": "registerDataTypeCustom 也能注册自定义类型",
+  "n": "DataTypeFactory.h / getImpl / registerSimpleDataType"},
+ {"t": "4. 注册即文档；参数校验在创建函数里",
+  "c": ["Documentation documentation = {} 是注册参数，getDocumentation(family_name) 能把文档取回来",
+        "每个类型族一个 registerDataTypeXxx 自由函数，由 registerDataTypes() 统一调 —— 与聚合函数的 registerAggregateFunctionSum 同一模式",
+        "Case case_sensitiveness = Case::Sensitive 是默认值，IFactoryWithAliases 支持别名",
+        "工厂只负责「按名字找到创建函数并调用」，参数合不合法由各族的创建函数自己判断",
+        "好处是加类型不改工厂；坏处是工厂无法统一报错 —— 这是取舍",
+        "一棵表上千列、查询几十个中间列，每列都持有一个类型指针 —— 不可变型指针才能零拷贝共享"],
+  "mid": "工厂不需要知道任何类型的语法",
+  "foot": "把「修改」变成「换一个新的」—— 同一套思路贯穿 part 与 DataType",
+  "n": "registerDataTypeNumbers / getDocumentation / IFactoryWithAliases"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>

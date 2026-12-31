@@ -3,7 +3,7 @@ project: clickhouse
 feature: type-system
 title: 不可变 DataType 与类型工厂
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/DataTypes/IDataType.h
     symbols: [IDataType, is_parametric, getFamilyName, getTypeId, updateHashImpl]
@@ -11,6 +11,65 @@ refs:
     symbols: [DataTypeFactory, registerDataType, tryGet, registerSimpleDataType]
 ---
 
+<figure class="wiki-viz" data-viz="clickhouse-c01-type-system" data-kind="flow-chart" data-title="ClickHouse 不可变 DataType 与类型工厂：is_parametric、TypeIndex 与纯虚哈希"></figure>
+
+## 先讲个场景
+
+### 场景一：类型是完全不可变对象
+
+DataType is totally immutable object —— 可共享。
+
+### 场景二：类型族与参数化
+
+is_parametric 是编译期承诺 —— 无参数的跳过检查。
+
+### 场景三：TypeIndex 是整数比较
+
+WhichDataType 构造 —— 不用 dynamic_cast。
+
+### 场景四：哈希纯虚
+
+每种类型必须实现 —— 编译期检查。
+
+### 场景五：类型要干三件事
+
+内存布局、序列化字节、名字与哈希 —— 三件。
+
+### 场景六：String 是最高频类型
+
+每次读写都判断参数会损失吞吐 —— 一理由。
+
+### 场景七：纯虚函数是编译器检查
+
+新类型必须实现 —— 一保证。
+
+### 场景八：工厂只做映射
+
+语义校验下推 —— 一分工。
+
+### 场景九：注册分族与简单
+
+两类 —— 一分流。
+
+### 场景十：工厂是单例
+
+instance() —— 一对象。
+
+### 场景十一：类型是伴生对象
+
+Column 与其对应 —— 一关系。
+
+### 场景十二：类型对象跨查询共享
+
+无需锁 —— 一好处。
+
+### 场景十三：类型参与查询缓存键
+
+哈希贡献 —— 一用途。
+
+### 场景十四：复合类型是族加参数
+
+Array / Decimal —— 一类。
 
 ## 一句话职责
 
@@ -162,3 +221,538 @@ ClickHouse 的不可变 `IDataType` 与主核 `engine/db/` 的 `ColType` 枚举�
 **其四，提供 `try` 与 `get` 两条入口。** 探索阶段要能返回「不支持」而不抛异常；执行阶段则应抛出可诊断错误。
 
 **其五，注册即文档。** ClickHouse 的 `Documentation` 随注册函数进入工厂；agent 的工具注册也应把描述、参数、权限、示例放在同一注册点。
+
+## 数据结构长什么样
+
+### IDataType
+
+is_parametric、getFamilyName、getTypeId、getColumnType、updateHashImpl。
+
+### DataTypeFactory
+
+单例 instance()、get(full_name)、get(family_name, parameters)、get(ast)、tryGet。
+
+### 注册入口
+
+registerDataType 与 registerSimpleDataType 与 registerDataTypeCustom。
+
+### TypeIndex
+
+枚举，WhichDataType 的构造参数 —— 一比较。
+
+### 为什么有 is_parametric
+
+编译期标志 —— 一常量。
+
+### 为什么有 getFamilyName
+
+族名 —— 一字符串。
+
+### 为什么有 getTypeId
+
+类型 ID —— 一枚举。
+
+### 为什么有 getColumnType
+
+列类型 —— 一枚举。
+
+### 为什么有 updateHashImpl
+
+哈希 —— 一方法。
+
+### 为什么有 Case
+
+大小写 —— 一选项。
+
+### 为什么有 Documentation
+
+文档 —— 一文本。
+
+### 为什么有 Value creator
+
+创建 —— 一函数。
+
+### 为什么有 SimpleCreator
+
+无参 —— 一函数。
+
+### 为什么有 getImpl
+
+模板 —— 一方法。
+
+### 为什么有 Aliases
+
+别名 —— 一表。
+
+### 为什么有 Case
+
+敏感 —— 一值。
+
+### 为什么有 TypeIndex enum
+
+枚举 —— 一值。
+
+### 为什么有 WhichDataType
+
+比较 —— 一对象。
+
+### 为什么有 DataTypePtr
+
+指针 —— 一值。
+
+### 为什么有 shared_from_this
+
+共享 —— 一机制。
+
+### 为什么有 noncopyable
+
+不可拷贝 —— 一继承。
+
+### 为什么有 family
+
+族 —— 一方法。
+
+### 为什么有 Name
+
+名字 —— 一字符串。
+
+### 为什么有 Alias
+
+别名 —— 一字符串。
+
+### 为什么有 NameHint
+
+提示 —— 一值。
+
+### 为什么有 Case
+
+大小写 —— 一选项。
+
+### 为什么有 Documentation
+
+文档 —— 一对象。
+
+### 为什么有 TypeIndex
+
+类型 —— 一枚举。
+
+### 为什么有 getPtr
+
+指针 —— 一方法。
+
+### 为什么有 get
+
+获取 —— 一方法。
+
+### 为什么有 register
+
+注册 —— 一方法。
+
+### 为什么有 tryGet
+
+尝试 —— 一方法。
+
+### 为什么有 instance
+
+实例 —— 一方法。
+
+### 为什么有 family
+
+族 —— 一方法。
+
+### 为什么有 getFamilyName
+
+族名 —— 一方法。
+
+### 为什么有 TypeIndex
+
+Index —— 一值。
+
+### 为什么有 WhichDataType
+
+判断 —— 一对象。
+
+### 为什么有 registerDataType
+
+注册 —— 一方法。
+
+### 为什么有 registerSimpleDataType
+
+简单 —— 一方法。
+
+### 为什么有 registerDataTypeCustom
+
+自定义 —— 一方法。
+
+### 为什么有 DataTypePtr
+
+指针 —— 一值。
+
+### 为什么有 Factory
+
+工厂 —— 一方法。
+
+### 为什么有 Documentation
+
+文档 —— 一对象。
+
+### 为什么有 case
+
+大小写 —— 一值。
+
+### 为什么有 value
+
+值 —— 一对象。
+
+### 为什么有 creator
+
+创建 —— 一函数。
+
+### 为什么有 is_parametric 的默认值
+
+默认 false —— 一默认。
+
+### 为什么有 updateHashImpl 是虚函数
+
+纯虚 —— 一强制。
+
+### 为什么有 two arg get
+
+族与参数 —— 一重载。
+
+### 为什么有 one string get
+
+完整名 —— 一重载。
+
+### 为什么有 AST get
+
+节点 —— 一重载。
+
+### 为什么有 Case Sensitive
+
+默认 —— 一选项。
+
+### 为什么有 params
+
+参数 —— 一列表。
+
+### 为什么有 arguments
+
+参数 —— 一列表。
+
+### 为什么有 documentation
+
+文档 —— 一对象。
+
+### 为什么有 name
+
+名字 —— 一值。
+
+### 为什么有 hint
+
+提示 —— 一值。
+
+### 为什么有 column
+
+列 —— 一值。
+
+
+### 为什么有 getDocumentation
+
+取文档 —— 一方法。
+
+### 为什么有 getColumnType
+
+列型 —— 一方法。
+
+### 为什么有 getTypeId
+
+ID —— 一方法。
+
+### 为什么有 updateHash
+
+哈希 —— 一方法。
+
+### 为什么有 getName
+
+名字 —— 一方法。
+
+### 为什么有 Serialization
+
+序列化 —— 一对象。
+
+### 为什么有 Subcolumns
+
+子列 —— 一对象。
+
+### 为什么有 sparse
+
+稀疏 —— 一值。
+
+
+### 为什么有 getSerialization
+
+序列化 —— 一方法。
+
+### 为什么有 serialization
+
+序列化 —— 一对象。
+
+### 为什么有 getDefaultSerialization
+
+默认 —— 一方法。
+
+### 为什么有 getSubcolumn
+
+子列 —— 一方法。
+
+### 为什么有 values
+
+值 —— 一列表。
+
+### 为什么有 optional
+
+可选 —— 一值。
+
+## 一次操作里数据怎么变
+
+### 一次 一次解析名字
+
+get(full_name) 或 get(family_name, parameters) 或 get(ast) → 创建函数。
+
+### 一次 一次解析失败
+
+tryGet 返回 nullptr，get 抛 —— 两分支。
+
+### 一次 一次注册
+
+registerDataTypeXxx 由 registerDataTypes 统一调。
+
+### 一次 一次哈希
+
+updateHashImpl(SipHash) —— 参与。
+
+### 一次 一次解析完整字符串
+
+get(full_name) —— 一调用。
+
+### 一次 一次解析族名加参数
+
+get(family_name, parameters) —— 一调用。
+
+### 一次 一次解析 AST
+
+get(ast) —— 一调用。
+
+### 一次 一次取文档
+
+getDocumentation —— 一调用。
+
+### 一次 一次别名
+
+IFactoryWithAliases —— 一支持。
+
+### 一次 一次失败
+
+错误 —— 一分支。
+
+### 一次 一次注册
+
+register —— 一动作。
+
+### 一次 一次查找
+
+find —— 一动作。
+
+### 一次 一次调用
+
+call —— 一动作。
+
+### 一次 一次返回
+
+返回 —— 一动作。
+
+### 一次 一次自定义
+
+custom —— 一动作。
+
+### 一次 一次哈希
+
+hash —— 一动作。
+
+### 一次 一次构造
+
+构造 —— 一动作。
+
+### 一次 一次解析
+
+解析 —— 一动作。
+
+### 一次 一次返回指针
+
+返回 —— 一值。
+
+### 一次 一次校验
+
+校验 —— 一动作。
+
+### 一次 一次报错
+
+报错 —— 一动作。
+
+### 一次 一次缓存
+
+缓存 —— 一动作。
+
+### 一次 一次建类型
+
+建 —— 一动作。
+
+### 一次 一次查类型
+
+查 —— 一动作。
+
+### 一次 一次判类型
+
+判 —— 一动作。
+
+### 一次 一次比类型
+
+比 —— 一动作。
+
+### 一次 一次存类型
+
+存 —— 一动作。
+
+### 一次 一次读类型
+
+读 —— 一动作。
+
+### 一次 一次取 family
+
+族 —— 一动作。
+
+### 一次 一次取名
+
+名 —— 一动作。
+
+### 一次 一次取 ID
+
+ID —— 一动作。
+
+### 一次 一次注册族
+
+族 —— 一动作。
+
+### 一次 一次注册简单
+
+简单 —— 一动作。
+
+### 一次 一次注册自定义
+
+自定义 —— 一动作。
+
+
+### 一次 一次把类型序列化
+
+序列化 —— 一动作。
+
+### 一次 一次哈希
+
+哈希 —— 一动作。
+
+### 一次 一次比较
+
+比较 —— 一动作。
+
+### 一次 一次输出
+
+输出 —— 一动作。
+
+### 一次 一次转换
+
+转换 —— 一动作。
+
+### 一次 一次合并
+
+合并 —— 一动作。
+
+### 一次 一次校验
+
+校验 —— 一动作。
+
+### 一次 一次结束
+
+结束 —— 一动作。
+
+
+### 一次 一次写字段
+
+写 —— 一动作。
+
+### 一次 一次读字段
+
+读 —— 一动作。
+
+### 一次 一次映射
+
+映射 —— 一动作。
+
+### 一次 一次注册
+
+注册 —— 一动作。
+
+### 一次 一次清空
+
+清空 —— 一动作。
+
+### 一次 一次重置
+
+重置 —— 一动作。
+
+### 一次 一次刷新
+
+刷新 —— 一动作。
+
+### 一次 一次发布
+
+发布 —— 一动作。
+
+## 边界与常见误解
+
+- 不是类型可变：完全不可变、可共享。
+- 不是所有类型都要参数：is_parametric=false 跳过。
+- 不是类型判定用 dynamic_cast：TypeIndex 整数比较。
+- 不是哈希可选：updateHashImpl 纯虚。
+- 不是工厂做参数校验：下推给创建函数。
+- 不是 get 与 tryGet 一样：一个抛一个空。
+
+- 不是类型需要加锁：不可变。
+- 不是类型要拷贝：共享指针。
+- 不是所有类型都同族：有族。
+- 不是只有一种注册方式：三类。
+- 不是哈希只看参数：看类型。
+
+- 不是所有类型都同参数：分两类。
+- 不是文档可选：注册可带。
+- 不是工厂懂参数语法：下推。
+- 不是别名不存在：支持别名。
+- 不是类型 ID 唯一到族：类型。
+
+- 不是所有类型都用 shared_ptr：也用。
+- 不是工厂有状态：单例。
+- 不是类型不能扩展：可注册。
+- 不是族名等于类型名：不同。
+- 不是判断必须 RTTI：枚举。
+
+- 不是类型名不分大小写：可配置。
+- 不是所有类型都能参数：is_parametric。
+- 不是类型对象要深拷贝：共享。
+- 不是哈希自动算：要贡献。
+- 不是判断一种方法：多种。
+
+- 不是文档是自动提取：注册时给。
+- 不是族名唯一：可别名。
+- 不是家族名和类型名相同：不同。
+- 不是所有类型都共享结构：各自。
+- 不是 hash 是随机的：稳定。
