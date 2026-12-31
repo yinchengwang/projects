@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>a01-worker-service</title>
+<!-- viz: project=chroma feature: a01-worker-service
+ source: rust/worker/src/lib.rs#query_service_entrypoint
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">CHROMA / FEATURE</div>
+<h1>a01-worker-service</h1>
+<p class="sub">a01-worker-service</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. Worker 是执行层：装配 + 调度，不做 HTTP",
+  "c": ["Worker 是 Chroma 的执行层，它不做 HTTP，也不做索引算法，而是「装配 + 调度」", "rust/worker/src/lib.rs 定义两个入口：query_service_entrypoint 与 compaction_service_entrypoint", "两者都先读环境变量 CONFIG_PATH（常量 CONFIG_PATH_ENV_VAR）；读到了就 RootConfig::load_from_path，读不到就 RootConfig::load() 并打 stderr", "查询入口：取 config.query_service → 新建 Registry → 初始化 OTel tracing → 创建 chroma_system::System 与 Dispatcher → WorkerServer::try_from_config", "随后 worker_server.set_dispatcher(dispatcher_handle.clone())、spawn WorkerServer::run；退出信号后依次 stop / join / stop / join", "压缩入口额外创建 CustomResourceMemberlistProvider —— compact 服务需要成员列表参与调度"],
+  "mid": "装配 + 调度 —— Worker 的职责边界很窄，窄到只剩这些",
+  "foot": "退出时按 dispatcher → system 的顺序 stop 再 join",
+  "n": "rust/worker/src/lib.rs"},
+ {"t": "2. WorkerServer 的字段表就是执行层依赖图",
+  "c": ["WorkerServer 持有 system、dispatcher: Option<ComponentHandle<Dispatcher>>、log: Log、_sysdb: SysDb", "hnsw_index_provider、blockfile_provider、spann_provider、port、grpc", "fetch_log_batch_size、fetch_log_concurrency、bounded_wal_limit、bruteforce_candidate_limit", "use_fragment_fetch、fragment_fetcher、collections_for_fragment_fetch、bloom_filter_manager、shutdown_grace_period", "这张字段表基本就是整个执行层的依赖图 —— 读字段表就知道 Worker 能做什么", "try_from_config 是一条自上而下的装配链：SysDb → Log → Storage → BlockfileProvider / HnswIndexProvider 共享同一 Storage"],
+  "mid": "共享同一个 Storage —— blockfile 与 hnsw 两种索引落在同一存储上",
+  "foot": "字段表就是依赖图 —— 一个字段对应一项能力",
+  "n": "WorkerServer / try_from_config"},
+ {"t": "3. SPANN 不是独立索引：复用 HNSW 与 blockfile",
+  "c": ["SPANN 依赖前两者：USearchIndexProvider::new(storage.clone(), usearch_cache) 先建好", "SpannProvider::try_from_config 传入四元组：hnsw_index_provider、blockfile_provider、config.spann_provider、usearch_provider", "SPANN 复用 HNSW 做质心检索、复用 blockfile 做 posting list —— 所以不是独立索引", "fragment fetch 按集合白名单开启：collections_for_fragment_fetch 是字符串 UUID 列表，逐个 parse_str 成 CollectionUuid", "解析失败返回 InvalidCollectionUuidError", "needs_fragment_fetcher = config.use_fragment_fetch ... 决定是否构建 fragment_fetcher"],
+  "mid": "SPANN 复用 HNSW 做质心检索 —— 组合而不是重造",
+  "foot": "fragment fetch 按集合白名单 —— 一个集合一个集合地开",
+  "n": "SpannProvider / USearchIndexProvider / collections_for_fragment_fetch"},
+ {"t": "4. 从 WorkerServer 看装配顺序的意义",
+  "c": ["try_from_config 先构造 SysDb::try_from_config(&(config.sysdb.clone(), config.mcmr_sysdb.clone()), registry)", "sysdb 有两个配置源（普通与多区域）—— 这是多区域部署的切入点", "再构造 Log 与 Storage；然后 BlockfileProvider 与 HnswIndexProvider", "配置决定了依赖顺序：下游共享上游的 Storage", "shutdown_grace_period 单独成一个字段 —— 关停有宽限期", "bloom_filter_manager 在 Worker 里 —— 布隆过滤是执行层的直接依赖"],
+  "mid": "sysdb 有两个配置源 —— 多区域部署的切入点",
+  "foot": "关停有宽限期 —— shutdown_grace_period 的值由配置给",
+  "n": "SysDb / Storage / bloom_filter_manager"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
