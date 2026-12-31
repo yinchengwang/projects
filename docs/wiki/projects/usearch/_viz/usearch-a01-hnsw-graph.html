@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>uSearch HNSW 图与并发事务：节点内锁、容量预占与可见性水印</title>
+<!-- viz: project=usearch feature: a01-hnsw-graph
+ source: include/usearch/dense/ram_index.hpp#ram_index
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">USEARCH / HNSW / CONCURRENCY</div>
+<h1>HNSW 图与并发事务：读者看到整批或什么都看不到</h1>
+<p class="sub">用「先接线、后统一发布水印」的方式，把一批向量的图插入做成读者只能看到整批或看不到的原子事务。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. 并发 HNSW：每节点邻居表的第一个槽就是自己的锁",
+  "c": ["dense_ram_index_concurrency 一节：Construction and traversal run simultaneously", "Every node's neighbors hold that node's own lock in their leading slot, placing locks at the start of independent cache lines", "the rest of the book-keeping is a handful of atomics", "每个节点邻居表的第一个槽就是自己的锁，锁落在独立缓存行的起始处", "这是经典的 HNSW 式可导航小世界图，但把它做成了并发事务", "锁嵌在数据结构里而不是外挂表 —— 空间局部性与锁粒度绑在一起"],
+  "mid": "锁嵌在邻居表的第一个槽 —— 落点在独立缓存行的起始处",
+  "foot": "其余簿记只是一把原子操作 —— book-keeping is a handful of atomics",
+  "n": "dense_ram_index_concurrency / 邻居表 leading slot"},
+ {"t": "2. 批处理的事务性：一次 CAS 分配整段 ID，一次水印整批可见",
+  "c": ["A batch publishes whole: one compare-exchange dispenses its rows' IDs as one range", "and one watermark turn makes every row visible, so a reader sees all of a batch or none of it", "一次 CAS 分配整段 ID，一次水印轮转让整批可见", "插入与读遍历可以同时进行，但读者看到整批或什么都看不到", "size() 返回的就是 last_visible_id_ 这个原子加载的值（std::memory_order_acquire）", "last_visible_id_ 同时扮演已发布向量数与可见性水印两个角色"],
+  "mid": "读者看到整批或什么都看不到 —— 事务性的全部含义",
+  "foot": "last_visible_id_ 两个角色：已发布向量数 + 可见性水印",
+  "n": "compare-exchange / watermark / last_visible_id_"},
+ {"t": "3. insert 的骨架：claim → dispense → 逐行 wire",
+  "c": ["insert(capacity_claim_t&& claim, keys_view_t keys, vectors_view_t new_vectors, node_ids_span_t assigned_ids, traversal_context_t& context, insert_config_t config = {})", "assert(claim.entries() == new_vectors.extent(0) && claim.entries() == keys.size()) —— A claim holds exactly its batch's rows and keys", "if (!claim) return status_code_t::success_k;", "auto const [range, dispense_status] = dispense_(std::move(claim));", "for (node_id_t const new_node_id : range)：row = new_node_id - range.first；assigned_ids[row] = new_node_id", "keyed_.assign(new_node_id, keys[row]); wire_(new_node_id, new_rows, row, context, config);", "wire_ 是逐行把新节点连进图 —— 真正的建图循环", "claim 是「容量预占」—— 先拿配额再写，而不是先写再扩容"],
+  "mid": "claim 是容量预占 —— 先拿配额再写，而不是先写再扩容",
+  "foot": "dispense_ 返回一个 range —— 一段连续 ID",
+  "n": "insert / dispense_ / wire_ / capacity_claim_t"},
+ {"t": "4. 原子水印与并发设计的意义",
+  "c": ["size() 用 std::memory_order_acquire 读 last_visible_id_ —— 读端有内存序保证", "一次水印轮转让一批传递可见 —— 不是每行单独发布", "并发设计与图结构共用一份内存布局 —— 空间局部性也是并发设计", "读遍历与写插入可以同时进行 —— 无需全局互斥", "批事务性让「批量插入」对读者原子可见", "仅有 handful of atomics 做簿记 —— 不是一堆锁"],
+  "mid": "读写可同时进行 —— 无需全局互斥，靠锁在节点里 + 原子水印",
+  "foot": "内存序 acquire 写在 size() —— 读端有保证",
+  "n": "std::memory_order_acquire / 批量发布 / 读者语义"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
