@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>a02-faiss-index</title>
+<!-- viz: project=vald feature: a02-faiss-index
+ source: internal/core/algorithm/faiss/faiss.go#Faiss
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">VALD / FEATURE</div>
+<h1>a02-faiss-index</h1>
+<p class="sub">a02-faiss-index</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. 同形服务、内部是训练型量化索引",
+  "c": ["Faiss 后端与 NGT 后端对外提供同一服务形状，但内部是「训练型量化索引」而非图索引", "internal/core/algorithm/faiss/faiss.go 的 Faiss 接口只有 6 个方法：SaveIndex、SaveIndexWithPath、Train、Add、Search、Remove、Close（注释说 6 个但实际列出 7 个）", "methodType 有 IVFPQ 和 BinaryIndex 两种", "metricType 有 InnerProduct、L2（以及 DistanceNone = iota - 1）", "对外同一形状 —— 调用方不关心后端是图还是量化", "落盘走 gob + zstd 两级压缩"],
+  "mid": "对外同一形状 —— 后半端是训什么不影响调用方",
+  "foot": "两种 methodType、三种 metricType（含 DistanceNone）",
+  "n": "internal/core/algorithm/faiss/faiss.go / Faiss / methodType"},
+ {"t": "2. 训练先验：Train 学码本，CreateIndex 只在训练后允许",
+  "c": ["IVFPQ 这类量化索引必须先 Train(nb, xb) 学码本", "gen(false) 时按 metricType 调 C.faiss_create_index，参数含 dimension、nlist、m、nbitsPerIdx", "Load 则调 C.faiss_read_index", "服务层 resetTrainState 在重建索引后清空训练标记", "CreateIndex 只在训练完成后允许正式建图", "训练先验是量化索引的结构约束 —— 不是可选的优化"],
+  "mid": "训练先验是结构约束 —— 没训练过不能建索引",
+  "foot": "resetTrainState 在重建后清空标记 —— 状态要重置",
+  "n": "Train / gen(false) / faiss_create_index / resetTrainState"},
+ {"t": "3. CGO 边界的前置校验与 NaN 快检",
+  "c": ["Train 检查 nb <= 0 || len(xb) == 0、len(xb) < dim*nb、HasNaNOrInf(xb[:dim*nb])", "Add 检查 len(xb) == dim*nb 且 len(xb) == dim*len(xids)", "Search 检查 k > 0、nq > 0、len(xq) == nq*dim 与 NaN/Inf", "HasNaNOrInf 用 v-v != 0 一条比较同时覆盖 NaN 与 ±Inf，避免逐元素函数调用", "把坏输入挡在 C 库之前 —— 校验放在 Go 侧", "一条浮点比较覆盖 NaN 与无穷 —— 不用两个函数"],
+  "mid": "一条比较同时覆盖 NaN 与 ±Inf —— 校验不贵",
+  "foot": "坏输入挡在 C 库之前",
+  "n": "Train / Add / Search / HasNaNOrInf"},
+ {"t": "4. 负标签截断与原子换盘",
+  "c": ["toSearchResult 的注释：Faiss 对不足 k 的邻居用 -1 标签填充在尾部", "函数遇到第一个负标签就截断，uint32(I[i]) 转换不会发生，避免把 -1 变成 uint32 最大值", "不截断会把 -1 转成 4294967295 —— 一个经典坑", "service/faiss.go 的 faiss 结构体把 core 的 Faiss 实例、kvs、vqueue 缓冲和元数据串起来", "insert / update / delete 先把向量写入 vqueue、KVS 和内存状态", "CreateIndex 消费队列后调用 core 的训练与建图；saveIndex 写临时目录后 moveAndSwitchSavedData 原子切换"],
+  "mid": "-1 变 uint32 最大值 —— 遇到负标签必须截断",
+  "foot": "写临时目录后原子切换 —— 与 NGT 后端同一套保存纪律",
+  "n": "toSearchResult / -1 截断 / moveAndSwitchSavedData"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
