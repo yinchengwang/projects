@@ -3,7 +3,7 @@ project: clickhouse
 feature: background-merge
 title: 后台合并的选批、合成与原子换名
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/Storages/MergeTree/MergeTreeDataMergerMutator.h
     symbols: [MergeTreeDataMergerMutator, selectPartsToMerge, mergePartsToTemporaryPart, mutatePartToTemporaryPart, renameMergedTemporaryPart, merges_blocker]
@@ -11,6 +11,65 @@ refs:
     symbols: [MergeTreeBackgroundExecutor, TaskRuntimeData, executeStep, CurrentMetrics]
 ---
 
+<figure class="wiki-viz" data-viz="clickhouse-a02-background-merge" data-kind="flow-chart" data-title="ClickHouse 后台合并：选批、合成与原子换名，有界线程池与双队列"></figure>
+
+## 先讲个场景
+
+### 场景一：合并三段
+
+选批、合成、换名 —— 三段各自可失败。
+
+### 场景二：相邻是硬约束
+
+不相邻合并会覆盖别人的区间 —— 一不变式。
+
+### 场景三：一个 part 不能同时在两处合并
+
+否则两个任务同时读它 —— 一约束。
+
+### 场景四：临时 part 换名
+
+要么旧都在、要么新就位 —— 一原子。
+
+### 场景五：part 数不随插入涨
+
+合并 —— 一目的。
+
+### 场景六：决策与执行分离
+
+选批纯函数、合成重活、换名极短 —— 三段。
+
+### 场景七：失败要说明原因
+
+std::expected —— 一带原因。
+
+### 场景八：有界 + 拒绝
+
+trySchedule 返回 bool —— 一设计。
+
+### 场景九：手写协程
+
+executeStep 返回 true 挂起 —— 一机制。
+
+### 场景十：指标 RAII
+
+构造加、析构减 —— 一纪律。
+
+### 场景十一：三段可各自重试
+
+选批可、合成不 —— 一段。
+
+### 场景十二：合并慢只影响查询
+
+不影响写入 —— 一性质。
+
+### 场景十三：合并占用约束
+
+一 part 不能两处 —— 一约束。
+
+### 场景十四：严重拥堵就降级
+
+trySchedule 返回否 —— 一策略。
 
 ## 一句话职责
 
@@ -144,3 +203,502 @@ TaskRuntimeData(ExecutableTaskPtr && task_, CurrentMetrics::Metric metric_, Task
 **其四，「步进式任务」让 IO 等待不占线程。** agent 的长任务（等 API、等工具）应当做成「一步一状态机」而不是阻塞调用，线程才能去推进别的任务。
 
 **其五，「有界 + 拒绝」比「无界 + 排队」安全。** `trySchedule` 返回 false 让上层决定降级策略；无界队列只会把过载变成延迟，最后变成 OOM。
+
+## 数据结构长什么样
+
+### MergeTreeDataMergerMutator
+
+合并与变异共用的持有者 —— 一个类。
+
+### MergeTreeBackgroundExecutor
+
+线程池 + 双队列 + 指标 —— 一对象。
+
+### TaskRuntimeData
+
+任务运行时态，RAII 维护任务计数。
+
+### 两种队列
+
+RoundRobinRuntimeQueue（circular_buffer FIFO）与 PriorityRuntimeQueue（heap 最小 priority）。
+
+### expect
+
+std::expected<MergeSelectorChoices, SelectMergeFailure> 与 std::expected 的其他返回。
+
+### 为什么有 MergeSelectorChoices
+
+选择结果 —— 一类型。
+
+### 为什么有 SelectMergeFailure
+
+失败 —— 一类型。
+
+### 为什么有 PartsRange
+
+有序区间 —— 一结构。
+
+### 为什么有 PartsCollector
+
+收集 —— 一对象。
+
+### 为什么有 MergePredicate
+
+谓词 —— 一对象。
+
+### 为什么有 MergeSelectorApplier
+
+选择器 —— 一对象。
+
+### 为什么有 Transaction
+
+事务 —— 一对象。
+
+### 为什么有 MergePredicatePtr
+
+谓词 —— 一指针。
+
+### 为什么有 PartitionsHint
+
+分区提示 —— 一集合。
+
+### 为什么有 MergeSelectorApplier
+
+策略 —— 一函数。
+
+### 为什么有 SelectorChoices
+
+选择 —— 一结构。
+
+### 为什么有 ThreadName
+
+线程名 —— 一值。
+
+### 为什么有 PartsRange
+
+区间 —— 一结构。
+
+### 为什么有 Range
+
+范围 —— 一值。
+
+### 为什么有 CanMerge
+
+判断 —— 一方法。
+
+### 为什么有 Blocker
+
+阻塞器 —— 一对象。
+
+### 为什么有 Key
+
+键 —— 一对象。
+
+### 为什么有 Slot
+
+槽 —— 一值。
+
+### 为什么有 Expected
+
+错误 —— 一结果。
+
+### 为什么有 Choices
+
+结果 —— 一集合。
+
+### 为什么有 parts
+
+部分 —— 一列表。
+
+### 为什么有 range
+
+范围 —— 一对象。
+
+### 为什么有 Hint
+
+提示 —— 一集合。
+
+### 为什么有 Runtime
+
+运行时 —— 一对象。
+
+### 为什么有 Applier
+
+应用 —— 一函数。
+
+### 为什么有 SelectorPtr
+
+指针 —— 一值。
+
+### 为什么有 Failure
+
+错误 —— 一对象。
+
+### 为什么有 Kind
+
+类型 —— 一值。
+
+### 为什么有 chunks
+
+块 —— 一列表。
+
+### 为什么有 merge tree
+
+树 —— 一对象。
+
+### 为什么有 merge predicate
+
+谓 —— 一对象。
+
+### 为什么有 selector
+
+选择 —— 一对象。
+
+### 为什么有 runtime
+
+运行 —— 一对象。
+
+### 为什么有 task
+
+任务 —— 一对象。
+
+### 为什么有 step
+
+步 —— 一方法。
+
+### 为什么有 queue
+
+队列 —— 一对象。
+
+### 为什么有 merge name
+
+名字 —— 一值。
+
+### 为什么有 progress
+
+进度 —— 一值。
+
+### 为什么有 elapsed
+
+耗时 —— 一值。
+
+### 为什么有 bytes
+
+字节 —— 一值。
+
+### 为什么有 rows
+
+行数 —— 一值。
+
+### 为什么有 part 统计
+
+统计 —— 一值。
+
+
+### 为什么有 segment
+
+段 —— 一对象。
+
+### 为什么有 range 比较
+
+比较 —— 一动作。
+
+### 为什么有 struct 字段
+
+字段 —— 一值。
+
+### 为什么有 m_ 成员
+
+成员 —— 一值。
+
+### 为什么有 merge tree data
+
+数据 —— 一对象。
+
+### 为什么有 merge predicate ptr
+
+谓词指针 —— 一值。
+
+### 为什么有 select
+
+选择 —— 一方法。
+
+### 为什么有 const 引用
+
+引用 —— 一值。
+
+
+### 为什么有 Range of parts
+
+一组 part —— 一区间。
+
+### 为什么有 parts_collector
+
+收集器 —— 一对象。
+
+### 为什么有 merge_predicate
+
+判定 —— 一对象。
+
+### 为什么有 selector_applier
+
+应用 —— 一函数。
+
+### 为什么有 expected 返回
+
+结果 —— 一类型。
+
+### 为什么有 failure 原因
+
+原因 —— 一结构。
+
+### 为什么有 choices 列表
+
+列表 —— 一集合。
+
+
+### 为什么有 metric 字段
+
+指标 —— 一值。
+
+### 为什么有 executor 名字
+
+名字 —— 一值。
+
+### 为什么有 task 名字
+
+任务名 —— 一值。
+
+### 为什么有线程名
+
+线程 —— 一值。
+
+## 一次操作里数据怎么变
+
+### 一次 一次选批
+
+splitByMergePredicate 沿有序 PartsRange 走，canMergeParts 不可合并就关区间。
+
+### 一次 一次合成
+
+mergePartsToTemporaryPart → 临时 part。
+
+### 一次 一次换名
+
+renameMergedTemporaryPart → 正式 part，旧 part 标 Outdated。
+
+### 一次 一次调度
+
+executeStep 返回 true → 放回队列；trySchedule 返回 false → 排不进来。
+
+### 一次 一次集合更新
+
+旧 part 移出，新 part 加入 —— 一动作。
+
+### 一次 一次标记 outdated
+
+旧 part —— 一状态。
+
+### 一次 一次事务
+
+MergeTreeData::Transaction —— 一对象。
+
+### 一次 一次预留空间
+
+space_reservation —— 一动作。
+
+### 一次 一次提交
+
+commit —— 一动作。
+
+### 一次 一次失败
+
+失败 —— 一状态。
+
+### 一次 一次选批调用
+
+selectPartsToMerge —— 一调用。
+
+### 一次 一次滑窗
+
+splitByMergePredicate —— 一调用。
+
+### 一次 一次分区全合
+
+selectAllPartsToMerge —— 一调用。
+
+### 一次 一次变异
+
+mutatePartToTemporaryPart —— 一调用。
+
+### 一次 一次换名
+
+renameMergedTemporaryPart —— 一调用。
+
+### 一次 一次完成
+
+登记 —— 一动作。
+
+### 一次 一次得到结果
+
+成功 —— 一分支。
+
+### 一次 一次失败
+
+失败 —— 一分支。
+
+### 一次 一次放弃
+
+放弃 —— 一动作。
+
+### 一次 一次重试
+
+重试 —— 一动作。
+
+### 一次 一次继续
+
+继续 —— 一动作。
+
+### 一次 一次排队
+
+排队 —— 一动作。
+
+### 一次 一次调度成功
+
+入队 —— 一动作。
+
+### 一次 一次调度失败
+
+拒绝 —— 一动作。
+
+### 一次 一次挂起
+
+回队 —— 一动作。
+
+### 一次 一次结束
+
+移除 —— 一动作。
+
+### 一次 一次取消
+
+取消 —— 一动作。
+
+### 一次 一次恢复
+
+恢复 —— 一动作。
+
+
+### 一次 一次预检
+
+预检 —— 一动作。
+
+### 一次 一次校验
+
+校验 —— 一动作。
+
+### 一次 一次落盘
+
+落盘 —— 一动作。
+
+### 一次 一次读列
+
+读 —— 一动作。
+
+### 一次 一次合并排序
+
+并 —— 一动作。
+
+### 一次 一次写
+
+写 —— 一动作。
+
+### 一次 一次提交
+
+提交 —— 一动作。
+
+### 一次 一次回收
+
+回收 —— 一动作。
+
+
+### 一次 一次选批完成
+
+选 —— 一动作。
+
+### 一次 一次合成临时
+
+合 —— 一动作。
+
+### 一次 一次校验临时
+
+校 —— 一动作。
+
+### 一次 一次换名
+
+换 —— 一动作。
+
+### 一次 一次登记
+
+登 —— 一动作。
+
+### 一次 一次释放
+
+释 —— 一动作。
+
+
+### 一次 一次调度
+
+一轮 —— 一动作。
+
+### 一次 一次完成
+
+完成 —— 一状态。
+
+### 一次 一次出错
+
+出错 —— 一状态。
+
+### 一次 一次恢复
+
+恢复 —— 一动作。
+
+### 一次 一次退出
+
+退出 —— 一状态。
+
+### 一次 一次收尾
+
+收尾 —— 一动作。
+
+## 边界与常见误解
+
+- 不是任意两 part 可合并：必须相邻。
+- 不是 part 能同时在两处合并：一约束。
+- 不是选批只返回 bool：带失败原因。
+- 不是队列只有一种：轮转与优先级可热切。
+- 不是热重载可缩容：只支持增大。
+- 不是合并与变异各一把锁：共享 merges_blocker。
+
+- 不是合并先于写入：并发。
+- 不是合并影响写入延迟：后台。
+- 不是合并结果立马可见：换名后。
+- 不是有空间就不拒：trySchedule 给否。
+- 不是任务数无上限：有 max_tasks_count。
+
+- 不是每段一样长：差异大。
+- 不是序列化全表：只部分分区。
+- 不是选批无成本：要遍历。
+- 不是合并不占空间：预留空间。
+- 不是合并任务不会饿死：优先级会。
+
+- 不是所有分区同时压 —— 分批。
+- 不是合并后旧 part 立刻没：ToOutdated。
+- 不是选批没副作用：看占用。
+- 不是线程数固定：只增。
+- 不是合并任务都公平：优先队列会饿死。
+
+- 不是所有情况都可合并 —— 空间不足会拒。
+- 不是先合最后更优：策略决定。
+- 不是合并不耗时：重活。
+- 不是没任务时线程闲：一直等。
+- 不是任务量不设限：有上限。

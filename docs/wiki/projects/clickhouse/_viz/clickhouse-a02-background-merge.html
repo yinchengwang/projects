@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ClickHouse 后台合并：选批、合成与原子换名，有界线程池与双队列</title>
+<!-- viz: project=clickhouse feature: a02-background-merge
+ source: src/Storages/MergeTree/MergeTreeDataMergerMutator.h#MergeTreeDataMergerMutator
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">CLICKHOUSE / STORAGE / MERGETREE / BACKGROUND MERGE</div>
+<h1>后台合并的选批、合成与原子换名</h1>
+<p class="sub">在后台把一堆相邻的小 part 持续合成更大的 part，并把这部机器调度在有界线程池与两条队列上，使写入不等待、读取不抖动。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. 合并三段：选批、合成、换名",
+  "c": ["选批（select）：从同分区的候选 part 里挑出一组相邻的、可合并的窗口 —— 纯决策，不改数据，可反复重试、可按策略打分",
+        "合成（merge）：把这组 part 的列逐个读出来、归并、写出一个临时 part —— 纯计算 + IO，最耗资源",
+        "换名（rename）：临时 part 校验通过后原子改名为正式 part，同时把旧 part 标记为 Outdated 并从正式集合移除",
+        "三段各自都是一个可以独立失败的阶段",
+        "MergeTreeDataMergerMutator 就是这三段的持有者，它同时管变异（mutation，按 ALTER 命令重写 part）",
+        "mutatePartToTemporaryPart 与 mergePartsToTemporaryPart 并列在同一个小类里 —— 只是「读列」中间多了一步表达式改写"],
+  "mid": "合并是为了让 part 数量不随插入量线性增长",
+  "foot": "三段粒度差异巨大 —— 选批要 ZooKeeper，合成要磁盘，换名要元数据锁",
+  "n": "src/Storages/MergeTree/MergeTreeDataMergerMutator.h"},
+ {"t": "2. 相邻是硬约束，选批是一次分配",
+  "c": ["合并后的 part 要用 min_block/max_block 声明一段连续行号区间 —— 合并两个不相邻的 part 会覆盖它们之间那个 part 的区间，破坏「同分区 part 互不相交」",
+        "can_merge - a function that determines if it is possible to merge a pair of adjacent parts.",
+        "Parts between which another part can still appear can not be merged. Refer to METR-7001.",
+        "一个 part 在某一处被选进合并，就不能同时在另一处再被选一次 —— 否则两个合并任务会同时读它",
+        "所以选批函数不是「找出一组好的 part」，而是在「别人正在合并」这个约束下做一次分配",
+        "selectPartsToMerge 返回 std::expected<MergeSelectorChoices, SelectMergeFailure> 而不是 vector —— 失败要能说明原因"],
+  "mid": "canMergeParts 返回 std::expected 而不是 bool，是为了把「为什么不能合并」带出来并写进日志",
+  "foot": "这个字段就是给运维的答案 —— 分析型引擎的合并策略常被质疑「为什么不合并」",
+  "n": "selectPartsToMerge / MergeSelectorApplier"},
+ {"t": "3. 滑窗不两两比对；选择器与谓分解耦",
+  "c": ["selectPartsToMerge(parts_collector, merge_predicate, selector, partitions_hint) 一次只处理某些分区",
+        "partitions_hint 用来把范围缩小 —— 注释说这是为了减少 ReplicatedMergeTree 构造合并谓词时的 ZooKeeper 请求数",
+        "splitByMergePredicate 沿一个有序 PartsRange 往前走，对相邻两 part 调 merge_predicate->canMergeParts(prev_part, current_part)",
+        "一旦不可合并就关掉当前区间并记录原因",
+        "谓词回答「能不能」，选择器回答「值不值得」—— MergeSelectorApplier 是策略层",
+        "selectAllPartsToMergeWithinPartition 是极端版：一整个分区全合（OPTIMIZE TABLE ... FINAL），允许一个 part 与自己合并（force_full_partition_merge），skip_merged_partition 避免对 level>0 且无过期 TTL 的单 part 白做全量重写"],
+  "mid": "头文件中 selectPartsToMerge 返回 std::expected<MergeSelectorChoices, SelectMergeFailure>",
+  "foot": "mergePartsToTemporaryPart 的参数多达 16 个（含 time_of_merge、space_reservation、txn）",
+  "n": "MergeTreeDataMergerMutator.cpp / splitByMergePredicate"},
+ {"t": "4. 执行器：手写协程、有界池、双队列、RAII 指标",
+  "c": ["Executor for a background MergeTree related operations such as merges, mutations, fetches and so on. It can execute only successors of ExecutableTask interface. Which is a self-written coroutine. It suspends, when returns true from executeStep() method.",
+        "executeStep() 返回 true 表示「这一步做完了但还没完，把我放回队列」—— IO 等待不占住线程",
+        "TaskRuntimeData 构造时 CurrentMetrics::values[metric].fetch_add(1)，析构 fetch_sub(1) —— 指标由 RAII 维护",
+        "RoundRobinRuntimeQueue 用 boost::circular_buffer 做 FIFO —— all merges / mutations are fairly scheduled and never starved",
+        "PriorityRuntimeQueue 用 heap 选最小 priority —— WARNING: Starvation is possible in case of overload.",
+        "MergeTreeBackgroundExecutor(name, threads_count, max_tasks_count, metric, ...) —— 线程数与最大任务数是构造参数，trySchedule 返回 bool；increaseThreadsAndMaxTasksCount 只支持增大",
+        "PartitionActionBlocker merges_blocker 与 ActionBlocker ttl_merges_blocker 取消/阻塞所有进行中的合并与变异"],
+  "mid": "有界 + 拒绝比无界 + 排队安全 —— trySchedule 返回 false 让上层决定降级策略",
+  "foot": "implementing tasks eviction will definitely be too error-prone and buggy —— 热重载只做安全的那一半",
+  "n": "MergeTreeBackgroundExecutor.h / TaskRuntimeData / executeStep"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
