@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>AG2 Envelope 消息封装与 Hub 总线：WAL 先写后折与握手预检</title>
+<!-- viz: project=ag2 feature: e01-network-envelope
+ source: ag2/network/envelope.py#Envelope
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">AG2 / NETWORK / HUB</div>
+<h1>Envelope 与 Hub：消息载体与中心总线</h1>
+<p class="sub">Envelope 是 agent 之间唯一的消息载体，Hub 是中心总线：建频道、投递信封、写 per-channel WAL、在锁内折叠状态，并在重启后从 WAL 恢复。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. Envelope：agent 之间唯一的消息载体",
+  "c": ["Envelope 是 dataclass —— envelope_id 由 hub-stamped on accept（UUID7-like）盖章，发送方构造时留空",
+        "audience：None 广播整个频道；列表只投递部分参与者。WAL 存完整信封（审计），notify 只落列出的人",
+        "causation_id：responding to 的信封，供 view 策略把回复接到提问上",
+        "depth：delegation hop count，Hub 在回复路径自动加一，Rule.limits.delegation_depth 封顶",
+        "ttl_seconds：每信封 TTL，None 时沿用频道 expires_at；idempotency_key：跨进程去重键，进程内 Hub 忽略"],
+  "mid": "地址与可见性分离 —— 审计口径与投递口径不同",
+  "foot": "本仓没有 GroupChat / GroupChatManager —— 多 agent 编排变成 Hub 持有频道、参与者在频道里发 Envelope",
+  "n": "ag2/network/envelope.py"},
+ {"t": "2. 事件类型：固定常量集，不在运行时新增",
+  "c": ["EV_TEXT = ag2.msg.text、EV_PACKET = ag2.packet、EV_CHANNEL_INVITE / ACK / REJECT / OPENED / CLOSED / EXPIRED",
+        "EV_EXPECTATION_VIOLATED、EV_CONTEXT_SET、EV_TASK_CANCEL_REQUEST / EV_TASK_CANCELLED",
+        "注释：Fixed set; new names are added in code, not at runtime. User-defined event types may be posted with arbitrary strings —— 框架只特判下面这些名字",
+        "EV_PACKET 是一次完整回合的原子载体：routing（kind handoff|text、可选 tool/reason/target）、context_updates（set/delete）、body（最终文本）",
+        "v1 里谁下一位发言的信息来源不是管理器状态，而是包里的 routing.target"],
+  "mid": "谁下一发言写在包里 —— 状态不在管理器里",
+  "foot": "visible_to(envelope, participant_id) 是唯一可见性判据：发送者总能看见自己的，audience=None 全频道，子集只对列出的可见",
+  "n": "envelope.py / EV_PACKET / visible_to"},
+ {"t": "3. 分层校验链：顺序很讲究",
+  "c": ["发送者必须已注册（NotFoundError）→ arbiter.authorize_send 出站访问与委派深度（Deny 即抛）",
+        "频道必须存在且非终态（channel ... is {state}）→ 非协议事件要求频道 ACTIVE",
+        "发送者必须是参与者（除「对等取消请求」这一例外）→ 频道必须有已注册适配器（区分「频道没注册」与「频道不存在」）",
+        "非协议事件才做收件箱容量检查：Protocol invites / acks / opens / closes must always reach participants for the channel machine to advance."],
+  "mid": "协议事件绕过容量检查 —— 频道机器要能推进",
+  "foot": "锁内：validate_send → 盖章 envelope_id 与 created_at → 可选 tracer span + inject_traceparent → WAL 先写 → fold → on_accepted",
+  "n": "Hub._post_envelope_impl / _dispatch"},
+ {"t": "4. 握手与恢复：先 WAL 后改状态，状态是日志的折叠",
+  "c": ["create_channel：校验创建者已注册、参与者非空且无重复、非创建者已注册，创建者自动前置进列表",
+        "arbiter.authorize_channel_open 预检：The dispatch path silently filters envelopes whose sender is not in the recipient's whitelist; without a pre-check, an invite to a blocking recipient would be dropped and the creator would hang on the ack waiter.",
+        "分配 channel_id、解析 TTL（parse_duration + _expires_at）、按人数分角色（2 人时 INITIATOR / RESPONDENT，多人其余为 PARTICIPANT）、带 order 与 joined_at、状态 PENDING、发邀请等 ack",
+        "docstring：the handshake is all-or-nothing — any reject fails creation",
+        "read_wal → hydrate() 读回 passport/resume/rule/skill/频道与任务元数据，频道状态靠重放 WAL 的 fold 重建"],
+  "mid": "状态 = 日志的折叠，重启恢复与审计共用一条数据源",
+  "foot": "与本仓 WAL 纪律同构：先写日志再改内存状态；差别是没有 LSN、没有检查点",
+  "n": "Hub.create_channel / read_wal / _load_channel"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
