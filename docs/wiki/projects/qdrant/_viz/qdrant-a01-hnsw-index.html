@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Qdrant HNSW 图索引与图层搜索：组装者、beam 搜索与并行建图</title>
+<!-- viz: project=qdrant feature: a01-hnsw-index
+ source: lib/segment/src/index/hnsw_index/hnsw.rs#HNSWIndex
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">QDRANT / HNSW / GRAPH</div>
+<h1>HNSW：分层图、两种搜索算法与并行建图</h1>
+<p class="sub">把 HNSW 分层图装进 segment，用层内 beam 搜索加层间贪心下降把近似最近邻查询压到图上走。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. HNSWIndex：组装者",
+  "c": ["HNSWIndex（hnsw.rs 243 行）不存向量 —— 把 id_tracker、vector_storage、quantized_vectors、payload_index 四个 Arc<AtomicRefCell<...>> 加 HnswGraph 与 HnswGraphConfig 组合起来",
+        "HnswIndexOpenArgs 是打开它所需的全部依赖",
+        "图中链接与向量分开存：graph.bin / links.bin（HNSW_LINKS_FILE）读配置与邻接表，向量在 vector_storage",
+        "图结构与向量介质（内存/mmap/inline）可独立替换"],
+  "mid": "open 先 load_or_derive_config：优先读 HnswGraphConfig::get_config_path，读不到按向量数量重新推导",
+  "foot": "vector_storage.hnsw_graph() 若内联（DenseGraphInline）就 clone 复用，否则 HnswGraph::open",
+  "n": "lib/segment/src/index/hnsw_index/hnsw.rs"},
+ {"t": "2. 单图层搜索：两种算法",
+  "c": ["SearchAlgorithm 枚举只有 Hnsw 与 Acorn 两个值",
+        "search_on_level 是常规 beam search（level 0）：SearchContext::with_entries(ef, level_entries, visited_list)",
+        "get_m(level)：level 0 用 m0、上层用 m（HnswM::level_m，默认 new2(m) 让 m0 = 2*m）",
+        "candidate.score < lower_bound() 就 break —— ef 剪枝；check_process_stopped 让长查询可中止",
+        "visited_list 来自 VisitedPool，check_and_update_visited 保证每点只评分一次"],
+  "mid": "ACORN-1：hop1_visited_list 与 hop2_visited_list 两张表，被过滤的点放进 to_explore 再从 2-hop 邻居捞匹配点",
+  "foot": "tail_bridges 用 evenly_spaced 取样，避免 payload block 尾部的链接被全部忽略",
+  "n": "lib/segment/src/index/hnsw_index/graph_layers.rs"},
+ {"t": "3. 建图：并行插入与连通性",
+  "c": ["GraphLayersBuilder（1152 行）：ready_list: BitVec<AtomicUsize> 标记已建好的点",
+        "links_layers: Vec<LockedLayersContainer>，每层每点邻接表用 RwLock<LinksContainer> 独立加锁 → rayon 并行插入",
+        "level_factor = 1 / ln(max(m,2))，level_from_sample = floor(-sample.ln() * level_factor) → P(level >= l) = m^-l",
+        "subgraph_connectivity：选最高层点为入口、BFS 时按概率 q 删边、数可达点比例"],
+  "mid": "SINGLE_THREADED_HNSW_BUILD_THRESHOLD 在 debug 下 32、release 下 256",
+  "foot": "HNSW_USE_HEURISTIC: bool = true —— 邻居挑选的启发式开关",
+  "n": "lib/segment/src/index/hnsw_index/graph_layers_builder.rs"} ,{"t": "4. 查询路径：入口下降与 ef 剪枝",
+  "c": ["从最高层入口点出发，每层 search_on_level 找到该层最近点，再下降到下一层，直到 level 0 拿 top-k",
+        "points_scorer.score_points(&mut points_ids, limit) 批量评分，for_each 里 process_candidate 并置 visited",
+        "points_ids 每次清空后由 for_each_link 收集未访问邻居 —— limit 就是 get_m(level)",
+        "HNSWIndex 的依赖都是 Arc<AtomicRefCell<...>>：图、配置、向量存储、量化向量、payload 索引各一份"],
+  "mid": "图中链接与向量分开存 —— 这也是 HnswGraph::clone 能复用内联图的前提",
+  "foot": "SINGLE_THREADED_HNSW_BUILD_THRESHOLD 让很小的段走单线程建图",
+  "n": "search_on_level / HnswIndex"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
