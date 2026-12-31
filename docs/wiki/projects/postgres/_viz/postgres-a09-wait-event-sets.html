@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>等待事件集：latch、socket 与超时</title>
+<!-- viz: project=postgres feature: a09-wait-event-sets
+ source: src/backend/storage/ipc/waiteventset.c#CreateWaitEventSet
+ kind: flow-chart
+ steps: 5 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">POSTGRES / WAIT / EVENTSET</div>
+<h1>等待事件集：latch、socket 与超时</h1>
+<p class="sub">WaitEventSet 的整片内存布局、四平台的 latch 接入方式、AddWaitEventToSet 的校验与 WaitEventSetWait 的竞态封闭。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[{"t": "1. 四类等待源：latch、socket、postmaster、超时", "c": ["顶部注释列出可以等的东西：WL_LATCH_SET（latch 被另一个进程或本进程的信号处理器 set）、WL_SOCKET_*、WL_POSTMASTER_DEATH / WL_EXIT_ON_PM_DEATH、WL_TIMEOUT", "文件自称「ppoll()/pselect() like abstraction」——竞态自由的等待，相对 poll()/select() 而言", "WL_LATCH_SET 来自别的进程或本进程的信号处理器；socket 可读可写可连可 accept", "postmaster 死了也能被等出来：这是「后端起停由谁管」的一条信息", "超时是 wait 参数：timeout = -1 无限等，0 只看 socket 就绪不阻塞，>0 最多等这么久", "一个集合里只能登记一个 latch（set->latch），别的是 socket 之类"], "mid": "ppoll 式的抽象：把「检查」和「睡眠」之间的窗口关掉", "foot": "postmaster 死亡也是一个可等待的事件 —— 不只是 latch 和 socket", "n": "waiteventset.c / WL_LATCH_SET / WL_POSTMASTER_DEATH / WL_TIMEOUT"}, {"t": "2. 一个集合是一片对齐的内存 + 平台数组", "c": ["CreateWaitEventSet(resowner, nevents) 一次性 MemoryContextAllocZero(TopMemoryContext, sz) 分配整片内存", "sz = MAXALIGN(sizeof(WaitEventSet)) + MAXALIGN(sizeof(WaitEvent)*nevents) + 平台数组", "平台数组按 WAIT_USE_EPOLL / KQUEUE / POLL / WIN32 四选一：epoll_event、kevent、pollfd 或 HANDLE", "MAXALIGN 为了对齐：注释举的例子是 epoll_event 在某些平台上需要 8 字节对齐", "WaitEventSet 的字段有 events、nevents、nevents_space、latch、latch_pos 等；epoll 构建下还有 epoll_ret_events", "WIN32 的 handles 要 nevents + 1 个：pgwin32_signal_event 必须排在第一个"], "mid": "一次性整片分配、按 MAXALIGN 切 —— 对齐由分配时保证，不是靠 sizeof 凑", "foot": "epoll / kqueue 各自还多一个 fd：epoll_create1 或 kqueue()，计入外部 FD", "n": "waiteventset.c#CreateWaitEventSet / WAIT_USE_EPOLL / struct WaitEventSet"}, {"t": "3. 每个平台怎么把 latch 接进 poller", "c": ["poll 实现用 self-pipe trick：信号处理器往管道写一个字节把 poll 唤醒 —— 即使信号在 poll 之前到达，字节也让 poll 立即返回", "epoll 实现换一种做法：SIGURG 一直阻塞着，从 signalfd() 消费", "「假设有 Linux epoll 就有 signalfd」—— 两件事绑在一起", "kqueue 用 EVFILT_SIGNAL 等 SIGURG；Windows 用被 postmaster 子进程继承的 Windows 事件，不需要 self-pipe", "注册时 WL_LATCH_SET 事件的 fd 被换成 selfpipe_readfd 或 signal_fd；没有这两种时就 PGINVALID_SOCKET", "WIN32 下 pgwin32_signal_event 排在 handles[0]：保证有多个事件时先报它，待处理信号一定被服务"], "mid": "四种平台四种把「信号」变成「I/O 事件」的办法 —— 上层只看到同一个 WaitEventSet", "foot": "epoll 版里的那条「有 epoll 也必然有 signalfd」是一个明确的假设", "n": "self-pipe trick / signalfd / EVFILT_SIGNAL / pgwin32_signal_event"}, {"t": "4. AddWaitEventToSet：登记前先校验", "c": ["Assert(set->nevents < set->nevents_space) —— 集合的容量在 Create 时定死，不下溢也不扩容", "latch 的三条检查：owner_pid 必须是 MyProcPid；一个集合只能有一个 latch；WL_LATCH_SET 只能单独那一类情况", "socket 检查：fd == PGINVALID_SOCKET 而 events 里有 WL_SOCKET_MASK 就是 bug", "WL_EXIT_ON_PM_DEATH 被改写成 WL_POSTMASTER_DEATH，并置 set->exit_on_postmaster_death = true", "event 填 pos/fd/events/user_data 后，按平台调 WaitEventAdjustEpoll / Kqueue / Poll / Win32 注册进内核", "返回 event->pos —— 之后 ModifyWaitEvent(set, pos, ...) 用它改事件掩码"], "mid": "登记返回一个 pos，之后的修改都按 pos 找 —— 集合是个带身份的数组", "foot": "owner_pid 不是自己的 latch 会被拒绝：不能等一个只属于别人的 latch", "n": "waiteventset.c#AddWaitEventToSet / ModifyWaitEvent / WaitEventAdjustEpoll"}, {"t": "5. WaitEventSetWait：先 self-pipe 检查，再睡", "c": ["timeout 三态：-1 阻塞到有事件、0 只看 socket 就绪、>0 等至多这么多毫秒；用 INSTR_TIME_SET_CURRENT 记开始时刻", "循环前先看 set->latch 是否已置位：置了就立刻回报一个 WL_LATCH_SET，必要时把 timeout 改成 0 再 poll 一次", "将要睡时 set->latch->maybe_sleeping = true 加 pg_memory_barrier() 再复查 is_set —— 这就是封闭竞态的那一步", "返回的 occurred_events 字段由 set->events[pos] 的 user_data 等填上；一次可有多个事件，也可能因超时返回 0", "epoll_wait 返回 0 表示超时（转成 -1），<0 且 EINTR 就重试", "pgstat_report_wait_start 在等之前、wait_end 之后 —— 等待事件的名字是 wait_event_info 传进来的"], "mid": "maybe_sleeping = true + barrier + 再查一次 is_set —— 封闭「检查之后才睡」的窗口", "foot": "pgstat 的等待事件名就从 wait_event_info 来 —— 监控看到的是这里", "n": "waiteventset.c#WaitEventSetWait / maybe_sleeping / pgstat_report_wait_start"}];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
