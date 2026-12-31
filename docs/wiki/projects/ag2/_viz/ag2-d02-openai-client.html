@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>AG2 OpenAI 客户端与映射层：四线转换、严格模式与流式 index 归并</title>
+<!-- viz: project=ag2 feature: d02-openai-client
+ source: ag2/config/openai/openai_client.py#OpenAIClient
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">AG2 / OPENAI / MAPPERS</div>
+<h1>OpenAI 客户端：拼请求、发请求、归一响应</h1>
+<p class="sub">OpenAIClient 经 mappers 把内部事件序列与工具 schema 映射成 Chat Completions 请求体，把同步响应或异步流归一成 ModelResponse。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. 客户端三件事：拼、发、归一",
+  "c": ["OpenAIClient.__init__ 把连接参数原样交给 AsyncOpenAI（api_key / organization / project / base_url / timeout / max_retries / default_headers / http_client）",
+        "并保留一份 CreateOptions",
+        "convert_messages(prompt, messages, serializer) 得消息、[tool_to_api(t) for t in tools] 得工具",
+        "response_proto_to_schema(response_schema) or omit 得结构化输出格式",
+        "await self._client.chat.completions.create(**self._create_options, response_format=..., messages=..., tools=...)"],
+  "mid": "生成参数全是可选项，但 model 是 Required —— 必填是硬约束",
+  "foot": "if self._create_options is None: raise ValueError(OpenAIClient was built without create options, so it has no model to call.)",
+  "n": "ag2/config/openai/openai_client.py"},
+ {"t": "2. 四条纯函数映射线",
+  "c": ["convert_messages(system_prompt, messages, serializer)：系统提示词用换行 join 拼成一条 role=system 消息，再逐事件转成 Chat 消息",
+        "tool_to_api(t: ToolSchema)：FunctionToolSchema 转 {type: function, ...}，其余抛 UnsupportedToolError",
+        "response_proto_to_schema(response)：转成 response_format={type: json_schema, json_schema: {schema, name, strict: True}}",
+        "normalize_usage(usage)：CompletionUsage 归一成内部 Usage"],
+  "mid": "四条线各自独立、都是纯函数 —— 供应商差异完全被隔离在 mappers.py",
+  "foot": "mappers.py 862 行 —— 十条映射线",
+  "n": "ag2/config/openai/mappers.py"},
+ {"t": "3. Strict 适配与快失败",
+  "c": ["_strictify_schema：Recursively coerce a JSON Schema into OpenAI's strict subset",
+        "对 type == object 的节点 setdefault(additionalProperties, False)，再递归处理 properties",
+        "if t.defer_loading: raise UnsupportedToolError(function with defer_loading (use the Responses API), openai-completions)",
+        "注释：Fail fast instead of silently sending the tool eagerly (which would defeat defer_loading and give no error)"],
+  "mid": "能力不对等时宁可报错，也不静默降级",
+  "foot": "严格模式要求每个 object 显式关闭额外属性 —— 供应商特定约束在映射层被吸收",
+  "n": "mappers.py / _strictify_schema / tool_to_api"},
+ {"t": "4. 零 choices 与流式按 index 归并",
+  "c": ["A completion can arrive with no choices — a content filter answers that way. The turn still spent tokens and still has to come back as a response.",
+        "所以 if completion.choices: 才解析内容与工具调用，但无论有无 choices 都构造 ModelResponse 并归一 usage",
+        "_process_stream：Accumulate tool calls by index (streaming sends partial updates per index)",
+        "流式过程中通过 context.send(ModelMessageChunk(...)) 逐个推增量，最终仍返回完整 ModelResponse",
+        "工具调用只接受函数工具：if not isinstance(call, ChatCompletionMessageFunctionToolCall): raise UnsupportedToolError(call.type, openai-completions)"],
+  "mid": "花了 token 就必须回一个响应；分片必须按稳定键归并",
+  "foot": "ag2 sends function tools only, so there is nothing else to call back",
+  "n": "OpenAIClient._process_completion / _process_stream"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
