@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>b02-gateway-broadcast</title>
+<!-- viz: project=vald feature: b02-gateway-broadcast
+ source: pkg/gateway/lb/service/gateway.go#Gateway
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">VALD / FEATURE</div>
+<h1>b02-gateway-broadcast</h1>
+<p class="sub">b02-gateway-broadcast</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. Gateway：地址从哪来与请求怎么打出去分开",
+  "c": ["Gateway 接口把「地址从哪来」与「请求怎么打出去」分开", "实现 gateway 持有 grpc.Client（支持主客户端与只读副本客户端 clientForKind）", "GetAgentCount / Addrs 从 discoverer 更新的地址集读", "BroadCast / BroadCastSlice / DoMulti 是三种发送形态", "管理 agent 的 gRPC 地址集合", "接口分离让地址来源可替换 —— 网关不自己发现 agent"],
+  "mid": "地址来源与发送方式解耦 —— 接口把两件事分开",
+  "foot": "三种发送形态：全量、子集、DoMulti",
+  "n": "Gateway / gateway / clientForKind / Addrs"},
+ {"t": "2. 写操作先固定目标快照，读操作用实时集合",
+  "c": ["BroadCast 注释：写操作开始前先 targets = g.client.GetAddrs(fctx) 固定目标列表", "广播过程中 discoverer 可能更新地址", "若某个 agent 中途移出列表却没收到写，它日后重新加入会带回本应删除的对象", "代价是主动缩容的 agent 也会被报 unreached，调用方可以重试", "读操作则用实时地址集合 —— 读没有这个一致性问题", "写固定快照、读用实时 —— 两个方向两种取址"],
+  "mid": "写必须先固定快照 —— 否则缩容再扩容的 agent 会带回已删对象",
+  "foot": "缩容的 agent 会被报 unreached —— 代价是已知的",
+  "n": "BroadCast / GetAddrs / targets 快照"},
+ {"t": "3. 轮转子集与 carrier 池化",
+  "c": ["NextRotateOffset(total) 用原子 rrIdx 给出 [0,total) 的轮转起点", "BroadCastSlice 用 RangeSliceConcurrent(fctx, addrs, offset, count, -1, cb) 只打一个环形切片", "遇到 read replica 客户端则退回全量 RangeConcurrent（read replica 的 DNS 名与 pod IP 不同）", "broadcastCarrier / doMultiCarrier 从 sync.Pool 复用", "回调里记录 c.ran[addr] 与 c.ferr", "carrier 池化 —— 每次广播不新分配回调状态"],
+  "mid": "轮转起点让不同请求打不同子集 —— 环形切片",
+  "foot": "read replica 退回全量 —— DNS 名与 pod IP 不同",
+  "n": "NextRotateOffset / BroadCastSlice / broadcastCarrier"},
+ {"t": "4. 写必须覆盖全部目标；读不强制全覆盖",
+  "c": ["broadCastWith 在 kind == WRITE 时检查每个目标是否真的执行了回调", "agent 无健康连接或请求在发送前被拒都会缺失", "补上 codes.Unavailable 的 ferr 再用 errors.JoinMap 汇总", "读操作只关心是否有结果，不强制全覆盖", "RangeConcurrent 在返回前已 join 所有 worker，所以 c.ran / c.ferr 无需加锁读取", "BroadCastSlice 的 offset %= n 处理负偏移，count > n 时截断"],
+  "mid": "缺失的目标补 Unavailable —— 写不能有静默漏掉的 agent",
+  "foot": "join 之后 c.ran / c.ferr 无需加锁",
+  "n": "broadCastWith / errors.JoinMap / RangeConcurrent"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
