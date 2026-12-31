@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Qdrant 标量、乘积与二值量化：编码、LUT 与分数还原</title>
+<!-- viz: project=qdrant feature: b01-quantization
+ source: lib/quantization/src/encoded_vectors_u8.rs#EncodedVectorsU8
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">QDRANT / QUANTIZATION / ENCODE</div>
+<h1>量化：把浮点向量编码成紧凑表示，再还原分数</h1>
+<p class="sub">三种编码：int8 标量量化、乘积量化与 1 到 2 bit 的二值量化；打分后用校准参数把近似分数还原到可与原始向量比较的尺度。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. 三种编码，一次 re-export",
+  "c": ["lib/quantization/ crate：EncodedVectorsU8（标量量化）、EncodedVectorsPQ（乘积量化）、EncodedVectorsBin（二值量化）",
+        "另有 turboquant（多角度编码）与 kmeans、quantile、symmetric_vectors 等支撑模块",
+        "lib.rs 一次性 re-export 全部"],
+  "mid": "打完分后用校准参数把近似分数还原到可与原始向量比较的尺度",
+  "foot": "三种编码共享同一套嵌入接口",
+  "n": "lib/quantization/src/lib.rs"},
+ {"t": "2. 标量量化 int8 与三个校准量",
+  "c": ["每 float 映射到 0..127 的 u8；MetadataInt8 的 offset（最小值偏移）、alpha（区间宽度）、multiplier（分数还原系数）",
+        "encode_value(value) = clamp((value - offset) / alpha, 0, 127).round()",
+        "每个编码向量开头额外存一个 f32（ADDITIONAL_CONSTANT_SIZE）作为该向量的 offset",
+        "postprocess_score = multiplier * score + query_offset + vector_offset"],
+  "mid": "get_shift：Dot 与 Cosine 返回 dim * offset²；L1 与 L2 返回 0.0",
+  "foot": "L2 从平方差算，公共 offset 相减后抵消 —— 加绝对 offset² 会破坏平移不变性",
+  "n": "encoded_vectors_u8.rs"},
+ {"t": "3. 乘积量化 PQ 与 LUT",
+  "c": ["dim 维向量切成若干连续 chunk，每个 chunk 独立 k-means",
+        "CENTROIDS_COUNT = 256 —— 索引代替原始值，一个 chunk 只需 1 字节",
+        "EncodedQueryPQ 预计算每个 chunk 到 256 个质心的距离表（LUT），打分变成查表相加",
+        "训练常数：KMEANS_SAMPLE_SIZE = 10_000、KMEANS_MAX_ITERATIONS = 100、KMEANS_ACCURACY = 1e-5"],
+  "mid": "validate：热路径不做边界检查 —— 必须恰好 256 个质心",
+  "foot": "vector_division 必须是 0..dim 的连续非空切分，否则 GPU shader 的 stride 会越界",
+  "n": "encoded_vectors_pq.rs"},
+ {"t": "4. 二值量化 BQ 与查询编码\n",
+  "c": ["Encoding 枚举三值：OneBit、TwoBits、OneAndHalfBits",
+        "encode_one_bit_vector 只看 v > 0.0（注释：It's expected that the vector value is in range [-1; 1]），符号位存成 1 bit",
+        "QueryEncoding 三档：SameAsStorage、Scalar4bits、Scalar8bits —— 存储 1 bit 但查询用 4 或 8 bit",
+        "EncodedBinVector::encode 按 Encoding 分派三个函数：encode_one_bit_vector、encode_two_bits_vector（结合 VectorStats）、encode_one_and_half_bits_vector"],
+  "mid": "calibration_vectors 用校准集决定量化误差补偿；SymmetricVectors 与 DuplicateKey 去重存相同向量",
+  "foot": "存储省空间、查询保精度 —— 分离的第三档旋钮",
+  "n": "encoded_vectors_binary.rs"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
