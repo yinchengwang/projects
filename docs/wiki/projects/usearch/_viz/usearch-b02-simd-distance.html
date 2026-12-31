@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>uSearch SIMD 距离核与两条扫描路径：kit 矩阵、quads_scorer 与 tiles_scorer</title>
+<!-- viz: project=usearch feature: b02-simd-distance
+ source: include/usearch/dense/ram_index.hpp#quads_scorer
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">USEARCH / SIMD / DISTANCE</div>
+<h1>SIMD 距离核与扫描路径：按标量能力自动选路</h1>
+<p class="sub">在每个 CPU 能力层提供一组距离核，并让精确扫描在距离核逐块评分与矩阵引擎乘加之间自动选择。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. kit 矩阵：按标量 × CPU 能力生成",
+  "c": ["本 tarball 的距离核不叫 simsimd —— 仓库里没有 simsimd 字符串，量化/距离已迁到 vendored 的 numkong/", "ram_metric.hpp（4399 行）按标量 × CPU 能力生成 kit 矩阵", "bf16 有 bf16_serial_quads_kit_t、bf16_haswell_quads_kit_t、bf16_skylake_quads_kit_t、bf16_genoa_quads_kit_t、bf16_neon_quads_kit_t 等（第 205–455 行）", "每个 kit 绑定 step_vec_t（128/256/512 位）、init/update/reduce_accumulators、load_step/load_tail 与各度量的 *_from_dot 换算", "能力层 × 标量的笛卡尔积 —— 编译期实例化一族核", "未编译的目标留 compiled_k=false 的同名壳 —— kept so quads_ladder stays one list rather than a run of preprocessor branches"],
+  "mid": "同名壳让阶梯保持一张列表 —— 而不是一串预处理器分支",
+  "foot": "step_vec_t 是 128 / 256 / 512 位 —— 由 CPU 能力决定",
+  "n": "include/usearch/dense/ram_metric.hpp / kit 矩阵"},
+ {"t": "2. bf16_haswell kit：step_dimensions = 16",
+  "c": ["bf16_haswell_quads_kit_t 的注释：bf16 inner-product distance kit - Intel Haswell AVX2", "step_dimensions = 16（256 位 / 16 位 = 16 个 bf16）", "未编译该目标时留一个 compiled_k=false 的同名壳", "步长由位宽除以标量位宽得出 —— 不是拍脑袋的数字", "每个 kit 绑定 init/update/reduce_accumulators —— 累加器的三段式", "load_step / load_tail —— 按步长加载、处理尾巴"],
+  "mid": "256 位 / 16 位 = 16 个 bf16 —— 步长是算出来的",
+  "foot": "compile-time 的 compiled_k 决定这个 kit 在不在阶梯里",
+  "n": "bf16_haswell_quads_kit_t / step_dimensions=16"},
+ {"t": "3. 两条扫描路径：quads_scorer 与 tiles_scorer",
+  "c": ["扫描路径由 scan_scorer<tiles_kit_t, quads_kit_t> 决定：主模板取 tiles_scorer，no_tiles_kit_t 特化取 quads_scorer（第 382–389 行）", "no_tiles_kit_t 表示标量没有矩阵引擎乘加，退回到距离核直接评分", "quads_scorer::score 调用 invoke_under_target_<score_step_loop, quads_kit_type_>(kernel, task, row_norms, queries, query_norms, step_distances)", "按 kit 的 target 属性进入已编译的指令集路径", "block_columns 用 max_of(cache_bytes / (2 * row_bytes), step_columns_k) 计算一块里放多少查询", "一半缓存放查询、一半放行块 —— cache_bytes 被平分"],
+  "mid": "两条路径按标量有没有矩阵引擎自动选 —— 不用调用方决定",
+  "foot": "cache_bytes 一半放查询一半放行块 —— 平分缓存",
+  "n": "scan_scorer / quads_scorer::score / no_tiles_kit_t"},
+ {"t": "4. tiles_scorer 的打包与 lane 换算；两条 cast 阶梯",
+  "c": ["tiles_scorer 走矩阵引擎：先 pack() 把一块查询打包，再 tiles_kit_type_::dots_packed(...) 一次算一批行与包的原始点积", "最后按 quad_lanes_k=4 的 lane 用 convert_to_distances<quads_kit_type_> 换算", "注释：one engine call, then the seats swapped, as the finalizer's are symmetric, the row against four queries", "elementwise_ladder 管导入导出的 cast/blend", "rmscast_ladder 管角距离的单位 RMS 收窄：f16_serial_rmscast_kit_t 对应 f16，no_rmscast_kit_t 是不收窄的直通实现", "四条阶梯（quads / tiles / elementwise / rmscast）覆盖不同的数值语义"],
+  "mid": "四条阶梯各管一类语义 —— 距离、点积、cast、RMS 收窄",
+  "foot": "矩阵引擎一次算一批点积 —— 然后按 lane 换成距离",
+  "n": "tiles_scorer / dots_packed / elementwise_ladder / rmscast_ladder"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
