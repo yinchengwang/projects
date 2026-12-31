@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ClickHouse 手写递归下降 SQL 解析器：有序尝试列表、可回退游标与隐式 SELECT</title>
+<!-- viz: project=clickhouse feature: d01-sql-parser
+ source: src/Parsers/ParserQuery.cpp#ParserQuery
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">CLICKHOUSE / PARSERS / SQL PARSER</div>
+<h1>手写递归下降 SQL 解析器：有序尝试列表</h1>
+<p class="sub">把一段 SQL 文本变成一个 AST：ParserQuery 是顶层分流点，按顺序尝试所有语句族的解析器，第一个成功的赢。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. 全部手写递归下降，不用 Bison/Yacc",
+  "c": ["ParserQuery 的顶层入口 parseImpl 做的是「有序的尝试列表」：query_with_output_p.parse(...) || insert_p.parse(...) || use_p.parse(...) || parseSetRoleQuery(...) || set_p.parse(...) || …",
+        "换来三样：错误消息像人话（Expected & expected 收集「我期待什么」）、可按上下文开开关、可只编译需要的部分",
+        "parseSetRoleQuery 必须在 set_p 之前 —— SET ROLE admin 与「把名为 ROLE 的 Bool 设置设为 admin」在语法上是同一条 SET 的两种解释",
+        "歧义不能靠更聪明的解析器，只能靠「先试更专门的那个」",
+        "解析器接口统一为 (IParser::Pos & pos, ASTPtr & node, Expected & expected) 三参数",
+        "Pos 是可回退游标；Expected 收集期待集 —— 解析失败返回 false 并留下期待集，`||` 才能继续尝试下一个"],
+  "mid": "最坏情况下的重复解析，因此顺序必须精心排",
+  "foot": "CLICKHOUSE_PARSER_NO_DCL 下三个函数被替换成「直接返回 false」的空壳",
+  "n": "src/Parsers/ParserQuery.cpp"},
+ {"t": "2. 条件编译裁族：入口返回 false，链接器删依赖树",
+  "c": ["A CLICKHOUSE_PARSER_NO_DCL build has none of them, and the linker then drops src/Parsers/Access and src/Access/Common along with them. See utils/wasm-parser.",
+        "parseSetRoleQuery / parseCreateAccessEntityQuery / parseGrantOrDropAccessEntityQuery 被替换成直接返回 false 的空壳",
+        "链接器发现这三个族没有任何引用，把整棵依赖树删掉",
+        "不删代码、不改结构，只把入口打成常量 false —— 能力裁剪做进语法层",
+        "分层是族 → 语句 → 子句 → 表达式四层，每个族独立成文件，registerParsers.cpp 只做注册",
+        "ParserQuery 自己不被注册、只被别的 parser 持有"],
+  "mid": "零成本抽象在构建层的应用",
+  "foot": "这是「编译期裁剪 + 链接期消除」的范式",
+  "n": "parseSetRoleQuery / CLICKHOUSE_PARSER_NO_DCL / wasm-parser"},
+ {"t": "3. 隐式 SELECT 最后兜底，并做往返一致性包装",
+  "c": ["if (!res && implicit_select) —— SELECT 已被 ParserQueryWithOutput 试过，这里在所有其他选项后再试「隐式 SELECT」",
+        "It allows to use ClickHouse as a calculator, to process queries like 1 + 2 without the SELECT keyword.",
+        "位置在「所有其他选项之后」：放在前面会让任何以表达式开头的语句被误判成隐式 SELECT",
+        "隐式成功后包装：Wrap the bare SelectQuery in SelectWithUnionQuery to match the normal parsing path.",
+        "This ensures formatting roundtrip consistency: when formatted as SELECT ... and reparsed, the SQL parser produces SelectWithUnionQuery.",
+        "同一查询的两种输入方式产出两种 AST 是最隐蔽的 bug 源 —— 宁可做一次看起来没必要的包装"],
+  "mid": "为了让一条不变式成立，代码宁可做一次看起来没必要的包装",
+  "foot": "语法树的形状是下游所有代码的契约",
+  "n": "implicit_select / ASTSelectWithUnionQuery"},
+ {"t": "4. 方言开关与递归深度限制",
+  "c": ["ParserQuery(bool end_, bool allow_settings_after_format_in_insert_, bool implicit_select_) —— 同一个语法结构在不同上下文下验收标准不同",
+        "INSERT ... FORMAT CSV SETTINGS x=1 在普通语句里非法，但在 INSERT ... SELECT 里合法",
+        "把这些开关做成构造参数而非全局配置，让「合法性」只在构造时决定一次，不在解析过程中反复查 context",
+        "PARALLEL WITH 是「一条语句后面再跟一条」：if (res && allow_in_parallel_with) 里递归构造 ParserQuery subquery_p",
+        "subquery_p.allow_in_parallel_with = false —— 否则 A PARALLEL WITH B PARALLEL WITH C 会无限右递归，右结合性也可能不合语法意图",
+        "用标志位限制递归深度，比在语法规则里加层级更简单"],
+  "mid": "开关做成构造参数而不是全局配置 —— 合法性一次决定",
+  "foot": "ParserQuery.cpp 205 行 —— 很短，但每个分支都是一条语言歧义的解",
+  "n": "ParserQuery 构造参数 / PARALLEL WITH"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
