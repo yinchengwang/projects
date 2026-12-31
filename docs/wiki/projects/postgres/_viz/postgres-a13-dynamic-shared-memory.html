@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>动态共享内存：dsm 的控制段与生命周期</title>
+<!-- viz: project=postgres feature: a13-dynamic-shared-memory
+ source: src/backend/storage/ipc/dsm.c#dsm_create
+ kind: flow-chart
+ steps: 6 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">POSTGRES / DSM</div>
+<h1>动态共享内存：dsm 的控制段与生命周期</h1>
+<p class="sub">dsm_segment 与控制段表、create/attach/detach 的引用计数、pin 与资源所有者，以及 dsm_impl 的四种平台后端。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[{"t": "1. 两种共享内存的分工", "c": ["主共享内存（shmem.c）：一个段、启动时定死、所有进程同一地址 —— 可直接用普通指针", "DSM：运行期可创建/销毁的多个段，地址不保证一致，结构里只能放偏移或 DSA 指针", "DSM 只有「句柄」（dsm_handle）可跨进程传递，进程拿到后自己 dsm_attach 映射", "dsm.c 是高层：描述符、引用计数、资源所有者、detach 回调、控制段", "dsm_impl.c 是低层：POSIX / System V / Windows / mmap 四种平台实现的分派", "「动态」说的不是大小能变，而是段的数量与生命周期不固定"], "mid": "主共享内存靠「地址一致」简化指针；DSM 靠「句柄 + 自己 attach」绕开地址不一致", "foot": "dsm_handle 是 32 位偶数（奇数留作哨兵）—— 它不是地址", "n": "src/backend/storage/ipc/dsm.c#dsm_segment_handle"}, {"t": "2. 控制段：一张各段的登记表", "c": ["dsm_postmaster_startup 建控制段：magic、nitems、maxitems, item[] 数组", "容量 maxitems = PG_DYNSHMEM_FIXED_SLOTS(64) + PG_DYNSHMEM_SLOTS_PER_BACKEND(5) × MaxBackends", "每项 dsm_control_item：handle、refcnt、first_page、npages、impl_private_pm_handle、pinned", "控制段本身不做引用计数、也不建 dsm_segment：它活 postmaster 整个生命周期", "控制段句柄记在 PGShmemHeader.dsm_control 里，供每个后端找到它", "DynamicSharedMemoryControlLock 保护整张表；Win32 的 pm handle 也放这里"], "mid": "所有段的状态都汇总到一张小表里，表本身在 postmaster 启动时就建好", "foot": "refcnt 的语义不是「有几个进程」：2+ 是活的、1 是正在死、0 是空槽", "n": "src/backend/storage/ipc/dsm.c#dsm_control_item"}, {"t": "3. dsm_create：先在主段预留区试，不成再走平台", "c": ["dsm_create(size, flags)：dsm_main_space_fpm 存在时先尝试 FreePageManagerGet 切页", "用主段预留区的话：mapped_address = dsm_main_space_begin + first_page * FPM_PAGE_SIZE", "否则循环生成随机 handle（pg_prng，左移一位保证偶数），调 dsm_impl_op(DSM_OP_CREATE...)", "然后在控制段里找一个 refcnt == 0 的空槽；把 handle、first_page、npages 等填上", "refcnt 从 2 起步（注释：1 表示要销毁）；pinned = false；seg->control_slot = i", "槽位找不到 → 报 too many dynamic shared memory segments（或带 NULL_IF_MAXSEGMENTS 返回 NULL）"], "mid": "创建先选地方、再登记：主段里切一页区，或者让平台新建一个对象", "foot": "主段的把手是 FreePageManager —— 里面还不是自由区域就不能用", "n": "src/backend/storage/ipc/dsm.c#dsm_create"}, {"t": "4. dsm_attach：拿着句柄来映射", "c": ["dsm_attach(h)：先查自己这份 dsm_segment_list —— 同一个 handle 不能挂两次，会报错", "拿控制段锁，线性扫 item[]：refcnt <= 1 的槽跳过（空槽或正在销毁）", "匹配 handle → refcnt++；若是主段预留区的句柄，直接从 first_page 算地址", "找不到 → dsm_detach 掉自己刚建的空描述符，返回 NULL（可能别人已全部退出并销毁）", "平台段才需要调 dsm_impl_op(DSM_OP_ATTACH)；主段段不需要", "每个进程的映射地址可能不同 —— 这正是 dsm 与 shmem 的本质差别"], "mid": "attach 就是「查表、加一、映射」，并且拒绝同一进程重复挂", "foot": "查表时跳过 refcnt <= 1 的槽：句柄可能被新段重用，照样得继续往后找", "n": "src/backend/storage/ipc/dsm.c#dsm_attach"}, {"t": "5. dsm_detach：先回调、再解除映射、最后减引用", "c": ["HOLD_INTERRUPTS 后逐个弹出 on_detach 回调（先摘掉再调，防递归）", "若有映射：平台段调 dsm_impl_op(DSM_OP_DETACH)；然后置空地址与 impl_private", "控制段锁下 --refcnt；减到 1 时尝试销毁：主段 → FreePageManagerPut 还页；平台段 → DSM_OP_DESTROY", "销毁成功后 refcnt 置 0（空槽）；失败则留在 1 —— 没人能再挂上，等 postmaster 收尾", "出控制段锁后再做耗时的 syscall：先把链表状态理清，少占锁", "最后从 dsm_segment_list 摘除、清掉 ResourceOwner 登记、pfree 描述符"], "mid": "销毁发生在「最后一个持有者放手」的那一刻；失败也不重试，留着让 postmaster 收尾", "foot": "先解除映射再减引用 —— 看到 0 的人就能确定没人再映射着它", "n": "src/backend/storage/ipc/dsm.c#dsm_detach"}, {"t": "6. 资源所有者、pin 与清理", "c": ["dsm_create_descriptor 把描述符登记进 CurrentResourceOwner（若存在）", "dsm_pin_mapping：从 CurrentResourceOwner 摘掉 —— 映射活到会话结束", "dsm_pin_segment：refcnt++、pinned=true，并调 dsm_impl_pin_segment（Windows 复制句柄给 postmaster）", "dsm_unpin_segment(handle)：按 handle 查槽（没有 dsm_segment 也行）、refcnt--、必要时销毁", "dsm_cleanup_using_control_segment：postmaster 启动时读上次的控制段，把残留段逐个 DESTROY", "mmap 版另走 dsm_cleanup_for_mmap：扫目录删掉不认识的 mmap.* 文件"], "mid": "两层 pin：pin_mapping 管本进程映射活多久，pin_segment 管段本身活多久", "foot": "硬崩溃会留下孤儿段 —— 新 postmaster 启动时读旧控制段清理掉", "n": "src/backend/storage/ipc/dsm.c#dsm_pin_segment"}];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
