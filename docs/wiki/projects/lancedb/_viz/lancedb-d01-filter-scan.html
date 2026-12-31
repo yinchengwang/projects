@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>LanceDB 过滤与扫描下推：累积 AND、pre/post 过滤与 refine_factor</title>
+<!-- viz: project=lancedb feature: d01-filter-scan
+ source: rust/lancedb/src/query.rs#only_if
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">LANCEDB / QUERY / FILTER</div>
+<h1>过滤与扫描下推：把过滤条件下推到 Lance 扫描器</h1>
+<p class="sub">把 SQL/表达式形式的过滤条件下推到 Lance 扫描器，并在预过滤、后过滤与精排之间给出明确语义。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. only_if 的语义：多次调用是累积 AND，不是覆盖",
+  "c": ["LanceDB 的过滤入口是 QueryBase::only_if(filter: impl AsRef<str>)，docstring 给出真实语法：x > 10、y > 0 AND y < 100、x > 5 OR y = 'test'", "标识符可用双引号或反引号，字符串必须单引号", "Calling this multiple times combines the filters with a logical AND (i.e. (previous) AND (new)) rather than replacing the previous filter", "多次调用是累积 AND，不是覆盖 —— 一个容易误解的语义", "only_if_expr(datafusion_expr::Expr)：Expression filters are not supported for LanceDB Enterprise queries", "两种表达形式在 Enterprise 上能力不对等"],
+  "mid": "累积 AND —— 多次调用不会覆盖前面的条件",
+  "foot": "表达式入口在 Enterprise 上不支持 —— 能力不对等",
+  "n": "QueryBase.only_if / only_if_expr / expr_to_sql_string"},
+ {"t": "2. prefilter 与 postfilter：取舍写在 docstring 里",
+  "c": ["默认预过滤（先过滤再向量搜索），会带来额外延迟，可在过滤列建标量索引改善", "若过滤太复杂或列上无法建索引，可用后过滤改善延迟", "can cause the query to return fewer than limit results (or even no results)", "后过滤发生在 refine stage，所以提高 refine_factor 能补回一些丢失结果", "refine_factor 的算法：LanceDb will first perform an ANN search to find the nearest limit * refine_factor results", "refine_factor(1) 有特殊语义（关闭放大）"],
+  "mid": "后过滤会少返结果 —— 这是它必须配 refine_factor 的原因",
+  "foot": "预过滤的代价是可被标量索引摊薄 —— 后过滤的代价是结果数不变（少）",
+  "n": "prefilter / postfilter / refine_factor"},
+ {"t": "3. QueryFilter 内部统一枚举与 create_plan 路径",
+  "c": ["QueryFilter 是内部统一枚举：Sql(String)、Substrait(...)、Datafusion(expr)；and_filters 负责合并", "Enterprise 侧 filter_to_sql 明确拒绝 Substrait：Substrait filters are not supported for server-side queries", "create_plan(table, query, options)：query.canonicalized()? 规范化查询，validate_scan_in_order 校验扫描顺序", "query.base.check_filter()?、validate_search_effort()?、validate_query_parallelism()? 三道校验", "根据 prepared_subquery 或 table.dataset.get() 取 ds_ref —— 子查询预过滤会预先绑定一个数据集快照", "RTE 路由按 use_rte 三态决策：未设置时有写 spec 走 LSM scanner；Some(true) 无 spec 时报错"],
+  "mid": "子查询预过滤会预先绑定数据集快照 —— 一致性从那一步开始",
+  "foot": "三道校验在取数据集之前 —— 早失败",
+  "n": "QueryFilter / create_plan / use_rte"},
+ {"t": "4. 过滤与 ANN 的二维调参空间",
+  "c": ["查询期有 nprobes / minimum_nprobes / maximum_nprobes / search_effort / ef 等 ANN 控制参数", "这些参数与过滤形成二维调参空间", "refine_factor 放大候选集 —— 与 nprobes 不是一回事", "prefilter 适合「过滤后候选很多」的场景；postfilter 适合「过滤太复杂」的场景", "use_rte 的三态：未设置 / Some(true) / Some(false)", "错误信息写明 use_rte(true) 需要写 spec —— 自解释"],
+  "mid": "过滤与 ANN 参数是两个维度 —— 调一个不影响另一个的语义",
+  "foot": "二维调参空间的代价是「默认值」无法对所有场景都最优",
+  "n": "nprobes / search_effort / ef / minimum_nprobes"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
