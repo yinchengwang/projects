@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>e02-aggregation-filters</title>
+<!-- viz: project=weaviate feature: e02-aggregation-filters
+ source: adapters/repos/db/aggregator/aggregator.go#Aggregator
+ kind: flow-chart
+ steps: 4 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">WEAVIATE / FEATURE</div>
+<h1>e02-aggregation-filters</h1>
+<p class="sub">e02-aggregation-filters</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[
+ {"t": "1. Aggregator：三路分派与最小 vectorIndex 接口",
+  "c": ["adapters/repos/db/aggregator/aggregator.go（188 行）的 Aggregator 是 shard 级聚合入口", "持有 store、params aggregation.Params、propIndices（geo 过滤）、classSearcher（引用过滤）、vectorIndex、propLenTracker、bitmapFactory、modules、defaultLimit", "自己定义了 vectorIndex / vectorIndexMulti 两个最小接口（SearchByVector / SearchByVectorDistance 与多向量版）", "聚合器只依赖这两个能力，不绑定 HNSW/Flat 实现", "Do(ctx)（139 行）三路分派：GroupBy → grouped；有 Filters 或非空 SearchVector 或 Hybrid → filtered；否则 unfiltered", "最小 vectorIndex 接口让聚合不依赖具体索引实现，代价是接口要随索引能力演进（多向量版另开接口）"],
+  "mid": "聚合器只依赖两个能力 —— 不绑定 HNSW/Flat 实现",
+  "foot": "GroupBy 优先于 filtered/unfiltered —— 分派顺序就是语义优先级",
+  "n": "adapters/repos/db/aggregator/aggregator.go"},
+ {"t": "2. 类型系统拒绝不可聚合属性",
+  "c": ["aggTypeOfProperty（156 行）按 schema 数据类型决定聚合方式", "Int/Number(Array) → Numerical，Boolean(Array) → Boolean，Text(Array) → Text，Date(Array) → Date，引用类型 → Reference", "GeoCoordinates / PhoneNumber 明确报错 can't be aggregated —— 类型系统拒绝不可聚合属性", "按类型分派聚合算法，代价是新增类型要改 switch", "拒绝不可聚合类型把语义限制前置到类型系统，优于运行期返回空值", "entities/filters/filters.go（170 行）定义过滤表达：Operator、LocalFilter、Clause、Value、GeoRange"],
+  "mid": "语义限制前置到类型系统 —— 优于运行期返回空值",
+  "foot": "每加一个 schema 类型都要改 switch —— 分派的代价",
+  "n": "aggTypeOfProperty / GeoCoordinates / PhoneNumber"},
+ {"t": "3. filtered 两路与混合检索的并集陷阱",
+  "c": ["filteredAggregator.Do（38 行）再分两路：有 Hybrid 走 hybrid()，否则 filtered()", "hybrid()（46 行）注释：Both legs need the allow list: fusion unions their results without intersecting them, so an unfiltered leg contributes objects the filter excludes", "融合是并集，所以必须在两路都施加过滤 —— 否则未过滤的那一路会贡献被过滤掉的对象", "构造 sparse/dense 两个闭包（sparse 走 bm25Objects，dense 走 objectVectorSearch），调 hybrid.Search 复用与查询路径相同的融合逻辑", "把结果 docID 交给 prepareResult", "filtered()（99 行）先 buildAllowList；有 SearchVector 走 vectorSearch(ctx, allowList, searchVector)，否则走倒排过滤"],
+  "mid": "融合是并集 —— 所以过滤必须在两路都施加（正确的过滤下推位置）",
+  "foot": "复用 hybrid.Search 的融合逻辑 —— 聚合与查询走同一份代码",
+  "n": "filtered.go / hybrid() / filtered()"},
+ {"t": "4. 与检索路径共享的迁移语义与跨 shard 合并",
+  "c": ["propLenTracker（JsonShardMetaData）传给 BM25Searcher 供 hybrid 腿使用", "tokResolver / bucketPinResolver 保持与全文检索一致的迁移语义", "grouped / unfiltered 等实现分布在 grouped.go / unfiltered.go / numerical.go / text.go / date.go / boolean.go", "shard_combiner.go 负责跨 shard 合并", "聚合器 New 接收 propLenTracker / modules / defaultLimit 等完整依赖", "过滤在融合前施加 —— 修改了并集语义导致的越权结果"],
+  "mid": "跨 shard 合并 —— 结果要能从各 shard 汇总成一个视图",
+  "foot": "迁移语义与全文检索一致 —— 两条路径共用同一套 resolver",
+  "n": "shard_combiner.go / tokResolver / bucketPinResolver"}
+];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
