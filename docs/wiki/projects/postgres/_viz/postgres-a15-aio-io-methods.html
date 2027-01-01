@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>异步 I/O 句柄与执行方法</title>
+<!-- viz: project=postgres feature: a15-aio-io-methods
+ source: src/backend/storage/aio/aio.c#pgaio_io_acquire
+ kind: flow-chart
+ steps: 6 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">POSTGRES / AIO / IO METHOD</div>
+<h1>异步 I/O 句柄与执行方法</h1>
+<p class="sub">PgAioHandle 的状态机与回调、每后端一个借出句柄的约束、worker 提交队列与退化为同步执行的路径，以及 io_uring 的能力探测。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[{"t": "1. AIO 的分层：句柄在 aio.c，执行在 method_*.c", "c": ["aio.c 管每后端的句柄生命周期、状态机、完成回调、资源所有者与等待引用", "method_*.c 是可替换的执行后端：sync、worker、io_uring（需构建与平台支持）", "io_method GUC 选后端；pgaio_method_ops 是指向选中 IoMethodOps 的指针", "句柄从 buffer manager 经 smgr → md → fd 一路传下去，谁都能挂自己的完成回调", "各层回调把下层结果翻译成上层能懂的结果", "read_stream 管「什么时候预取/合并」，AIO 管「请求怎么提交与完成」—— 两层不同"], "mid": "AIO 是「一套句柄 API + 多个执行方法」：调用方只认 handle，不认 worker 还是 io_uring", "foot": "io_method = sync 时也走 AIO 接口 —— 一套代码两种执行方式", "n": "src/backend/storage/aio/aio.c#pgaio_method_ops"}, {"t": "2. PgAioHandle 的字段：一个状态字节 + 归属 + 队列节点", "c": ["state（PgAioHandleState）、target、op、flags（PgAioHandleFlags 位域）", "callbacks[] 与 callbacks_data[]：容量 PGAIO_HANDLE_MAX_CALLBACKS = 4", "owner_procno：谁发起；result 与 distilled_result 保存原始与加工后的结果", "node：状态不同挂在不同的链表上（idle / in_flight / staged 数组）", "resowner 与 resowner_node：资源所有者清理用", "generation：每次复用 +1；等待者靠它对账，知道句柄是否已被回收复用", "cv（ConditionVariable）：别的后端等它完成时睡在这里"], "mid": "句柄是「可复用的小对象」：所有指向它的引用都必须带 generation 才能安全等待", "foot": "iovec_off 指向 PgAioCtl->iovecs 与 handle_data —— iovec 集中放共享内存", "n": "src/include/storage/aio_internal.h#PgAioHandle"}, {"t": "3. 九个状态：从 IDLE 到 COMPLETED_LOCAL 再回 IDLE", "c": ["IDLE → pgaio_io_acquire 把它变成 HANDED_OUT", "pgaio_io_start_* 之后是 DEFINED；stage 回调跑完是 STAGED", "提交给方法后是 SUBMITTED；IO 做完是 COMPLETED_IO", "shared completion 回调跑完 → COMPLETED_SHARED，并 ConditionVariableBroadcast", "若完成发生在发起者自己的后端，立刻 reclaim；否则等发起者 wait 时再跑本地回调", "本地回调跑完 → COMPLETED_LOCAL → reclaim 回 IDLE"], "mid": "状态名写清了「IO 做的事」与「后端要做的本地善后」是两段，前者可以在任意后端发生", "foot": "pgaio_io_update_state 里先 pg_write_barrier 再写 state —— 状态是发布点", "n": "src/include/storage/aio_internal.h#PgAioHandleState"}, {"t": "4. 获取与释放：每后端只能有一个「借出未用」的句柄", "c": ["pgaio_io_acquire_nb：从 idle_ios 表头取一个，把 state 置 HANDED_OUT", "handed_out_io 非空就 ERROR —— 每后端同时只能有一个借出未提交/未释放的句柄", "这句限制换来「等所有 inflight 完成就必定有空闲句柄」的保证", "pgaio_io_acquire：拿不到就 pgaio_io_wait_for_free() 再循环", "pgaio_io_release：只对 handed_out_io 有效，置空后调 pgaio_io_reclaim", "还顺手把 resowner 记上（ResourceOwnerRememberAioHandle），失败路径由它兜底"], "mid": "「只剩一个借出的」是一条不敢破的 API 约束：破了就可能永远等不到空闲句柄", "foot": "num_staged_ios 到 PGAIO_SUBMIT_BATCH_SIZE(32) 会先自动 submit 一批", "n": "src/backend/storage/aio/aio.c#pgaio_io_acquire_nb"}, {"t": "5. 提交路径：stage → 同步判定 → 立即提交或入批", "c": ["pgaio_io_stage：置 DEFINED → handed_out_io 置空 → 调 stage 回调 → 置 STAGED", "pgaio_io_needs_synchronous_execution：先看 PGAIO_HF_SYNCHRONOUS，再问方法", "需要同步：pgaio_io_prepare_submit + pgaio_io_perform_synchronously，当场做完", "不需要：放进 staged_ios[]；不在 batchmode 就立刻 pgaio_submit_staged()", "pgaio_enter_batchmode / exit_batchmode：批量攒着再一起交", "pgaio_io_prepare_submit：置 SUBMITTED 并挂到 in_flight_ios 尾部"], "mid": "stage 是「把请求填好」，submit 是「交给谁去做」；两者之间是批处理的窗口", "foot": "提交前后都在 HOLD_INTERRUPTS 里 —— 中途被中断可能把句柄状态搅乱", "n": "src/backend/storage/aio/aio.c#pgaio_io_stage"}, {"t": "6. 完成与回收：shared 回调先跑，本地回调等发起者", "c": ["pgaio_io_process_completion(ioh, result)：断言在临界区里、状态为 SUBMITTED", "记 result、置 COMPLETED_IO、跑 complete_shared 回调、置 COMPLETED_SHARED", "ConditionVariableBroadcast(&ioh->cv) 叫醒等待者", "若 owner_procno == MyProcNumber，直接 pgaio_io_reclaim（里面跑 complete_local）", "pgaio_io_wait：等 SUBMITTED 时先调方法的 wait_one；DEFINED/STAGED 等 cv 睡", "pgaio_io_was_recycled：generation 变了就说明句柄已被复用 —— 不必再等"], "mid": "完成处理被切成 shared（任何后端可做、只碰共享内存）与 local（只有发起者能做）两半", "foot": "pg_read_barrier 后再读 generation，是等待路径防重排的关键", "n": "src/backend/storage/aio/aio.c#pgaio_io_process_completion"}];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
