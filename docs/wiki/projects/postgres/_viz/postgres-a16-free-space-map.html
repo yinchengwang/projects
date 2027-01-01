@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>空闲空间映射 FSM：页内二叉树与近似档位</title>
+<!-- viz: project=postgres feature: a16-free-space-map
+ source: src/backend/storage/freespace/freespace.c#GetPageWithFreeSpace
+ kind: flow-chart
+ steps: 6 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">POSTGRES / FSM / FREE SPACE</div>
+<h1>空闲空间映射 FSM：页内二叉树与近似档位</h1>
+<p class="sub">FSM 的 256 档量化、页内二叉树与页间逻辑树、fsm_search 的下行与修正，以及为什么它是近似提示而非精确索引。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[{"t": "1. 为什么需要空闲空间映射", "c": ["插入一行要先找一个「还有足够空间」的堆页；没有这样的页就扩展关系", "从前往后扫页太慢 —— 关系可能有上亿页；所以需要一张「每页还剩多少」的摘要", "FSM 存在关系的独立 fork（FSM_FORKNUM）里，不是共享内存，也不在表里", "它不记精确值：每页一个字节，把空闲空间量化成 256 档", "所以 FSM 是「近似」的：它只能缩小子集，不能保证被指到的页真放得下", "它是优化，不是正确性来源：读到的页不够就再记录、再找"], "mid": "FSM 用一字节换一整页摘要，再用树把「找一页够大的」从线性扫变成沿树走", "foot": "FSM 只负责「指向」，能否放下由调用方上锁后再验证", "n": "src/backend/storage/freespace/freespace.c"}, {"t": "2. 一页的字节：256 档与一个最大档", "c": ["FSM_CATEGORIES = 256；FSM_CAT_STEP = BLCKSZ / 256", "fsm_space_avail_to_cat：空闲量除以步长并向下取整 —— 返回的是「至少有多少」的下界", "最高档 255 专门表示「≥ MaxFSMRequestSize（= MaxHeapTupleSize）」", "fsm_space_needed_to_cat：需求向上取整 → 返回「至少需达到的档」", "有意的特殊值：MaxFSMRequestSize 不对齐到档边界，必须单独一个档才保证能被找到", "fsm_space_cat_to_avail：255 返回 MaxFSMRequestSize，其余返回 cat × 步长"], "mid": "空闲量向下取整、需求量向上取整 —— 两边都往「保守」的方向偏，所以不会误指", "foot": "0 字节的请求被映射到第 1 档（不是 0）—— 找页时不应命中空槽", "n": "src/backend/storage/freespace/freespace.c#fsm_space_avail_to_cat"}, {"t": "3. 页内的二叉树：fp_nodes 与 fp_next_slot", "c": ["FSMPageData：int fp_next_slot + uint8 fp_nodes[FLEXIBLE_ARRAY_MEMBER]", "节点按数组存：前 NonLeafNodesPerPage 个是内部节点，后面 LeafNodesPerPage 个是叶子", "叶子数即 SlotsPerFSMPage —— 一页 FSM 能表示这么多堆页", "内部节点存两个孩子的最大值；根在下标 0（leftchild = 2x+1, rightchild = 2x+2）", "fp_next_slot 是轮转的起点：多个后端从不同位置开始找，分散负载", "fsm_get_avail / fsm_set_avail / fsm_search_avail / fsm_rebuild_page 是这一页的 API"], "mid": "每页 FSM 本身就是一棵二叉树，叶子是「某堆页的空闲档位」，内部节点是子树最大值", "foot": "根的值就是这一页能提供的最大档 —— 找不到就直接看根，一次判断", "n": "src/include/storage/fsm_internals.h#FSMPageData"}, {"t": "4. 页之上还有页树：FSMAddress 的逻辑地址", "c": ["FSMAddress { int level; int logpageno; } —— 逻辑地址，不是物理块号", "FSM_BOTTOM_LEVEL = 0（叶子页），FSM_ROOT_LEVEL = FSM_TREE_DEPTH - 1", "FSM_TREE_DEPTH：SlotsPerFSMPage >= 1626 时 3 层，否则 4 层", "fsm_get_location(heapblk)：addr.level = 0、logpageno = heapblk / SlotsPerFSMPage、slot = heapblk % SlotsPerFSMPage", "fsm_get_parent / fsm_get_child：在逻辑树上一次上下移动", "fsm_logical_to_physical：各层页按块排在一起 —— 由逻辑地址算物理块号"], "mid": "逻辑树有层，物理文件里是一串块；两者之间由 fsm_logical_to_physical 换算", "foot": "减少一层意味着每层覆盖范围变大 —— 3 层能覆盖到 2^32 块", "n": "src/backend/storage/freespace/freespace.c#fsm_logical_to_physical"}, {"t": "5. 更新：fsm_set_avail 冒泡，只写到「不变为止」", "c": ["fsm_set_avail(page, slot, value)：叶子节点 = 叶子偏移 + slot", "把叶子设为新值；然后沿 parentof 往上，把每个父节点设成两个孩子最大值", "父节点值没变就可以停 —— 再往上的值也不会变", "返回 true 表示页面被改过（调用方会 MarkBufferDirty）", "fsm_set_and_search：在排他锁下设置，并可选地顺手搜一次（minValue != 0）", "fsm_truncate_avail：把第 nslots 个往后的叶子清零并重整；fsm_rebuild_page：全页重建"], "mid": "更新是「改一个叶子，再沿着树往上取最大值」；只在值真的变了时才继续往上", "foot": "fsm_set_avail 改完整棵树 —— 所以调用方必须持有页的排他锁", "n": "src/backend/storage/freespace/fsmpage.c#fsm_set_avail"}, {"t": "6. 查找与维护：fsm_search 从根往下，FreeSpaceMapVacuum 从下往上", "c": ["fsm_search：从 FSM_ROOT_ADDRESS 读页，拿共享锁，fsm_search_avail 找 slot", "不是底层就 fsm_get_child 往下走；到底层就用 fsm_get_heap_blk 换回堆块号", "在树某层找不到（上层值过期）→ 用 fsm_set_and_search 把父节点改成该页的 max_avail，然后重头再来", "restarts 超过 10000 次就放弃返回 InvalidBlockNumber（应急刹车）", "FindBlock 指向的块超过关系末尾时，置 0 并重启（同样有重启上限）", "FreeSpaceMapVacuum / FreeSpaceMapVacuumRange → fsm_vacuum_page 递归把上层值修对"], "mid": "查是自上而下；修是自下而上。两者都允许暂时不一致，只保证最终会被纠正", "foot": "并发时上层值可能过期 —— 查到下层再看真实值，顺手修上层", "n": "src/backend/storage/freespace/fsmpage.c#fsm_search_avail"}];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
