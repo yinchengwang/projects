@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>共享失效广播：环形队列、读游标与重置</title>
+<!-- viz: project=postgres feature: a20-shared-invalidation
+ source: src/backend/storage/ipc/sinval.c#SendSharedInvalidMessages
+ kind: flow-chart
+ steps: 6 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">POSTGRES / SINVAL / CACHE INVALIDATION</div>
+<h1>共享失效广播：环形队列、读游标与重置</h1>
+<p class="sub">SISeg 的环形缓冲与三个游标、每个后端的 ProcState、两把锁的分工、SIInsertDataEntries 与 SIGetDataEntries 的读写路径，以及队列满时的重置与 catchup 接力。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[{"t": "1. 缓存失效消息：改了目录，别人得知道", "c": ["关系缓存（relcache）等在后端本地缓存了系统目录的内容", "一个后端改了表结构（ALTER、DROP、UPDATE pg_class），别的后端手里的旧缓存立刻失效", "做法：发「共享缓存失效消息」，所有后端都要收到并按它清理自己那份", "sinval.c 是消息的发送/接收；sinvaladt.c 是共享内存里的队列与管理", "消息有类型与负载（关系 OID、smgr 的 relfilenode、hash 值等）", "重点在「所有已经运行的后端都会看到」这条承诺"], "mid": "一份共享的失效公告板：谁改了元数据，谁写一条让所有人来读", "foot": "承诺是「送达所有活着的后端」；做不到就只能让它整体重来", "n": "src/backend/storage/ipc/sinval.c#SendSharedInvalidMessages"}, {"t": "2. 环形队列与三个游标", "c": ["把消息看作一个无限数组：maxMsgNum 是下一个要写的位置，minMsgNum 是最旧还没被所有人读完的消息", "实际存储是 MAXNUMMESSAGES=4096 项的环形缓冲（下标 = MsgNum % 4096）", "每个后端在 ProcState 里有自己的 nextMsgNum —— 它下一条要读哪条", "不变式：maxMsgNum >= nextMsgNum >= minMsgNum（对每个后端）", "minMsgNum 只是下界，不一定紧——只有调用 SICleanupQueue 时才更新", "队列满 → 把落后的后端标成 reset；它下次来读时收到 -1，整份缓存作废"], "mid": "一个写游标、一个全局读下界、每个后端一个读游标 —— 靠这一点知道谁还没读", "foot": "4096 条，还没人读的全得留着；满了就牺牲最落后的那个", "n": "src/backend/storage/ipc/sinvaladt.c#SISeg"}, {"t": "3. SISeg 与 ProcState 的字段", "c": ["SISeg：minMsgNum、pg_atomic_uint32 maxMsgNum、nextThreshold、buffer[4096]", "numProcs 与 int *pgprocnos：本系统只跟踪参与失效的进程，存它们的 ProcNumber", "procState[NumProcStateSlots]：NumProcStateSlots = MaxBackends + NUM_AUXILIARY_PROCS", "ProcState：procPid、nextMsgNum、resetState、signaled、hasMessages、sendOnly、nextLXID", "sendOnly：只发不收（比如恢复中的 startup 进程，它没有 relcache）", "nextLXID：每个空闲后端槽位保留的下一个本地事务号"], "mid": "pgprocnos 是一份「参加者名单」—— 与 ProcArray 的名单分开维护", "foot": "注释解释了为什么单独存一份：避免争 ProcArrayLock", "n": "src/backend/storage/ipc/sinvaladt.c#ProcState"}, {"t": "4. 两个锁：SInvalReadLock 与 SInvalWriteLock", "c": ["写者拿 SInvalWriteLock 排他，序列化「往队列里加消息」", "读者（SIGetDataEntries）拿 SInvalReadLock 共享：只改自己那份 ProcState", "但共享读锁「并不等于只读」—— 读者在改自己的 nextMsgNum / hasMessages", "数组级更新（SICleanupQueue）要独占两把锁：挡住所有读者与写者", "maxMsgNum 是原子的：写者不碰别人 ProcState，所以能与读者并行", "write_membarrier_u32 与 read_membarrier_u32 保证「数据先到、计数后到」"], "mid": "先把消息写进阵子，再发布 maxMsgNum；读者先读到计数，再去拿那条消息", "foot": "SInvalReadLock 共享不是常规意义上的只读 —— 注释专门提醒", "n": "src/backend/storage/ipc/sinvaladt.c#SIInsertDataEntries"}, {"t": "5. 写入：分批、按需清理、把 hasMessages 置上", "c": ["SIInsertDataEntries 把 n 条分批，每批最多 WRITE_QUANTUM(64) 条", "拿写锁；循环检查 numMsgs + nthistime > MAXNUMMESSAGES 或 numMsgs >= nextThreshold → SICleanupQueue", "然后往 buffer[max % 4096] 顺序写，pg_atomic_write_membarrier_u32 更新 maxMsgNum", "对名单上每个 ProcState 设 hasMessages = true（挨个写，不加锁）", "释放写锁（释放本身就是一次完全屏障）", "分批的理由：别把锁占太久 —— 等着清理队列的后端可能就在门口"], "mid": "一批消息写完才发布一次 maxMsgNum，而不是每条都发布", "foot": "hasMessages 只是「可能有」—— 真正的判断还要看 nextMsgNum 与 maxMsgNum", "n": "src/backend/storage/ipc/sinvaladt.c#SIInsertDataEntries"}, {"t": "6. 读取：只读自己那一格，落后就要被 Reset", "c": ["SIGetDataEntries：先无锁看 stateP->hasMessages，没有就返回 0", "拿 SInvalReadLock 共享；**先**把 hasMessages 复位为假，再读 maxMsgNum", "若 resetState：nextMsgNum = max、清 resetState 与 signaled、返回 -1（整份重置）", "否则从 nextMsgNum 抄到 data[] 至多 datasize 条，抄完没追上就把 hasMessages 置回真", "最后由 ReceiveSharedInvalidMessages 调 invalFunction 逐条处理；返回 -1 就调 resetFunction", "递归调用要保证把外层的待处理消息也吃掉 —— 静态缓冲都为此重用而不是重新分配"], "mid": "读方不需要别人读没读 —— 它只推进自己的游标，并在追上时清 signaled", "foot": "先清 hasMessages 再读 maxMsgNum：这期间到达的新消息不会漏", "n": "src/backend/storage/ipc/sinval.c#ReceiveSharedInvalidMessages"}];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
