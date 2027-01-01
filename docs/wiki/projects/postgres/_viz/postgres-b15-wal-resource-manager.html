@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>WAL rmgr 分派：RmgrTable、宏展开建表与自定义注册</title>
+<!-- viz: project=postgres feature: b15-wal-resource-manager
+ source: src/backend/access/transam/rmgr.c#RmgrStartup
+ kind: flow-chart
+ steps: 7 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">POSTGRES / WAL / RMGR</div>
+<h1>WAL rmgr 分派：RmgrTable、宏展开建表与自定义注册</h1>
+<p class="sub">RmgrData 的七个回调、rmgrlist.h 的宏展开两次 include、GetRmgr 与 RmgrNotFound、RmgrStartup/Cleanup 的整表遍历、RegisterCustomRmgr 的五项检查与 pg_get_wal_resource_managers。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[{"t": "1. 一条 WAL 记录怎么知道「该谁来解释」", "c": ["记录头里有一个字节 xl_rmid：资源管理器编号（RmgrId，uint8）", "同样的 xl_info 字节与数据，对不同 rmgr 含义完全不同", "读的一方按 xl_rmid 查一张回调表，把记录交给对应的 redo / desc / identify", "内建 rmgr 是编译时固定的：顺序即编号（rmgrlist.h 的一行定一个）", "扩展可以注册自定义 rmgr，ID 在 128..255 这段里", "这一页只讲「查表与分派」这一层"], "mid": "xl_rmid 是一个下标：下标进一张函数表，出来的就是这族记录的处理者", "foot": "表是全局只读的；内建项编译时初始化，扩展项在 preload 时填入", "n": "src/backend/access/transam/rmgr.c#RmgrStartup"}, {"t": "2. RmgrData：一组回调，一个 vtable", "c": ["rm_name：名字（未注册的槽为 NULL，这也是判断「有没有」的判据）", "rm_redo(XLogReaderState *record)：应用这条记录", "rm_desc(StringInfo buf, XLogReaderState *record)：输出描述（pg_waldump 用）", "rm_identify(uint8 info)：给出记录类型名（如 UNKNOWN 之类的字符串）", "rm_startup / rm_cleanup：模块级生命周期，不是每条记录都调", "rm_mask(char *pagedata, BlockNumber blkno)：一致性校验时掩码页；rm_decode：逻辑解码回调"], "mid": "一个 RmgrData 就是一个资源管理器的全部接口：七个函数指针加一个名字", "foot": "rm_startup 只有 Btree / Gin / Gist / SPGist 四个内建项设置了", "n": "src/include/access/xlog_internal.h#RmgrData"}, {"t": "3. 宏展开建表：rmgrlist.h 被 include 三次", "c": ["rmgrlist.h 故意没有 include guard：它会被多个地方重复 include", "在 rmgr.h 里，PG_RMGR 展开成枚举值 → 生成 RmgrIds 枚举（编号即顺序）", "在 rmgr.c 里，PG_RMGR 展开成一个结构体初始化项 → 生成 RmgrTable[]", "在工具里，它还可以被展开成别的形式（比如给脚本看的列表）", "RM_MAX_ID = UINT8_MAX；RM_MAX_BUILTIN_ID = RM_NEXT_ID - 1；RM_MIN_CUSTOM_ID = 128", "文件里注释：这张表的顺序定义 ID，新项只能追加在末尾"], "mid": "一个列表文件 + 一个宏：同一份清单既能生成枚举，也能生成函数表", "foot": "改 ID 顺序会让旧 WAL 被解释错 —— 所以新条目必须加在末尾", "n": "src/include/access/rmgrlist.h#PG_RMGR"}, {"t": "4. 查表：GetRmgr 与 RmgrNotFound", "c": ["RmgrIdExists(rmid)：RmgrTable[rmid].rm_name != NULL", "GetRmgr(rmid)：若不存在就调 RmgrNotFound(rmid)，否则返回该槽的一个副本", "RmgrNotFound：ERROR「resource manager with ID %d not registered」", "提示里告诉你：把实现这个 rmgr 的扩展加进 shared_preload_libraries", "为什么返回副本而不是指针：让调用者不必担心表被改动（虽然实际上不会再改）", "为什么是 ERROR 而不是跳过：遇到不认识的记录，说明恢复无法继续"], "mid": "查表只有一次判空；空了就报错，并提示去装那个扩展", "foot": "记录读得出来但没人能解释它，对恢复来说就是不可继续的", "n": "src/backend/access/transam/rmgr.c#RmgrNotFound"}, {"t": "5. 模块级生命周期：RmgrStartup / RmgrCleanup", "c": ["RmgrStartup：从 0 到 RM_MAX_ID 遍历，跳过未注册的，对非 NULL 的 rm_startup 调用", "RmgrCleanup：同样遍历，调用非 NULL 的 rm_cleanup", "在恢复主循环的开始（读第一条记录后）调 RmgrStartup；结束时调 RmgrCleanup", "它们不参与每条记录的 redo —— 只为那些需要「恢复开始时建点什么」的 rmgr 准备", "回调在遍历者的线程里同步执行，没有排序也没有并发", "大部分 rmgr 的这两个指针都是 NULL"], "mid": "两个整表遍历：恢复开始前收集资源，恢复结束后还回去", "foot": "例如 Btree 要在恢复开始前重置某些全局状态", "n": "src/backend/access/transam/xlogrecovery.c#RmgrStartup"}, {"t": "6. 注册自定义 rmgr：RegisterCustomRmgr", "c": ["检查一：名字非空（rm_name == NULL 或长度为 0 报错）", "检查二：ID 必须落在 RM_MIN_CUSTOM_ID..RM_MAX_CUSTOM_ID（128..255）", "检查三：必须正处于 shared_preload_libraries 的初始化过程中", "检查四：这个 ID 还没被占（RmgrTable[rmid].rm_name != NULL 报错）", "检查五：扫全表，大小写不敏感地拒绝重名", "通过后 RmgrTable[rmid] = *rmgr（整份结构体赋值），记一条 LOG"], "mid": "注册 = 五个检查 + 一次结构体赋值；时机被限制在 preload 窗口里", "foot": "为什么必须在 preload：让 postmaster 与所有 backend 看到同一张表", "n": "src/backend/access/transam/rmgr.c#RegisterCustomRmgr"}, {"t": "7. 同一张表的两个出口：目录函数与 SFR", "c": ["pg_get_wal_resource_managers()：遍历 RmgrTable，返回 (id, name, builtin?)", "新增记录时用 RmgrIdIsBuiltin(rmid) 判断内建还是自定义", "跳过未注册的槽（rm_name == NULL）", "mk_rmgrlist 或用自动工具从 rmgrlist.h 生成文档（文件注释提到）", "分派与目录视图读的是同一张表 —— 不存在「注册了但查不到」的可能", "表本身也没有运行期的锁：初始化后只读"], "mid": "一张表，两处使用：恢复/解码时查它，SQL 查目录时也查它", "foot": "没有运行期修改表的路径，所以也不需要锁", "n": "src/backend/access/transam/rmgr.c#pg_get_wal_resource_managers"}];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
