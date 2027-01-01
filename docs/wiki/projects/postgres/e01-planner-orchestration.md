@@ -57,13 +57,19 @@ refs:
 ## 机制是什么
 
 
+
 `planner` 是公开分派入口，可由 `planner_hook` 接管，否则调用标准流程；`standard_planner` 建立一次规划共享的 `PlannerGlobal`，配置并行安全、候选路径策略和目标取数比例，再递归规划查询层。每层由 `PlannerInfo` 保存本层 Query、关系与路径状态，`PlannerGlobal` 聚合跨层子计划、参数、权限与关系信息。
 
 本页聚焦编排边界：`subquery_planner` 做每个 Query 层的一次性预处理并进入上层规划，`query_planner` 负责基本扫描/连接关系路径，调用者继续处理聚合、排序等上层需求。不讨论索引匹配、连接枚举算法或具体执行器节点语义；这些由对应机制负责。
 
 优化的本质是「把一条声明式的查询，翻译成执行器可执行的物理操作序列」，而这个翻译必须面对两个自由度：查询的嵌套（每个子查询要单独规划）与连接/访问方式的选择（每层都有多个候选）。核心里因此有两套状态在流转：一种沿「层」保持——每层 Query 有自己的 PlannerInfo；一种沿「整条语句」保持——共享的 PlannerGlobal。然后规划被分成「先生成基础关系（FROM）的路径」与「再按需求加 GROUP/ORDER 等上层路径」两段。
 
+优化的本质是「把一条声明式的查询，翻译成执行器可执行的物理操作序列」，而这个翻译必须面对两个自由度：查询的嵌套（每个子查询要单独规划）与连接/访问方式的选择（每层都有多个候选）。核心里因此有两套状态在流转：一种沿「层」保持——每层 Query 有自己的 PlannerInfo；一种沿「整条语句」保持——共享的 PlannerGlobal。然后规划被分成「先生成基础关系（FROM）的路径」与「再按需求加 GROUP/ORDER 等上层路径」两段。
+
+这一层的「机制」也可以看成一条流水线：每一道工序只做一件事——把某种查询结构翻译成另一种，或者给某个关系补上一批候选路径。流水线两端的约束不同：前端是怎么理解 SQL（由解析与重写决定），后端是怎么执行（由执行器的节点类型决定）。优化器就处在中间，它对每个阶段说「这一步该做什么」，并把结果交给下一步。
+
 ## 怎么实现的
+
 
 
 1. `planner` 调用 hook 或 `standard_planner`，并在返回后报告 plan id；hook 需遵守输入树可能被原地改写的约定。
@@ -76,6 +82,14 @@ refs:
 实现上的一个要点是「规划过程是对树的多次重写」：预处理几步把 Query 树从 SQL 的表达形态改写成更容易规划的形式（上拉子查询消除嵌套、展开继承、折叠常量、把 HAVING 下推等等）；上层路径则是不断创建新的 RelOptInfo，每个都带着一个候选路径列表，加入路径时通过 `add_path` 比较代价并淘汰被支配的路径。
 
 另一个要点是「内存上下文即生命周期」：规划的临时状态（PlannerInfo、RelOptInfo、Path、表达式树）大部分分配在语句的内存上下文里；规划结束时这些都被丢给执行阶段去用（Path 是临时的，Plan 与它的支持结构——targetlist、参数表、子计划——才是要留给执行器的）。跑起来后被引用的结构会被复制到持久/更长命的内存里，这部分由后续的、与执行计划准备有关的代码负责。
+
+实现上的一个要点是「规划过程是对树的多次重写」：预处理几步把 Query 树从 SQL 的表达形态改写成更容易规划的形式（上拉子查询消除嵌套、展开继承、折叠常量、把 HAVING 下推等等）；上层路径则是不断创建新的 RelOptInfo，每个都带着一个候选路径列表，加入路径时通过 `add_path` 比较代价并淘汰被支配的路径。
+
+另一个要点是「内存上下文即生命周期」：规划的临时状态（PlannerInfo、RelOptInfo、Path、表达式树）大部分分配在语句的内存上下文里；规划结束时这些都被丢给执行阶段去用（Path 是临时的，Plan 与它的支持结构——targetlist、参数表、子计划——才是要留给执行器的）。跑起来后被引用的结构会被复制到持久/更长命的内存里，这部分由后续的、与执行计划准备有关的代码负责。
+
+实现上还有一个贯穿全程的要点：**一切都在内存里、在一个查询级别的内存上下文里**。规划的产物（Path 树、RelOptInfo 等）用起来之后大部分被释放，真正留下的只有最终的 Plan 与支持它的结构。因此即使规划用了大量临时结构，也不会在会话的内存里不断累积。
+
+再有就是「每一层的输入是 Query 树，输出是一个路径」。`subquery_planner` 在处理一个子查询时会递归地调用自己（通过 `SS_process_sublinks` 等），并把子查询产生的参数与外层联系起来（`root->parse->hasSubLinks` 标志、`PlannerGlobal` 里的子计划）。
 
 ## 一次操作里数据怎么变
 
@@ -142,6 +156,7 @@ refs:
 ## 源码落点
 
 
+
 | 路径 | 符号 | 本文对应作用 |
 |---|---|---|
 | `src/backend/optimizer/plan/planner.c` | `planner` | hook/标准实现分发及规划结果 plan id 上报 |
@@ -156,11 +171,24 @@ refs:
 - `src/include/nodes/pathnodes.h`：`PlannerGlobal`、`PlannerInfo`、`RelOptInfo`、`Path` 等结构；`src/include/nodes/plannodes.h`：`PlannedStmt`、`Plan` 与各节点类型。
 - `src/include/nodes/parsenodes.h`：`Query` 与 `RangeTblEntry`。
 
+- `src/backend/optimizer/plan/planner.c`：`planner`、`standard_planner`、`subquery_planner`、`grouping_planner`、`create_grouping_paths`、`create_ordered_paths`。
+- `src/backend/optimizer/plan/planmain.c`：`query_planner` 与 `make_one_rel` 的调用。
+- `src/backend/optimizer/plan/createplan.c`：`create_plan` 与各类 `create_*_plan`。
+- `src/backend/optimizer/plan/subselect.c` 等：子链接子计划的处理。
+- `src/include/nodes/pathnodes.h`：`PlannerGlobal`、`PlannerInfo`、`RelOptInfo`、`Path` 等结构；`src/include/nodes/plannodes.h`：`PlannedStmt`、`Plan` 与各节点类型。
+- `src/include/nodes/parsenodes.h`：`Query` 与 `RangeTblEntry`。
+
 ## 参考
+
 
 
 - [PostgreSQL 文档：查询规划器](https://www.postgresql.org/docs/current/planner-optimizer.html) —— 规划器在执行前选择查询计划
 - [PostgreSQL 源码：planner.c](https://github.com/postgres/postgres/blob/master/src/backend/optimizer/plan/planner.c) —— 全局/逐层规划流程
+
+- [PostgreSQL 源码：planner.c](https://github.com/postgres/postgres/blob/master/src/backend/optimizer/plan/planner.c)
+- [PostgreSQL 源码：planmain.c](https://github.com/postgres/postgres/blob/master/src/backend/optimizer/plan/planmain.c)
+- [PostgreSQL 文档：使用 EXPLAIN](https://www.postgresql.org/docs/current/using-explain.html)
+- [PostgreSQL 文档：规划器的工作原理](https://www.postgresql.org/docs/current/planner-optimizer.html)
 
 - [PostgreSQL 源码：planner.c](https://github.com/postgres/postgres/blob/master/src/backend/optimizer/plan/planner.c)
 - [PostgreSQL 源码：planmain.c](https://github.com/postgres/postgres/blob/master/src/backend/optimizer/plan/planmain.c)
