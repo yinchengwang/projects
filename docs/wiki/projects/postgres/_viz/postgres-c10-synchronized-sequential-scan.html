@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>同步顺序扫描：共享一个近似的扫描起点</title>
+<!-- viz: project=postgres feature: c10-synchronized-sequential-scan
+ source: src/backend/access/common/syncscan.c#ss_get_location
+ kind: flow-chart
+ steps: 7 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">POSTGRES / ACCESS / SYNCSCAN</div>
+<h1>同步顺序扫描：共享一个近似的扫描起点</h1>
+<p class="sub">ss_scan_location_t、ss_lru_item_t 与 20 项固定 LRU、SyncScanLock、两个常数（表长度与上报间隔）、ss_get_location 的查找与越界回退、ss_report_location 的稀疏上报与条件锁、环形覆盖与各种退化情形。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[{"t": "1. 十个查询同扫一张大表", "c": ["每个查询都从头开始顺序扫描，各自读页，读的是不同的页", "共享缓冲池装不下整张表：每个扫描读到后面会把别人刚读进来的页挤掉", "于是磁盘上同一页被反复读十遍", "同步顺序扫描（sync scan）：后来的扫描不从第 0 页开始，而从「别人现在扫到哪」开始", "它只共享一个近似的起点位置；不共享结果、不调度、不互相等待", "要配合环形缓冲：顺序扫描用的缓冲被限制在很小的环里，免得把整池冲掉"], "mid": "十个读者读同一本书，与其各从第一页起，不如后来的从别人当前那页接着读", "foot": "只共享位置提示，不保证谁与谁同速，也不保证页面还在缓存", "n": "src/backend/access/common/syncscan.c#ss_get_location"}, {"t": "2. 共享结构：固定大小的双向 LRU", "c": ["ss_scan_location_t：relfilelocator（关系的物理身份）与 last-reported location", "ss_lru_item_t：prev、next 两个指针 + 一个 ss_scan_location_t", "ss_scan_locations_t：head、tail，加柔性数组 items[]（SYNC_SCAN_NELEM 项）", "SYNC_SCAN_NELEM = 20：表项数固定", "空项用无效的 locator 表示；操作就是查找、移到表头、满表时复用尾项", "整体受 SyncScanLock 保护（LWLock）", "共享内存大小 = offsetof(ss_scan_locations_t, items) + N * sizeof(ss_lru_item_t)"], "mid": "一张只有二十格的小表：每格记「哪个关系扫到了第几块」，按最近使用排序", "foot": "用 RelFileLocator 而不是关系名/oid 识别关系，是因为它跨库唯一", "n": "src/backend/access/common/syncscan.c#ss_scan_location_t"}, {"t": "3. 上报间隔与上报策略", "c": ["SYNC_SCAN_REPORT_INTERVAL = 128 * 1024 / BLCKSZ（8K 页时是 16 页）", "注释说明它应小于环形缓冲的环大小，否则加入者可能从已被挤出的页开始", "但注释也说这只是模糊的期望：没有保证新扫描能在页被挤走前读到它", "上报只在 location 对齐这个间隔时尝试（(location & (interval - 1)) == 0 之类）", "用 LWLockConditionalAcquire 拿锁：拿不到就跳过本次上报，不等待", "拿到锁就更新 location，并把该项移到 LRU 表头", "慢扫描只会在落后处上报，跟随者自然落在它后面不远处"], "mid": "每走大约十几页才发一次位置提示，而且抢不到锁就不发 —— 发提示不该阻塞扫描", "foot": "拿不到锁直接返回，是这套机制能不影响正常扫描的关键", "n": "src/backend/access/common/syncscan.c#ss_report_location"}, {"t": "4. 取起点：ss_get_location", "c": ["调用者：heap 的顺序扫描，开了 allow_sync 且 GUC synchronize_seqscans 为真", "入参是关系与关系当前的块数（调用者刚查过）", "拿 SyncScanLock 的排他锁；用 ss_search(locator, 0, true) 找或建条目", "若该关系在表里且记录的位置不在 [0, relnblocks) 内（表被截断了），回退为 0", "否则返回记录的位置作为本次扫描的起点", "返回后调用者从该位置顺序扫到关系末尾、再从 0 扫到起点，保证全表覆盖", "若该关系不在表里，新建一项（初始位置 0）并放到 LRU 表头"], "mid": "开始扫描时问一句「这张表别人扫到哪了」，以此为起点绕一圈扫完整个关系", "foot": "位置越界就回退到 0（截断后原来的位置可能已不存在）", "n": "src/backend/access/common/syncscan.c#ss_get_location"}, {"t": "5. 环形覆盖：绕一圈才算扫完", "c": ["起点不是 0 时，扫描从起点到 relnblocks，然后回到 0 继续到起点之前", "这样既不漏页也不重页：整张关系的每一页恰好被这一次扫描看一遍", "「扫到末尾就回 0」这个动作由扫描方自己完成，同步扫描不管", "若期间关系被扩展（新页追加在末尾）：新页位于起点之后，会被提前扫到", "若关系被截断：看到的块数变少，上限按实际范围判断", "环形覆盖意味着扫描顺序不再从 0 起，所以某些依赖「从头开始」的假设要检查"], "mid": "起点在中间，就把关系看成一个环：从起点转一圈，每个块碰一次", "foot": "同步扫描只给起点，环绕由顺序扫描自己实现", "n": "src/backend/access/common/syncscan.c#ss_get_location"}, {"t": "6. 何时不启用、何时不上报", "c": ["GUC synchronize_seqscans 关掉时全部扫描从 0 起", "扫描标志里没有 SO_ALLOW_SYNC（如游标需要稳定位置）时不启用", "反向扫描不上报位置：以免倒退覆盖正向扫描的前沿", "位图扫描、采样扫描等不属于这个机制的范围", "并行扫描的起点分配由并行描述符管，不用这里的位置", "表很小、不需要环装的扫描也会走这个入口（只是没有收益）", "同步位置只在「块号是间隔的倍数」时上报，偏移不必精确到每一页"], "mid": "是否同步由 GUC 与这次扫描的标志共同决定；并非所有扫描都参与", "foot": "只对向前推进的顺序扫描有意义的提示", "n": "src/backend/access/common/syncscan.c#ss_report_location"}, {"t": "7. 失败与退化的几种情形", "c": ["关系数超过 20：新关系把最久没用的那项挤掉，旧提示丢失", "锁竞争：上报方拿不到锁就跳过，这次不上报", "慢扫描：位置可能落后很远，跟随后来的扫描起点也就很旧", "快慢差异：多个扫描共享起点后仍各走各的，没有机制让它们保持同速", "页可能已离开缓冲（甚至离开 OS 缓存）：位置提示不保证命中", "所有退化都只影响「缓存复用效果」变差，不影响任何扫描的正确性", "表被截断：记录位置超出新长度时回退到 0"], "mid": "几乎所有异常都只是让缓存协作效果打折，不会让扫描读到错误的行", "foot": "这是它「只给提示」这一设计的直接后果", "n": "src/backend/access/common/syncscan.c#ss_search"}];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
