@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Lazy VACUUM 与机会式页内剪枝</title>
+<!-- viz: project=postgres feature: c02-lazy-vacuum-and-pruning
+ source: src/backend/access/heap/vacuumlazy.c#lazy_scan_heap
+ kind: flow-chart
+ steps: 7 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">POSTGRES / HEAP / VACUUM</div>
+<h1>Lazy VACUUM 与机会式页内剪枝</h1>
+<p class="sub">机会式剪枝的几道筛选与条件清理锁、PruneFreezeParams 与页内工作数组、heap_page_prune_and_freeze 的先规划后应用、LVRelState 与 lazy_scan_heap 的降级与批处理、TidStore 的内存预算、可见性图与 FSM 的更新时机。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[{"t": "1. 死行的回收分两种时机", "c": ["更新与删除只把旧版本标记为死，不马上删 —— MVCC 要求老快照还能看到它", "时机一：普通查询扫到一页时顺手清理（opportunistic pruning，机会式剪枝）", "时机二：VACUUM 按整张关系扫描，回收死行的空间并清理索引", "机会式剪枝由 heap_page_prune_opt 入口，只在页看起来值得清理时尝试", "VACUUM 由 heap_vacuum_rel 发起、lazy_scan_heap 逐页推进，分阶段批量执行", "两者最终都调用同一个统一例程 heap_page_prune_and_freeze"], "mid": "平时顺手清一页；扫全表时成批清，并把索引项也删掉", "foot": "机会式剪枝拿不到清理锁就放弃；VACUUM 可能等待", "n": "src/backend/access/heap/pruneheap.c#heap_page_prune_opt"}, {"t": "2. 机会式入口的几道门槛", "c": ["恢复中（RecoveryInProgress）直接返回 —— 恢复期间不能写 WAL，主库稍后会处理", "页上的 pd_prune_xid 无效 → 说明页上没有可能变死的版本，不必算可见性", "GlobalVisTestIsRemovableXid：这个 xid 对任何快照都不再可见了吗？不是就返回", "空间启发式：页已满（PageIsFull）或剩余空间低于目标填充值（至少保留 10%）", "这个空间判断是在无锁下读的，只是启发式；拿锁之后会重新检查", "满足之后才 pin 可见性图页，再尝试条件清理锁"], "mid": "先用页头的一个 xid 和剩余空间筛掉绝大多数页，不拿锁；过了再抢清理锁", "foot": "把「可能可以清」和「值得清」分开判断", "n": "src/backend/access/heap/pruneheap.c#heap_page_prune_opt"}, {"t": "3. 清理锁与条件等待", "c": ["ConditionalLockBufferForCleanup 要求排他锁且无其他 pin —— 因为要重排页内的行指针", "拿不到就返回，不等待：普通访问不该为了清理而阻塞", "拿锁后重新检查 PageIsFull / PageGetHeapFreeSpace，避免按陈旧估计干活", "填 PruneFreezeParams：relation、buffer、vmbuffer、原因 PRUNE_ON_ACCESS、vistest", "只读关系时带 HEAP_PAGE_PRUNE_SET_VM 选项，允许同时更新可见性图", "统一选项 HEAP_PAGE_PRUNE_ALLOW_FAST_PATH；cutoffs 为 NULL（不用 VACUUM 的截断点）"], "mid": "清理锁是「等所有读者走了再独占」；机会式入口用条件版本，抢不到就算了", "foot": "拿锁后复查，是把无锁判断只当作便宜的提示", "n": "src/backend/access/heap/pruneheap.c#heap_page_prune_opt"}, {"t": "4. 统一例程：先规划，再应用", "c": ["heap_page_prune_and_freeze 在清理锁下、按需 pin 着可见性图页运行", "输入是 PruneFreezeParams：关系、缓冲、可见性图缓冲、截断点、选项、原因", "先处理 HOT 链：root_items 放根行与重定向指针，heaponly_items 放只能随链删的行", "逐行只看一次可见性（htsv 数组缓存结果），避免重复判断产生不一致", "规划产出：重定向数组、变为死行的偏移（nowdead）、可立即变为未用的偏移（nowunused）、冻结计划", "进入临界区后由 heap_page_prune_execute 改行指针、写冻结标记、置页与可见性图标志", "返回的数量（ndeleted 等）用于统计与 VACUUM 的进度"], "mid": "规划与改动分开：先在内存里决定每个行指针变成什么，再在临界区里一口气应用", "foot": "reason 区分 PRUNE_ON_ACCESS、VACUUM 等调用背景", "n": "src/backend/access/heap/pruneheap.c#heap_page_prune_and_freeze"}, {"t": "5. VACUUM 的状态：LVRelState", "c": ["heap_vacuum_rel 是入口：开索引、取截断点、定扫描范围、调 lazy_scan_heap", "LVRelState 收集：关系与索引列表、OldestXmin 等 cutoff、冻结阈值、页数、统计计数", "死项存储用的 TidStore 与内存预算；并行 vacuum 的状态与共享状态", "failsafe 标志：XID 逼近回绕时放弃索引清理等昂贵动作，只求冻结", "截断参数、是否 aggressive（需要推进 relfrozenxid）、是否 ANALYZE", "scan 与 vacuum 进度分别上报 pg_stat_progress_vacuum 的各个阶段"], "mid": "一次 VACUUM 的全部参数、进度与临时数据都挂在一个 LVRelState 里，传给每个阶段", "foot": "截断点在扫描前取定，之后不再变；否则冻结判定会不一致", "n": "src/backend/access/heap/vacuumlazy.c#heap_vacuum_rel"}, {"t": "6. 第一遍扫描：lazy_scan_heap 与降级", "c": ["建立 maintenance 读流，按块取页；回调可据可见性图跳过全可见/全冻结的页", "每页先 pin VM 页，尝试 ConditionalLockBufferForCleanup", "拿到清理锁：lazy_scan_prune 做完整剪枝、冻结与统计，把死 TID 收集进 TidStore", "拿不到：lazy_scan_noprune 在共享锁下只统计，不剪枝", "aggressive vacuum 时如果必须完成而不能降级，就释放共享锁、等清理锁再处理", "failsafe 触发时清掉读流的缓冲策略，之后不再受原策略限制"], "mid": "VACUUM 也优先用条件清理锁；拿不到就降级成只统计，需要冻结时则等待", "foot": "死 TID 累积到内存预算就用掉一批：lazy_vacuum", "n": "src/backend/access/heap/vacuumlazy.c#lazy_scan_heap"}, {"t": "7. 批量清理：lazy_vacuum 与后续", "c": ["lazy_vacuum：先 lazy_vacuum_all_indexes —— 让每个索引批量删掉这些 TID 的索引项", "再 lazy_vacuum_heap_rel —— 回到堆页，把 LP_DEAD 的行指针变成可复用空间", "索引删完清空 TidStore，然后继续第一遍扫描", "全部扫完后调 lazy_cleanup_all_indexes 收尾索引清理", "更新空闲空间映射（FSM），视情况截断文件尾部，更新 pg_class 的 relfrozenxid 等", "失败或中断时回滚统计、按 failsafe 处理，不留下半截状态"], "mid": "死项攒一批 → 删索引项 → 回收堆页 → 再来；最后收尾索引与统计信息", "foot": "两阶段批处理限制了峰值内存", "n": "src/backend/access/heap/vacuumlazy.c#lazy_vacuum"}];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
