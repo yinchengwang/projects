@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>B 树页维护：元数据页、分裂点、去重与 kill items</title>
+<!-- viz: project=postgres feature: d06-btree-page-maintenance
+ source: src/backend/access/nbtree/nbtdedup.c#_bt_dedup_pass
+ kind: flow-chart
+ steps: 7 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">POSTGRES / BTREE / MAINTENANCE</div>
+<h1>B 树页维护：元数据页、分裂点、去重与 kill items</h1>
+<p class="sub">BTMetaPageData 的字段与 _bt_initmetapage、_bt_vacuum_needs_cleanup 的清理触发、_bt_findsplitloc 的候选与空间评价（含最右页填充因子与后缀截断）、_bt_dedup_pass 的 posting tuple、_bt_bottomupdel_pass 与堆表协作、_bt_killitems 的重新加锁核对与 LP_DEAD 标记。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[{"t": "1. 叶页为什么会「膨胀」", "c": ["频繁更新同一批键：旧版本对应的 TID 已死，但索引项还在页里", "同一键重复插入（如状态列只有几个取值）：一页里堆着无数个相同的键", "结果：页被死项与重复项占满，扫描要检查更多项、树要更频繁分裂", "维护手段一：dedup —— 把相同键的多个 TID 合并成一个 posting tuple", "维护手段二：bottom-up deletion —— 插入发现页满时，请堆表判断哪些 TID 已经死了", "维护手段三：把已知死的索引项标为 LP_DEAD（kill items），后续扫描跳过", "再加上后台的 vacuum cleanup：删页、回收、更新元数据页里的清理统计"], "mid": "一页索引里的「死项」与「重复键」让树变胖变慢：维护路径在插入时和清理时把它们处理掉", "foot": "这些维护都必须在页锁与 WAL 协议下进行，且不能破坏并发读者的观察", "n": "src/backend/access/nbtree/nbtdedup.c#_bt_dedup_pass"}, {"t": "2. 元数据页：BTMetaPageData", "c": ["metapage 是 B 树文件的第 0 块，opaque 标为 meta 页", "btm_magic / btm_version：魔数与版本（目前是 4，旧版本兼容读）", "btm_root / btm_level：当前根页的块号与树的层数", "btm_fastroot / btm_fastlevel：fast root（去掉顶层只含一子项的那些根）", "btm_last_cleanup_num_delpages：上次清理删掉的、不能回收的页数", "btm_last_cleanup_num_heap_tuples：上次清理时的堆元组数（已弃用但仍保留）", "btm_allequalimage：所有列是否都「等值即同图」——决定能否安全使用去重", "版本 4 起 heap TID 是键空间的一部分（同一键的不同 TID 也有序）"], "mid": "第 0 页记载「根在哪、树多高、上次清理删了多少页、能不能去重」", "foot": "fastroot 是跳过「只有一个孩子」的根链得到的更矮的根，用于加速定位", "n": "src/include/access/nbtree.h#BTMetaPageData"}, {"t": "3. 清理触发：_bt_vacuum_needs_cleanup", "c": ["vacuum 结束时调用：有没有必要扫描整棵树做清理", "比较元数据页的清理统计与该索引现在的情况", "上次清理删掉的页数为 0（或某些条件）→ 可能无需扫描整棵树", "老版本的元数据（缺字段）在读取时按缺省处理、兼容升级", "目的是：没有多少可回收的时候，不要每次 vacuum 都扫描整棵大索引", "它返回一个布尔值，决定是否要跑整个 btvacuumscan"], "mid": "vacuum 并不总是扫全树：元数据页里的清理统计告诉你上次清理之后有没有新的可删页", "foot": "这是一个省开销的启发式，判断错了只影响清理时机不影响正确性", "n": "src/backend/access/nbtree/nbtpage.c#_bt_vacuum_needs_cleanup"}, {"t": "4. 分裂点的选择：_bt_findsplitloc", "c": ["输入：要分的页、新项位置与大小（或数）、页类型", "枚举所有可能的切分位置（按项分，不能把一项劈开）", "对每个位置估算：把新项算进去之后左页与右页各剩多少空间", "候选要满足：两页都有最低填充（否则插入一项后有一页太空）", "普通页：优先让两页剩余空间尽量均衡（而不是项数一半）", "最右页：按 fillfactor 目标，给右端继续追加留出空间", "还考虑「后缀截断」（suffix truncation）：内部页做分隔键时可截短", "返回选中的偏移 firstrightoff"], "mid": "不按「项数一半」切，而按「切完之后新项所在那一侧的剩余空间」切，防止它马上又满", "foot": "最右页按填充因子留空：递增键插入时避免把右端页填得过满", "n": "src/backend/access/nbtree/nbtsplitloc.c#_bt_findsplitloc"}, {"t": "5. 去重：_bt_dedup_pass", "c": ["对页里连续的「键相等」的索引项（等值区间）做合并", "把它们的 heap TID 收集到一个 posting list 里，形成一个 posting tuple", "posting tuple：键只存一份，后面跟一串 TID（一个数组）", "其他键不同的项不变；去重扫描按区间分组", "去重的收益：页里同样的键只存一份，省出空间", "成本：读取时要把 posting tuple 展开成多个 TID（见扫描页）", "前提：索引所有列都是「等值即同图」（allequalimage）——否则不能省键的数据", "减少页数 → 减少树高 → 减少 I/O"], "mid": "把「同一个键的很多行」的多份索引项，合成「一个键 + 一串堆位置」", "foot": "去重不丢信息：展开后每个 TID 都还在，只是存储更紧凑", "n": "src/backend/access/nbtree/nbtdedup.c#_bt_dedup_pass"}, {"t": "6. 自底向上删除：_bt_bottomupdel_pass", "c": ["插入遇到页空间不足时，先不急着分裂", "在页里找「键重复」的区间作为候选（这些跨版本的同键项多）", "交给堆表访问方法：这些 TID 对应的堆行现在还能被任何快照看到吗？", "  table AM 用可见性状态判断每个 TID 是否真的已经死", "堆表说不死的就保留；说死的可以从索引里删掉这些 TID", "按返回的结果从页里删掉对应的索引项，腾出空间", "空间够就不分裂了；不够再继续 split", "它的判断是建议性的：返回结果不强制、也不保证一定省出足够空间"], "mid": "「哪些 TID 真的死了」是堆表的知识；索引不自己猜，而是请堆表来判", "foot": "这是一个「先清理再分裂」的路径：避免为一个已死的版本做昂贵分裂", "n": "src/backend/access/nbtree/nbtdedup.c#_bt_bottomupdel_pass"}, {"t": "7. 杀掉已死的索引项：_bt_killitems", "c": ["扫描在叶页上读项时，发现某个 TID 对应的堆行不可见且已死", "扫描把它记在 BTScanOpaque 的 killedItems 与位置里", "离开页之前调 _bt_killitems：重新取该页的写锁并核对", "  确认那些项还在原来的偏移上、类型是普通项（不是重定向等）", "  若页被并发修改（项移动、分裂）→ 放弃这次标记，宁可漏标", "核对通过：把对应的行指针改成 dead（LP_DEAD）并记 WAL", "后续扫描遇到 LP_DEAD 项直接跳过；vacuum 之后才真正删掉它们", "恢复中的事务不做这个标记", "它不能凭「扫描没看到」就删项 —— 只是设一个「据观察已死」的提示"], "mid": "扫描看到了一个死项 → 在离开页前试着给它打上 dead 标记；打之前先确认项确实还在原地", "foot": "只是一个 hint：物理删除要等 vacuum 按可见性规则来做", "n": "src/backend/access/nbtree/nbtutils.c#_bt_killitems"}];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
