@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>子事务父映射：pg_subtrans 的可丢弃设计</title>
+<!-- viz: project=postgres feature: b10-subtransaction-parent-map
+ source: src/backend/access/transam/subtrans.c#SubTransSetParent
+ kind: flow-chart
+ steps: 6 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">POSTGRES / SUBTRANS / SLRU</div>
+<h1>子事务父映射：pg_subtrans 的可丢弃设计</h1>
+<p class="sub">pg_subtrans 的 XID 到父 XID 定长表、SubTransSetParent 只写不覆盖、SubTransGetParent 的 TransactionXmin 边界、SubTransGetTopmostTransaction 的迭代与 Startup/Extend/Truncate 的清零策略。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[{"t": "1. 子事务：一个大事务里的嵌套账", "c": ["SAVEPOINT / EXCEPTION 块会开一个子事务，它有自己分配的 XID", "子事务提交（RELEASE SAVEPOINT）并不独立生效，它要等顶层事务的最终结果", "所以系统必须知道：这个 XID 属于哪个父 XID；父又属于谁", "这个映射存在 pg_subtrans 里，按 XID 号直接寻址，每项 4 字节", "只有「直接父」：子→父单向、一层层往上走；父→子查不了", "与 pg_xact 不同，它**不需要跨崩溃保留**：崩溃后活着的子事务根本不存在"], "mid": "pg_subtrans 是一张 XID→父 XID 的定长表：只为「当前还活着的」事务服务", "foot": "内容不写 WAL，崩溃重启后把仍可能被引用的页清零重建", "n": "src/backend/access/transam/subtrans.c#SubTransSetParent"}, {"t": "2. 存储布局：每项一个 TransactionId", "c": ["SUBTRANS_XACTS_PER_PAGE = BLCKSZ / sizeof(TransactionId)（8KB 时 2048）", "TransactionIdToPage(xid)：xid / 2048；TransactionIdToEntry(xid)：xid % 2048", "页里就是一个 TransactionId 数组，无效值（0）表示「还没有父」", "SubTransCtl 是一个 SLRU 描述符：name 为 subtransaction、目录 pg_subtrans", "配置 sync_handler = SYNC_HANDLER_NONE（不做 fsync）；短段名；PagePrecedes = SubTransPagePrecedes", "缓冲数 subtransaction_buffers；设为 0 时自动按共享缓冲池调（2MB/1GB，上限 8MB）"], "mid": "一页 2048 个槽、每槽 4 字节；映射就是「下标 XID 处的那个整数」", "foot": "不需要 LSN 组：它不写 WAL、也不做 WAL-before-data 的等待", "n": "src/include/access/subtrans.h"}, {"t": "3. 写映射：SubTransSetParent", "c": ["断言 parent 有效、且按 XID 环绕比较 child 晚于 parent（父先分配）", "算页与槽号，拿该页的 bank 锁排他，SimpleLruReadPage 读入页（不存在则读入失败？不，调用方保证扩展过）", "取 ptr = page_buffer[slotno] + entryno；若 *ptr 与 parent 不同", "则断言 *ptr 原来是 InvalidTransactionId，写入 parent，置 page_dirty", "若已相同就什么也不做 —— 重复设置同一个父是允许的", "放 bank 锁。没有 WAL、没有日志记录"], "mid": "映射只能从「无」写成「有」：一个子事务的父是永久的（对它的生命期而言）", "foot": "从有效父改成另一个有效父是数据损坏，断言会抓住它", "n": "src/backend/access/transam/subtrans.c#SubTransSetParent"}, {"t": "4. 读映射：SubTransGetParent", "c": ["断言 xid 不早于 TransactionXmin —— 更早的映射可能已被截断", "非普通 XID（Bootstrap、Frozen 等）直接返回无效", "SimpleLruReadPage_ReadOnly 以只读方式拿页（自己取锁、放锁前返回到共享锁）", "读页里第 entryno 项作为 parent，放 bank 锁后返回", "读到无效值意味着「没有父」：要么它是顶层事务，要么映射还没建立", "调用者要自己判断这个「无父」是哪一种"], "mid": "读很简单：检查范围 → 拿页 → 取一个整数", "foot": "TransactionXmin 是下限：低于它的历史没人会再问，所以可以丢", "n": "src/backend/access/transam/subtrans.c#SubTransGetParent"}, {"t": "5. 往上追顶层：SubTransGetTopmostTransaction", "c": ["循环：previousXid = parentXid；若 parentXid 早于 TransactionXmin 就停并返回它", "否则 parentXid = SubTransGetParent(parentXid)，直到拿到无效值", "每次拿到新父都要断言 parent 早于 previous —— 否则报「pg_subtrans contains invalid entry」", "为什么可能返回「中间祖先」而不是真正的顶层：更早的映射已被回收", "为什么这样仍然够用：只关心「顶层事务是否还在运行 / 是否在某个快照的活跃列表里」", "TransactionXmin 之前的任何 XID 在这个判断里都一样"], "mid": "沿着父链往上走；走不动了就返回最后那个 —— 对可见性判断足够了", "foot": "XID 环绕比较：用 TransactionIdPrecedes，不能用整数大小", "n": "src/backend/access/transam/subtrans.c#SubTransGetTopmostTransaction"}, {"t": "6. 生命周期：清零、扩展、截断", "c": ["BootStrapSUBTRANS：初始化时把第 0 页零出并写盘", "StartupSUBTRANS(oldestActiveXID)：把从最老活跃 XID 所在页到 nextXid 所在页的每一页都零掉", "ExtendSUBTRANS(newestXact)：只在新页第一个 XID 时 SimpleLruZeroPage —— 不管磁盘上原来是什么", "TruncateSUBTRANS(oldestXact)：先回退一个 XID 再算截止页，然后 SimpleLruTruncate", "为什么回退一个：若 oldestXact 恰好是页首且等于 nextXID，截止页还没被创建，会触发回绕检测", "CheckPointSUBTRANS：SimpleLruWriteAll 把脏页写出去 —— 只是为了让 checkpointer 替后端做 I/O，正确性不依赖它"], "mid": "这个文件的内容是「可丢的」：启动清零、新页清零、旧页截断", "foot": "没有 WAL 记录，也就没有 redo 函数；它不属于恢复重放的内容", "n": "src/backend/access/transam/subtrans.c#StartupSUBTRANS"}];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
