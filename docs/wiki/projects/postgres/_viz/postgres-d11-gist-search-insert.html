@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>GiST 搜索与插入：摘要键、penalty 与锁升级</title>
+<!-- viz: project=postgres feature: d11-gist-search-insert
+ source: src/backend/access/gist/gist.c#gistdoinsert
+ kind: flow-chart
+ steps: 7 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">POSTGRES / GIST / SEARCH INSERT</div>
+<h1>GiST 搜索与插入：摘要键、penalty 与锁升级</h1>
+<p class="sub">GISTSTATE 与 GISTENTRY、摘要键（union）与 compress/decompress、gistdoinsert 的下降与 gistchoose 的逐列 penalty、gistgetadjusted 与父项摘要更新、共享锁到排他锁的升级与 LSN 校验、F_FOLLOW_RIGHT 与 nsn、support 函数的临时上下文、扫描的 consistent 与 recheck。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[{"t": "1. GiST：一棵可扩展的平衡树", "c": ["GiST（Generalized Search Tree）是一类平衡树索引的框架，用户通过 opclass 定义语义", "每个内部页的项是一个「摘要键」（downlink）：概括其下方所有项的某种范围/属性", "以几何 box 为例：父项的键是把子项围住的最小包围盒", "查询：从根按「这个摘要与查询条件是否可能相交（consistent）」选择子页进去", "插入：找到最合适的孩子（penalty 最小的扩张代价），沿路上若摘要要变大就更新", "摘要是有损的：consistent 为真只是「可能」，最终要回表重检"], "mid": "GiST 的节点键是「其下内容的概括」；怎么判断相交、怎么合并、怎么算代价，全由 opclass 给", "foot": "父键的扩张是一个必须写回的操作 —— 这是 GiST 插入要修改父层的原因", "n": "src/backend/access/gist/gist.c#gistinsert"}, {"t": "2. GISTSTATE：每次插入/扫描的缓存", "c": ["GISTSTATE 缓存着这个索引的 opclass 所用的全部 support 函数", "  consistent、union、compress、decompress、penalty、picksplit、equal、distance…", "以及每个被索引列的 FmgrInfo（调用信息）、tupdesc、attnum 等", "在 gistinsert 时通过 IndexInfo.ii_AmCache 缓存一次，后续插入复用", "用户定义的 support procedure 在临时内存上下文里调用，调用后 reset", "  （避免每次插入累积它们分配的内存）", "summary tuple 的格式由 opclass 决定（如 GISTENTRY 的压缩函数）"], "mid": "GISTSTATE 把 opclass 的实现函数收集成一组可直接调用的句柄，供本次操作反复使用", "foot": "support procedure 由用户写：内存分配不可控，所以每次都清理上下文", "n": "src/backend/access/gist/gist.c#gistinsert"}, {"t": "3. 键的形态：GISTENTRY 与 compress/decompress", "c": ["GISTENTRY：一个 Datum + leaf + 可能的原值（original）", "叶子项里的键：opclass 的「压缩」形式（例如 box 的存储形式）", "非叶子（内部）项里的键：由 union 得到的摘要，通常是更宽的类型", "compress 把一个 Datum 变成适合放在索引里的形式（可能改变类型）", "decompress 从索引形式还原成能比较、能算的值", "leaf 标志区分叶子与非叶子项的 GISTENTRY —— support function 据此行为不同", "叶子项判「这一项是否可能匹配」；内部项判「这个子树是否可能包含匹配」"], "mid": "压缩把用户值变紧凑，解压反向；内部键是子项键的并（union），所以更宽", "foot": "同一 support 函数既要用于叶子又要用于内部项，靠 leaf 标志区分", "n": "src/include/access/gist.h#GISTENTRY"}, {"t": "4. 插入的下降：gistchoose 与 penalty", "c": ["gistdoinsert 从根往下：每层选一个子项走", "内部页上用 gistchoose：对每个子项算 penalty（把新键并入它要多少代价）", "  按列逐列比较：先看第一列，penalty 小的胜；相等再看下一列", "  完全相等时以固定概率决定「保留当前项或换成新候选」—— 打散相同键", "几何 box 的 penalty：合并后面积 − 原面积", "选出后调 gistgetadjusted：对旧摘要与新键调用 union，看是否变化", "  变了 → 需要把新的摘要写回原来的 downlink（可能升级为排他锁并重试）"], "mid": "选孩子看「把它撑大多少」；若撑大了，父项的键也要跟着变", "foot": "列优先于总和：列优先级由 opclass 表达，不会让后列抵消前列的代价", "n": "src/backend/access/gist/gist.c#gistchoose"}, {"t": "5. 锁与重试：从共享锁升级为排他锁", "c": ["下降过程中，对页先取共享锁并记下页的 LSN", "若发现需要更新（父 downlink 变了、或到了叶页要插入）→ 换成排他锁", "换成排他锁后要重新检查 LSN：如果页已被别人改过，就放弃这次尝试重来", "  （否则会按过期的页内容写，破坏结构）", "并发分裂：页有 F_FOLLOW_RIGHT 标记表示它被分裂、应当跟右链", "下降/插入时遇到这种页就跟着 rightlink 走，并用 NSN（节点分裂号）判断", "叶子插入：更新叶子项的堆 TID 或新增项；页满则分裂（页维护路径）"], "mid": "先共享锁（只为读）；要改时升为排他锁并验证页没变，变了就重试", "foot": "这是「乐观读 + 升级写」的协议：避免一路排他锁挡住别人", "n": "src/backend/access/gist/gist.c#gistdoinsert"}, {"t": "6. 插入与分裂后的 parent downlink 修复", "c": ["新项放进叶页；若没有空间，叶页分裂（gistSplit）", "分裂后，新右页的摘要键要插入父页（newitem 插入 downlink）", "父页也可能满 → 递归分裂，直到根；根分裂就新建根", "栈（GISTInsertStack）记录路径：每层的页、偏移、用的锁状态", "分裂后父项保留指向左页的那条，同时新增指向右页的一条", "若旧页的摘要也变了，要更新父页里对应的那条 downlink", "并发与重试：更新可能失败要重做（页被别人改了）"], "mid": "分裂属于页维护；插入栈记录路径让父层的 downlink 能被找到并修正", "foot": "父项的键是子页全部内容的摘要：分裂后它可能不再是原来的那个", "n": "src/backend/access/gist/gist.c#gistdoinsert"}, {"t": "7. 查询与插入的对应关系", "c": ["扫描时用 gistgettuple / gistgetbitmap：从根下降，用 consistent 选择子树", "到叶子后，用 consistent 判断叶子项是否可能匹配；可能 → 返回 TID（需 recheck）", "recheck 标志告诉上层：索引的判定基于摘要，可能不准，要回表再验", "GiST 支持有序扫描（ORDER BY 用距离）：distance 函数给出键到查询的距离", "按距离返回最近的项（最近邻）—— 另一条路径", "插入与查询共用同一套 opclass 函数，同一个 GISTENTRY 形态"], "mid": "查询只是插入的镜像：用同样的 consistent 剪枝，只是不写任何页", "foot": "任何「可能匹配」都必须经上层重检才能确定（摘要是有损的）", "n": "src/backend/access/gist/gistscan.c#gistgetbitmap"}];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
