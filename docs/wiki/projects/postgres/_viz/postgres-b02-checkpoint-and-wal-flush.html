@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Checkpoint 与持久化屏障：REDO 点、刷盘与完成记录</title>
+<!-- viz: project=postgres feature: b02-checkpoint-and-wal-flush
+ source: src/backend/access/transam/xlog.c#CreateCheckPoint
+ kind: flow-chart
+ steps: 6 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">POSTGRES / CHECKPOINT / WAL</div>
+<h1>Checkpoint 与持久化屏障：REDO 点、刷盘与完成记录</h1>
+<p class="sub">CheckPoint 结构的恢复元数据、在线 checkpoint 的 REDO/完成双记录、CheckPointGuts 的刷盘清单、DELAY_CHKPT 等待与控制文件发布。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[{"t": "1. Checkpoint：给恢复划一条新的起跑线", "c": ["崩溃恢复要从某个 REDO 点开始重放 WAL，不能总从最早那段日志扫起", "checkpoint 把「到这个位置为止的脏页都已经落盘」这件事变成事实，并记进控制文件", "同时把恢复需要的元数据拍一张快照：下一个事务号、多事务号、时间线、校验状态……", "在线 checkpoint 期间 WAL 插入不停 —— 它靠「先定 REDO 点、再刷数据、最后写完成记录」来保证一致", "关机 checkpoint 没有并发写者，REDO 点直接就是那条 checkpoint 记录自己的位置", "它由 checkpointer 进程执行，也可被 SQL 的 CHECKPOINT 或后台写者触发"], "mid": "checkpoint 不是「刷一遍盘」那么简单，而是「刷盘 + 记录一张恢复用的快照」", "foot": "在线 checkpoint 要写两条 XLOG 记录：XLOG_CHECKPOINT_REDO 与 XLOG_CHECKPOINT_ONLINE", "n": "src/backend/access/transam/xlog.c#CreateCheckPoint"}, {"t": "2. CheckPoint 结构：恢复需要知道的一切", "c": ["redo：REDO 起始 LSN；ThisTimeLineID 与 PrevTimeLineID", "fullPageWrites、wal_level、logicalDecodingEnabled、dataChecksumState", "FullTransactionId nextXid、Oid8 nextOid、nextMulti 与 nextMultiOffset", "oldestXid / oldestXidDB、oldestMulti / oldestMultiDB、oldestCommitTsXid、newestCommitTsXid", "time：检查点的时间戳", "oldestActiveXid 等热备信息（非关机且热备生效时）"], "mid": "这张结构被原样写进 checkpoint 记录，也被复制进控制文件的 checkPointCopy", "foot": "恢复启动时先读控制文件里的这份快照，再从它的 redo 位置往前重放", "n": "src/include/catalog/pg_control.h#CheckPoint"}, {"t": "3. 在线 checkpoint 的四个阶段", "c": ["阶段一：SyncPreCheckpoint 与临界区，拿全部插入锁，取时间线、fullPageWrites 等", "写 XLOG_CHECKPOINT_REDO：拿一把插入锁后插入，它的起点成为新的 RedoRecPtr", "阶段二：离开临界区，等 DELAY_CHKPT_START 的事务退出，然后 CheckPointGuts 刷全部脏页与 SLRU", "阶段三：等 DELAY_CHKPT_COMPLETE，写热备快照，再进临界区插 XLOG_CHECKPOINT_ONLINE 并 XLogFlush", "阶段四：在 ControlFileLock 下更新 checkPoint / checkPointCopy / 校验状态，写控制文件", "收尾：WakeupWalSummarizer、SyncPostCheckpoint、算 checkpoint 距离、删旧 WAL、预分配、截断 SUBTRANS"], "mid": "两头短临界区、中间长 I/O：写者只在「取快照」与「发布结果」时被短暂挡住", "foot": "中间的刷盘如果失败，checkpoint 只是没做成，不会让系统 PANIC", "n": "src/backend/access/transam/xlog.c#CreateCheckPoint"}, {"t": "4. CheckPointGuts：到底刷哪些东西", "c": ["CheckPointRelationMap：关系映射文件", "CheckPointReplicationOrigin：复制源进度", "CheckPointCLOG / CheckPointCommitTs / CheckPointSUBTRANS / CheckPointMultiXact / CheckPointPredicate", "CheckPointBuffers(flags)：共享缓冲池里的脏页", "ProcessSyncRequests()：把之前排队的 fsync 请求全部执行掉", "CheckPointReplicationSlots、CheckPointSnapBuild、CheckPointLogicalRewriteHeap、CheckPointTwoPhase"], "mid": "不只刷数据页：事务状态、提交时间、谓词锁、复制槽都要在这一点上落盘", "foot": "顺序有讲究：槽位检查放在刷页与 fsync 之后，用更新的保留位", "n": "src/backend/access/transam/xlog.c#CheckPointGuts"}, {"t": "5. 为什么等 DELAY_CHKPT_START 与 DELAY_CHKPT_COMPLETE", "c": ["某事务的提交记录插在 REDO 点之前，但它的 pg_xact 状态更新还没做", "崩溃恢复从 REDO 点重放，就不会重放那条提交记录 —— 于是 pg_xact 里必须已经有它", "所以提交路径在「插提交记录 + 更新状态」这段置上 DELAY_CHKPT_START，checkpoint 必须等它退出", "DELAY_CHKPT_COMPLETE 是另一侧：防止「已经算作完成」的事务在 checkpoint 收尾时还在改状态", "等待循环里每 10 毫秒调一次 AbsorbSyncRequests —— 否则对方可能正卡在往队列加请求上", "代价是等待可能偏宽（等到了其实不需要等的），源码注释明说这样比冻住插入更好"], "mid": "把「提交记录」和「提交状态」两个原子步骤，与 checkpoint 的边界对齐", "foot": "等待用的标记在 ProcState 的 delayChkptFlags 里", "n": "src/include/storage/proc.h#DELAY_CHKPT_START"}, {"t": "6. 关机 checkpoint 与恢复结束 checkpoint", "c": ["CHECKPOINT_IS_SHUTDOWN / CHECKPOINT_END_OF_RECOVERY 都按关机路径处理（shutdown = true）", "关机：拿全部插入锁后直接算出下一条记录的位置作为 redo，不再写 REDO 记录", "此时 checkPoint.redo 必须等于 checkpoint 记录自己的起点，否则 PANIC", "写完后把 LocalXLogInsertAllowed 置 0 —— 关机后不允许再写 WAL", "控制文件状态改为 DB_SHUTDOWNED；恢复结束那条则只是临时禁用", "CreateRestartPoint 是恢复期里的对应物：不写 WAL，只从已重放的 checkpoint 建立重启点"], "mid": "没有并发写者时，checkpoint 记录自己就是 REDO 点 —— 少一条记录，也少一层窗口", "foot": "恢复期的 restartpoint 是 checkpoint 的镜像：刷数据但不产生 WAL", "n": "src/backend/access/transam/xlog.c#CreateRestartPoint"}];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
