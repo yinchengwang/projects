@@ -62,13 +62,19 @@ redo 手里有两类数据结构。第一类是**记录解析出来的视图**�
 ## 机制是什么
 
 
+
 WAL record 描述索引操作及涉及的 block、数据片段或初始化标志。每个索引资源管理器的 redo dispatcher 按 info 操作码分派具体动作；页面从 WAL 的 block 引用读取或初始化，按记录内容重建、更新 tuple、opaque 状态及链接，最后设置 record end LSN 并标脏。`XLogReadBufferForRedo` 等接口负责依据页面 LSN 决定是否需要重做。
 
 redo 重放的是主库已决定的物理变更，不重新运行 SQL、opclass 算法或索引选择策略。它不等于完整事务提交协议，也不负责生成原始 WAL。页面锁在恢复中通常可逐页获取而非复现主路径的跨页锁耦合；Hot Standby 需要保护读者时，特定记录仍会取 cleanup lock 或执行 recovery conflict 处理。
 
 redo 的核心是「把一条已经提交到 WAL 的物理变更，原样应用到页上」。它有两层含义：一是**逐块、逐字段的确定性**——记录里已经写清楚哪一页、哪个偏移、什么字节，处理函数不自己做决策；二是**可重入**——同一记录被处理两次不会让页变成另一个样子，靠的是页 LSN 与记录 LSN 的比较。因此 redo 不必知道事务、不必知道 SQL、也不必知道操作原本为什么发生。
 
+redo 的核心是「把一条已经提交到 WAL 的物理变更，原样应用到页上」。它有两层含义：一是**逐块、逐字段的确定性**——记录里已经写清楚哪一页、哪个偏移、什么字节，处理函数不自己做决策；二是**可重入**——同一记录被处理两次不会让页变成另一个样子，靠的是页 LSN 与记录 LSN 的比较。因此 redo 不必知道事务、不必知道 SQL、也不必知道操作原本为什么发生。
+
+把 redo 理解成「记录驱动的页编辑」比较准确：每条处理函数说「从记录取几个块，对每块看看该不该改，按记录里的字节改动它，设 LSN，放掉」。真正有意思的复杂性不在这个骨架，而在每个操作的具体顺序与细节 —— 哪一页先、哪个字段先写 —— 这些细节由主库「原来怎么改的」决定，并且必须保证在任何一步中断后再重放仍然正确。
+
 ## 怎么实现的
+
 
 
 1. 资源管理器先由 WAL 系统初始化记录解析态；B-tree `btree_redo`、Hash `hash_redo`、SP-GiST `spg_redo` 各自屏蔽通用 info bits，再 switch 到按操作类型划分的处理函数。
@@ -82,6 +88,14 @@ redo 的核心是「把一条已经提交到 WAL 的物理变更，原样应用�
 从实现组织上看，每种 AM 的 redo 有几个固定部分：一个 `*_redo` 的 switch 按操作码分派；一组 `*_xlog_*` 处理函数，每个对应一种记录；若干初始化/校验辅助（页头、opaque、新页）；以及 `*_xlog_startup` / `*_xlog_cleanup` 管理 per-record 的临时内存（opCtx）与 `*_mask` 供一致性比较。
 
 一个容易被忽略但很重要的点是「记录里数据的粒度」：有的记录带着「整页映像」（当页面的改动超过阈值，比如整页被重写，WAL 可以直接存整页，redo 直接拷贝即可）；有的只带「要插入的那一项」等增量（数据走独立的 `XLogRegisterBufData`，redo 用 `XLogRecGetBlockData` 取到）。处理函数对这两种方式都要支持，所以常见写法是先取页、再看有没有块数据。
+
+从实现组织上看，每种 AM 的 redo 有几个固定部分：一个 `*_redo` 的 switch 按操作码分派；一组 `*_xlog_*` 处理函数，每个对应一种记录；若干初始化/校验辅助（页头、opaque、新页）；以及 `*_xlog_startup` / `*_xlog_cleanup` 管理 per-record 的临时内存（opCtx）与 `*_mask` 供一致性比较。
+
+一个容易被忽略但很重要的点是「记录里数据的粒度」：有的记录带着「整页映像」（当页面的改动超过阈值，比如整页被重写，WAL 可以直接存整页，redo 直接拷贝即可）；有的只带「要插入的那一项」等增量（数据走独立的 `XLogRegisterBufData`，redo 用 `XLogRecGetBlockData` 取到）。处理函数对这两种方式都要支持，所以常见写法是先取页、再看有没有块数据。
+
+再补一点关于「记录与执行的对账」：主库在写一条 WAL 之前会把要改的页的改动登记到记录里，然后把页真正改好并设置 LSN。因此一条记录重放后的页应当与主库当时的页一致 —— 这正是 WAL 一致性检查在做的事（`wal_consistency_checking`：对一个测试库的每个资源管理器，把页的原始副本保存、重新执行 redo、再与真实页按 mask 比较）。若某个 redo 处理函数写得不对，这个检查会在测试中报出「WAL redo 不一致」。
+
+另外，redo 中也有「与数据无关」的页改动被跳过：例如页上的 hint 位（B 树的 `LP_DEAD`）允许由扫描在恢复后根据需要再设，所以 mask 忽略它们；反之，元组的删除标记（`LP_UNUSED`）却是结构性的，必须被重放。
 
 ## 一次操作里数据怎么变
 
@@ -142,6 +156,7 @@ B-tree 与 SP-GiST 在 redo 每条记录时需要一些临时对象（比如解�
 ## 源码落点
 
 
+
 | 路径 | 符号 | 本文对应作用 |
 |---|---|---|
 | `src/backend/access/nbtree/nbtxlog.c` | `btree_redo` | 解析 B-tree WAL info 并分派具体页面重做操作 |
@@ -158,6 +173,12 @@ B-tree 与 SP-GiST 在 redo 每条记录时需要一些临时对象（比如解�
 - `src/backend/access/spgist/spgxlog.c`：`spg_redo`、`spg_xlog_startup`、`spg_xlog_cleanup`、`spg_mask` 以及各 `spg_xlog_*`。
 - `src/backend/access/transam/xlogutils.c` 与 `src/include/access/xlogrecord.h`：`XLogReadBufferForRedo`、`XLogInitBufferForRedo`、`XLogRecGetBlockData` 等。
 - `src/include/access/nbtxlog.h`、`hash_xlog.h`、`spgxlog.h`：各 AM 的 `xl_*` 记录结构定义。
+
+- `src/backend/access/nbtree/nbtxlog.c`：`btree_redo`、`btree_xlog_insert`、`btree_xlog_split`、`btree_xlog_newroot`、`btree_xlog_vacuum`、`btree_xlog_delete`、`btree_xlog_unlink_page`、`btree_xlog_dedup`、`btree_xlog_startup`、`btree_xlog_cleanup`、`btree_mask`。
+- `src/backend/access/hash/hash_xlog.c`：`hash_redo`、`hash_xlog_init_meta_page`、`hash_xlog_init_bitmap_page`、`hash_xlog_insert`、`hash_xlog_add_ovfl_page`、`hash_xlog_split_allocate_page`、`hash_xlog_split_page`、`hash_xlog_split_complete`、`hash_xlog_move_page_contents`、`hash_xlog_squeeze_page`、`hash_xlog_vacuum_one_page`、`hash_mask`。
+- `src/backend/access/spgist/spgxlog.c`：`spg_redo`、`spg_xlog_startup`、`spg_xlog_cleanup`、`spg_mask` 与各 `spg_xlog_*` 处理函数。
+- `src/backend/access/transam/xlogutils.c` 与 `src/include/access/xlogrecord.h`：`XLogReadBufferForRedo`、`XLogInitBufferForRedo`、`XLogRecGetBlockData` 等接口。
+- `src/include/access/nbtxlog.h`、`hash_xlog.h`、`spgxlog.h`：各 AM 的 `xl_*` 记录结构。
 
 ## 参考
 
