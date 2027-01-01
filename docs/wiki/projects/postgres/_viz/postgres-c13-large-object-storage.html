@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>大对象：用系统表实现的可随机访问字节流</title>
+<!-- viz: project=postgres feature: c13-large-object-storage
+ source: src/backend/storage/large_object/inv_api.c#inv_write
+ kind: flow-chart
+ steps: 6 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">POSTGRES / STORAGE / LARGE OBJECT</div>
+<h1>大对象：用系统表实现的可随机访问字节流</h1>
+<p class="sub">pg_largeobject 与 pg_largeobject_metadata、LOBLKSIZE 的由来与大小、LargeObjectDesc 的字段、inv_open 的快照与 ACL、inv_create 只写元数据、inv_write 的有序扫描与空洞处理、inv_read 与 inv_truncate、事务语义的来源。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[{"t": "1. 需要存一个「可按位置读写的大文件」", "c": ["大对象（Large Object）是数据库里的一种独立对象，有自己的 OID 与权限", "它像一个文件：能 seek、随机读写、截断、查大小", "用途：客户端上传的文件、驱动/库内部需要随机访问的二进制数据", "它不等同于表里一个大字段（那是 TOAST 管的），也不由 TOAST 自动外置", "实现：数据切成固定大小的块，每块存在系统表 pg_largeobject 的一行里", "对外接口是 lo_* 那组函数（inv_api.c）：open / read / write / seek / truncate / close"], "mid": "大对象 = 一个有 OID 与权限、可按偏移随机读写的字节流，数据存在系统表里", "foot": "逻辑上是连续文件，物理上是一串 (对象号, 页号) 的分块行", "n": "src/backend/storage/large_object/inv_api.c#inv_open"}, {"t": "2. 两张系统表与块大小", "c": ["pg_largeobject：列 loid、pageno、data（bytea）—— 大对象的数据分块", "主键索引 (loid, pageno)：按对象与页号唯一、且可有序扫描", "pg_largeobject_metadata：每个大对象一行，存 loid 与 owner/ACL（权限）", "LOBLKSIZE = BLCKSZ / 4（8K 页时是 2048 字节）", "为什么不是整页：更新一个块时页内浪费少；且是 2 的幂，客户端常按 2 的幂块发送", "注释还说这个大小故意足以触发行的行内压缩（但不会被挪到 TOAST）", "最大长度 MAX_LARGE_OBJECT_SIZE 受 pageno 是 int32 等限制"], "mid": "一个对象在 pg_largeobject 里是若干行，每行存一个 2KB 的数据块", "foot": "对象的存在与权限在 metadata 表；数据行可以一个都没有（零长度对象）", "n": "src/include/storage/large_object.h#LOBLKSIZE"}, {"t": "3. LargeObjectDesc：一个打开的大对象句柄", "c": ["id：对象的 OID", "snapshot：读取时用哪个快照（写句柄为 NULL，表示用「此刻」）", "subid：属于哪个子事务", "offset：当前游标（按字节）", "flags：IFS_RDLOCK / IFS_WRLOCK（请求了读或写，并且权限已经检查过）", "从 v11 起在 open 时就做权限检查，所以 flags 也代表「已获准」", "不保存表或索引的引用 —— 所有大对象共用同一对系统关系"], "mid": "句柄 = 对象号 + 快照 + 游标 + 已获准的读写标志", "foot": "由调用方在指定的内存上下文里分配，生命周期由调用方管", "n": "src/include/storage/large_object.h#LargeObjectDesc"}, {"t": "4. 打开：inv_open 的检查与标志转换", "c": ["INV_WRITE 同时意味着可读（历史约定：写句柄也允许读）", "INV_READ 置 IFS_RDLOCK；没有请求任何一种 → 报参数无效", "要写就用瞬时快照（snapshot = NULL），纯读用 GetActiveSnapshot()", "存在性检查用 LargeObjectExistsWithSnapshot（不能用默认快照的版本）", "读权限查 ACL_SELECT；写权限查 ACL_UPDATE；lo_compat_privileges 打开时跳过 ACL", "权限与存在性都用同一个指定快照检查", "分配描述符，offset 置 0，flags、id、snapshot 填好"], "mid": "打开 = 定好用哪个快照 → 查对象在不在 → 查权限 → 造一个游标在 0 的描述符", "foot": "写句柄的快照为空是有意的：它稍后定位要改的行时不应被旧快照限制", "n": "src/backend/storage/large_object/inv_api.c#inv_open"}, {"t": "5. 创建与删除：inv_create / inv_drop", "c": ["inv_create(lobjId)：lobjId 无效则自动分配 OID，有效则要求未被占用", "调 LargeObjectCreate：在 pg_largeobject_metadata 插入一行（owner/ACL）", "记录对 owner 的依赖（用 LargeObjectRelationId，为兼容旧工具）", "调对象创建后的钩子（扩展可介入）；CommandCounterIncrement 让本事务后续能看到", "不创建任何数据行 —— 零长度对象合法", "inv_drop：删除 metadata 行并依赖清理，数据行由删除时的清理或依赖机制带走", "inv_getsize：按对象号扫出最大的 pageno 再乘块大小加该块长度，得到总长"], "mid": "创建只是在 metadata 表里插一行；数据页是第一次写的时候才有的", "foot": "对象也可以先建好后由别的后端（事务提交后）访问", "n": "src/backend/storage/large_object/inv_api.c#inv_create"}, {"t": "6. 读写：游标、按页扫描与「时空洞」", "c": ["inv_write：检查写权限、请求长度与最大偏移；此时才有 pageno 与页内偏移", "打开 lo 关系与索引（open_lo_relation，事务内懒打开，挂在顶层资源拥有者）", "以 (loid, pageno >= 当前页) 为键，按索引有序扫描已有的分块", "对扫描到的页：若就是当前页则读出旧数据、填入本次写入，再更新这一行；若更落后则插入新行", "若扫描到的下一个已有页已经超过当前页：中间缺的页都当作空洞，写入所需的那页要补零", "每次最多写到本页末尾（LOBLKSIZE 边界），然后推进 offset 与页号", "写完 CommandCounterIncrement：本事务里后续的大对象操作要能看到刚写入的数据", "inv_read：同法有序读；缺页处输出零；读到的页按页内偏移拷可用部分", "inv_truncate：按新长度保留对应页并截掉后面的行，可能截断末尾页的数据"], "mid": "读写都是「按页号顺序走一遍」：有页就读出来改/取，没页就当全是零", "foot": "数据只在 pg_largeobject 里以普通行存在 —— 所以事务回滚能撤销写入", "n": "src/backend/storage/large_object/inv_api.c#inv_write"}];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
