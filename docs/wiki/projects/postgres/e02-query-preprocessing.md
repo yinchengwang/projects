@@ -61,13 +61,19 @@ refs:
 ## 机制是什么
 
 
+
 预处理不是路径选择，而是为优化器后续识别关系、约束和表达式语义准备输入。关系 RTE 处理会检查继承标记、收集 NOT NULL 属性并展开虚拟生成列；函数 RTE 会做常量化简并尝试内联为子查询。目标列表处理依语句类型补齐或调整目标列，也会加入执行所需的 junk 列；聚合预处理则为相同或可共享状态的 Aggref 编号。
 
 这些步骤有明确边界：此机制不决定扫描/连接算法，也不执行聚合计算。它允许原地改写 Query 与 Aggref；后续 `PlannerInfo` 构建和路径生成依赖整理后的表达式与目标列，执行器最终消费计划所需的输出列。
 
 预处理要回答三个问题：SQL 里的「关系」到底指什么（哪张表、哪些继承子表、哪个生成列）；「表达式」能否被安全改写或内联；「执行器需要的额外信息」有哪些该显式放进目标列表。它不改计划，却决定了后续能否做某些推理 —— 没有 NOT NULL 的收集，谓词下推就不敢把条件移到内连接里；没有聚合编号，执行器就无法共享转移状态；没有 resjunk 的行标识，UPDATE/DELETE 就找不到行。
 
+预处理要回答三个问题：SQL 里的「关系」到底指什么（哪张表、哪些继承子表、哪个生成列）；「表达式」能否被安全改写或内联；「执行器需要的额外信息」有哪些该显式放进目标列表。它不改计划，却决定了后续能否做某些推理 —— 没有 NOT NULL 的收集，谓词下推就不敢把条件移到内连接里；没有聚合编号，执行器就无法共享转移状态；没有 resjunk 的行标识，UPDATE/DELETE 就找不到行。
+
+这一组预处理服务的是「让后面的推理有据可用」。举例来说：谓词下推与外部连接化简需要知道某列是否 NOT NULL；连接顺序枚举需要先知道 WHERE 里的 IN 子查询能否变成半连接、FROM 里的子查询能否上拉成平表；聚合与窗口的规划需要每个聚合调用有确定的编号与状态定义，才能在代价估算与后续计划里按编号找到它。预处理也许看起来只是「动手工活」，但正是这些改写决定了搜索空间有多大。
+
 ## 怎么实现的
+
 
 
 1. `preprocess_relation_rtes` 遍历初始 range table，只处理关系 RTE；以已有锁状态打开关系，检查继承子类、缓存 not-null 属性，并在需要时以生成表达式替换虚拟生成列引用。
@@ -79,6 +85,12 @@ refs:
 这些预处理函数有一个共同形态：遍历 Query 的某个部分（RTE 数组、目标列表、表达式树），读取系统表信息（`pg_class`/`pg_attribute`/`pg_aggregate`）或已有分析结果，然后把改写结果写回节点或 `PlannerInfo`。它们大多是幂等的、一次性作用于刚分析过的 Query；每一个都以 `PlannerInfo *root`（或 `Query *parse`）为上下文，将结果挂在 `root` 的相关字段里。
 
 此外，「表达式改写」这部分往往还要和求值语义一起考虑：比如 `eval_const_expressions` 折叠常量时不能折叠 volatile 函数；`inline_function` 内联 SQL 函数时要检查函数体能不能内联（含集合运算、volatile、递归等就不行）。
+
+这些预处理函数有一个共同形态：遍历 Query 的某个部分（RTE 数组、目标列表、表达式树），读取系统表信息（`pg_class`/`pg_attribute`/`pg_aggregate`）或已有分析结果，然后把改写结果写回节点或 `PlannerInfo`。它们大多是幂等的、一次性作用于刚分析过的 Query；每一个都以 `PlannerInfo *root`（或 `Query *parse`）为上下文，将结果挂在 `root` 的相关字段里。
+
+此外，「表达式改写」这部分往往还要和求值语义一起考虑：比如 `eval_const_expressions` 折叠常量时不能折叠 volatile 函数；`inline_function` 内联 SQL 函数时要检查函数体能不能内联（含集合运算、volatile、递归等就不行）。
+
+从实现上说，这一组函数共享几个前提。第一个是**输入对象是刚分析出来的 Query 树**：它还没有被规划过，所有 RTE 都是「原始」的；改写由 `subquery_planner` 在合适的时机按固定顺序调用。第二个是**改写要能重复/可验证**：例如给每个 `Aggref` 编号时用「在列表里找等价项」的办法，避免重复编号；改写生成列引用时只对这次涉及的表达式做，不传播到无关位置。第三个是**改写需用系统表信息**：关系属性、NOT NULL、pg_aggregate 等从 syscache/relcache 读取（缓存的加载由那些模块负责），预处理只是消费。
 
 ## 一次操作里数据怎么变
 
@@ -133,6 +145,7 @@ refs:
 ## 源码落点
 
 
+
 | 路径 | 符号 | 本文对应作用 |
 |---|---|---|
 | `src/backend/optimizer/prep/prepjointree.c` | `preprocess_relation_rtes` | 读取关系元数据并展开规划期虚拟生成列 |
@@ -146,11 +159,23 @@ refs:
 - `src/backend/optimizer/prep/prepqual.c`：`eval_const_expressions` 相关、布尔表达式化简。
 - `src/backend/optimizer/plan/planner.c`：`preprocess_expression`、`subquery_planner` 中各预处理步骤的调用次序。
 
+- `src/backend/optimizer/prep/prepjointree.c`：`preprocess_relation_rtes`、`preprocess_function_rtes`、`pull_up_sublinks`、`pull_up_subqueries`。
+- `src/backend/optimizer/prep/preptlist.c`：`preprocess_targetlist`。
+- `src/backend/optimizer/prep/prepagg.c`：`preprocess_aggrefs`、`preprocess_aggref`。
+- `src/backend/optimizer/prep/prepqual.c`：`eval_const_expressions` 相关、布尔表达式化简。
+- `src/backend/optimizer/plan/planner.c`：`preprocess_expression` 与 `subquery_planner` 中各预处理步骤的调用次序。
+
 ## 参考
+
 
 
 - [PostgreSQL 文档：查询规划器](https://www.postgresql.org/docs/current/planner-optimizer.html) —— 查询树经优化后形成计划
 - [PostgreSQL 源码：prepagg.c](https://github.com/postgres/postgres/blob/master/src/backend/optimizer/prep/prepagg.c) —— 聚合状态预处理与共享条件
+
+- [PostgreSQL 源码：prepjointree.c](https://github.com/postgres/postgres/blob/master/src/backend/optimizer/prep/prepjointree.c)
+- [PostgreSQL 源码：preptlist.c](https://github.com/postgres/postgres/blob/master/src/backend/optimizer/prep/preptlist.c)
+- [PostgreSQL 源码：prepagg.c](https://github.com/postgres/postgres/blob/master/src/backend/optimizer/prep/prepagg.c)
+- [PostgreSQL 文档：规划器的工作原理](https://www.postgresql.org/docs/current/planner-optimizer.html)
 
 - [PostgreSQL 源码：prepjointree.c](https://github.com/postgres/postgres/blob/master/src/backend/optimizer/prep/prepjointree.c)
 - [PostgreSQL 源码：preptlist.c](https://github.com/postgres/postgres/blob/master/src/backend/optimizer/prep/preptlist.c)
