@@ -61,6 +61,7 @@ refs:
 
 
 
+
 `create_plan` 之后，Plan 树仍可能使用原 Query 层级的 varno、scan 节点 base Var 和跨层表达式；子查询各自的 rangetable 也尚未合并。`set_plan_references` 作为最终结构处理 pass，将 rangetable 展平、调整扫描 Var 的索引，并把 join/upper 节点表达式中可由子计划输出提供的变量改为 `OUTER_VAR` / `INNER_VAR` 与相应 resno 引用。它还解析 PARAM_MULTIEXPR、AlternativeSubPlan、聚合替换及 operator function OID 等 executor 需求。
 
 引用修整不重新选择 Path、不改成本或谓词语义（e08/e09/e11），也不负责 Path→Plan 节点创建（e12）。`SS_finalize_plan` 在 setrefs 前递归求 Plan 节点 `allParam`/`extParam` 集合，检查 PARAM_EXEC 的作用域和传递依赖；setrefs 则主要落实表达式引用表示、扁平 rangetable、依赖对象与 plan node ID。
@@ -70,6 +71,8 @@ refs:
 这本质上是「从规划表示到执行表示的编译末段」：`create_plan` 确定了「做哪些操作」，但「表达式里的每个变量/参数指向哪里的哪一列」还得统一规范化。两种表示的差别有三层：**编号系统**（局部 rangetable 编号 vs 全局平铺表编号 + 子树输出列号）、**特殊引用**（INDEX_VAR / OUTER_VAR / INNER_VAR 这些执行器约定）、**抽象的落地**（PlaceHolderVar、AlternativeSubPlan、aggno）。修整 pass 把这三层一并解决。
 
 换个角度：`create_plan` 的产物是「以规划期的名（rangetable 编号、表达式对象）」写的计划；`setrefs` 则把它「改写成以执行期的地址（子结果槽位、平铺表位置、参数编号）」。只有做完这个改写，执行器才能机械地按 `varno`/`varattno` 从元组里取列 —— 它不会去理解「这是哪张表」「属于哪个连接侧」。
+
+换句话说，这一步是「把方案的命名空间改成机器的命名空间」。规划阶段一切都是「以名字引用」的：`t1.col`、某个 rangetable 项、某个参数占位符、某个抽象表达式（PlaceHolderVar）。执行器却只会「以下标引用」：全局 range table 的第 k 项、元组的第 i 列、参数数组的第 p 个槽。`set_plan_references` 做的是这套翻译；同时它顺带把执行器需要的附加信息（参数依赖、依赖对象 OID、节点编号）算出来，并把规划期为了「隔离编号」而留着的一些中间节点（SubqueryScan、Append 包装）清理掉。它不改动任何计划选型：用什么扫描、什么连接、什么顺序，这些都是 `create_plan` 之前就定下的。
 
 ## 怎么实现的
 
