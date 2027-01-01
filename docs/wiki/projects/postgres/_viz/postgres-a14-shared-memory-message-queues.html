@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>共享内存消息队列：shm_mq 的有界环与背压</title>
+<!-- viz: project=postgres feature: a14-shared-memory-message-queues
+ source: src/backend/storage/ipc/shm_mq.c#shm_mq_create
+ kind: flow-chart
+ steps: 6 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">POSTGRES / SHM_MQ / MESSAGE QUEUE</div>
+<h1>共享内存消息队列：shm_mq 的有界环与背压</h1>
+<p class="sub">shm_mq 的共享头与后端句柄、长度字加载荷的消息格式、两个原子游标如何免锁读写环区，以及 nowait 与 detach 语义。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[{"t": "1. shm_mq：一条只允许一读一写的共享内存环形通道", "c": ["两个进程必须各有 PGPROC：各自的 procLatch 就是同步手段", "只有 sender 能发、只有 receiver 能收 —— SPSC（single producer, single consumer）", "用途：用户后端与它注册的后台工作进程（parallel worker、bgworker）之间传消息", "队列本体 shm_mq 直接放在调用方的共享内存里，通常来自 DSM 段；队列本身不创建也不拥有 DSM", "「共享」的是环，不是队列对象的所有权 —— 生命周期由使用方（DSM、shm_mq_attach/detach）管", "它不负责消息序列化、不带协议版本、也不支持多对多"], "mid": "一个环 + 两个原子游标：mq_bytes_read 由读方推进，mq_bytes_written 由写方推进", "foot": "SPSC 是刻意的限制：没有竞争写游标的仲裁，才能无锁地读写环区", "n": "src/backend/storage/ipc/shm_mq.c#shm_mq"}, {"t": "2. 共享头的字段：一把自旋锁 + 两个 PGPROC + 两个原子计数", "c": ["slock_t mq_mutex：只保护 mq_receiver / mq_sender 两个指针的设置与读取", "PGPROC *mq_receiver、*mq_sender：一旦设置就不变 —— 之后读它们可以不加锁", "pg_atomic_uint64 mq_bytes_read / mq_bytes_written：不受 mutex 保护，靠 8 字节原子读写", "Size mq_ring_size、bool mq_detached、uint8 mq_ring_offset", "char mq_ring[FLEXIBLE_ARRAY_MEMBER]：环区本体，跟在头后面", "shm_mq_minimum_size = MAXALIGN(offsetof(shm_mq, mq_ring)) + MAXIMUM_ALIGNOF"], "mid": "头里的 mutex 只管「换人」，环区与游标的并发全靠原子计数与内存屏障", "foot": "mq_ring_offset 让 mq_ring 非零起点也能顺着算 —— 用了 MAXALIGN 对齐", "n": "src/backend/storage/ipc/shm_mq.c#struct shm_mq"}, {"t": "3. 后端私有句柄：mqh_* 那些字段", "c": ["dsm_segment *mqh_segment + on_dsm_detach 回调：DSM 一解除映射，先脱离队列", "BackgroundWorkerHandle *mqh_handle：可提前收发，工作进程启动失败也能察觉", "mqh_buffer / mqh_buflen：消息太长或绕回环头时的本地重装缓冲", "mqh_consume_pending / mqh_send_pending：攒着不立刻写回共享内存的字节数", "mqh_partial_bytes / mqh_expected_bytes / mqh_length_word_complete：nowait 断点续传的状态", "mqh_counterparty_attached：已知对方挂上之后就免掉取 mutex"], "mid": "句柄是本进程的「进度条」：攒了多少、写到一半还剩多少、对方到了没有", "foot": "mqh_context 记下 attach 时的内存上下文 —— 之后分配都在里面", "n": "src/backend/storage/ipc/shm_mq.c#struct shm_mq_handle"}, {"t": "4. 握手：set_receiver / set_sender / attach", "c": ["shm_mq_create(address, size)：SpinLockInit、游标清零、算 ring_size 与 ring_offset", "shm_mq_set_receiver / set_sender：在 mutex 下填 PGPROC；若对方已就位就 SetLatch 叫醒", "两端不必在同一进程设置，但各自只能设一次", "shm_mq_attach：分配 shm_mq_handle，断言自己是 receiver 或 sender，初始化为全 0", "seg 非空 → on_dsm_detach(seg, shm_mq_detach_callback, mq)", "shm_mq_wait_for_attach：等对方 attach（带 BackgroundWorkerHandle 时能发现进程已死）"], "mid": "CYCLES: 先登记两边身份，再各自 attach 出句柄 —— 队列才算通", "foot": "set_sender 见对方已在，立刻 SetLatch：不用等到第一次发送才醒来", "n": "src/backend/storage/ipc/shm_mq.c#shm_mq_set_sender"}, {"t": "5. 发送：长度字在前，payload 在后", "c": ["shm_mq_send 就是 iov 包装的 shm_mq_sendv(iovcnt=1)", "先写 sizeof(Size) 字节的长度字，再写 nbytes 的 payload；nbytes > MaxAllocSize 直接 ERROR", "payload 按 iov 逐段拷进环；MAXALIGN 要求下，跨 iov 的对齐由 tmpbuf 攒足 MAXIMUM_ALIGNOF", "环满时：先 flush mqh_send_pending 到共享内存并 SetLatch 读方，再 WaitLatch 等自己的 latch", "nowait 模式返 SHM_MQ_WOULD_BLOCK；调用方要带同样的参数重来（改长度或内容会毁队列）", "force_flush 或已写超过 1/4 环大小 → shm_mq_inc_bytes_written + 叫醒读方"], "mid": "消息是一段「长度字 + 数据」；数据在环里可能跨过环尾，需要分段", "foot": "消息大小上限 MaxAllocSize：再大就没法在接收端分配本地缓冲了", "n": "src/backend/storage/ipc/shm_mq.c#shm_mq_sendv"}, {"t": "6. 接收：连续就零拷贝，绕回就搬进本地缓冲", "c": ["shm_mq_receive：先等 sender 就位（nowait 时返回 DETACHED / WOULD_BLOCK）", "已消费超过 1/4 环才算 shm_mq_inc_bytes_read —— 减少 SetLatch 与缓存行脏写", "先读长度字：若已有整条消息（needed = MAXALIGN(sizeof(Size)) + MAXALIGN(nbytes) ≤ rb）→ 直接返环内指针", "消息绕回或过大 → 分配 mqh_buffer（初始 8192），循环 shm_mq_receive_bytes 拷贝重装", "返回的 *datap 只在下次 receive 前有效 —— 别跨调用保存指针", "shm_mq_detach：flush 残余、设 mq_detached、叫醒对方、清回调与本地缓冲"], "mid": "读方推进 mq_bytes_read 就是给写方「这块可以覆盖了」的许可", "foot": "*data 指向共享内存还是本地缓冲取决于这条消息有没有绕回", "n": "src/backend/storage/ipc/shm_mq.c#shm_mq_receive"}];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
