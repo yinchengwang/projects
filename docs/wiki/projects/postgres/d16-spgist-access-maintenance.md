@@ -20,13 +20,11 @@ refs:
 
 ## 一句话职责
 
-
 SP-GiST 以可扩展的分区树组织索引值，并维护内部节点到叶页链的链接、扫描状态及可回收空间。
 
 SP-GiST 是一个空间分区树访问方法：`spgdoinsert` 在 inner tuple 上调 opclass 的 `choose` 选择分区并下行，叶层用 `picksplit` 在满时形成新的分区；父节点的 downlink 是绝对位置，因此搬移/删除元组时用 redirect、dead、placeholder 维持位置稳定；扫描（`spgWalk`）以队列/配对堆驱动，inner/leaf consistent 决定分支与候选 TID；VACUUM 把已死的叶项就地标为 dead、必要时把链搬到新页并留下重定向。
 
 ## 先讲个场景
-
 
 SP-GiST 的名字里「SP」是空间分区（Space-Partitioned）的意思。它和 GiST 一样是平衡树框架的可扩展索引，但结构理念不同：GiST 的每个节点是一棵子树的摘要（「这个子树覆盖的矩形」），而 SP-GiST 的每个节点是一次**分区** —— 把键空间划成几块，每块带一个 label（比如四叉树的四个象限、文本前缀树的一个字符、基数树的一位数）。查询从一个根开始，根据分区规则判断应该进哪一块；这棵「树」不是二叉树，也不保证平衡。
 SP-GiST 最常见的用途是：点（四叉树 / k-d 树的分区）、文本（前缀树）、范围或数组（按某个维度的划分）。它也支持用距离排序的 KNN 查询（ordered scan）。
@@ -36,7 +34,6 @@ SP-GiST 最常见的用途是：点（四叉树 / k-d 树的分区）、文本�
 ## 数据结构长什么样
 
 
-
 ### 元组的三种基本形态
 
 SP-GiST 的页里放的是它自己的元组，不是通用的索引元组：
@@ -80,19 +77,8 @@ SP-GiST 的页有多种类型：元数据页（第一页，放 opclass 的基本
 ### `SpGistCache` 与 `SpGistState`
 
 `spgGetCache(Relation index)` 解析索引的 opclass，调它的 `config` 函数（取得 `SpGistConfigData`：类型、是否允许 null、函数集），保存在 relcache 的 `rd_amcache` 里。此外还有 `lastUsedPage`（metapage 里记录的提示页）。`initSpGistState` 把 `SpGistCache` 拷进本次操作的 `SpGistState`，再初始化临时内存上下文、`redirectXid`（当前事务事务号，用于写 redirect 时记账）。`SpGistState` 在插入与 vacuum 里都用，扫描另有自己的状态。
-
-### 元组头里的几个字段与它们的作用
-
-`SpGistInnerTupleData` 的字段值得逐个看：`tupstate`（元组的状态：normal、redirect、dead、placeholder —— 同一个枚举用于所有 SP-GiST 元组，所以读一个元组先看它是什么）、`allTheSame`（所有叶项是否完全相同，供 `allTheSame` 模式用：某些 opclass 面对大量重复键时，允许把它们都塞进一个「all the same」的叶链而不分区）、`hasPrefix`（有没有 prefix）、`nNodes`（node 数）与前缀的长度/值。每个 node 在数组里占一个 `SpGistNodeTupleData`：`t_tid`（downlink）加上 label 的长度与内容。node 数组之后紧跟着 prefix 数据，再之后是各 label 的字节 —— 这些都是变长数据，布局由 `spgFormInnerTuple` 一次性拼好。
-
-`SpGistLeafTupleData` 里除了 `tupstate`、`nextOffset`、`t_tid`，后面就是被索引的键值（对某个类型，可能是传进来的原始 Datum 或者 opclass 压缩后的一个值）。`SpGistDeadTupleData` 极短：只要 `tupstate` 指出是 redirect/dead/placeholder，一个 `t_tid`（redirect 的目标），一个 `nextOffset`（它也在链里占一格）。
-
-### 页的 opaque 与两个计数
-
-`SpGistPageOpaqueData` 里有 `flags`（`SPGIST_LEAF`、`SPGIST_META`、`SPGIST_LAST` 等）、`nRedirection` 与 `nPlaceholder`（本页上重定向元组/占位元组各有多少 —— vacuum 与统计要用它判断页是否可以压缩）、`nextPage`（同层页的链表，用于 root 下的页链）。对于「根路径」（`SpGistRootPage` 概念）：如果索引的根是多个页组成的链（例如四叉树最外层有很多分区，根页是一个指向各内层页的链），页的 opaque 里记有 `nextPage`，其第一项的内容指向下一个根页。
 
 ## 机制是什么
-
 
 
 SP-GiST 将结构策略交给 opclass：inner tuple 可有 prefix 和多个带 label 的 node，每个 node downlink 指向后续 tuple 或叶链。插入调用 choose、picksplit 等 support procedure 决定如何下降、分组和分裂；重复或冲突键可由 allTheSame 模式把旧项分散到多个子链。
@@ -110,7 +96,6 @@ SP-GiST 可以理解成「一棵由 opclass 定义分区方式的树」。树的
 SP-GiST 与 GiST 的分工可以这样记：GiST 的节点代表「一组项的摘要」（union），它是一棵平衡树；SP-GiST 的节点代表「一个空间分区」（label），它不保证平衡。两者都在内部节点上使用 opclass 提供的函数，但 GiST 的 consistent 是「这个摘要与查询是否相交」，SP-GiST 的 inner consistent 是「这个分区下是否可能有匹配的项」—— 后者通常更简单、更早排除分支。
 
 ## 怎么实现的
-
 
 
 1. `spgGetCache` 首次访问时从 catalog 解析 key 类型并调用 opclass config，缓存 `SpGistCache.config`、输入/leaf/prefix/label 类型描述及 metapage last-used page 信息；`initSpGistState` 将其复制到操作态，并预备 redirect tuple 工作区与当前事务 redirect xid。
@@ -134,7 +119,6 @@ SP-GiST 与 GiST 的分工可以这样记：GiST 的节点代表「一组项的�
 关于「null 搜索」补充一句：`spgrescan` 会看扫描键是否可能匹配 NULL 来决定初始队列是否包含 null 路径；在 SP-GiST 里 NULL 值是一种特殊的「label」（null label），不同 opclass 对它的位置可以不同。对 null 的处理是扫描状态里单独的一类搜索项（搜索项带 `isNull` 标记），与普通距离项分开排队。
 
 ## 一次操作里数据怎么变
-
 
 ### 插入：`spgdoinsert`
 
@@ -178,7 +162,6 @@ SP-GiST 与 GiST 的分工可以这样记：GiST 的节点代表「一组项的�
 
 ## 边界与常见误解
 
-
 - 以为 SP-GiST 是平衡树：不是。路径长度取决于数据分布与 opclass 的分区；它不保证所有叶在同一层。
 - 以为 SP-GiST 的 inner/leaf 结构与 B 树类似、叶页按键排序：不，叶子没有有序数组，只是通过 `nextOffset` 串成链；键的区域语义由 inner tuple 的 label 表达。
 - 以为删掉的元组会从页里移除、偏移会重排：不会；被删的叶项变 dead、位置保留，因为 downlink 是绝对位置（块号 + 偏移）。
@@ -191,7 +174,6 @@ SP-GiST 与 GiST 的分工可以这样记：GiST 的节点代表「一组项的�
 - 以为 ordered scan 的优先队列是逐个 TID 排序：它是按「搜索项（子树的距离下界）」排序，出队时再展开测试 —— 属于最佳优先搜索。
 
 ## 关键取舍
-
 
 
 - 源码事实：扩展 leaf chain 时不能改变链首 downlink，插入可把新项放在首项之后；搬迁整条小链时将旧头替换成 redirect。直接删除并重排 offset 会让尚未更新的 parent downlink 指错位置，也可能让并发扫描遗漏或重复。
@@ -216,7 +198,6 @@ SP-GiST 与 GiST 的分工可以这样记：GiST 的节点代表「一组项的�
 
 ## 源码落点
 
-
 | 路径 | 符号 | 本文对应作用 |
 |---|---|---|
 | `src/backend/access/spgist/spgdoinsert.c` | `spgdoinsert` | 驱动按 opclass 决策下降、添加节点、搬移或分裂的插入状态机 |
@@ -237,7 +218,6 @@ SP-GiST 与 GiST 的分工可以这样记：GiST 的节点代表「一组项的�
 
 ## 参考
 
-
 - [PostgreSQL 文档：SP-GiST 索引](https://www.postgresql.org/docs/current/spgist.html) —— 说明分区树访问方法与 opclass 支持接口。
 - [PostgreSQL 官方源码：SP-GiST 插入](https://github.com/postgres/postgres/blob/master/src/backend/access/spgist/spgdoinsert.c) —— 支撑节点链接、搬移和 picksplit 过程。
 - [PostgreSQL 官方源码：SP-GiST VACUUM](https://github.com/postgres/postgres/blob/master/src/backend/access/spgist/spgvacuum.c) —— 支撑 dead/redirect/placeholder 生命周期及清理。
@@ -248,7 +228,6 @@ SP-GiST 与 GiST 的分工可以这样记：GiST 的节点代表「一组项的�
 - [PostgreSQL 源码：spgvacuum.c](https://github.com/postgres/postgres/blob/master/src/backend/access/spgist/spgvacuum.c)
 
 ## 与主核 / AI 的关系
-
 
 暂无直接对应。SP-GiST 的分区策略和 redirect 生命周期可作为主核索引节点演进参考，但应按主核页格式、锁和恢复协议重新实现。
 
