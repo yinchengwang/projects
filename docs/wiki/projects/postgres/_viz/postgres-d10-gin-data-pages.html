@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>GIN 数据页：分段的 TID 列表与 PostingItem 导航</title>
+<!-- viz: project=postgres feature: d10-gin-data-pages
+ source: src/backend/access/gin/gindatapage.c#GinDataLeafPageGetItems
+ kind: flow-chart
+ steps: 7 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">POSTGRES / GIN / PAGES</div>
+<h1>GIN 数据页：分段的 TID 列表与 PostingItem 导航</h1>
+<p class="sub">posting tree 的叶页与内部页、段与差值变长编码、PostingItem 的字段与插入、leafSegmentInfo 段链与 UNMODIFIED/INSERT/REPLACE/ADDITEMS/DELETE、重打包的三个尺寸常量、按场景的分裂策略、临界区应用与 WAL，以及 GinDataLeafPageGetItems 的整段跳过。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[{"t": "1. posting tree：TID 多到一页放不下时", "c": ["一个键对应的 TID 集合，短的时候存成页内的一段压缩列表（posting list）", "TID 太多时改为建一棵 posting tree：一棵按 TID 排序的树", "叶页里是 TID 的列表（可能分若干段、压缩编码）", "内部页里是 PostingItem：分隔用的 TID + 指向子页的块号", "entry tree 的叶子页里那个键指向 posting tree 的根页（或一个页内的列表）", "查询一个条目时：如果它是树，就按 TID 顺序遍历这棵树，逐页给出 TID"], "mid": "posting tree 是一棵有序的「TID → 页」的树；这页讲它内部数据的组织与修改", "foot": "数据页自身不知道键是什么，只知道一串 TID 的范围", "n": "src/backend/access/gin/gindatapage.c#GinDataLeafPageGetItems"}, {"t": "2. 叶页的压缩格式：posting segments", "c": ["叶页的数据区是若干个「段」（posting segment）", "每个段有一个段头：记录段里的 TID 数量或字节数", "段内用差值编码：第一个 TID 原样，后面每项编码与上一个的差值", "差值用可变字节数：按差值大小决定每项占几个字节", "小差值 1 字节，中等 2 字节，大一点的 3 字节，最大 4 字节", "段头的第一个字节还带变长标志：读取方得知这个段用了哪种编码", "页的 opaque 里记着段的个数或最后一页的边界信息", "查询时可整段跳过「首值不大于 advancePast」的段"], "mid": "一页是一串有序 TID 的压缩表示：分段，段内差值编码、变长字节", "foot": "压缩让一页能装更多 TID；代价是随机找某个 TID 要先解段", "n": "src/backend/access/gin/ginpostinglist.c#ginPostingListDecodeAllSegments"}, {"t": "3. 内部页：PostingItem", "c": ["内部页里的每一项是一个 PostingItem：一个 TID（分隔键）与一个子页的块号", "  TID 是子页里最小 TID 的下界（或某种约定的键）", "  child_blkno：这个项指向的子树根块号", "内部页按这些键升序排；查找时二分找到合适的孩子", "内部页插入一个项：GinDataPageAddPostingItem 在指定偏移把后继的项后移、写入新项", "  更新页的 maxoff（opaque 里的最大偏移）与页的数据区下界", "内部页的写入与分裂遵循与叶页一样的「先在临时页映像里做好，再临界区应用」"], "mid": "内部页只记「一个 TID 边界 + 一个孩子块号」；它是导航用的，不是数据", "foot": "页的结构与 B 树相似（有序、有最大偏移、有兄弟链接），但数据是 TID", "n": "src/backend/access/gin/gindatapage.c#GinDataPageAddPostingItem"}, {"t": "4. 修改一页的总体做法：先拆成段，再重打包", "c": ["把叶页解构为一条「段的双向链」：每个 leafSegmentInfo 记内容、TID 数、动作", "  动作：UNMODIFIED、INSERT、REPLACE、ADDITEMS、DELETE", "  新来的 TID 与相应的旧段合并、去重", "  空页则直接从新 TID 形成新段", "按段的尺寸限制重新打包：最大、目标、合并下限（三个常量）", "  超长的段再切分；过小的段尝试与后段合并", "  结果多了、页放不下 → 计算左右分页的边界（分裂）", "写回：在临时内存里拼好整页的字节，再进入临界区把页改掉、标脏、登记 WAL"], "mid": "改叶页 = 把页拆成段 → 合并新 TID → 按尺寸规则重组段 → 拼成一页（或两页）", "foot": "分段让 TID 很多时仍然能一页一页地管理，并可局部更新", "n": "src/backend/access/gin/gindatapage.c#GinDataLeafPageGetItems"}, {"t": "5. 段的大小控制与分裂策略", "c": ["常量：GinPostingListSegmentMaxSize（段的最大字节数）", "  GinPostingListSegmentTargetSize（重打包时希望的大小）", "  GinPostingListSegmentMinSize（小于它就考虑合并）", "顺序追加（尾部插入）时留出余量：左页目标约四分之三容量", "普通插入：尽量让两页均衡（按段的边界分）", "建索引时：尽量填满左页", "「段的边界」是切分时的单位 —— 不在段内切", "分裂产生一个右界 TID，上层（GIN 树的维护）分配新页并向上插入 downlink"], "mid": "切分以「段」为单位，按场景（普通插入 / 追加 / 建索引）选不同的分配策略", "foot": "段太大则解段成本高；段太多则头开销大。三个常量是这个折中", "n": "src/include/access/gin_private.h#GinPostingListSegmentMaxSize"}, {"t": "6. 页内应用与 WAL：临界区", "c": ["修改前先在局部变量与临时页里把新布局算好、准备好要写的 WAL 数据", "这包括：新的段序列、新的页头/opaque、（若分裂）两页的映像", "进入临界区：把临时页的内容拷进缓冲的页、设页 LSN、MarkBufferDirty", "把 WAL 记录登记上（登记的数据里是重放所需的信息）", "离开临界区；之后放锁", "为什么这样做：计算与准备过程中可能出错或需要分配内存，不应在临界区里做", "  而临界区里应只做不会失败的拷贝", "分裂时：新页的分配在上层，两页的修改在同一个记录里"], "mid": "所有复杂计算都在临界区之外；临界区里只做「拷贝 + 标记 + 登记 WAL」", "foot": "redo 时按记录重建同样的页；它不需要知道计算过程", "n": "src/backend/access/gin/gindatapage.c#GinDataPageAddPostingItem"}, {"t": "7. 读取一侧：GinDataLeafPageGetItems", "c": ["输入：页、一个 advancePast（只要大于它的 TID）、可选是否先复制", "检查页的压缩标志（opaque 里）", "  压缩页：先看第一段；若整段的首值都不大于 advancePast，就整段跳过", "  然后逐段解码，得到有序 TID 数组", "  未压缩的旧格式页：从数据区读，按旧的格式取 TID", "返回：一个 TID 数组（可能是页内的引用或复制出来的）", "注意：跳过的判断只看段的首值 —— 返回的数组里仍可能有 ≤ advancePast 的项", "调用者要自己再筛（但这个跳法已经能省下大部分不必解码的段）"], "mid": "读叶页 = 按段解码；advancePast 用来整段跳过不需要的旧段", "foot": "读页的调用者负责定位并持锁；解码后自己筛掉不满足的", "n": "src/backend/access/gin/gindatapage.c#GinDataLeafPageGetItems"}];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
