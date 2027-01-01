@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>WAL 记录插入与写出：预留、复制与 flush</title>
+<!-- viz: project=postgres feature: b01-wal-insertion-and-write
+ source: src/backend/access/transam/xlog.c#XLogInsertRecord
+ kind: flow-chart
+ steps: 6 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">POSTGRES / WAL / XLOG</div>
+<h1>WAL 记录插入与写出：预留、复制与 flush</h1>
+<p class="sub">XLogRecord 的布局、XLogCtlInsert 的字节位置、ReserveXLogInsertLocation 的换算、CopyXLogRecordToWAL 的跨页切片，以及 XLogFlush 与 WaitXLogInsertionsToFinish。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[{"t": "1. 一条 WAL 记录长什么样", "c": ["XLogRecord：xl_tot_len、xl_xid、xl_prev、xl_info、xl_rmid、xl_crc；后两个空字节对齐", "SizeOfXLogRecord = offsetof(xl_crc) + sizeof(pg_crc32c)", "紧接着是 XLogRecordBlockHeader（0 个或多个）、数据头、块数据、主数据", "xl_info 低 4 位归调用方，高 4 位归具体资源管理器；XLR_INFO_MASK / XLR_RMGR_INFO_MASK", "xl_prev 指向上一条记录 —— 插入时填，形成链", "记录总长上限 XLogRecordMaxSize = 1020MB（XLogReader 要一次装下）"], "mid": "一个头 + 若干块引用 + 若干数据：这就是所有 WAL 记录的通用外壳", "foot": "XLogRecord 总在 MAXALIGN 边界开始，后面的字段不对齐", "n": "src/include/access/xlogrecord.h#XLogRecord"}, {"t": "2. 构造：先 Begin，再注册，最后 Insert", "c": ["XLogBeginInsert()：断言没有已注册内容；不能在恢复时调用", "XLogRegisterBuffer(block_id, buffer, flags)：每个被改的页都要登记（REGBUF_FORCE_IMAGE / NO_IMAGE 等）", "XLogRegisterData / XLogRegisterBufData 提供主数据与块数据；extra 数组可先扩容", "XLogInsert()：组 record header、按 doPageWrites 决定是否做 FPI、算 CRC", "需要 FPI 时会去掉页内的零填充空洞，并按 wal_compression 尝试压缩", "返回 EndPos（记录末端 LSN）—— 调用方拿它设页 LSN，保证 WAL-before-data"], "mid": "构造阶段把「改了什么」变成一条待插入的字节链；还没有碰共享的 WAL 缓冲", "foot": "是否要 FPI 取决于重做点与 fullPageWrites —— 可能在插入锁下被要求重来", "n": "src/backend/access/transam/xloginsert.c#XLogBeginInsert"}, {"t": "3. XLogCtlInsert：一个自旋锁 + 两个字节位置", "c": ["slock_t insertpos_lck 保护 CurrBytePos 与 PrevBytePos", "CurrBytePos 是已预留到的位置（usable byte position，不含页头）", "PrevBytePos 上一条记录的起点 —— 复制到新记录的 xl_prev", "pad[PG_CACHE_LINE_SIZE] 把这两个热字段与后面的 RedoRecPtr 分到不同缓存行", "RedoRecPtr、fullPageWrites、runningBackups、lastBackupStart；读需持插入锁，改需持全部锁", "WALInsertLockPadded *WALInsertLocks：NUM_XLOGINSERT_LOCKS = 8 把锁"], "mid": "一把极短的自旋锁只做「加一个数」，把大部分准备工作留在锁外", "foot": "CurrBytePos 是 64 位「可用字节」位置，不是 LSN —— 要换算", "n": "src/backend/access/transam/xlog.c#XLogCtlInsert"}, {"t": "4. 预留位置：ReserveXLogInsertLocation 与两种坐标", "c": ["size = MAXALIGN(size)；锁下 startbytepos = CurrBytePos、endbytepos = start + size", "PrevBytePos = startbytepos；CurrBytePos = endbytepos；放锁", "XLogBytePosToRecPtr / XLogBytePosToEndRecPtr 把可用字节位置换算成 LSN", "XLogRecPtrToBytePos 反向换算（断言里校核两者一致）", "为什么用「可用字节」：不含页头，预留就只是加法；页头换算放到锁外", "xl_prev 也在这一步被填上（PrevPtr）"], "mid": "两条坐标：字节位置（不含页头）与 LSN（含页头）。锁里只加前者", "foot": "因为不经过页头，xlog-switch 这种「占满整个段」的预留才需要单独的函数", "n": "src/backend/access/transam/xlog.c#ReserveXLogInsertLocation"}, {"t": "5. 复制：CopyXLogRecordToWAL 按页切片", "c": ["GetXLogBuffer(CurrPos) 取这一页在 WAL 缓冲里的指针（页未初始化会去初始化）", "freespace = INSERT_FREESPACE(CurrPos)；逐段 memcpy，直到这块 rdata 写完", "写不下就填满本页 → 取下一页 → 设 xlp_rem_len = write_len - written、xlp_info |= XLP_FIRST_IS_CONTRECORD", "跳过页头：段首用 SizeOfXLogLongPHD，其他页用 SizeOfXLogShortPHD", "xlog-switch 时把整段剩余空间填零（它已预留）", "插入锁的 insertingAt 在跨页时更新 —— 让 flush 知道前面哪些页已经写完"], "mid": "一条记录可以跨很多页；每换一页就写一条续页标记与剩余长度", "foot": "页头有长有短：每个段的首页要多带 sysid 等三个字段", "n": "src/backend/access/transam/xlog.c#CopyXLogRecordToWAL"}, {"t": "6. 写出与刷盘：XLogFlush 与等待插入完成", "c": ["XLogFlush：恢复中不 flush，改写最小恢复点；record <= LogwrtResult.Flush 直接返回", "循环：取 LogwrtRqst.Write 与目标取大 → WaitXLogInsertionsToFinish", "LWLockAcquireOrWait(WALWriteLock)：拿不到就等别人刷完再查（group commit）", "可选 CommitDelay 睡一会儿，凑更多同批提交者", "XLogWrite(WriteRqst, insertTLI, false) 写文件并 fsync；完成后释放写锁并唤醒等待者", "WaitXLogInsertionsToFinish 遍历 8 把插入锁的 insertingAt，只等比目标旧的那些"], "mid": "flush 的目标可能被后来的请求推远 —— 一次 fsync 尽量多带一点", "foot": "等待插入时传的 upto 是「我要刷的那条」；比它新的插入不用等", "n": "src/backend/access/transam/xlog.c#XLogFlush"}];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
