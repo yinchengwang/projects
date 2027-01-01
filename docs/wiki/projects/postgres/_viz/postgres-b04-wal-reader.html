@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>通用 WAL 读取器：页读取回调、跨页重组与解码缓冲</title>
+<!-- viz: project=postgres feature: b04-wal-reader
+ source: src/backend/access/transam/xlogreader.c#XLogReadRecord
+ kind: flow-chart
+ steps: 7 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">POSTGRES / WAL / XLOG READER</div>
+<h1>通用 WAL 读取器：页读取回调、跨页重组与解码缓冲</h1>
+<p class="sub">XLogReaderState 的三层状态、ReadPageInternal 的页头校验、XLogDecodeNextRecord 的跨页拼接、DecodedXLogRecord 与环形解码缓冲。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[{"t": "1. 谁都在用 WAL 读取器", "c": ["启动恢复：从 redo 点一条条读记录并重放", "逻辑解码：读 WAL 的字节，产出逻辑变更", "pg_waldump、pg_rewind、归档工具……都靠同一个解码器", "共同需求：给一个 LSN，读出一条记录并解成结构化的样子", "差别只在于「字节从哪里来」—— 本地文件？归档？流？", "所以读取器把取数抽成一个回调，自己不关心来源"], "mid": "XLogReaderState 是「会解码 WAL 的读指针」，取页的活外包给调用方", "foot": "调用方提供一个 page_read 回调；读取器负责校验、跨页拼接与解码", "n": "src/backend/access/transam/xlogreader.c#XLogReaderAllocate"}, {"t": "2. 三层状态：回调、位置、缓冲", "c": ["routine（page_read / segment_open / segment_close）与 private_data", "位置：ReadRecPtr、EndRecPtr、DecodeRecPtr、NextRecPtr、PrevRecPtr", "readBuf 与 readLen：当前这一页的缓存", "seg（WALOpenSegment：ws_file/ws_segno/ws_tli）、segoff、segcxt", "decode_buffer 与 head/tail：环形解码缓冲", "decode_queue_head/tail：已解码、尚未消费的记录链"], "mid": "输入一页（readBuf）、输出一条解码记录（decode_queue 的头），中间是位置", "foot": "返回给调用方的记录指针指向内部缓冲，下次调用就失效", "n": "src/include/access/xlogreader.h#XLogReaderState"}, {"t": "3. DecodedXLogRecord 与 DecodedBkpBlock", "c": ["DecodedXLogRecord：size、oversized、next 链，lsn、next_lsn、header", "record_origin、toplevel_xid、main_data / main_data_len、max_block_id", "blocks[]：按 block_id 索引的 DecodedBkpBlock 数组", "DecodedBkpBlock：in_use、rlocator/forknum/blkno、flags、prefetch_buffer", "镜像：has_image、apply_image、bkp_image、hole_offset、hole_length、bimg_len、bimg_info", "块数据：has_data、data、data_len"], "mid": "解码之后，记录变成「一个头 + 一个主数据指针 + 每块一组字段」", "foot": "整条解码记录占一块连续内存，数据指针都指向它内部", "n": "src/include/access/xlogreader.h#DecodedXLogRecord"}, {"t": "4. 读一页：ReadPageInternal 与页头校验", "c": ["ReadPageInternal 先看 readBuf 里是否已有所需页（缓存命中则免 I/O）", "否则算段号与段内偏移，必要时开段（WALRead 走 segment_open 回调）", "读进来后校验页头：magic、info 位、长页头里的 sysid/段大小/块大小", "xlp_pageaddr 必须等于期望的页地址（回收后尚未重写的段会在这里失败）", "xlp_tli 与期望的时间线要一致（最近页的 TLI 与记录所属 TLI）", "xlp_rem_len 只允许出现在带 XLP_FIRST_IS_CONTRECORD 的页上"], "mid": "页头是防线：magic 错、地址错、时间线错、标志位不合法，都在这一层拦住", "foot": "页地址校验的失败，典型就是段被回收后还没被新数据覆盖", "n": "src/backend/access/transam/xlogreader.c#ReadPageInternal"}, {"t": "5. 解码一条记录：XLogDecodeNextRecord", "c": ["randAccess：如果 DecodeRecPtr 无效，说明是调用方给的起点，不校验 xl_prev", "页首开始则跳过页头；页头大小可变（长页头 vs 短页头）", "取 xl_tot_len；若整条记录不跨页，直接校验并解码", "跨页：把本页余下的复制到 readRecordBuf，逐页读、查 contrecord 标志与 xlp_rem_len", "遇到 XLP_FIRST_IS_OVERWRITE_CONTRECORD 就从那一页重新开始读", "拼完 ValidXLogRecord 校验 CRC；再 DecodeXLogRecord 分解块与数据"], "mid": "记录可以跨页，页可以缺，但拼出来的必须逐字节对得上 xl_tot_len 与 CRC", "foot": "记录可能大到要重新分配 readRecordBuf —— 只在头部校验通过后才扩", "n": "src/backend/access/transam/xlogreader.c#XLogDecodeNextRecord"}, {"t": "6. 读前与消费：XLogReadRecord、XLogReadAhead 与队列", "c": ["XLogBeginRead(state, RecPtr)：清空解码队列，设置起点，不立即 I/O", "XLogReadAhead(nonblocking)：解码下一条；非阻塞模式下空间不够就返回 WOULD BLOCK", "XLogNextRecord：先释放上一条，再从队头取一条", "XLogReadRecord = 阻塞地 read-ahead + XLogNextRecord，返回记录头指针", "XLogReleasePreviousRecord：普通记录推进环形缓冲 head，oversized 的 pfree", "XLogRecGetData / XLogRecGetBlockTag / XLogRecGetBlockData：取解码结果的访问器"], "mid": "读取与消费分成两步，是为了让预取成为可能：可以先解出几条放队列里", "foot": "错误也会进队列，所以一条坏记录之前的那些好记录仍然会被交付", "n": "src/backend/access/transam/xlogreader.c#XLogReadRecord"}, {"t": "7. 环形解码缓冲与超大记录", "c": ["decode_buffer 是一个环：记录不能跨过环的末端，所以尾部会有浪费", "XLogReadRecordAlloc：先试着在环里找一段连续空间", "环里放不下、且不允许 oversized 时返回 NULL", "允许 oversized 时 palloc 单独一块，标记 oversized，消费完 pfree", "非阻塞预取遇到环满就返回 XLREAD_WOULDBLOCK，让调用方先消费", "默认大小 DEFAULT_DECODE_BUFFER_SIZE；可由 XLogReaderSetDecodeBuffer 外部提供"], "mid": "有界环形缓冲加一个「超大的另算」的出口：既不无限涨内存，也不拒绝合法大记录", "foot": "walsender 可以把缓冲调大，以容纳几条很大的记录", "n": "src/backend/access/transam/xlogreader.c#XLogReadRecordAlloc"}];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
