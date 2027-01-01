@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>临时 BufFile：多段临时文件的缓冲逻辑文件</title>
+<!-- viz: project=postgres feature: a17-temporary-buffiles
+ source: src/backend/storage/file/buffile.c#BufFileCreateTemp
+ kind: flow-chart
+ steps: 6 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">POSTGRES / BUFFILE / TEMPFILE</div>
+<h1>临时 BufFile：多段临时文件的缓冲逻辑文件</h1>
+<p class="sub">BufFile 的缓冲区与两级位置坐标、读满一页/写跨多段的处理、Seek 的缓冲内快捷路径，以及 1GB 分段的来由。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[{"t": "1. BufFile：一堆临时文件拼成一个逻辑文件", "c": ["排序、哈希连接等都会溢出到临时文件；数据量可能超过单个 OS 文件大小", "BufFile 就把多个物理临时文件按顺序拼成一个逻辑文件，对调用方只暴露一个文件句柄", "底层是 fd.c 的 File（虚拟文件描述符），不是裸 fd", "每个物理文件最大 MAX_PHYSICAL_FILESIZE = 1GB（0x40000000）", "分段大小与 RELSEG_SIZE 无关 —— 注释说为了让大 BufFile 分散到多个表空间", "也支持 FileSet 成员（可跨后端共享、可多次打开关闭）与跨事务文件"], "mid": "BufFile 是「逻辑文件 = 多个物理文件」的适配器，对外接口像 stdio，底下是虚拟文件", "foot": "BUFFILE_SEG_SIZE = MAX_PHYSICAL_FILESIZE / BLCKSZ —— 每段多少块", "n": "src/backend/storage/file/buffile.c#BufFile"}, {"t": "2. BufFile 结构的字段", "c": ["numFiles 与 File *files：已经有的物理文件数组（palloc 的）", "isInterXact、dirty、readOnly 三个布尔", "FileSet *fileset 与 const char *name：属于文件集时的身份", "ResourceOwner resowner：底层临时文件挂到哪个资源所有者", "curFile / curOffset：当前位置的「文件号 + 文件内偏移」", "pos / nbytes：缓冲区内的逻辑位置与有效字节数", "PGAlignedBlock buffer：一整页大小的缓冲区（BLCKSZ）"], "mid": "两个坐标：文件级（curFile, curOffset）与缓冲级（pos, nbytes）", "foot": "用户看到的位置 = (curFile, curOffset + pos) —— 注释里就是这么写的", "n": "src/backend/storage/file/buffile.c#struct BufFile"}, {"t": "3. 创建与三类来源", "c": ["BufFileCreateTemp(interXact)：OpenTemporaryFile 拿一个临时文件，makeBufFile 包起来", "interXact 为真 → 跨事务保留（此时调用方要在能活过事务的内存上下文里）", "BufFileCreateFileSet(fileset, name)：文件集成员，名字由调用方指定", "BufFileOpenFileSet(fileset, name, mode, missing_ok)：打开已有成员", "makeBufFileCommon 初始化公共字段；makeBufFile 填 files[] 与 readOnly/fileset/name", "// BufFile 结构是 palloc 的，事务/查询结束自动消失；外部资源归 ResourceOwner 管"], "mid": "同一个结构，三种用法：匿名临时文件、文件集成员、跨事务临时文件", "foot": "结构随内存上下文走，底层文件随资源所有者走 —— 两边分别清理", "n": "src/backend/storage/file/buffile.c#BufFileCreateTemp"}, {"t": "4. 读：缓冲空了才 BufFileLoadBuffer", "c": ["BufFileReadCommon：先 BufFileFlush（把脏缓冲冲出去），再循环拷贝", "pos >= nbytes 时：curOffset += pos、pos = 0、nbytes = 0、BufFileLoadBuffer", "BufFileLoadBuffer：若 curOffset >= 1GB 且有下一个文件 → curFile++、curOffset = 0", "读 file->files[curFile] 到 buffer，若 nbytes > 0 则 pgBufferUsage.temp_blks_read++", "三个入口：BufFileRead（可短读）、BufFileReadExact（必须读满）、BufFileReadMaybeEOF", "exact 且读少了就报错；exact 且 eofOK 时读到 0 字节不算错"], "mid": "读的最小单位是一整页临时文件 —— 不是每个字节都去碰 File", "foot": "一次 BufFileLoadBuffer 最多读 BLCKSZ，哪怕调用方只要 10 个字节", "n": "src/backend/storage/file/buffile.c#BufFileLoadBuffer"}, {"t": "5. 写：缓冲满了就 Dump，可跨段", "c": ["BufFileWrite 循环：pos >= BLCKSZ → dirty 就 BufFileDumpBuffer，否则说明刚从读切到写", "nthistime = min(BLCKSZ - pos, size)，memcpy 进缓冲，dirty = true、pos += nthistime", "DumpBuffer 必须写完整块缓冲，可能跨文件边界 → while (wpos < nbytes) 循环", "curOffset >= 1GB 时：extendBufFile 直到 numFiles 够，再 curFile++、curOffset = 0", "bytestowrite = min(nbytes - wpos, MAX_PHYSICAL_FILESIZE - curOffset)", "写完后 curOffset 要对回「逻辑位置」：curOffset -= (nbytes - pos)，可能跨段就 curFile--"], "mid": "写比读复杂：一次缓冲可能跨越两段文件，所以是个循环", "foot": "碰到块尾靠「下一个文件存在吗」判断 —— 不存在就 extendBufFile", "n": "src/backend/storage/file/buffile.c#BufFileDumpBuffer"}, {"t": "6. 定位、大小、追加：两块坐标怎么走动", "c": ["BufFileSeek(file, fileno, offset, whence)：SEEK_SET/CUR/END，允许 bisection 的负偏移", "若目标落在当前缓冲里（同文件、curOffset ≤ x ≤ curOffset+nbytes）→ 只改 pos，不 flush", "否则 BufFileFlush，把 (newFile, newOffset) 折算成 (curFile, curOffset)，pos = nbytes = 0", "BufFileSeekBlock(blknum)：由块号算 fileno = blknum / BUFFILE_SEG_SIZE、段内偏移，再 Seek", "BufFileSize：末文件大小 + (numFiles - 1) × 1GB（BufFileAppend 可能留下空洞）", "BufFileAppend：把 source 的 files[] 拼到 target 后面，返回起始块号；之后 source 归 target"], "mid": "Seek 若落在缓冲里就不落地 —— 否则先 flush 再换段", "foot": "BufFileSize 的公式直接把「每段都是满的」当作前提", "n": "src/backend/storage/file/buffile.c#BufFileSeek"}];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
