@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>GiST 构建与页拆分：排序、缓冲与 picksplit 分组</title>
+<!-- viz: project=postgres feature: d12-gist-build-and-page-split
+ source: src/backend/access/gist/gistbuild.c#gistbuild
+ kind: flow-chart
+ steps: 7 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">POSTGRES / GIST / BUILD SPLIT</div>
+<h1>GiST 构建与页拆分：排序、缓冲与 picksplit 分组</h1>
+<p class="sub">gistbuild 的三条路径选择、排序构建的逐层生成、缓冲构建的缓冲树与攒批清空、gistfitpage 与 gistfillbuffer 的容量与填充、picksplit 的分组输出与 union 摘要、gistSplit 递归分组、构建期与运行期分裂的差异。</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[{"t": "1. 建 GiST 索引的三条路", "c": ["逐条插入（gistdoinsert）：像普通写入那样每次从根找位置", "缓冲构建（buffering）：先把待插入的元组积在内存里的树上，攒够了再往下清", "排序构建（sort build）：扫描堆、把元组排序，然后自底向上批量生成各层页", "选哪条：若所有列都支持排序（有 sort support）→ 优先排序构建", "  除非用户显式强制 buffering；否则看维护内存与估算够不够 → buffering", "  都不行 → 普通逐条插入", "构建期没有并发读写，因此能用更简单的做法（少加锁、少做并发检查）"], "mid": "建索引的三条路：逐条插入最朴素；buffering 攒批；排序构建最省随机 I/O", "foot": "构建期间索引还没有对外可用，代码可以利用这一点省掉并发协议", "n": "src/backend/access/gist/gistbuild.c#gistbuild"}, {"t": "2. 状态与共享结构", "c": ["gistbuild 检查目标索引为空（没有写过页）", "初始化一个 GISTSTATE（与 gistinsert 里的缓存相同）", "为每个元组的临时内存上下文：调用 support 函数时用，用完 reset", "构建的全局状态：关系、堆关系、GISTSTATE、元组数计数", "排序路径：tuplesort 状态 + 由 sort support 给出的比较函数", "缓冲路径：树结构（GISTBuildBuffers：一个按层级组织的缓存树）", "  GISTNodeBuffer（节点缓冲）：某页所对应的未清空元组链"], "mid": "构建状态 = 关系的上下文 + 排序或缓冲的工作区", "foot": "排序路径与缓冲路径互斥，由gistbuild 选择的策略决定", "n": "src/backend/access/gist/gistbuild.c#gistbuild"}, {"t": "3. 排序路径：gist_indexsortbuild", "c": ["扫描堆（index_build_range_scan）构造压缩后的索引元组并放入 tuplesort", "完成排序：按所有索引列的 sort support 依次比较", "gist_indexsortbuild：消费排序流，一层层地构建", "  先填叶层：连续取元组装进当前页，装不下就分页", "  每页的摘要（union 它所有项）成为一个 downlink 加到上一层", "  上层同样累计，满了经 picksplit 分组", "  一层层直到根；根最后可能只剩一页", "  写页、写 WAL、记下每页的块号与摘要", "排序后的输入使每页的项都是相邻键 —— 摘要较紧凑"], "mid": "排序构建 = 排好序的叶子键流 → 逐页装叶页 → 用 union 生成上一层 → 直到根", "foot": "它和 B 树的批量构建很像：顺序写页，而不是每项找一遍树", "n": "src/backend/access/gist/gistbuild.c#gist_indexsortbuild"}, {"t": "4. 缓冲构建：GISTBuildBuffers", "c": ["缓冲构建在非排序时用：先把元组按路径放进内存中的节点缓冲", "每条新元组从根开始，走到它应该属于的子节点，把它加到那个节点的缓冲里", "一个节点的缓冲积累到阈值（按维护内存算出）就清空：把它的内容真的写进该子页", "  清空时可能触发该子页分裂，于是父节点的缓冲也要更新", "缓冲树的层级：只在某些「层」上才有缓冲（level step 由内存决定）", "  不是每一层都缓存，否则内存会爆；高层的页少，可以只缓存高层", "空间不够或估算太大 → 回退到普通插入", "缓冲的意义：把很多随机插入合并成对某一页的一批修改"], "mid": "buffering = 先按目标页把元组分组存进内存缓冲，够一批再一次性写到那一页", "foot": "它减少的是对同一页的反复访问与分裂，而不是跳过树", "n": "src/backend/access/gist/gistbuild.c#gistbuild"}, {"t": "5. 页容量：gistfitpage 与 gistfillbuffer", "c": ["gistfitpage(items[], nitems)：累加每个元组的 IndexTupleSize 与行指针开销", "  与 GiSTPageSize 比较 —— 能装下返回真", "  它是「这组元组能不能放进一页」的正确性检查，不是 fillfactor 策略", "gistfillbuffer(page, items, nitems, offset)：按顺序逐项 PageAddItem", "  offset 为 InvalidOffsetNumber 表示追加在已有最大偏移之后", "  如果某项加不进去 → 报错（调用者应先保证能放下）", "gistSplit 时用 picksplit 把项分两组，然后分别填充左右两页", "  若某组仍放不下，递归再分；单个项本身就太大 → 报错"], "mid": "容量判断先问 gistfitpage；确认放得下才由 gistfillbuffer 填进去", "foot": "它不管 fillfactor：只回答「放不放得下」，不留白是调用者的事", "n": "src/backend/access/gist/gistutil.c#gistfitpage"}, {"t": "6. 分裂：picksplit 与 gistplacetopage", "c": ["gistSplit / gistplacetopage：把一页的项（加上新项）分成两组", "  调用 opclass 的 picksplit（可选的支持函数）给出分组", "  然后 union 每组的键形成左右两页各自的摘要（downlink）", "  分配右页、设链接与 F_FOLLOW_RIGHT、写页与 WAL", "gistplacetopage 在运行期也用于插入路径（并发下要按锁与 LSN 协议）", "  构建期间没有并发，可用更简单的路径（无 F_FOLLOW_RIGHT 的过渡态等）", "分裂后把右页的 downlink 插进父页，父页满则递归", "picksplit 的返回：左组的 union、右组的 union，以及分组方式"], "mid": "分组由 opclass 的 picksplit 决定；组内所有键的 union 成为该组的摘要", "foot": "运行期分裂留下 F_FOLLOW_RIGHT 过渡，构建期不需要", "n": "src/backend/access/gist/gistsplit.c#gistSplit"}, {"t": "7. 构建结束", "c": ["所有页写完：根、内部页、叶页各自有正确的页头/opaque/nsn", "写元页信息（如果有）与索引的统计（IndexBuildResult）", "释放 GISTSTATE、清空排序/缓冲状态、释放内存上下文", "异常或中断：事务回滚，构建的索引不被登记为可用"], "mid": "结束时把根与统计交出来，释放构建期的一切临时状态", "foot": "中途出错由事务回滚清理，不会留下一个半边可用的索引", "n": "src/backend/access/gist/gistbuild.c#gistbuild"}];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
