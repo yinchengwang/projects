@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title># 哨兵监控与故障转移</title>
+<!-- viz: project=redis feature: h03-sentinel
+ source: src/sentinel.c#sentinelHandleDictOfRedisInstances
+ kind: flow-chart
+ steps: 2 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">REDIS / 持久化与复制</div>
+<h1># 哨兵监控与故障转移</h1>
+<p class="sub">Redis Sentinel 的监控与故障转移链：sentinelTimer 随机化 tick，sentinelSendPeriodicCommands 按自适应周期发 INFO/PING/hello，SDOWN/ODOWN 两级下线判定（quorum 与 leader 选举），六状态故障转移状态机与 MULTI 事务的 SLAVEOF 改配置</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[{"t": "1. Sentinel 的三层动作：监控、判定、故障转移", "c": ["哨兵是 Redis 自身的一个运行模式（`server.sentinel_mode`）：复用同一套事件循环与命令表，但角色是**连接别人**，自己不存数据。", "**驱动骨架** `sentinelHandleDictOfRedisInstances`：遍历 `sentinel.masters`，每个实例调 `sentinelHandleRedisInstance`；主实例还要递归处理 `ri->slaves` 与 `ri->sentinels` 两个字典。", "**探测侧** `sentinelSendPeriodicCommands`：按自适应周期发 INFO（默认 10 秒，主 O_DOWN 或链路不稳时降到 1 秒）、PING（`min(down_after_period, 1s)`）、以及向 `__sentinel__:hello` 通道 PUBLISH hello（默认 2 秒）。", "**判定侧** `sentinelCheckSubjectivelyDown`：算 `elapsed`（挂起 ping 的等待时长），超 `down_after_period` 置 `SRI_S_DOWN`；`sentinelCheckObjectivelyDown` 只在主已 SDOWN 时，数其他哨兵的 `SRI_MASTER_DOWN` 票，达到 `quorum` 置 `SRI_O_DOWN`。", "**故障转移** 只在主实例上依次驱动：`sentinelStartFailoverIfNeeded` → `sentinelFailoverStateMachine`（6 个状态：WAIT_START → SELECT_SLAVE → SEND_SLAVEOF_NOONE → WAIT_PROMOTION → RECONF_SLAVES → UPDATE_CONFIG）。", "本页讲哨兵的「探测 → 判定 → 选举 → 状态机」；数据面复制传播是 h01，集群总线是 h02。"], "mid": "sentinelTimer（随机化 hz）→ sentinelHandleDictOfRedisInstances → 对每个实例：Reconnect + SendPeriodicCommands（INFO/PING/hello）→ 非 TILT 时 CheckSubjectivelyDown → 主：CheckObjectivelyDown → StartFailoverIfNeeded → StateMachine → AskMasterState", "foot": "「弱 quorum + 随机延迟」：多数派哨兵同意即可行动，不等全体", "n": "src/sentinel.c#sentinelTimer（5681）/ #sentinelHandleRedisInstance（5589）/ #sentinelSendPeriodicCommands（3278）"}, {"t": "2. 被监控实例（sentinelRedisInstance）与实例链路（instanceLink）", "c": ["每个被监控的实例是 `sentinelRedisInstance`（源码里的 `sentinelRedisInstance *ri`）：`flags`、`name`、`addr`、`link`（`instanceLink`）、`master`/`slaves`/`sentinels` 三个字典、`quorum`、`down_after_period`、`failover_timeout`、`parallel_syncs`、`promoted_slave`、`role_reported` 等。", "标志位是 `SRI_*` 位掩码：`SRI_MASTER`(1<<0)、`SRI_SLAVE`(1<<1)、`SRI_SENTINEL`(1<<2)、`SRI_S_DOWN`(1<<3)、`SRI_O_DOWN`(1<<4)、`SRI_MASTER_DOWN`(1<<5)、`SRI_FAILOVER_IN_PROGRESS`(1<<6)、`SRI_PROMOTED`(1<<7)、`SRI_RECONF_SENT`(1<<8)、`SRI_RECONF_INPROG`(1<<9)、`SRI_RECONF_DONE`(1<<10)、`SRI_MASTER_REBOOT`(1<<13)。", "`instanceLink` 里有两条异步连接：`cc`（命令链路，发 INFO/PING）与 `pc`（Pub/Sub 链路，订 hello 用的 subject 通道）；再加上 `pending_commands`、`act_ping_time`、`last_ping_time`、`last_pong_time`、`last_avail_time`、`cc_conn_time`、`pc_conn_time`、`disconnected`。", "hello 报文格式（`sentinelSendHello`）：`sentinel_ip,sentinel_port,sentinel_runid,current_epoch,master_name,master_ip,master_port,master_config_epoch`——既是发现机制，也在宣告本方认定的「主是谁」。", "哨兵的全局状态 `sentinel`：`current_epoch`、`myid`、`tilt`/`tilt_start_time`、`masters` 字典、`info_period`、`publish_period`、`down_after_period`、`failover_timeout` 等。"], "mid": "sentinelRedisInstance{flags, link, master, slaves{}, sentinels{}, quorum} → instanceLink{cc, pc, pending_commands, act_ping_time} → INFO/PING/PUBLISH 异步命令与回调", "foot": "一类实例一个对象，同一个哨兵同时扮演「监控者」与「其他哨兵的成员」两个身份", "n": "src/sentinel.c 48 SRI_* / 182 last_hello_time / 2552 sentinelReconnectInstance"}];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
