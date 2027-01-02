@@ -2,7 +2,7 @@
 project: redis
 feature: command-dispatch-call
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/server.c
     symbols: [call, processCommand, alsoPropagate]
@@ -10,11 +10,66 @@ refs:
 
 # 命令执行与传播登记
 
+<figure class="wiki-viz" data-viz="redis-a05-command-dispatch-call" data-kind="flow-chart" data-title="# 命令执行与传播登记"></figure>
+
 ## 一句话职责
 
 `processCommand` 负责执行前的全部预检并决定放行还是拒绝，`call` 负责真正调用命令实现并把耗时、统计与慢日志记账，`alsoPropagate` 负责把写命令登记进待传播队列。
 
+## 先讲个场景
+
+客户端发来一条 `SET foo bar`。在它真正执行之前，Redis 要先问一串问题：命令存在吗？参数个数对吗？这个用户认证了吗、有权限吗？在集群里这个键属于本节点吗？内存超了吗、磁盘可写吗、我是不是只读副本？现在是在事务里、在发布订阅上下文里、在载入 RDB，还是被暂停了？这些问题都在 `processCommand` 里按固定顺序被问一遍，任何一项不过，客户端就收到一条错误回复，命令到此为止。
+
+全部通过之后进入 `call`：它调用命令实现（`c->cmd->proc(c)`），记下开始时间；执行完成后算出这条命令让数据集「脏」了多少（`server.dirty` 的差值），据此决定要不要把这条命令传播到 AOF 与复制流，同时把耗时、调用次数、慢日志、延迟直方图、热点键等统计记下来。注意「决定传播」与「真的写入 AOF/复制流」不是一回事：写命令先被登记到 `server.also_propagate` 这个队列里，等最外层的执行单元（一次普通命令、一个 `EXEC`、一段脚本或模块调用）结束后，才由 `postExecutionUnitOperations` 统一刷出去。
+
+这一页就讲这三层的分工与那条「先登记、后统一刷出」的传播链路。
+
+## 数据结构长什么样
+
+
+### `redisOp` 与 `redisOpArray`
+
+`src/server.h`：
+
+```c
+typedef struct redisOp {
+    robj **argv;
+    int argc, dbid, target;
+    long long duration;
+} redisOp;
+
+typedef struct redisOpArray {
+    redisOp *ops;
+    int numops;
+    int capacity;
+    int targets;   /* Union of the targets of the ops above. */
+} redisOpArray;
+```
+
+`server.also_propagate` 就是 `struct redisServer` 里的一个 `redisOpArray`（注释「Additional command to propagate」）。每个 `redisOp` 记录：要传播的命令参数数组 `argv`（调用者栈上的数组的一份拷贝，`robj` 的引用计数已 `incrRefCount`）、参数个数 `argc`、数据库号 `dbid`、传播目标位 `target`（`PROPAGATE_AOF`＝1、`PROPAGATE_REPL`＝2，或两者或）、可选的持续时间 `duration`（`PROP_DURATION_UNKNOWN` 表示未知）。`redisOpArray` 的 `targets` 字段是所有已登记 `redisOp` 的 `target` 的按位或，用于快速判断整个队列是否还需要传播。
+
+### 传播相关的标志
+
+- 调用级：`CMD_CALL_PROPAGATE_AOF`（1<<0）、`CMD_CALL_PROPAGATE_REPL`（1<<1）、`CMD_CALL_PROPAGATE`（两者或）。`call(c, flags)` 的 `flags` 可以带它们。
+- 客户端级：`c->flags` 里的 `CLIENT_FORCE_AOF`、`CLIENT_FORCE_REPL`、`CLIENT_PREVENT_PROP`、`CLIENT_PREVENT_AOF_PROP`、`CLIENT_PREVENT_REPL_PROP`。
+- `server.allowed_propagate_targets`：当前执行上下文允许传播到的目标（Lua 的 `redis.set_repl()` 或选择性 `RM_Call` 可缩小它）。
+- `server.execution_nesting`：嵌套深度；`== 0` 时是最外层执行单元，传播队列在该层结束时刷出。
+- `c->cmd` 与 `c->realcmd`：被调用的命令名（可能被改写，如 `EXPIRE` → `PEXPIREAT`）与实际执行的命令；`call` 用 `real_cmd` 记账。
+
+### 相关函数
+
+`alsoPropagate(dbid, argv, argc, target)`、`alsoPropagateEx(..., duration)`、`alsoPropagateForced(...)`、`forceCommandPropagation(c, flags)`、`preventCommandPropagation(c)`、`preventCommandAOF(c)`、`preventCommandReplication(c)`、`shouldPropagate(target)`、`propagateNow(dbid, argv, argc, target, duration)`、`postExecutionUnitOperations()`、`redisOpArrayAppend(redisOpArray*, ...)`。
+
+### 一条传播记录在内存里的完整形状
+
+传播队列是动态数组，数组里每一条记录由五样东西组成：一个指向命令参数对象指针数组的指针、参数个数、数据库编号、传播目标位，以及一个可选的耗时值。参数对象指针数组本身是单独分配的，每一格都是一个带引用计数的值对象指针（字符串、整数等），命令执行后即使调用者释放了自己手里的数组，这些对象仍被队列持有的引用撑着。数组本身还记着当前条数与已分配容量，并单独维护一个「所有目标位的并集」：只有当这个并集里含有本次调用被允许的目标时，刷出阶段才需要真正去遍历队列；并集为空或不相交时直接跳过。由于刷出发生在一个可能包含大量嵌套执行的时刻，这种低成本预判能避免无谓的队列遍历。
+
+### 两层目标位的过滤
+
+目标位在传播链路上被过滤两次，两次分属不同层。第一层是执行单元层：调用一个命令时可以带上「可以传播到日志、可以传播到副本」的允许集合（有的调用路径如只读脚本会把它收窄）。命令本身还有「强制传播」「禁止传播」「禁止写日志」「禁止写副本」等客户端标记，它们会与「本次是否真的改动了数据集」一起算出这条命令要发给谁。第二层是上下文层：服务端全局记录着当前执行上下文允许到达的目标（例如脚本用设置函数narrow了传播目标），登记时先与它取交集再判断是否入队。两层都只是位运算，但顺序上先算命令的意图、再与上下文允许的范围相交，保证上下文的限制不会被命令覆盖。
+
 ## 机制是什么
+
 
 一条命令从「已经在客户端的 argv 里」到「数据集被改过、并且这个改动被登记为要写进 AOF 与复制流」，中间隔着三层：
 
@@ -24,7 +79,12 @@ refs:
 
 本页只讲这三层的编排；命令表查找本身、协议解析与回复缓冲、AOF 文件本身的写入格式都不在本页。
 
+### 为什么把传播做成「登记队列」而不是立即写
+
+一次逻辑上的写操作可能产生多条需要传播的命令：`EXPIRE` 被翻译成 `DEL` 或 `PEXPIREAT`；Lua 脚本执行了多条写命令；一个 `EXEC` 里包含了多条命令；某个命令先删后建。若每条命令在执行时立刻各自写入 AOF 与复制流，那么一个整体性的变更会被拆成互不相连的片段，AOF 里也不会有事务边界。把传播先登记到一个队列里、在最外层执行单元结束时统一刷出，就能把「一个执行单元里的全部效果」作为连续的一批写入 AOF 与复制流——`EXEC` 时外面包上 `MULTI`/`EXEC`，脚本的多条写作为一个整体。此外，命令实现里可能还不知道自己最终会不会改动数据集（比如条件写），`dirty` 的差值只能在执行完后算出来，登记发生在 `call` 的后半段正好。
+
 ## 怎么实现的
+
 
 **`processCommand` 的入口约束。** 函数开头断言 `!server.in_exec` 且 `!scriptIsRunning()`（`scriptIsTimedout()` 时例外），源码注释解释：「Both EXEC and scripts call call() directly so there should be no way in_exec or scriptIsRunning() is 1」——事务与脚本直接调 `call()`，不经过这一层。
 
@@ -98,13 +158,53 @@ refs:
 
 **旁路登记接口。** `alsoPropagateForced` 临时把 `server.allowed_propagate_targets` 置为 `PROPAGATE_AOF|PROPAGATE_REPL` 再调 `alsoPropagate`，源码注释说明它的用途：「To be used only for implicit changes the server decided to make by itself (expired or evicted keys, slots trimmed after a migration): those must always reach the AOF and the replicas, no matter what the command that happened to trigger them asked for」。真实调用点都能对上这条说明：`src/db.c` 的 `propagateDeletion` 把过期或被淘汰的键登记成 `DEL` 或 `UNLINK`；`src/t_set.c` 把集合成员的过期登记成 `SREM`；`src/t_hash.c` 把哈希字段的过期登记成 `HDEL`；`src/cluster_asm.c` 的 `propagateTrimSlots` 把槽位清理登记成一条 `TRIMSLOTS` 命令。
 
+### `postExecutionUnitOperations` 与 `propagateNow`
+
+`postExecutionUnitOperations()` 在 `call()` 的最外层（`execution_nesting == 0`）结束时被调用（也由脚本、模块的入口调用）。它先刷新一些状态，然后把 `server.also_propagate` 里的每个 `redisOp` 调 `propagateNow(op->dbid, op->argv, op->argc, op->target, op->duration)` 刷出，最后清空队列并释放 `argv` 引用。`propagateNow` 先 `if (!shouldPropagate(target)) return;`（`target` 是否与 `server.allowed_propagate_targets` 有交集？），再分别：`if (server.aof_state != AOF_OFF && target & PROPAGATE_AOF) feedAppendOnlyFile(dbid, argv, argc, duration);` 与 `if (target & PROPAGATE_REPL) { replicationFeedSlaves(server.slaves, dbid, argv, argc); asmFeedMigrationClient(argv, argc); }`。`alsoPropagateEx` 在入队前先把 `target &= server.allowed_propagate_targets` 并按 `shouldPropagate(target)` 决定是否放弃登记。
+
+## 一次操作里数据怎么变
+
+
+### 一次普通 SET 的传播路径
+
+1. `processCommand` 查表得到 `SET` 命令、`commandCheckArity` 通过、ACL/内存/持久化等检查通过，调用 `call(c, CMD_CALL_FULL)`（`flags` 含 `CMD_CALL_PROPAGATE`）。
+2. `call` 里记下 `dirty = server.dirty`，调 `setCommand(c)`。`setCommand` 写入键值并调用 `signalModifiedKey`、`server.dirty++`。返回后 `dirty = server.dirty - dirty` 为正。
+3. 传播判断：`dirty` 非零 → `propagate_flags = PROPAGATE_AOF | PROPAGATE_REPL`；假设客户端的 `FORCE_*`／`PREVENT_*` 标志都未设，`propagate_flags &= call_targets` 后仍非零。于是调用 `alsoPropagateEx(c->db->id, c->argv, c->argc, propagate_flags, duration)`。
+4. `alsoPropagateEx` 把 `c->argv` 里的每个 `robj` 引用计数加一、拷贝指针数组，再 `redisOpArrayAppend(&server.also_propagate, dbid, argvcopy, argc, target, duration)`——队列里现在多了一条 `SET foo bar`。
+5. `call` 收尾：`real_cmd->calls++`、`microseconds += c->duration`、慢日志与 MONITOR 转发等。
+6. 若这是最外层（`execution_nesting == 0`，普通命令即是），调用方在 `call` 之后执行 `postExecutionUnitOperations`：它遍历 `server.also_propagate`，对每个 `redisOp` 调 `propagateNow`：`target & PROPAGATE_AOF` → `feedAppendOnlyFile(dbid, argv, argc, duration)`；`target & PROPAGATE_REPL` → `replicationFeedSlaves(server.slaves, dbid, argv, argc)`。然后释放队列里的 `argv` 副本（`redisOpArrayFree`）。
+7. 若这次 `SET` 在一个 `EXEC` 里：`execCommand` 对事务队列中的每条命令调 `call` 时 `execution_nesting` 不为零（在 `execCommand` 内部），每条命令只把自己的传播登记进队列；等 `EXEC` 的整个调用结束、最外层 `call` 退出时，队列里的所有 `SET` 一起被刷出——在 AOF 里它们会出现在一个 `MULTI` … `EXEC` 的包裹里。
+
+### 一条被改写传播的命令在队列里留下的记录
+
+有些命令的内存数据结构操作与它的对外语义并不一一对应。以设置过期时间为例：如果这个键的过期时间被设成过去时刻，它在语义上等同于删除该键，而为了在日志与副本上重放出一致的结果，需要传播的不是原来的设置过期时间命令，而是一条删除命令；反过来设成未来时刻，传播的可能是一条带绝对时间戳的设置过期命令以消除时钟差异。执行这类命令的实现会调用登记接口，把改写后的命令参数（一条新构造的参数数组，引用计数已增加）以当前数据库号与目标位追加到队列；原命令名在队列里根本不会出现。于是日志与副本按队列里这些改写后的命令重放，就能得到与主库相同的最终数据，即使时钟或数据状态并不完全一致。
+
+## 边界与常见误解
+
+
+1. **「`EXEC` 里的命令也逐条走 `processCommand`」——不是。** `EXEC` 与脚本直接调 `call()`；预检在命令入队（`MULTI` 时）已经做过，`processCommand` 开头就断言 `!server.in_exec`。
+2. **「是否传播由命令是否标为写命令决定」——不完全是。** 看的是这次执行 `dirty` 的差值（是否真的改了数据集）加上客户端的 `FORCE_*`（强制传播）或 `PREVENT_*`（禁止传播）标志；只读命令 `dirty == 0` 不传播。
+3. **「写命令执行完立刻写 AOF」——不是。** `call` 只是把命令登记进 `server.also_propagate`；真正写向 AOF 与复制流的是最外层执行单元结束后的 `postExecutionUnitOperations` → `propagateNow`。
+4. **「模块命令也由引擎传播」——不。** `call` 的传播判断里排除了 `CMD_MODULE` 命令，模块命令自己负责传播；`EXEC` 本身也不显式传播（由它内部的命令隐式传播）。
+5. **「被阻塞后重放的命令会再做全部预检」——不会。** `processCommand` 用 `client_reprocessing_command = c->cmd ? 1 : 0` 识别重放，跳过部分动作。
+6. **「过期、驱逐这类服务端隐式变更不传播」——会。** `alsoPropagateForced` 临时把 `server.allowed_propagate_targets` 设为 `PROPAGATE_AOF|PROPAGATE_REPL` 后登记，保证它们一定到达 AOF 与副本，无论触发它的命令允许什么目标。
+
+7. **「一条写命令在队列里只对应一条传播记录」——不一定。** 一个命令实现可以登记多条额外命令（例如先删后建，或需要表达成几条更基本的操作）；队列是一个列表而不是「每条命令一条」的映射。
+8. **「队列里的记录一定会在本轮结束时刷出」——会清空，但目标为空的会被跳过。** 刷出时逐条调用传播函数，函数先看这一条的目标位是否仍在当前允许范围内，不在就只是丢弃；最后队列被整体清空释放。
+
 ## 关键取舍
+
 
 **源码事实：** 预检有明确固定的顺序，本页列出的十九项每一项失败要么「回错误拒绝」要么「挂起客户端」，两种处置方式按语义分开——能等就等（槽位 trim、暂停），不等就拒（ACL、内存、磁盘）。**源码事实：** 命令是否传播由四类因素共同决定：数据集是否被改（`dirty`）、客户端是否强制或禁止传播、命令是否本身特殊（`EXEC`、模块命令）、本次调用允许触达哪些目标。**源码事实：** 传播目标在**执行期**收窄而不是只在登记时收窄，效果命令与主命令因此遵守同一套限制。**源码事实：** AOF 载入期关闭统计与慢日志（`isAOFLoadingContext`）。**源码事实：** 复制与 AOF 的实际写出发生在执行单元结束时统一进行，而不是每条命令各写一次。
 
 **架构推论：** 把「是否传播」与「怎么传播」分成登记与刷出两段，让一次命令可以派生多条传播操作（`SPOP` 拆成多条 `SREM`、模块的 `RM_Replicate`），而且这批操作能作为一个事务整体送达；代价是传播时序被推迟到执行单元末尾，崩溃时 AOF 与复制流的落点更靠近命令边界而非数据修改点。**架构推论：** 用 `dirty` 计数而不是逐命令声明「是否写」来决定传播，减少了命令实现的负担——代价是写命令实现里任何一次误改都会被当成有效改动而传播，这正是 `preventCommandPropagation` 这类显式禁止接口存在的原因。**架构推论：** 预检集中在一个函数里顺序执行，让「为什么这条命令被拒」只有一处答案；代价是这个函数已经很臃肿，任何新预检都得插进固定顺序里，且顺序本身成了隐式契约（例如磁盘错误检查在 maxmemory 之后）。**架构推论：** 上列的预检里混用「拒绝」和「挂起」两种语义，对主核这类多写者引擎来说更难处理——并发下「挂起」意味着要在锁外等待，而 Redis 的单线程让这件事退化成一次状态置位。**架构推论：** 统计与慢日志在 AOF 载入期关闭，是为了让重放不污染运行期指标；代价是重放期间排障看不到命令级耗时。
 
+### 引用计数、argv 的生命周期与登记的代价
+
+`alsoPropagateEx` 不接管调用方的 `argv` 数组，只拷贝指针数组并对每个 `robj` 做 `incrRefCount`；调用方（命令实现的栈上数组）可以在返回时释放，而队列里的副本仍持有这些对象。刷出后队列释放每个 `robj` 的引用并把数组清空。于是「登记」几乎不需要复制命令参数的内容（只复制一个指针数组并加引用计数），这是把传播推迟到执行单元结束的可行前提——若需要深拷贝，这种推迟的成本会高得多。
+
 ## 源码落点
+
 
 | 路径 | 符号 | 作用 |
 |---|---|---|
@@ -112,13 +212,30 @@ refs:
 | `src/server.c` | `call` | 调用命令实现并记账：耗时、统计、慢日志、延迟采样与传播登记 |
 | `src/server.c` | `alsoPropagate` | 把一条待传播操作登记进 `server.also_propagate` 队列 |
 
+### 符号与文件对应
+
+- `src/server.c`：`processCommand`（约 4761 行起）、`call`（约 4223 行起）、`alsoPropagateEx`、`alsoPropagate`、`alsoPropagateForced`、`forceCommandPropagation`、`preventCommandPropagation`、`preventCommandAOF`、`preventCommandReplication`、`propagateNow`（约 3859 行起）、`postExecutionUnitOperations`（约 4149 行）。
+- `src/server.h`：`struct redisOp`、`struct redisOpArray`、`server.also_propagate`、`PROPAGATE_AOF`/`PROPAGATE_REPL`/`PROPAGATE_NONE`、`CMD_CALL_PROPAGATE_*`、客户端传播标志 `CLIENT_FORCE_*`/`CLIENT_PREVENT_*`。
+- `src/aof.c`：`feedAppendOnlyFile`。`src/replication.c`：`replicationFeedSlaves`、`replicationFeedMonitors`。
+- `src/multi.c`：`execCommand`（事务内逐条 `call`）。`src/eval.c` / `src/function_lua.c`：脚本执行时 `call` 的嵌套。
+
 ## 参考
+
+
 
 - [Redis 源码：server.c](https://github.com/redis/redis/blob/unstable/src/server.c) —— 预检清单、`call` 的记账与传播登记。
 - [Redis 命令：COMMAND](https://redis.io/docs/latest/commands/command/) —— 命令元数据的对外视图，与内部命令表的对应关系。
 - [Redis 文档：诊断延迟问题](https://redis.io/docs/latest/operate/oss_and_stack/management/optimization/latency/) —— 慢日志与延迟监控在排障中的用法。
 - [Redis 开发文档：脚本编程](https://redis.io/docs/latest/develop/programmability/eval-intro/) —— 脚本嵌套命令调用时传播限制的来源。
 - [Redis 命令：ACL](https://redis.io/docs/latest/commands/acl/) —— 预检中 ACL 判权环节的对外语义。
+
+- [Redis 源码：src/server.c（processCommand、call、alsoPropagateEx）](https://github.com/redis/redis/blob/unstable/src/server.c)
+- [Redis 源码：src/server.h（redisOp、redisOpArray 与传播常量）](https://github.com/redis/redis/blob/unstable/src/server.h)
+- [Redis 文档：命令处理、事务与传播的内部说明](https://redis.io/docs/latest/develop/programmability/eval-intro/)
+
+- [Redis 源码：src/server.c 的 alsoPropagateEx 与 propagateNow](https://github.com/redis/redis/blob/unstable/src/server.c)
+- [Redis 源码：src/server.h 的 redisOpArray 与传播常量](https://github.com/redis/redis/blob/unstable/src/server.h)
+- [Redis 文档：复制与 AOF 中命令传播的说明](https://redis.io/docs/latest/operate/oss_and_stack/management/replication/)
 
 ## 与主核 / AI 的关系
 
