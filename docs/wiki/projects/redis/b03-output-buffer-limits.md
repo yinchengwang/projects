@@ -2,7 +2,7 @@
 project: redis
 feature: output-buffer-limits
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/networking.c
     symbols: [checkClientOutputBufferLimits, closeClientOnOutputBufferLimitReached]
@@ -10,11 +10,58 @@ refs:
 
 # 输出缓冲上限与超限处置
 
+<figure class="wiki-viz" data-viz="redis-b03-output-buffer-limits" data-kind="flow-chart" data-title="# 输出缓冲上限与超限处置"></figure>
+
 ## 一句话职责
+
 
 按客户端类型（普通 / 副本 / pubsub）判定输出缓冲是否越界，越界了就把这个客户端断开——Redis 不做限流，只做断连。
 
+Redis 按客户端类别防止不读回复的连接把内存堆在服务端：client-obuf-limits 给普通/副本/订阅客户端各配「硬上限字节数、软上限字节数、软上限持续秒数」；checkClientOutputBufferLimits 用 getClientOutputBufferLogicalSize 量出逻辑输出缓冲大小判越界（软上限须连续越界满秒，落回线下重新计时；未认证客户端 >1KB 即越界；副本限额抬到至少 repl-backlog-size），closeClientOnOutputBufferLimitReached 以异步或同步方式关闭连接。
+
+## 先讲个场景
+
+一个客户端不停发 `LRANGE` 读一个几百万元素的列表，却故意不读套接字的回复。服务端很快就把这条连接的输出缓冲（静态缓冲加回复链表）堆到几百兆。别的客户端还要用内存，这时 Redis 必须放弃它。它靠的是按客户端类别配置的一组输出缓冲限制：每类客户端各有三个数——硬上限（字节）、软上限（字节）、软上限持续秒数。
+
+`checkClientOutputBufferLimits` 量出这个客户端当前的输出缓冲「逻辑大小」，和它所属类别的三个数比较：超过硬上限立即判越界；超过软上限时，从第一次看到的时刻开始计时，必须连续越界满规定秒数才算（中途回到线下就重新计时）。一些特殊规则也在这里：未认证的客户端输出超过 1 KB 就直接踢掉；副本客户端的限额会抬到至少等于复制积压缓冲区大小，免得它因为正常积压被断开。判定越界后，`closeClientOnOutputBufferLimitReached` 在回复写入或拷贝输出缓冲的路径上被调用，用异步关闭（打标记入队）或同步关闭把客户端释放。
+
+## 数据结构长什么样
+
+
+### `clientBufferLimitsConfig` 与 `server.client_obuf_limits`
+
+配置项为每个客户端类别存一个三元组结构：
+
+```c
+typedef struct clientBufferLimitsConfig {
+    unsigned long long hard_limit_bytes;
+    unsigned long long soft_limit_bytes;
+    time_t soft_limit_seconds;
+} clientBufferLimitsConfig;
+```
+
+`struct redisServer` 里有 `clientBufferLimitsConfig client_obuf_limits[CLIENT_TYPE_OBUF_COUNT]`（按 `CLIENT_TYPE_NORMAL`、`CLIENT_TYPE_SLAVE`、`CLIENT_TYPE_PUBSUB`、`CLIENT_TYPE_MASTER` 这些枚举下标索引）。默认配置（`redis.conf`）：normal `0 0 0`（不限）、slave `256mb 64mb 60`、pubsub `32mb 8mb 60`。`0` 表示该上限不启用。
+
+### 客户端的相关字段
+
+`client` 里与限流相关的字段：`size_t reply_bytes`（回复链表块占用的字节）、`reply_bytes_shared`（引用式段的共享字节）、`reply_bytes_unshared`、`time_t obuf_soft_limit_reached_time`（第一次看到软上限的服务器时间；0 表示没计时）、`size_t bufpos`、`size_t buf_usable_size`。相关全局统计：`server.stat_client_outbuf_limit_disconnections`（因输出缓冲超限而被断开的客户端数）。
+
+### 两个「大小」的区别
+
+- `getClientOutputBufferLogicalSize(c)`：`getClientOutputBufferAllocSize(c)` +（非副本时）`c->reply_bytes_shared`。它衡量「客户端待发内容对应的逻辑字节」，共享大值会被算进来。
+- `getClientOutputBufferMemoryUsage(c)`：`getClientOutputBufferAllocSize(c)` + `c->reply_bytes_unshared`。它衡量「服务端为这个客户端独占分配的实际内存」，用于客户端内存统计（CLIENT INFO 的 tot-mem 等）。
+
+### 类别的判断与三元组的取值
+
+客户端类别不是存起来的字段，而是每次由标志位现算：带着主节点标志的归为主节点类；带副本标志、且不是监视器客户端的归为副本类；带订阅标志的归为订阅类；其余是普通类。配置解析时，一个类别的三元组按「字节数、字节数、秒数」的顺序从配置字符串解析并存入该类别的槽位，单位后缀（千字节、兆字节、吉字节）按二进制倍率换算。存的时候有三个槽（普通、副本、订阅），主节点类别没有自己的槽位，而是在判定时被改按普通类别读取；还有一个槽位值用于边界标记。两个字节数都是无符号长整数，秒数是时间类型。值为零表示该限制关闭，所以最严格的「任何输出都算越界」不是用零表达，而是靠未认证客户端那条超过一千字节即断开的硬规则来表达。
+
+### 内存字节从哪来、记在哪
+
+输出缓冲的「已用字节」由三部分组成，判定时分别取用。第一是静态缓冲的分配占用——记录在客户端创建时由分配器报告的实际可用大小里；第二是回复链表各块所占的分配字节，累计在链接字节计数里；第三是引用式的批量字符串段——它们只复用了已有的大字符串对象，并没有拷贝字节，另有一个计数记录这些被引用内容的字节总量。判定逻辑大小是「第一加第二加第三」（副本不算第三）；判定实际内存是「第一加第二」，不算共享引用部分。此外有一个记录「首次越过软上限时的时刻」的字段，初值为零，用来和当前时刻做差；它落回线下的那次检查会被清零。越限断开的总次数记在服务端的统计量里。
+
 ## 机制是什么
+
+
 
 一个不读回复的客户端可以无限期地把服务端内存堆在自己这边。Redis 对此的防线是 `client-obuf-limits` 配置项：它给每类客户端定一组三元组——**硬上限字节数**、**软上限字节数**、**软上限持续秒数**。
 
@@ -25,7 +72,16 @@ refs:
 
 本页只讲这条判定与处置链。回复怎么编码进来是 b02，字节怎么写出去是 b04。
 
+### 为什么分硬上限与带持续时间的软上限
+
+硬上限是对极端情况的立即止损：只要越过就断开，不等待。软上限用于区分「瞬时堆积」与「持续不读」：客户端可能在某一瞬间输出缓冲很大（例如一次拷贝输出缓冲或复制流的突发），但很快被写出去，这时没必要断开它——断开反而让正常客户端掉线。而一个真的不读回复的客户端会持续越界，超过规定秒数就断开。于是用「时间戳 + 连续越界」来区分两种情况，并且只要任何时候落回线下就清零时间戳重新计时。
+
+### 为什么是「逻辑大小」而不是显存用量
+
+输出缓冲里的字节有两类来源：一类是这个客户端独占的字节（静态缓冲里直接拷贝的内容、回复链表里动态分配的块）；另一类是被引用的大字符串——客户端只是记下了对它的引用，字节本身是所有引用者共享的。对普通客户端而言，引用了一堆大字符串也意味着它待发的内容非常多、同样会长期占用这些对象而不能释放，所以判定时把引用内容的字节也算进逻辑大小。副本则不同：它们通常共享全局的复制积压缓冲区（复制流本身就是一大块共享数据），如果把这些共享字节也算进每个副本的缓冲，正常积压就可能误触发断开；因此副本的逻辑大小不计共享字节，并且它们的限额还会被抬到不小于复制的积压缓冲区大小。
+
 ## 怎么实现的
+
 
 **怎么量。** `checkClientOutputBufferLimits` 的第一行是 `unsigned long used_mem = getClientOutputBufferLogicalSize(c);`。
 
@@ -112,25 +168,80 @@ if (soft) {
 
 **退化路径。** 超限的后果只有一种：**断开连接**。没有降级、没有丢弃部分回复、没有把回复转存到别处。客户端必须自己重连，重连后从头开始。异步关闭的客户端带 `CLIENT_CLOSE_ASAP` 标志，真正释放要等到 `beforeSleep` 里的 `freeClientsInAsyncFreeQueue`（见 b01）。
 
+### 判定函数的细节
+
+`checkClientOutputBufferLimits(c)`：`used_mem = getClientOutputBufferLogicalSize(c)`；未认证且 >1024 直接 1；`class = getClientType(c)`，`CLIENT_TYPE_MASTER` 改成 `CLIENT_TYPE_NORMAL`；读 `server.client_obuf_limits[class]` 的 `hard_limit_bytes`、`soft_limit_bytes`。若是副本（`clientTypeIsSlave(c)`）且对应限额非零并小于 `server.repl_backlog_size`，则把该限额临时抬到 `repl_backlog_size`（只用于比较）。然后 `hard = (hard_limit && used_mem >= hard_limit)`，`soft = (soft_limit && used_mem >= soft_limit)`。软的时间判定：`if (soft) { if (obuf_soft_limit_reached_time == 0) { 设时间; soft = 0; } else { elapsed = unixtime - 时间; if (elapsed <= soft_limit_seconds) soft = 0; } } else obuf_soft_limit_reached_time = 0;`。返回 `soft || hard`。
+
+## 一次操作里数据怎么变
+
+
+
+### 一个普通客户端越过软上限后怎样被关掉
+
+配置假设为 normal `0 256kb 60`：没有硬上限，软上限 256 KB，需连续 60 秒。
+
+1. 客户端不断读大值却不读回复，回复被追加到 `c->reply` 链表，`c->reply_bytes` 增长。每追加一段后 `closeClientOnOutputBufferLimitReached(c, 1)` 被调用：先排除无连接、已标记关闭、以及没有待发字节的客户端；再调 `checkClientOutputBufferLimits(c)`。
+2. `used_mem = getClientOutputBufferLogicalSize(c)` ≥ 262144。`soft = 1`、`hard = 0`。第一次：`obuf_soft_limit_reached_time == 0` → 设为 `server.unixtime`（比如 T=1000），并 `soft = 0`——还没到时限，不关。
+3. 之后的每次检查：`elapsed = server.unixtime - 1000`。只要 `elapsed ≤ 60`，`soft` 仍被置 0；如果某一次写出去一部分，`used_mem` 掉到 256 KB 以下，`soft = 0` 走 `else` 分支把 `obuf_soft_limit_reached_time` 清回 0。
+4. 若一直没写出去，到 `elapsed > 60` 的那次检查：`soft` 保持为 1，`checkClientOutputBufferLimits` 返回 1。`closeClientOnOutputBufferLimitReached(c, 1)` 于是调 `freeClientAsync(c)`：置 `CLIENT_CLOSE_ASAP`、把 `c` 加入 `server.clients_to_close`，记一条告警日志并 `stat_client_outbuf_limit_disconnections++`。这一轮 `beforeSleep` 的 `freeClientsInAsyncFreeQueue` 把它真正释放。
+
+### 未认证客户端越过一千字节的那次检查
+
+一条刚建立、还没有认证的连接如果允许执行命令，可能被用来发一些会产生很大输出的操作。检查函数在计算完逻辑大小后先看两件事：这个连接是否处于「必须认证」的状态、它的逻辑输出是否已经超过一千字节。两者同时成立，就直接返回越界。处置函数随后看到它仍有连接且还有待发的字节，也不是已经标记关闭的，于是记录一条告警日志、把越限断开的计数加一，并以异步方式给它打上关闭标记放进待关闭队列。也就是说这条连接上的输出不需要等软上限那几十秒，逻辑大小一越过一千字节就会在写入回复或刷新输出缓冲的某一处被踢掉；这与普通客户端按类别三元组判定的路径是同一个检查函数里的两条分支。
+
+### 硬上限在写入一段回复中途就被触发
+
+假设某个订阅类客户端的硬上限设为三十二兆字节。它因为某个频道持续发消息，回复链表的字节数一路涨到刚好越过三十二兆。触发点在追加一段回复负载之后：追加函数发现当前块放不下、或者新块的占用让逻辑大小超过了硬上限，于是调用处置函数。检查算出逻辑大小不小于硬上限，硬越界标志为真，时间戳完全无关，函数返回越界；处置函数给出告警、计数加一、打上尽快关闭标记并入队。之后这条连接在本轮余下的回复追加里都会被写入闸门挡住，不再接受新字节；下一轮睡前钩子刷新待关闭队列时它被真正释放。整个过程不需要等任何持续时间，越过的那一次检查即为最终判定。
+
+## 边界与常见误解
+
+
+1. **「超过软上限立刻断开」——不是。** 软上限必须连续越界满 `soft_limit_seconds` 秒；期间任何一次检查落回线下都会把起始时间清零重计。
+2. **「输出缓冲大小按还没发出的字节算」——是逻辑大小。** `getClientOutputBufferLogicalSize` = 分配占用 + 普通客户端的共享回复字节；与「实际独占内存」（`getClientOutputBufferMemoryUsage`）是两回事。
+3. **「副本和普通客户端同规则」——不同。** 副本的硬/软上限若非零且小于 `repl-backlog-size`，按 `repl-backlog-size` 处理；副本的逻辑大小也不计共享字节（它们共享全局复制积压缓冲）。
+4. **「未认证客户端与普通客户端同规则」——不同。** `checkClientOutputBufferLimits` 开头：`used_mem > 1024 && authRequired(c)` 直接判越界。
+5. **「关闭一定立即释放」——不一定。** `closeClientOnOutputBufferLimitReached(c, async)` 在 `async=1` 时调 `freeClientAsync`（只打 `CLIENT_CLOSE_ASAP` 标记入队），在 `async=0` 时才调 `freeClient`。
+6. **「这个检查对无连接的假客户端也生效」——不。** 函数第一行 `if (!c->conn) return 0;`；另外已带 `CLIENT_CLOSE_ASAP` 或没有任何待发字节的客户端也直接返回 0。
+
+7. **「软上限计时从超限的那一刻起严格按整数秒对齐」——不是。** 它记录首次发现越界的服务器时间（秒级），之后用当前时间相减；因此计时精度只到秒，且第一次发现发生在哪个时刻取决于检查被调用的时机（写入回复、刷新待写队列等）。
+8. **「禁用某项限制就把它设成一个很小的数」——不是。** 值为零表示该项不启用；若需要限制应设一个正数，而零会被当成「没配置」直接跳过比较。真正有效的下限由未认证连接的一千字节规则与副本的最小阈值来兜。
+
 ## 关键取舍
+
 
 **源码事实：** 软限需要**连续**越界满 `soft_limit_seconds` 才生效，落回线下即清零计时。**源码事实：** 未认证客户端有 1024 字节的硬编码门槛。**源码事实：** 副本的软限与硬限会被抬到不低于 `repl-backlog-size`。**源码事实：** 主库连接按普通客户端的档位判定。**源码事实：** 普通客户端默认**没有**输出缓冲上限（默认三元组全为 0）。**源码事实：** 越界的唯一后果是断开连接；同步关闭只发生在 cron 一处，其余都走异步标记。
 
 **架构推论：** 按客户端类型分档而不是全局统一，根因是三类客户端的输出行为根本不同——普通客户端的输出由客户端自己的读取速度决定，副本与 pubsub 的输出是服务端主动推送、客户端往往不读回复，后者才是真正的内存风险源。**架构推论：** 副本上限被抬到 `repl-backlog-size`，是因为复制链路的语义优先级高于内存上限——宁可多占一点内存，也不能在刚完成部分同步后把副本踢掉。**架构推论：** 越界即断连而不是丢弃后续回复或限流，是因为「丢弃回复」会让客户端把后续字节错当成它期望的数据，协议直接错位，比断连更难恢复。**架构推论：** 把检查放在写入侧（新建缓冲块时）而不是定时轮询，保证了超限内存不会在两次轮询之间无限增长；代价是单个大块在被发现前已经占用了内存。**架构推论：** 未认证客户端的 1KB 门槛把「认证前」的内存占用压到常数级，是用一条硬编码常量换掉一整条配额配置。
 
+### 逻辑字节与实际内存的取舍
+
+限流用「逻辑大小」（对普通客户端把共享回复字节也算进来）：一个普通客户端引用一个很大的字符串对象多次，实际内存只存了一份（对象被共享），但对它断开能释放它对这份对象的引用。而对副本，它本来就读复制积压缓冲区里的共享字节，若把这些也计入就会在正常积压时误判它超限，所以副本不计共享字节、且阈值下限抬到积压缓冲区大小。两种「大小」各有用途：限流看逻辑，内存统计与实际释放看独占。
+
 ## 源码落点
+
 
 | 路径 | 符号 | 作用 |
 |---|---|---|
 | `src/networking.c` | `checkClientOutputBufferLimits` | 按客户端类型判定硬限/软限是否越界，软限需持续满指定秒数 |
 | `src/networking.c` | `closeClientOnOutputBufferLimitReached` | 越界后按 `async` 参数异步或同步关闭客户端，并累加断连统计 |
 
+### 符号与文件对应
+
+- `src/networking.c`：`getClientOutputBufferLogicalSize`、`getClientOutputBufferMemoryUsage`、`getNormalClientPendingReplyBytes`、`getClientType`、`checkClientOutputBufferLimits`、`closeClientOnOutputBufferLimitReached`。
+- `src/server.h`：`clientBufferLimitsConfig`、`server.client_obuf_limits`、`CLIENT_TYPE_NORMAL`/`CLIENT_TYPE_SLAVE`/`CLIENT_TYPE_PUBSUB`/`CLIENT_TYPE_MASTER`、`server.stat_client_outbuf_limit_disconnections`、`client.obuf_soft_limit_reached_time`。
+- `src/config.c`：`client-output-buffer-limit` 配置项解析（三元组进 `client_obuf_limits`）。
+
 ## 参考
+
 
 - [Redis 源码：networking.c](https://github.com/redis/redis/blob/unstable/src/networking.c) —— 输出缓冲上限判定与断连处置的实现。
 - [Redis 源码：config.c](https://github.com/redis/redis/blob/unstable/src/config.c) —— `client-obuf-limits` 的默认值与解析逻辑。
 - [Redis 文档：内存优化](https://redis.io/docs/latest/operate/oss_and_stack/management/optimization/memory-optimization/) —— 客户端输出缓冲占用与 `client-output-buffer-limit` 的说明。
 - [Redis 文档：客户端](https://redis.io/docs/latest/develop/reference/clients/) —— 客户端分类的官方口径。
+
+- [Redis 配置文档：client-output-buffer-limit](https://redis.io/docs/latest/develop/reference/clients/)
+- [Redis 源码：src/networking.c 的 checkClientOutputBufferLimits](https://github.com/redis/redis/blob/unstable/src/networking.c)
+- [Redis 源码：src/config.c 的输出缓冲限制解析](https://github.com/redis/redis/blob/unstable/src/config.c)
 
 ## 与主核 / AI 的关系
 
