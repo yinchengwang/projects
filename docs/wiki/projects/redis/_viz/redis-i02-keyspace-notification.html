@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title># 键空间通知</title>
+<!-- viz: project=redis feature: i02-keyspace-notification
+ source: src/notify.c#notifyKeyspaceEvent
+ kind: flow-chart
+ steps: 2 -->
+<style>*{box-sizing:border-box}body{margin:0;padding:14px;background:#f2f4f7;color:#2c3a46;font:15px/1.57 "Microsoft YaHei",sans-serif}main{max-width:1150px;margin:auto}.tag{color:#577183;font:700 11px Consolas,monospace;letter-spacing:1px}h1{font-size:21px;margin:4px 0 2px}.sub{margin:0 0 8px;color:#647788}.board{background:#fff;border:1px solid #b5c4ce;border-radius:10px;padding:11px;min-height:195px}.board h2{font-size:17px;margin:6px 0 8px;color:#33607c}.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{background:#edf3f7;border:1px solid #c1d0d8;border-radius:6px;padding:9px 11px;min-height:101px}.card b{display:block}.card p{margin:4px 0}.card.act{border:2px solid #ab9661;background:#fff2cb}.foot{margin-top:7px;background:#eff1f5;border-left:4px solid #77869b;padding:8px 12px;min-height:66px}.ctrl{display:flex;align-items:center;gap:7px;margin-top:7px}button{font:inherit;border:1px solid #9ab1be;background:#fff;color:#3a6179;border-radius:6px;padding:4px 12px}button.primary{background:#3e6480;color:#fff}button:disabled{opacity:.4}.num{font:12px Consolas,monospace;margin-left:auto}#more{margin-top:7px;background:#f2eef5;border-left:4px solid #8b7bb0;padding:6px 10px;min-height:44px}.kv{font:13px Consolas,monospace;background:#f6f8fa;border:1px solid #d5dfe6;border-radius:6px;padding:6px 10px;margin:6px 0}
+@media(max-width:688px){.cards{grid-template-columns:1fr}}
+</style></head>
+<body><main>
+<div class="tag">REDIS / 事件与生命周期</div>
+<h1># 键空间通知</h1>
+<p class="sub">单入口 notifyKeyspaceEvent 的判定链：先 module 分发、再看 notify-keyspace-events 位图与订阅者，K/E 两级键级频道与 S/T/I/V 四级子键频道（长度前缀载荷、分隔符消歧）如何拼出并交给 pubsubPublishMessage</p>
+<section class="board" id="board"><h2 id="stepTitle"></h2><div id="cards" class="cards"></div><div id="mid" class="kv"></div><div id="foot" class="foot"></div><div id="more"></div></section>
+<div class="ctrl"><button id="prev" type="button">上一步</button><button id="next" type="button" class="primary">下一步</button><span class="num" id="num"></span></div>
+<script>
+var views=[{"t": "1. 键空间通知：把键事件发成 Pub/Sub 消息", "c": ["唯一入口 `notifyKeyspaceEvent(type, event, key, dbid)`：把「某库某键发生了某类事件」翻译成 Pub/Sub 频道名与消息体，返回 void——投递结果丢弃，语义与 Pub/Sub 一样是 at-most-once。", "依赖三样东西：一张事件类位图 `server.notify_keyspace_events`（`NOTIFY_KEYSPACE`=1<<0 … `NOTIFY_ARRAY`=1<<23，`ENABLE_GCRA` 时再加 `NOTIFY_RATE_LIMIT`=1<<24）；两类频道命名（`__keyspace@<db>__:<key>` 载荷是事件名，`__keyevent@<db>__:<event>` 载荷是键名）；一套配置字符到标志的映射。", "函数顺序：断言键是 sds 编码 → **先** `moduleNotifyKeyspaceEvent`（绕过配置，按模块自己的掩码过滤）→ `!(notify_keyspace_events & type)` 直接返回 → 既无模式订阅也无频道订阅就返回 → 造 `eventobj`、把 dbid 转成 `buf` → `K` 级频道 → `E` 级频道 → 释放 `eventobj`。", "投递全部委托 `pubsubPublishMessage(chanobj, payload, 0)`，第三参固定 0 走全局频道类型（非分片），因此能被 `PSUBSCRIBE '__key*__:*'` 一类的模式订阅命中。", "本页只讲通知的产生与投递；Pub/Sub 的订阅表与模式匹配是 j02 页，模块 API 是 j05。"], "mid": "写命令（SET/HSET/EXPIRE…）→ notifyKeyspaceEvent(type,event,key,dbid) → moduleNotifyKeyspaceEvent → 配置位图判断 → 有无订阅者 → 拼频道名 → pubsubPublishMessage → 订阅者收到", "foot": "一个 `int` 位图既选事件类又选投递形态（K/E/S/T/I/V），事件来了才拼字符串", "n": "src/notify.c#notifyKeyspaceEventImpl（144）/ #notifyKeyspaceEvent（278）/ src/server.h NOTIFY_*"}, {"t": "2. 频道形态：K/E 键级两级 + S/T/I/V 子键级四级", "c": ["`K`（`NOTIFY_KEYSPACE`）：频道 `__keyspace@<db>__:<key>`（前缀 11 字节 + 库号 + `\"__:\"` 3 字节 + 键名），消息体是**事件名**。", "`E`（`NOTIFY_KEYEVENT`）：频道 `__keyevent@<db>__:<event>`，消息体是**键对象本身**（`pubsubPublishMessage(chanobj, key, 0)`）。", "`S`（`NOTIFY_SUBKEYSPACE`）：频道 `__subkeyspace@<db>__:<key>`（前缀 14 字节），载荷 `事件名|子键载荷`；事件名含 `|` 就整级跳过。", "`T`（`NOTIFY_SUBKEYEVENT`）：频道 `__subkeyevent@<db>__:<event>`，载荷 `键长:键名|子键载荷`。", "`I`（`NOTIFY_SUBKEYSPACEITEM`）：对 `subkeys` 数组逐个循环，频道 `__subkeyspaceitem@<db>__:<key>\\n<subkey>`（前缀 18 字节），载荷是 `eventobj`；键名含 `\\n` 就整级跳过。", "`V`（`NOTIFY_SUBKEYSPACEEVENT`）：频道 `__subkeyspaceevent@<db>__:<event>|<key>`（前缀 19 字节），载荷只有子键载荷；事件名含 `|` 就跳过。", "子键载荷格式 `<len>:<subkey>[,<len>:<subkey>...]`（`catSubkeysPayload`），长度用 `ll2string` 十进制；`I` 级每个子键发一条消息，其余三级每个键一条。"], "mid": "server.notify_keyspace_events ｜ K=1<<0 E=1<<1 S=1<<2 T=1<<3 I=1<<4 V=1<<5 … ｜ 同级再按事件类位（g/$/l/s/h/z/e/t/m/d/b/a/n/o/c/r）判断", "foot": "「符号名 ≠ 语义」：I 的载荷是事件、V 的载荷是子键，只有 S 与 T 把子键放进载荷", "n": "src/notify.c 171-271 四级子键频道 / 102 catSubkeysPayload"}];
+
+var i=0;
+function draw(){
+ var v=views[i];
+ document.getElementById('stepTitle').textContent=v.t;
+ var cards=document.getElementById('cards');cards.innerHTML='';
+ for(var k=0;k<v.c.length;k++){var d=document.createElement('div');d.className='card'+(k===i?' act':'');d.innerHTML='<b>'+(k+1)+'</b><p>'+v.c[k]+'</p>';cards.appendChild(d);}
+ document.getElementById('mid').innerHTML=v.mid;
+ document.getElementById('foot').innerHTML=v.foot;
+ document.getElementById('more').innerHTML=v.n;
+ document.getElementById('num').textContent=(i+1)+' / '+views.length;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===views.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i=i-1;draw();}});
+document.getElementById('next').addEventListener('click',function(){if(i<views.length-1){i=i+1;draw();}});
+draw();
+</script></body></html>
