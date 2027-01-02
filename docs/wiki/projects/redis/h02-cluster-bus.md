@@ -2,7 +2,7 @@
 project: redis
 feature: cluster-bus
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/cluster_legacy.c
     symbols: [clusterInit, clusterProcessPacket]
@@ -10,9 +10,38 @@ refs:
 
 # 集群总线与槽位
 
+<figure class="wiki-viz" data-viz="redis-h02-cluster-bus" data-kind="flow-chart" data-title="# 集群总线与槽位"></figure>
+
 ## 一句话职责
 
 集群总线是 Redis Cluster 节点之间专用的第二条 TCP 通道，`clusterInit` 负责把这条通道所需的本地状态、配置与前置校验装配起来，`clusterProcessPacket` 负责把收到的一帧总线报文翻译成对本地节点表与槽位表的修改。
+
+## 先讲个场景
+
+假设三个主节点 A、B、C 组成集群。A 的 `clusterProcessPacket` 收到 B 发来的一帧 `PING`：头部 `sender` 是 B 的 40 字节节点名，`myslots` 是 B 认为「自己（或它主节点）持有」的 16384 位位图，`configEpoch` 是 B 的版本号，尾部跟着 `count` 条 gossip 条目，每条记着某个节点（可能是 C，也可能是 D）最近一次被 B 看到时的 ping/pong 时间、地址与标志位。A 先做一轮纯格式校验（签名、版本、`totlen` 与按类型算出的期望长度是否相等、扩展段是否 8 字节对齐、`myip` 是否合法），然后按 `sender` 找到节点对象，刷新它的 `data_received`、把本节点的 `currentEpoch` 抬到不小于收到的值、更新 B 的 `configEpoch` 与 `repl_offset`，再走类型分支：PING 要回 PONG，gossip 段要逐条处理失败报告与存活时间，最后比较 B 公告的槽位位图与 A 记录的 B 的槽位位图是否一致，不一致就调 `clusterUpdateSlotsConfigWith` 改本地槽位表。
+
+同一帧里还可能夹着「B 认为 C 已经 PFAIL」的 gossip 条目：A 把它记成一条 `fail_reports`（只有发送方是主节点时才记），积累到多数派就 `markNodeAsFailingIfNeeded` 把 C 标 FAIL。一条报文的处理，于是同时改了三样东西：发送方的存活时间、节点表里的失败报告、以及（当槽位声明变化时）槽位归属表。整个函数是单线程的、一次只处理一帧，所以它可以在改到一半时通过 `clusterDoBeforeSleep` 把「保存配置、更新集群状态、尽快处理故障转移」这类后续动作推迟到本次事件循环之后统一做。
+
+## 数据结构长什么样
+
+### 一条总线连接：`clusterLink`
+
+每个对端节点在本地对应一个 `clusterLink`：`conn`（底层 `connection`）、`send_msg_queue`（`list`，待发报文队列）、`head_msg_send_offset`（队首报文已发出多少字节）、`rcvbuf`/`rcvbuf_len`/`rcvbuf_alloc`（接收缓冲：存一整帧正在拼装的字节，初始 `RCVBUF_INIT_LEN`，按需翻倍或加 1MB）、`node`（这条连接对应哪个 `clusterNode`，入站连接建立时还不知道所以可能是 NULL）、`inbound`（1 表示这是对端连进来的）。一条报文在发送侧是一个 `clusterMsgSendBlock`（引用计数 + 一块连续内存，头部 `totlen` 为 0 表示已发送完毕的哨兵块），挂进 `send_msg_queue`；`clusterSendMessage` 在队列为空且报文非空时用 `connSetWriteHandlerWithBarrier` 装上写事件。
+
+### 节点与状态：`clusterNode` 与 `clusterState`
+
+节点对象里与总线有关的字段：`name[40]`（SHA1 级十六进制名）、`shard_id[40]`、`flags`（`CLUSTER_NODE_MASTER` 1、`SLAVE` 2、`PFAIL`、`FAIL`、`HANDSHAKE`、`MEET`、`NOADDR`、`NOFAILOVER`、`EXTENSIONS_SUPPORTED` 等位）、`configEpoch`、`slots[2048]` 位图（本地这一侧记录的「该节点持有的槽位」）、`slaveof` 指针与 `slaves` 数组、`ping_sent`/`pong_received`/`data_received`/`fail_time`/`repl_offset`/`repl_offset_time`、`ip`/`tcp_port`/`tls_port`/`cport`、`link` 与 `inbound_link`、`fail_reports` 列表。它还有 `last_in_ping_gossip`：记下这个节点最近一次被塞进哪个 PING 的 gossip 段（避免同一轮里重复被选）。`clusterState` 把节点表 `nodes`（dict，名 → `clusterNode*`）、分片表 `shards`、黑名单 `nodes_black_list`、16384 个槽的多张表（`slots[]` 属主、`migrating_slots_to[]`、`importing_slots_from[]`）与 `myself`、`currentEpoch`、`size`、`state`（`CLUSTER_OK`/`FAIL`）放在一起。
+
+### 一帧报文的两种「方向」
+
+`clusterMsg` 的 `sender` 与 `slaveof` 是**身份**字段，而 `clusterNode` 的 `slaveof` 是**指针**；接收方拿 `sender` 去 `nodes` 表里查（`clusterLookupNode`），查不到再看是不是入站连接（`getNodeFromLinkAndMsg`）：入站 link 在创建时不知道对端是谁，所以第一次在 link 上收到某节点的报文时要把「sender 节点 → 这条入站 link」绑定起来。`myslots` 与本地 `clusterNode->slots` 是同一种 2048 字节位图，接收方用它们做 `memcmp` 判断「这个节点的槽位声明变没变」（`dirty_slots`），变了才去 `clusterUpdateSlotsConfigWith`。
+### 握手与节点加入的中间态
+
+一个节点刚认识对端时，本地先创建一个 `CLUSTER_NODE_HANDSHAKE`（出站时还带 `CLUSTER_NODE_MEET`）的占位节点，名字是随机的、地址也是随机值——源码注释解释为什么要这样：`clusterStartHandshake` 不能直接拿对端通告的 IP/端口建节点，因为那边的端口可能被另一个集群复用，贸然握手会误加入别的集群；真正的名字与地址要等 PONG 回来才知道。占位节点身上挂一条出站 `clusterLink`，`link->node` 指向它。等 PONG 到达、`hdr->sender` 与占位名不同时，会 `clusterRenameNode` 把占位改名为真正的 40 字节节点名、去掉 HANDSHAKE 标记、按对端公告的 flags 设置主从身份。入站连接是另一侧：`clusterAcceptHandler` 接受连接后建的 `clusterLink` 还不知道对端是谁，`node` 为 NULL、`inbound = 1`，直到这条连接上第一帧报文的 `sender` 被查出来或由 `getNodeFromLinkAndMsg` 补齐绑定。这套「占位 → 改名 → 绑定」的流程使得节点表与连接表不必同时知道对方的真名。
+
+### 两套时间的含义
+
+`clusterNode` 上有三组与时间有关的字段：`ping_sent`（我上次发 PING 的时刻，用来判断要不要重发或超时）、`pong_received`（上次收到 PONG 的时刻，用来刷新「对方活着」的视图）、`data_received`（最近一次从这条 link 收到任何合法报文的时刻，用于心跳判活——源码注释说否则一个因为 Pub/Sub 在总线上大量发数据的节点会被误判超时）。另外 `fail_time` 是 FAIL 被设上的时刻、`repl_offset_time` 是最近一次收到对方复制偏移的时刻，后者给「选票排序」用：副本按自己的复制偏移估算主节点落后多少。
 
 ## 机制是什么
 
@@ -23,6 +52,12 @@ refs:
 槽位模型是固定的 16384 个槽（`CLUSTER_SLOTS`，定义在 `src/cluster.h`），每个槽归属一个主节点，归属关系靠 `(节点, configEpoch)` 二元组仲裁：`configEpoch` 更大的节点说了算，相等则触发冲突处理。
 
 `clusterInit` 做的是**状态与前置条件**的装配，不监听端口；真正的 `connListen` 与 accept handler 注册在 `clusterInitLast` 里，它由 `src/server.c` 的 `main()` 在 `initServer()` 之后单独调用。
+### 几个变体：PONG / FAIL / UPDATE / 投票
+
+- **PONG**：记住 `pong_received`，把 `ping_sent` 清 0；若此前判了 PFAIL 就清掉；若已 FAIL 则 `clearNodeFailureIfNeeded` 尝试撤销。PONG 与 PING/MEET 共用「配置信息处理」那段：出站 link 的握手收尾、ID 不匹配就把节点打 NOADDR 并释放 link、复制 `NOFAILOVER` 标志、地址更新、角色切换检测（主转从、副本换主、子副本自愈）、槽位归属比对、给陈旧配置的发送方回 UPDATE、configEpoch 冲突处理。
+- **FAIL**：收到即给被报告节点打 FAIL、记 `fail_time`、清 PFAIL；sender 未知则忽略（日志「忽略来自未知节点的 FAIL 消息」）。它是 gossip 失败报告达到多数派之后的广播结果，不是失败检测本身。
+- **投票**：`FAILOVER_AUTH_REQUEST` 交给 `clusterSendFailoverAuthIfNeeded(sender, hdr)` 决定发不发 `FAILOVER_AUTH_ACK`；收到 ACK 时只有 sender 是持有非零槽位的主、且发送方 `currentEpoch` 不小于本次选举的 epoch 才 `failover_auth_count++`，并置 `CLUSTER_TODO_HANDLE_FAILOVER`。每个节点对每个 epoch 只投一票（`lastVoteEpoch`）。
+- **MFSTART**：手动故障转移由副本向主节点发 MFSTART；主节点校验「我是主且 sender 是我的副本」，取消正在进行的 ASM 任务、`resetManualFailover()`、`mf_end = now + CLUSTER_MF_TIMEOUT`、`mf_slave = sender`，并 `pauseActions(PAUSE_DURING_FAILOVER, ...)` 暂停客户端写，最后回一条 PING——这条 PING 带着主节点在暂停时刻的复制偏移（`CLUSTERMSG_FLAG0_PAUSED`），副本拿到后把 `mf_can_start` 置 1，尽快接管。
 
 ## 怎么实现的
 
@@ -133,9 +168,44 @@ refs:
 
 **入站端**是 `clusterAcceptHandler`：单次调用最多接受 `MAX_CLUSTER_ACCEPTS_PER_CALL`（源码里定义为 1000）个连接；服务端正在载入数据且本机不是副本时直接不接，源码注释给的理由是「UPDATE 消息可能与数据库内容发生交互」。每条连接都用 `TLS_CLIENT_AUTH_YES` 且 `is_cluster_bus = 1` 的 TLS 接受配置，开了 `TCP_NODELAY`，并把 keepalive 设为 `cluster_node_timeout / 1000 * 2`（`cluster-node-timeout` 在 `src/config.c` 里默认 15000 毫秒）。源码注释还写明：当配置了 `tls-expected-peer-name` 时，会在 TLS 握手完成前校验对端证书的 SAN/CN——注释说这是「堵上集群总线的节点 ID 冒充向量：一张能链到 CA 但缺少集群身份的证书（例如共享 CA 下的兄弟证书）无法打开总线连接并注入伪造消息」。
 
+## 一次操作里数据怎么变
+
+### 一帧 PING 的旅程（B → A）
+
+假设 A 的 `clusterProcessPacket` 刚读完一帧来自 B 的 PING，`count = 2`（两条 gossip），`flags` 里没有扩展位。先把头部按网络序解出来：`totlen`、`type`、`currentEpoch`、`configEpoch`、`offset` 各用 `ntohl`/`ntohs`/`ntohu64`。`explen = sizeof(clusterMsg) - sizeof(union clusterMsgData) + sizeof(clusterMsgDataGossip) * 2`，`totlen` 不等于它就直接丢包返回 1。校验通过后 `getNodeFromLinkAndMsg` 拿到 B 的 `clusterNode`；A 的 `data_received` 更新为 `now`；B 的 `configEpoch` 比 A 记的大，就改成本地视图并 `clusterDoBeforeSleep(CLUSTER_TODO_SAVE_CONFIG|CLUSTER_TODO_FSYNC_CONFIG)`；`sender->repl_offset` 与 `repl_offset_time` 也刷新一遍。接着走 PING 分支：如果 A 自己还没有 IP 或者这帧是 MEET，就用 `connAddrSockName` 从 socket 反推自己的地址。最后 `clusterSendPing(link, CLUSTERMSG_TYPE_PONG)` 回一帧 PONG，PONG 的 gossip 段是 A 视角的抽样。若 B 同帧还带了扩展段，`clusterProcessPingExtensions` 会把 hostname、shard_id 之类记到 B 的节点对象上。
+
+### gossip 里的「C 可能挂了」
+
+同一帧 gossip 段的第二条写着 C 的标志位里带 `CLUSTER_NODE_PFAIL`。A 的 `clusterProcessGossipSection` 先 `verifyGossipSectionNodeIds` 过一遍节点名，然后看发送方 B 是不是主：是，则调 `clusterNodeAddFailureReport(node, sender)`，把 B 记进 C 的 `fail_reports`；如果此时报告数满足多数派，`markNodeAsFailingIfNeeded(C)` 会把 C 标成 `CLUSTER_NODE_FAIL`、记 `fail_time`、清掉 PFAIL，并向所有节点 `clusterBroadcastMessage` 广播一条 `FAIL`。若这条 gossip 里 C 的标志是「活着的」，并且 A 自己没有在等 C 的 PONG、也没有任何失败报告，A 就用 gossip 里的 `pong_received` 刷新 C 的时间戳，但要求这个时间「比我方视图更新、且不落后我方的时钟超过 500 毫秒」。
+
+### 一帧 UPDATE 改槽位
+
+某节点发来 `UPDATE`，`hdr->data.update.nodecfg.nodename` 是被报告节点、`configEpoch` 是它声称的新版本、`slots` 是新位图。若被报告节点在当前视图里是副本，先 `clusterSetNodeAsMaster(n)`；若新 `configEpoch` 不比本地记录的大，直接返回（没有新信息）。否则更新 epoch、置 `CLUSTER_TODO_SAVE_CONFIG|CLUSTER_TODO_FSYNC_CONFIG`，再带着新位图调 `clusterUpdateSlotsConfigWith(n, reportedConfigEpoch, hdr->data.update.nodecfg.slots)`：逐槽比「当前属主的 configEpoch 是否小于新值」，小于就把槽改绑给 n 并置 `CLUSTER_TODO_SAVE_CONFIG|UPDATE_STATE|FSYNC_CONFIG`；若某槽原本归我且槽里还有键，记进 `dirty_slots` 列表——这些键在故障转移或手动重配后可能变成「已经不归我的槽里的键」，需要在后续流程里被清掉（`clusterUpdateSlotsConfigWith` 的注释专门说明了这一点）。
+### 一次 MEET 的入群过程
+
+新节点 N 执行 `CLUSTER MEET <ip> <port>` 后，在本地调 `clusterStartHandshake(ip, port, cport)`：先校验 IP 能被 `inet_pton` 解析、端口在 1–65535 之内、`clusterHandshakeInProgress` 确认没有重复握手，然后 `createClusterNode(NULL, CLUSTER_NODE_HANDSHAKE|CLUSTER_NODE_MEET)` 建一个随机名的占位节点，挂一条出站 link；连接建立后 `clusterLinkConnectHandler` 立刻注册读处理器并**马上发一条 MEET**（因为节点带 MEET 标记）。对端收到 MEET：`totlen == explen` 等校验通过后，若 sender 还不认识就 `nodeIp2String` 取 IP 建一个 `CLUSTER_NODE_HANDSHAKE` 的节点加入节点表，同时处理 gossip，然后回 PONG。N 收到 PONG 时发现 `hdr->sender` 与占位名不同，`clusterRenameNode` 换成对端的真名、去掉 HANDSHAKE 标记、按 flags 设好主从，握手完成。随后双方各自带着 gossip 段的 PING/PONG 定期交换，节点表靠抽样逐步补全；槽位归属则要等主节点自己在报文里公告 `myslots` 后被对端用 `clusterUpdateSlotsConfigWith` 接纳。
+
+## 边界与常见误解
+
+1. **「集群总线就是客户端端口」——不是。** 总线是独立端口，默认 `port + 10000`（`CLUSTER_PORT_INCR`）；`clusterInit` 会在数据端口大于 55535 时直接退出，因为加 10000 越界。
+2. **「总线报文是文本的 RESP」——是二进制帧。** 以 4 字节签名 `RCmb` 开头，后跟长度与字段，读端按 `totlen` 自描述收帧，而不是按 `\r\n` 分隔。
+3. **「报文长度不合就尝试解析」——先做 `totlen == explen` 的严格校验。** PING/PONG/MEET 的期望长度还要加上 `count × sizeof(clusterMsgDataGossip)`；扩展段还要每条对齐到 8 字节，不对齐直接返回 1 丢包。
+4. **「槽位归谁是多数投票决定的」——不是。** 归属看 `(节点, configEpoch)`：configEpoch 大的胜；`clusterUpdateSlotsConfigWith` 只在「槽未分配 或 当前属主的 configEpoch 小于发送方的」时才改绑。多数派投票用于故障转移的投票（`FAILOVER_AUTH_ACK` 计票），是另一条路径。
+5. **「sender 不再声明某个槽位就立刻解绑」——不。** 只把该槽在 `owner_not_claiming_slot` 里置位，保留旧属主，避免立刻造成「槽位无主」的硬错误；源码注释说这只会多几次重定向而不会报错。
+6. **「gossip 是全量广播」——是抽样。** `clusterSendPing` 里 `wanted = floor(节点数/10)`，不足 3 补到 3；所有 PFAIL 节点另外全部追加进去以加速 PFAIL → FAIL 的传播。源码注释给出了「1/10 能在 2×node_timeout 的失败报告有效期里拿到约 80% 节点报告」的推导。
+7. **「任何节点的 gossip 都能加新节点」——不是。** 只有发送方是**已知节点**、条目不带 NOADDR、且节点不在黑名单里，才会 `createClusterNode` 并加入节点表与分片表；原因是 IP/端口可能被另一个集群复用，不能贸然握手。
+8. **「副本发的报文里 myslots 是空的」——不是。** 副本发报文时 `myslots` 填的是它主节点的槽位位图，同时 `slaveof` 字段写明主节点是谁，接收方据此知道真正持有槽位的是谁（`clusterBuildMessageHdr` 的 `master` 变量）。
+9. **「总线处理是可并发的」——单线程串行。** 每次只被 `clusterReadHandler` 调一帧；函数内不会递归进新的报文处理（`clusterSendMessage` 只是把消息块放进 `send_msg_queue` 入队，不发 socket）。后续动作通过 `clusterDoBeforeSleep` 推迟到事件循环之后。
+10. **「pong_received 一定是本机的时钟」——不一定。** 已知节点活着时，gossip 里的 `pong_received` 若比我方视图新且不超出我方时钟 500 毫秒，会直接用来刷新对方的时间戳。
+11. **「未知报文类型会被当作错误」——未知类型按 `explen = totlen` 视作格式正确。** 注释：不知道这个包，就假定它格式完好。
+
 ## 关键取舍
 
 **源码事实：** 总线是**独立端口**而不是复用客户端端口，代价是多占一个监听端口与一个连接，收益是集群内部流量与客户端流量在 TCP 层就分开，不会互相拖累。**源码事实：** 槽位数固定为 16384 且每槽一位，用固定位图而不是动态表，换来的是「用位图比对判断归属是否变化」这种 O(16384/8) 的廉价操作。**源码事实：** 仲裁用的是 `(节点, configEpoch)` 而不是共识协议：每个主节点自己递增 configEpoch，谁大谁说了算；相等时靠 `clusterHandleConfigEpochCollision` 处理冲突。**源码事实：** gossip 是**概率性**的：每个包只带约 1/10 节点的条目，其余靠多次交换补齐。**源码事实：** 对「sender 不再声明某个槽位」这类不确定状态，Redis 选择**不立即解绑**而是标记 `owner_not_claiming_slot`。**源码事实：** 报文处理里对长度、扩展对齐、字符串终止符、IP 合法性都有显式检查，且长度检查用加法溢出判断。
+
+**架构推论：** 用 configEpoch 的大小关系代替 Paxos/Raft 这类共识协议，让 Redis Cluster 的故障转移能在几秒内完成，代价是它**不是**强一致：网络分区两侧可能同时出现两个自称拥有同一批槽的主节点（split-brain），Redis 用「客户端收到 MOVED 后重定向」和「多数派授权投票」来收敛，而不是靠共识本身保证唯一。**架构推论：** gossip 用概率抽样而非全量广播，把总线带宽从 O(N²) 压到 O(N×N/10)；代价是失败报告的传播有延迟，源码注释里 80% 的推导正是为了让这个延迟仍在法定多数的判定窗口内。**架构推论：** 保留旧槽位归属而不是立即解绑，是把「一致性问题」换成了「可用性问题」——客户端可能收到指向已降级节点的重定向，但不会收到「槽位无主」这种硬错误。**架构推论：** 总线报文处理是单线程串行的，意味着一个节点在同一时刻只能处理一帧报文；Redis 因此刻意把 gossip 段做小，代价是节点数很大时新节点的发现会变慢。
+
+**源码事实：** 总线是**独立端口**而不是复用客户端端口，代价是多占一个监听端口与一条连接，收益是集群内部流量与客户端流量在 TCP 层就分开。**源码事实：** 槽位数固定 16384 且每槽一位（2048 字节位图），换来的是「用位图 `memcmp` 判断归属是否变化」这种 O(2048) 的廉价操作。**源码事实：** 仲裁用的是 `(节点, configEpoch)` 而不是共识协议：每个主节点自己递增 configEpoch，谁大谁说了算；相等时靠 `clusterHandleConfigEpochCollision` 处理冲突。**源码事实：** gossip 是**概率性**的：每个包只带约 1/10 个节点的条目，其余靠多次交换补齐。**源码事实：** 对「sender 不再声明某个槽位」这类不确定状态，Redis 选择**不立即解绑**而是标记 `owner_not_claiming_slot`。**源码事实：** 报文处理里对长度、扩展对齐、字符串终止符、IP 合法性都有显式检查，长度检查用加法溢出判断（`ch_len > UINT32_MAX - explen`）。
 
 **架构推论：** 用 configEpoch 的大小关系代替 Paxos/Raft 这类共识协议，让 Redis Cluster 的故障转移能在几秒内完成，代价是它**不是**强一致：网络分区两侧可能同时出现两个自称拥有同一批槽的主节点（split-brain），Redis 用「客户端收到 MOVED 后重定向」和「多数派授权投票」来收敛，而不是靠共识本身保证唯一。**架构推论：** gossip 用概率抽样而非全量广播，把总线带宽从 O(N²) 压到 O(N×N/10)；代价是失败报告的传播有延迟，源码注释里 80% 的推导正是为了让这个延迟仍在法定多数的判定窗口内。**架构推论：** 保留旧槽位归属而不是立即解绑，是把「一致性问题」换成了「可用性问题」——客户端可能收到指向已降级节点的重定向，但不会收到「槽位无主」这种硬错误。**架构推论：** 总线报文处理是单线程串行的，意味着一个节点在同一时刻只能处理一帧报文；Redis 因此刻意把 gossip 段做小，代价是节点数很大时新节点的发现会变慢。
 
@@ -145,6 +215,12 @@ refs:
 |---|---|---|
 | `src/cluster_legacy.c` | `clusterInit` | 集群状态的装配：建表、清槽位、独占 nodes.conf、载入或新建配置、端口与绑定地址校验、生成内部密钥 |
 | `src/cluster_legacy.c` | `clusterProcessPacket` | 单帧总线报文的完整处理：长度与扩展校验、发送方定位、epoch 同步、按类型分派、槽位与角色更新 |
+| `src/cluster_legacy.c` | `clusterReadHandler` | 从 socket 读满一帧：先 8 字节取 `totlen`，再补足，交给 `clusterProcessPacket`；按返回值决定重置缓冲还是放弃 link |
+| `src/cluster_legacy.c` | `clusterAcceptHandler` / `clusterStartHandshake` / `clusterLinkConnectHandler` | 入站接受连接（限流、TLS 校验、keepalive）与出站握手的占位节点；连接建立后立刻发 PING/MEET |
+| `src/cluster_legacy.c` | `clusterSendPing` / `clusterSendMessage` / `clusterBroadcastMessage` | 发送侧：组装 PING/PONG、按 1/10 抽查 gossip 并追加全部 PFAIL 节点、入队或广播 |
+| `src/cluster_legacy.c` | `clusterBuildMessageHdr` / `clusterSetGossipEntry` | 填报文头（签名、epoch、槽位位图、端口、PTLS 端口、复制偏移）与 gossip 条目 |
+| `src/cluster_legacy.c` | `clusterUpdateSlotsConfigWith` / `clusterProcessGossipSection` / `clusterProcessPingExtensions` | 槽位仲裁、gossip 失败报告与扩展段处理 |
+| `src/cluster_legacy.h` | `clusterMsg` / `clusterLink` / `_clusterNode` | 报文头与连接、节点的结构定义 |
 
 ## 参考
 
@@ -152,9 +228,12 @@ refs:
 - [Redis 文档：集群规范](https://redis.io/docs/latest/operate/oss_and_stack/reference/cluster-spec/)
 - [Redis 文档：Redis Cluster](https://redis.io/docs/latest/operate/oss_and_stack/management/scaling/)
 - [Redis 命令：CLUSTER](https://redis.io/docs/latest/commands/cluster/)
+- [Redis 文档：集群规范（Fault Tolerance 章节）](https://redis.io/docs/latest/operate/oss_and_stack/reference/cluster-spec/)
 
 ## 与主核 / AI 的关系
 
 集群总线的核心机制是「**用单调递增的版本号代替共识协议**」：主核若做多副本协调，同样面对「谁说了算」的问题。Redis 的答案是 configEpoch——谁的版本号大谁赢，冲突时再走一次多数派授权投票。这套做法实现简单、收敛快，但只在「少数派节点最终会重新加入」的前提下成立。主核是多写者引擎且没有单一写节点，无法直接套用「槽位归属 + 版本号」这套模型；若主核需要跨节点的写入协调，更可能需要显式的租约或共识层，而不是靠版本号大小关系。
 
 AI 侧若把 Redis Cluster 当向量检索的横向扩展单元，要特别注意一点：**集群总线里的槽位归属表与真实数据分布是两套东西**。槽位只决定「键归谁管」，不保证「语义相近的向量落在同一个节点」——Redis Cluster 的哈希分片对向量检索毫无帮助。因此若要做向量检索的集群化，正确的做法是自己维护「向量 → 节点」的路由表，让检索请求直接打到持有目标向量的节点，而不是依赖 `MOVED` 重定向；后者会退化成逐节点重试，延迟与召回率都不可控。
+
+对 AI 侧还要多一层：集群总线的槽位只按哈希分配键，**不按语义**；若把向量检索做成集群，路由表要自己维护（见前文），并且每个节点的槽位归属变化会通过 `MOVED` 让客户端重试——重试放大可能是集群规模乘以单次查询的延迟，这是把 Redis Cluster 当向量缓存时最容易忽略的成本。
