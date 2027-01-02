@@ -2,7 +2,7 @@
 project: redis
 feature: rdb-snapshot
 page_type: feature
-schema_version: 1
+schema_version: 2
 refs:
   - path: src/rdb.c
     symbols: [rdbSave, rdbLoad]
@@ -10,11 +10,61 @@ refs:
 
 # RDB 快照格式与落盘
 
+<figure class="wiki-viz" data-viz="redis-g01-rdb-snapshot" data-kind="flow-chart" data-title="# RDB 快照格式与落盘"></figure>
+
 ## 一句话职责
 
 `rdbSave` 把整个数据集在某一时刻序列化成一份自描述的二进制快照并原子地替换到磁盘上，`rdbLoad` 把这样一份快照读回内存、还原成数据集。
 
+## 先讲个场景
+
+一次 `BGSAVE`：父进程 `redisFork(CHILD_TYPE_RDB)`，子进程拿到一份写时复制的内存视图，在 `rdbSave` 里先 `startSaving`，再把数据写到 `temp-<pid>.rdb`：开头 `REDIS0017` 九个字节，接着几条 AUX（`redis-ver`、`redis-bits`、`ctime`、`used-mem`），`SELECTDB 0` 与 `RESIZEDB` 两个数字，然后逐键写「类型字节 + 键 + 值」——一个字符串键就是类型字节 `0` 加整数编码或长度加字节；一个 10 万成员的有序集合写 `RDB_TYPE_ZSET_2`，元素数之后从**大到小**逐个写成员与 8 字节二进制 double 分值。全部写完写 `EOF`（`255`）与 8 字节 CRC64，`fflush`/`fsync`/`fclose` 之后 `rename` 覆盖目标文件、`fsync` 目录，父进程收到子进程退出码后 `server.dirty = 0`、`lastsave = now`。
+
+读回来的路径正好相反，逐字节把 opcode 流解回去：读到 `SELECTDB` 切库、`RESIZEDB` 拿到键数与过期数（稍后 `dbExpand`）、`AUX` 里 `redis-ver`/`ctime`/`used-mem` 只打日志或记下来的元信息；遇到一个键就先把属性 opcode（`EXPIRETIME_MS`、`IDLE`、`FREQ`）累积成「给下一个键用的修饰」，再读类型字节决定是整数特殊编码、LZF 压缩还是原始字节；全部键读完读到 `EOF`，再用 `rdbLoadLen` 那样的大端 8 字节读 CRC64，跟 `rdb->cksum` 对比。如果这份快照的 `ZSET_2` 在内存里读回来是个大的有序集合，写盘时是 B+ 树逐成员写，读回后按阈值收敛成 btree；读回一个小的 listpack 则整块还原。
+
+## 数据结构长什么样
+
+### 文件的三层结构
+
+```
+[9 字节]  REDIS0017
+[AUX]     opcode 250 + 两个字符串（redis-ver / redis-bits / ctime / used-mem / aof-base ...）
+...
+[SELECTDB]  opcode 254 + 库号（rdbSaveLen 长度编码）
+[RESIZEDB]  opcode 251 + 键数 + 过期键数（两个长度）
+  [键1]    [可选 EXPIRETIME_MS 252 + 毫秒] [可选 IDLE 248 + 秒] [可选 FREQ 249 + 1 字节] [可选 KEY_NOEVICT 241] [TYPE][KEY][VALUE]
+  [键2]    ...
+...
+[EOF]       opcode 255
+[8 字节]    CRC64（校验关闭时写 0）
+```
+
+`TYPE` 是一个字节：对象类型在 0..；控制指令在 241..255（`KEY_NOEVICT 241`、`HASH_TEMPLATE 242`、`KEY_META 243`、`SLOT_INFO 244`、`FUNCTION2 245`、`FUNCTION_PRE_GA 246`、`MODULE_AUX 247`、`IDLE 248`、`FREQ 249`、`AUX 250`、`RESIZEDB 251`、`EXPIRETIME_MS 252`、`EXPIRETIME 253`、`SELECTDB 254`、`EOF 255`）。属性 opcode（过期、IDLE、FREQ、NO-EVICT、KEY_META）不产生数据，只修饰**下一个**键；读侧用变量累积它们，遇到类型字节才落地并重置。
+
+### 长度与字符串的编码
+
+长度层 `rdbSaveLen` 看大小选形态：`< 1<<6` 一个字节（高两位 `00`，低六位长度）；`< 1<<14` 两个字节（高两位 `01`）；`≤ UINT32_MAX` `0x80` 后跟 4 字节大端；更大 `0x81` 后跟 8 字节大端。高两位为 `11`（`RDB_ENCVAL = 3`）时不跟长度，低六位是「特殊编码」：`RDB_ENC_INT8 = 0`、`RDB_ENC_INT16 = 1`、`RDB_ENC_INT32 = 2`、`RDB_ENC_LZF = 3`。字符串层 `rdbSaveRawString`：≤11 字节先试整数编码（int8 2 字节 / int16 3 字节 / int32 5 字节）；`rdb_compression` 打开且 >20 字节时试 LZF 压缩；都不行就 `[rdbSaveLen(len)][原始字节]`。`rdbSaveStringObject` 对 `OBJ_ENCODING_INT` 对象直接 `rdbSaveLongLongAsStringObject`（已经在内存里是整数就不解码再编码）。
+
+### 类型字节与内存编码
+
+`rdbSaveObjectType` 是映射表：字符串 → `RDB_TYPE_STRING`；列表（quicklist 与 listpack）→ `RDB_TYPE_LIST_QUICKLIST_2`；集合按编码 intset / 普通 SET / `SET_METADATA`（带成员过期）/ listpack / `SET_LISTPACK_EX`；有序集合 listpack → `ZSET_LISTPACK`，**skiplist 与 btree 都写 `ZSET_2`**；哈希按编码 listpack / listpack_ex / 普通 / `HASH_METADATA` / 模板四种；流固定 `RDB_TYPE_STREAM_LISTPACKS_5`；模块 `RDB_TYPE_MODULE_2`。落到文件的字节与内存编码并非一一对应：`ZSET_2` 后面的数据决定是跳表还是 B+ 树，load 时统一走 `zsetConvertAfterBulkInsert` 收敛编码（小集合成 listpack，大集合成 btree）。
+
+
+### 为什么要有「给下一个键的属性」这种写法
+
+RDB 里过期时间、LRU 空闲秒数、LFU 频率、NO-EVICT 标记、模块元数据都是**键级属性**，它们不是键的一部分，而是先于键写出的一串 opcode。这样设计的好处是：新属性可以随时追加成新的 opcode，旧版本的读程序遇到不认识的属性 opcode 会按「未知类型」报错（属性是必须认识的），而 AUX 字段契约负责「必须忽略」的兼容性。写侧 `rdbSaveKeyValuePair` 的顺序固定为：过期 → LRU → LFU → NO-EVICT → 模块元数据 → 类型 → 键 → 值；读侧遇到属性 opcode 只设置局部变量（`expiretime`、`lru_idle`、`lfu_freq`、`kvSpec`），遇到真正的类型字节才 `rdbLoadObject` 并把键加入库，然后把这些局部变量重置、进入下一条。
+
+### 流对象在 RDB 里的形态
+
+流的序列化不是逐条条目写，而是`rdbSaveLen(raxSize(s->rax))` 之后逐块写「16 字节大端的 master ID（rax 键）+ listpack 整个 blob」，然后 `rdbSaveLen(s->length)`、`last_id.ms/seq`、`first_id.ms/seq`、`max_deleted_entry_id.ms/seq`、`entries_added` 各用 `rdbSaveLen`，再写组数、每组（组名、`last_id`、`entries_read`、`rdbSaveStreamPEL(cg->pel, 1)`、消费者及其 PEL 只写 ID、NACK 区的计数与 ID）；末尾还有 IDMP 配置（`idmp_duration`、`idmp_max_entries`、条目、`iids_added`、`iids_duplicates`）。加载时先读 listpack 块并用 `streamValidateListpackIntegrity(lp, lp_size, deep)` 校验，再重建条目的 master entry 与模板。流是唯一把整个 radix tree 的块原样写出的类型——因为 rax 的分块本身就是按 ID 有序的，重建时按 `rdbSaveRawString` 读回每块的 key 再插进新树即可。
+
+### 三种长度形态的数据举例
+
+一个「长度 10 的字符串」在文件里是：字符串长度用 `rdbSaveLen(10)` 写成单字节 `0x0A`（高两位 `00`，低六位 10），紧跟那 10 个字节；一个 `-200` 的整数则不需要长度，直接 `(RDB_ENCVAL<<6)|RDB_ENC_INT16`（首字节 `0xC1`）加 2 字节小端；一个 100000 字节的不可压缩字符串写 `RDB_64BITLEN` 字节 `0x81` + 8 字节大端 `0x00000000000186A0`。读侧 `rdbLoadLenByRef` 用一个 switch 去识别这些形态，`rdbLoadLen` 遇到读不到就回 `RDB_LENERR`。
+
+
 ## 机制是什么
+
 
 RDB 是 Redis 的全量快照格式，文件内容是一条 opcode 流：开头 9 字节是魔数 `REDIS` 加四位版本号（`src/rdb.h` 里 `RDB_VERSION` 定义为 17，因此实际写出的是 `REDIS0017`），中间是若干「单字节 opcode + 变长参数」，结尾是一个 EOF opcode 与 8 字节的 CRC64 校验和。
 
@@ -30,7 +80,31 @@ RDB 是 Redis 的全量快照格式，文件内容是一条 opcode 流：开头 
 
 本页只讲快照本身的序列化与反序列化。写命令的追加日志是 AOF（g02），把快照传给副本的传输协议属于复制（h01）。
 
+### 为什么 RDB 是「opcode 流」而不是定长记录
+
+Redis 的键值结构在内存里编码变化多（字符串可能是整数编码、列表可能是 listpack 或 quicklist、集合有五种编码……），而落盘格式需要能被旧版本的服务器部分读懂、又能给新类型留扩展位。于是格式设计成一个单字节的 opcode + 变长参数流：opcode 同时表示「对象类型」与「控制指令」（选库、过期时间、EOF 等），参数用自描述的四种长度编码与字符串编码，未知 opcode/AUX 字段按契约忽略或报错。读侧就是 `while (1) { type = rdbLoadType(); switch/if 处理控制 opcode; 否则 读键 + 读值 + 入库; }` 的主循环。`rdbSaveLen` 把长度压成六/十四/三十二/六十四位四种形态（首字节高两位判形态）；`rdbSaveRawString` 把一段字节压成「整数特殊编码 / LZF 压缩 / 长度 + 原始字节」三选一。三层叠在一起，读侧从外到内逐层解。
+
+### 原子替换与 CoW
+
+`rdbSave` 不是直接覆盖目标文件：先写 `temp-<pid>.rdb`，成功 `fflush`/`fsync`/`fclose` 后才 `rename`，然后 `fsyncFileDir` 目录项。失败时 `unlink` 临时文件——目标路径上要么是旧的完整快照，要么是新的完整快照。后台保存用 `redisFork(CHILD_TYPE_RDB)`：子进程拿写时复制的内存视图，把正在被修改的页隔离出去；父进程在子进程读写期间继续服务。子进程里为了减低 CoW 压力，`rdbSaveDb` 在换槽时对上一步写完的槽调用 `dismissDictBucketsMemory`，单键写出字节数超过 `server.page_size/2` 时对刚写完的对象调用 `dismissObject`（释放引用、让页在父进程写时不必复制）。进度上报「每 1024 个键才取一次时钟，每秒才 `sendChildInfo`」。
+
+### 读回时的编码收敛
+
+加载不是把字节原样拷回内存：类型字节只指定「这是一种有序集合」之类，具体用哪种内存编码由数据量与阈值决定。例如 `ZSET_2` 读回时候选是老的跳表表示，`zsetConvertAfterBulkInsert` 结束后把能装进 listpack（成员数与成员长度都在阈值内）的转成 listpack，否则转成 B+ 树（`OBJ_ENCODING_BTREE`）；哈希模板在加载时重建字段名模板，看到 `RDB_OPCODE_HASH_TEMPLATE` 记录就停止做「加载时转换」；流的 listpack 块逐块 `streamValidateListpackIntegrity` 校验（deep 模式逐元素校验）后再重建 rax。
+
+### RDBFLAGS 与加载模式
+
+- `RDBFLAGS_NONE`：普通保存。
+- `RDBFLAGS_AOF_PREAMBLE`：本文件作为 AOF 前导（`aof-base` AUX 位为真）——过期键**不**跳过。
+- `RDBFLAGS_FEED_REPL`：加载时把过期键的删除喂给复制流。
+- `RDBFLAGS_ALLOW_DUP`：允许重复键覆盖（DEBUG RELOAD）。
+- `RDBFLAGS_KEEP_CACHE`：不回收文件页缓存。
+加载侧 `RDBFLAGS_SWAP` 之类的标志影响对象类型解析（`rdbResolveKeyType`），`rdbCheckMode` 让 `redis-check-rdb` 跳过模块实际加载只做校验。复制用它给从节点发快照（`rdbSaveRioWithEOFMark` 加 `$EOF:<40 字节随机 hex>
+
+` 前缀与同后缀的结束标记，供无盘复制判断载荷边界）。
+
 ## 怎么实现的
+
 
 **写出侧的外壳。** `rdbSave` 先 `startSaving(rdbflags)`（给模块发持久化开始事件），把临时文件名拼成 `temp-<pid>.rdb`，调 `rdbSaveInternal`；失败则 `stopSaving(0)` 并返回 `C_ERR`。成功后才 `rename`，再 `fsyncFileDir`；两步都成功后把 `server.dirty` 清零、`server.lastsave` 记为当前时间、`server.lastbgsave_status` 记 `C_OK`，最后 `stopSaving(1)`。
 
@@ -86,26 +160,136 @@ RDB 是 Redis 的全量快照格式，文件内容是一条 opcode 流：开头 
 
 **磁盘无盘同步。** 复制全量同步走的是 `rdbSaveToSlavesSockets` 与 `rdbSaveRioWithEOFMark`：后者在 RDB 内容前面加一段 `$EOF:` 加 40 字节随机十六进制加换行，后面加同样那 40 字节十六进制（`RDB_EOF_MARK_SIZE` 在 `src/server.h` 里定义为 40），接收方靠尾部这串标记判断载荷何时结束而无需解析内容。这属于复制的传输协议，本页不展开。
 
+### 写出的逐步路径
+
+**长度与字符串。** `rdbSaveLen(rio, uint64_t len)`：`len < (1<<6)` 写 `(len & 0xFF) | (RDB_6BITLEN << 6)` 一字节；`< (1<<14)` 写两字节 `((len>>8)&0x3F) | (RDB_14BITLEN<<6)` 与 `len & 0xFF`；`≤ UINT32_MAX` 写 `RDB_32BITLEN` 字节 + `htonl(len)`；否则 `RDB_64BITLEN` + `htonu64(len)`。`rdbSaveRawString`：`len ≤ 11` 时 `rdbTryIntegerEncoding` 返回 >0 就直接写那段特殊编码；`server.rdb_compression && len > 20` 时 `rdbSaveLzfStringObject` 返回 >0 就写压缩形态（0 表示压不动继续）；否则 `rdbSaveLen(len)` + `rdbWriteRaw(s, len)`。`rdbEncodeInteger(value, enc)`：`[-128,127]` → `enc[0] = (RDB_ENCVAL<<6)|RDB_ENC_INT8` 加 1 字节；16 位 3 字节；32 位 5 字节；否则返回 0。
+
+**外壳。** `rdbSave(req, filename, rsi, rdbflags)`：`startSaving(rdbflags)`；`snprintf(tmpfile, "temp-%d.rdb", getpid())`；`rdbSaveInternal` 失败 → `stopSaving(0)` 回 `C_ERR`；成功 → `rename(tmpfile, filename)`（失败 `unlink(tmpfile)` + `stopSaving(0)`）；`fsyncFileDir(filename)`；`server.dirty = 0`；`server.lastsave = time(NULL)`；`server.lastbgsave_status = C_OK`；`stopSaving(1)`。`rdbSaveInternal`：`fopen(filename,"w")`（失败打日志带 getcwd）；`rioInitWithFile`；`rdb_save_incremental_fsync` 为真时 `rioSetAutoSync(&rdb, REDIS_AUTOSYNC_BYTES)` 并与非 KEEP_CACHE 时 `rioSetReclaimCache(&rdb,1)`；`rdbSaveRio` 成功后 `fflush`、`fsync(fileno(fp))`、`reclaimFilePageCache`、`fclose`；任一步失败 `werr` 打日志、`fclose`、`unlink`。
+
+**rdbSaveRio 的次序。** `server.rdb_checksum` 时设置 `rdb->update_cksum = rioGenericUpdateChecksum`；`snprintf(magic, "REDIS%04d", RDB_VERSION)` + `rdbWriteRaw(rdb, magic, 9)`；`rdbSaveInfoAuxFields(rdb, rdbflags, rsi)`；`SLAVE_REQ_RDB_EXCLUDE_DATA` 未设时 `rdbSaveModulesAux(REDISMODULE_AUX_BEFORE_RDB)`；`SLAVE_REQ_RDB_EXCLUDE_FUNCTIONS` 未设时 `rdbSaveFunctions`；未 EXCLUDE_DATA 时 `rdbSaveHashTemplates`；`for (j = 0; j < server.dbnum; j++) rdbSaveDb(rdb, j, ...)`（非集群子进程时 `dismissKvstoreBucketsMemory(server.db[j].keys)`）；未 EXCLUDE_DATA 时 `rdbSaveModulesAux(AFTER_RDB)`；`rdbSaveType(rdb, RDB_OPCODE_EOF)`；`cksum = rdb->cksum; memrev64ifbe(&cksum); rioWrite(rdb, &cksum, 8)`；`serverLog(... "BGSAVE done, %ld keys saved, %llu keys skipped, %zu bytes written.")`。
+
+**rdbSaveDb。** `db_size = kvstoreSize(db->keys)`；为 0 直接 `return 0`。写 `RDB_OPCODE_SELECTDB` + `rdbSaveLen(dbid)`；`RDB_OPCODE_RESIZEDB` + `rdbSaveLen(db_size)` + `rdbSaveLen(expires_size)`。`kvstoreIteratorInit` + `kvstoreIteratorEnablePrefetch`；循环 `kvstoreIteratorNext`：集群且槽变化时写 `SLOT_INFO` + 槽号 + 槽键数 + 槽过期数（并 `dismissDictBucketsMemory` 上一个槽）；`isSlotInTrimJob(curr_slot)` 的槽跳过计 `skipped++`；`expire = kvobjGetExpire(kv)`；`rdbSaveKeyValuePair(rdb, &key, kv, expire, dbid)`；`dump_size > server.page_size/2` 时 `dismissObject`；`((*key_counter)++ & 1023) == 0` 时取时钟、距上次 ≥1000ms 才 `sendChildInfo`。
+
+**rdbSaveKeyValuePair。** `expiretime != -1` → `EXPIRETIME_MS` + `rdbSaveMillisecondTime(expiretime)`；`maxmemory_policy` 含 LRU 标志 → `IDLE` + `rdbSaveLen(estimateObjectIdleTime(val)/1000)`；含 LFU → `FREQ` + 1 字节 `LFUDecrAndReturn(val)`；`blessIsNoEvict(val)` → `KEY_NOEVICT`；`getModuleMetaBits(val->metabits)` → `rdbSaveKeyMetadata`；然后 `rdbSaveObjectType` + `rdbSaveStringObject(key)` + `rdbSaveObject(val, key, dbid)`。
+
+**按类型的值。** 字符串 `rdbSaveStringObject`；列表 quicklist：`rdbSaveLen(ql->len)` 然后每节点 `rdbSaveLen(container)` +（压缩的 `rdbSaveLzfBlob`，否则 `rdbSaveRawString(node->entry, node->sz)`）；listpack：假 quicklist 单节点 `rdbSaveLen(1)` + `rdbSaveLen(QUICKLIST_NODE_CONTAINER_PACKED)` + `rdbSaveRawString(lp, lpBytes)`。集合 HT：`minExpire = setTypeGetMinExpire(o,1)` 有效时先 `rdbSaveMillisecondTime(minExpire)`，`rdbSaveLen(dictSize)`，逐成员（有过期时先 `rdbSaveLen(ttl)`，`ttl = expiry == INVALID ? 0 : expiry - minExpire + 1`）再成员字符串；intset / listpack 直接写 blob。有序集合：listpack 直接 `rdbSaveRawString(o->ptr, lpBytes)`；skiplist `rdbSaveLen(zsl->length)` 后从 `zsl->tail` 用 `backward` 倒序，`rdbSaveRawString(ele)` + `rdbSaveBinaryDoubleValue(zn->score)`；btree `rdbSaveLen(zbtreeLength)` 后 `zbtreeIteratorStart(o->ptr, 1, &iter)` 逆序 `Next` 写成员 + 二进制 double。哈希：模板的普通 RDB 写 `RDB_TYPE_HASH_TMPL_LP_REF`/`_ARRAY_REF`（blob 或 `rdbSaveLen(tmpl->id)` + 逐值）、DUMP 载荷写 `_LP`/`_ARRAY` 自包含（`fields_lp` 标志 + 字段名单块/逐名 + 值）；listpack(listpack_ex) 先（LP_EX）`rdbSaveMillisecondTime(minExpire)` 再 blob；HT 或 `HASH_METADATA`（逐字段 `rdbSaveMillisecondTime(expiry)` + 字段 + 值）。流：`rdbSaveLen(raxSize)` 后每块 `rdbSaveRawString(rax 键 16 字节)` + `rdbSaveRawString(lp, lpBytes)`；`rdbSaveLen(s->length)`；`last_id.ms/seq`、`first_id.ms/seq`、`max_deleted_entry_id.ms/seq`、`entries_added` 各 `rdbSaveLen`；`num_cgroups`；每组：组名、`last_id`、`entries_read`、`rdbSaveStreamPEL(cg->pel, 1)`（raxSize + 每条：16 字节原始 key + `rdbSaveMillisecondTime(delivery_time)` + `rdbSaveLen(delivery_count)`）、`rdbSaveStreamConsumers`（消费者名、seen/active time、消费者 PEL 的 `rdbSaveStreamPEL(consumer->pel, 0)` 只写 ID）、然后 `pelListNackedCount` 与被 NACK 的 ID 区；再写 IDMP 字段（duration、max_entries、条目、iids_added、iids_duplicates）。模块：`rdbSaveLen(mt->entity.id)` + `mt->rdb_save(&io, value)` + `rdbSaveLen(RDB_MODULE_OPCODE_EOF)`。
+
+### 读回路径
+
+`rdbLoad(filename, rsi, rdbflags)` → `rdbLoadWithEmptyFunc`（打开文件、建 rio、`rdbLoadRio`）→ `rdbLoadRio` → `rdbLoadRioWithLoadingCtx`（建 `rdbLoadingCtx{dbarray=server.db, functions_lib_ctx=current}`，负责加载时模板注册表的释放）→ `rdbLoadRioWithLoadingCtxInternal`：`rioRead(buf, 9)`；`memcmp(buf,"REDIS",5)`；`atoi(buf+5)` 版本；`while(1)` 中处理 opcode（EXPIRETIME 秒→毫秒、EXPIRETIME_MS、FREQ、IDLE、KEY_NOEVICT、SELECTDB（`dbid >= server.dbnum` 直接 fail）、RESIZEDB（记 db_size/expires_size、`should_expand_db = 1`）、SLOT_INFO（`slot_id >= kvstoreNumDicts(db->keys)` 报 corrupt，`kvstoreDictExpand` 两个字典）、AUX（两个字符串，按名处理）、MODULE_AUX（`moduleTypeLookupModuleByID` 未知 → `exit(1)`）、FUNCTION2、HASH_TEMPLATE、EOF）；`should_expand_db` 时 `dbExpand`/`dbExpandExpires`；`rdbResolveKeyType`；读键 `rdbGenericLoadStringObject(RDB_LOAD_SDS)`；`rdbLoadObject(type, rdb, key, db->id, rdbver, &error)`；`EMPTY_KEY` → 跳过；主节点 + 非 AOF 前导 + 过期 → `server.rdb_last_load_keys_expired++`（FEED_REPL 时把 DEL 喂复制流，注释说那时还没有副本）；否则 `dbAddRDBLoad`、`server.rdb_last_load_keys_loaded++`、重复键按 ALLOW_DUP 覆盖或 panic、子键过期登记 `estoreAdd(db->subexpires, ...)`、流 `streamKeyLoaded`、`objectSetLRUOrLFU(val, lfu_freq, lru_idle, lru_clock, 1000)`、`moduleNotifyKeyspaceEvent(NOTIFY_LOADED, "loaded", ...)`、`sdsfree(key)`；每轮末尾重置 `expiretime/lfu_freq/lru_idle/kvSpec`。EOF 之后 `rdbver >= 5`：读 8 字节 `cksum`；`rdb_checksum && !loading_skip_checksum && !skip_checksum_validation` 时比较，`cksum == 0` 记 no check，不符 `rdbReportCorruptRDB("RDB CRC error")`。
+
+### rdbLoadObject 与各类型
+
+`rdbLoadObject` 按 `type` 分支读值；流：先 `rdbLoadLen` 得 listpack 数，逐块读 key（16 字节）与 blob，`streamValidateListpackIntegrity(lp, lp_size, deep_integrity_validation)` 不过就报 corrupt；再读 `length`、`last_id`、`first_id`、`max_deleted_entry_id`、`entries_added`、组数与每组（组名、last_id、entries_read、全局 PEL 的 `rdbLoadStreamPEL` 建 NACK、消费者与各自 PEL 用 `streamCreateNACK` + `streamLinkCGroupToEntry` 重建共享指针与 cgroups_ref）。哈希模板：`rdbLoadHashTemplate` 载入模板注册表；`TMPL_*_REF` 用模板 id 查表；`HASH_METADATA` 读最早过期时刻与每个字段的 TTL。集合与有序集合类似：读元素数、逐元素，或读一个 blob 直接作为 listpack/intset。`RDB_TYPE_MODULE_2` 走模块的 `rdb_load`；未知模块且非 check 模式 `exit(1)`。
+
+### DUMP/RESTORE 与校验模式
+
+`rdbSaveObjectType` 用 `rdbIsDumpPayload(rdb)`（`RIO_FLAG_DUMP_PAYLOAD` 或 rdb 为 NULL，后者是 DEBUG OBJECT 报告大小的路径）决定哈希模板写 REF 还是自包含。DUMP 载荷 = 类型字节 + 值 + 2 字节小端 RDB 版本 + 8 字节 CRC64；RESTORE 校验版本不高于当前 `RDB_VERSION` 与 CRC 后用 `rdbLoadObject` 还原（`rdbCheckMode` 下跳过模块实际加载）。`rdbSaveToFile` 是「直接用给定文件名、不更新指标」的变体（rdbSave 但不写临时文件）；`rdbSaveRioWithEOFMark` 给无盘复制加 `$EOF:<40 字节 hex>\r\n` 前后缀。
+
+## 一次操作里数据怎么变
+
+### 一次从零到 `REDIS0017` 的写出
+
+设有两个键：`s` 是字符串 `"42"`，`z` 是 listpack 编码的有序集合 `{a:1, b:2}`（分值整数，能 `double2ll`）。`rdbSave`：
+
+1. `rdbSaveRio`：`snprintf(magic, "REDIS%04d", RDB_VERSION)` → `REDIS0017`；`rdbWriteRaw(rdb, magic, 9)`；`rdb->update_cksum = rioGenericUpdateChecksum`（`server.rdb_checksum` 打开）。9 个字节的 CRC 被算进去。
+2. `rdbSaveInfoAuxFields`：`redis-ver`（`REDIS_VERSION`）、`redis-bits`（`sizeof(void*)==8 ? 64 : 32`）、`ctime`（`time(NULL)`）、`used-mem`（`zmalloc_used_memory()`），每条都是 `AUX opcode(250)` + `rdbSaveRawString(key)` + `rdbSaveRawString(val)`；`aof-base` 位、集群时的 `cluster-asm-task`、`rsi` 非空时的 `repl-stream-db`/`repl-id`/`repl-offset`。
+3. 逐库：`rdbSaveDb(rdb, 0, ...)`：`db_size = kvstoreSize(db->keys)` 非零 → `rdbSaveType(RDB_OPCODE_SELECTDB)` 一个字节 + `rdbSaveLen(0)`（6 位长度，一个字节 0）；`rdbSaveType(RDB_OPCODE_RESIZEDB)` + `rdbSaveLen(db_size=2)` + `rdbSaveLen(expires_size=0)`。
+4. 第一个键 `s`：`kvstoreIteratorNext` 得到 `kv`，`expire = kvobjGetExpire(kv)` 为 -1（无过期）→ 不写 EXPIRETIME；`maxmemory_policy` 非 LRU/LFU 则也不写 IDLE/FREQ。`rdbSaveObjectType` 对 `OBJ_STRING` 写一个字节 `0`；`rdbSaveStringObject(rdb, key)` 写键名 `"s"`：长度 1 的 6 位长度编码（一个字节 `0x01`）+ `'s'`；`rdbSaveObject` 对字符串值：`o->encoding` 若已是 `OBJ_ENCODING_INT`（`"42"` 是共享整数的可能性大）走 `rdbSaveLongLongAsStringObject(42)` → `rdbEncodeInteger(42, buf)` 命中 int8 → 写 `(RDB_ENCVAL<<6)|RDB_ENC_INT8` 一字节 + `42` 一字节——**整个值只有两个字节**。若是普通 SDS，则 `rdbSaveRawString`：`len <= 11` 先 `rdbTryIntegerEncoding`，成功同样写成 int8/int16/int32 的一小段；否则 `[rdbSaveLen(len)][bytes]`。
+5. 第二个键 `z`：`rdbSaveObjectType` 对 listpack 写 `RDB_TYPE_ZSET_LISTPACK` 一个字节；键 `"z"` 两个字节；`rdbSaveObject` 的 `OBJ_ZSET` 分支：`rdbSaveRawString(rdb, o->ptr, lpBytes(o->ptr))` —— listpack 整块按字符串写（它的内容本身就是自描述的，读侧可以直接当 blob 还原，不必逐元素）。若是 `OBJ_ENCODING_BTREE`：写 `rdbSaveLen(zbtreeLength)`，然后 `zbtreeIteratorStart(o->ptr, 1, &iter)` 逆序 `zbtreeIteratorNext(..., reverse=1, &ele, &len, &score)`，每步 `rdbSaveRawString(ele, len)` + `rdbSaveBinaryDoubleValue(score)`（8 字节小端 double）。
+6. 写完所有键，`rdbSaveType(rdb, RDB_OPCODE_EOF)` 一个字节 `255`；`cksum = rdb->cksum; memrev64ifbe(&cksum); rioWrite(rdb, &cksum, 8)`；`serverLog(LL_NOTICE, "BGSAVE done, %ld keys saved, %llu keys skipped, %zu bytes written.")`。
+7. `rdbSaveInternal` 的 `fflush(fp)`、`fsync(fileno(fp))`、`reclaimFilePageCache`、`fclose(fp)` 之后 `rdbSave` 才 `rename(tmpfile, filename)`，再 `fsyncFileDir(filename)`，然后 `server.dirty = 0`、`server.lastsave = time(NULL)`、`server.lastbgsave_status = C_OK`、`stopSaving(1)`。
+
+### 一次读回并验校验和
+
+`rdbLoadRioWithLoadingCtxInternal`：`rioRead(rdb, buf, 9)` 读魔数，`memcmp(buf, "REDIS", 5)` 通过，`rdbver = atoi(buf+5)` = 17（≤ `RDB_VERSION`）。循环：读 type 得到 `0`（`RDB_TYPE_STRING`）→ 不是控制 opcode → `rdbLoadObject(type=0, rdb, key, 0, 17, &error)` 读值；`rdbGenericLoadStringObject` 第一个字节高两位 `11` 说明是特殊编码，低六位 `RDB_ENC_INT8` → `rdbLoadIntegerObject` 读下一个字节得到 42 → 键 `s` 的值为字符串对象 `"42"`。再读 `RDB_TYPE_ZSET_LISTPACK`：`rdbGenericLoadStringObject(RDB_LOAD_SDS)` / plain 读回 listpack 整块；`dbAddRDBLoad(db, key, &val, &spec)` 加入库。遇到 `type == RDB_OPCODE_EOF` 跳出循环；`rioRead(rdb, &cksum, 8)`，`cksum` 与 `rdb->cksum` 比较相等则继续；最后日志 `Done loading RDB, keys loaded: N, keys expired: M.`。
+
+
+### 一次对失配 CRC 的拒绝
+
+若文件在写完之后被截断或某个字节被翻转：读到的 `EOF` 位置变了（可能读成未知 opcode，`rdbResolveKeyType` 失败 → `goto eoferr`），或者恰好 `EOF` 还在但 `cksum != expected`。前者走 `eoferr`：日志「Short read or OOM loading DB. Unrecoverable error, aborting now.」并通过 `rdbReportReadError("Unexpected EOF reading RDB file")` 报错；后者日志「Wrong RDB checksum expected: (%llx) but got (%llx). Aborting now.」并 `rdbReportCorruptRDB("RDB CRC error")` 返回 `C_ERR`。若这份文件是后台保存生成的，加载失败不会半途把库暴露给客户端：`rdbLoad` 由启动路径或复制路径决定如何回退（比如复制重连），而主流程的加载函数只负责返回 `C_ERR`。
+
+### 一次把 5 条过期属性都写出来
+
+设 `maxmemory-policy allkeys-lru`（LRU 标志）、`rsi` 为空，键 `k` 的 `expire = 1700000123456`（毫秒），估算空闲 30 秒，对象带模块元数据且被标 NO-EVICT。`rdbSaveKeyValuePair(rdb, &k, val, 1700000123456, 0)`：
+
+1. `expiretime != -1` → `rdbSaveType(RDB_OPCODE_EXPIRETIME_MS)` 写 `0xFC`，`rdbSaveMillisecondTime(rdb, 1700000123456)` 写一个 8 字节小端有符号数（`memrev64ifbe`，RDB 版本 ≥ 9 才做字节序转换）。
+2. `savelru` → `idletime = estimateObjectIdleTime(val) / 1000 = 30`；`rdbSaveType(RDB_OPCODE_IDLE)` 写 `0xF8`，`rdbSaveLen(30)` 写单字节 `0x1E`。
+3. `savelfu` 为假，不写 FREQ。
+4. `blessIsNoEvict(val)` → `rdbSaveType(RDB_OPCODE_KEY_NOEVICT)` 写 `0xF1`（241）。
+5. `getModuleMetaBits(val->metabits)` 非零 → `rdbSaveKeyMetadata(rdb, key, val, dbid)`。
+6. `rdbSaveObjectType(rdb, val)` 写值类型字节；`rdbSaveStringObject(rdb, key)` 写键（`"k"`：长度 1 的 6 位编码 `0x01` + `k`）；`rdbSaveObject(rdb, val, key, dbid)` 写值。
+
+读完这 6 步后，读者在循环里重置 `expiretime = -1`、`lfu_freq = -1`、`lru_idle = -1`、`kvSpecInit(&spec)`，下一条 RDB 字节就是一个新键的类型或新的控制 opcode。读侧在 `rdbLoadRioWithLoadingCtxInternal` 里每遇到 `EXPIRETIME_MS` 就 `continue`（回去读下一个 type），所以属性累积和键的落地完全由「读到类型字节」这条分界线决定。
+
+
+## 边界与常见误解
+
+1. **「RDB 是逐键一条命令的日志」——不是。** 它是某时刻的全量快照：一条 opcode 流，每个键写「[属性 opcode] + 类型字节 + 键 + 值」，没有增量语义。AOF 才是逐命令日志。
+2. **「魔数是 `REDIS0009` 这种固定 9 字节」——前 5 字节固定 `REDIS`，后 4 字节是版本号。** 本分支 `RDB_VERSION` 是 17，所以写 `REDIS0017`；读侧 `atoi(buf+5)` 校验 `1 ≤ rdbver ≤ RDB_VERSION`。
+3. **「长度总是 1 字节」——有四种形态。** 6 位（1 字节）、14 位（2 字节）、32 位（1+4）、64 位（1+8）；首字节高两位 `11` 时不是长度而是特殊编码（整数 int8/int16/int32 或 LZF）。
+4. **「字符串都按原样 + 长度存」——不是。** `rdbSaveRawString` 先试整数编码（≤11 字节能解析成整数的）、再试 LZF（>20 字节且开了压缩），都不行才 `[len][bytes]`；`rdbSaveStringObject` 对 `OBJ_ENCODING_INT` 对象还直接走整数编码路径，不解码成字符串。
+5. **「listpack 编码的有序集合在文件里逐元素写」——不是。** `ZSET_LISTPACK` 是整个 listpack 的原始 blob 作为一个字符串写。而 skiplist 与 B+ 树写 `RDB_TYPE_ZSET_2`：元素数 + 逐个成员 + 8 字节二进制 double，且从大到小写（注释：加载时下一个总是更小，插跳表头 O(1)）。
+6. **「跳过过期键是读回的通用规则」——有条件。** 只有 `iAmMaster()` 且不是 AOF 前导（`RDBFLAGS_AOF_PREAMBLE` 未设）且 `expiretime < now` 才跳过；副本与 AOF 基础快照要保留全部键，注释解释主库的快照必须原样反映到副本。跳过时计 `server.rdb_last_load_keys_expired++`。
+7. **「校验和总是校验」——不一定。** `server.rdb_checksum` 关闭时写出的校验和是 0，读侧见 0 记一条「saved with checksum disabled: no check performed」并跳过校验；`server.loading_skip_checksum` 或 `server.skip_checksum_validation` 也会跳过；版本 < 5 不读校验和。不符时 `rdbReportCorruptRDB("RDB CRC error")`。
+8. **「重复键读回会报错」——默认是 `serverPanic("Duplicated key found in RDB file")`；只有 `RDBFLAGS_ALLOW_DUP`（DEBUG RELOAD 类）才允许先删旧再插。** 空键（旧版本 bug 留下的 `error == RDB_LOAD_ERR_EMPTY_KEY`）反而被静默丢弃继续加载。
+9. **「AUX 字段都是必须认识的」——不是。** 源码注释：Implementations of RDB loading are required to skip AUX fields they don't understand。读侧对未知 AUX 只打 debug 日志后忽略。
+10. **「类型字节 = 内存编码」——不是一一对应。** `rdbSaveObjectType` 只看 type 与 encoding 挑一个类型字节，skiplist 与 btree 共用 `RDB_TYPE_ZSET_2`、quicklist 与 listpack 共用 `LIST_QUICKLIST_2`；具体形态由后续数据决定，读侧还要在加载后做编码收敛。
+11. **「AI 名字不在 RDB 里」—** 哈希模板在普通 RDB 里写紧凑 REF 形态（模板 id + 各值），只有 DUMP 载荷与 AOF 才写自包含的字段名。
+12. **「RDB 直接写到目标文件」——先写 `temp-<pid>.rdb`，成功后 `rename` 再 `fsyncFileDir`。** 失败时 `unlink` 临时文件，目标文件保持上一份完整快照。
+13. **「RDB 里 UINT64_MAX 可以作为某个计数字段」——不能直接当长度。** `rdbLoadLen` 返回 `RDB_LENERR`（也是 UINT64_MAX）表示错误，所以像 `insert_idx` 这类可能取 UINT64_MAX 的字段改用「0/1 标志 + 值」表示（见数组类型的保存代码）。
+
 ## 关键取舍
+
 
 **源码事实：** 快照替换是「临时文件 + rename + fsync 目录」三步，rename 是原子的，因此目标文件不会出现半截内容。**源码事实：** 写快照默认 fork 子进程（`rdbSaveBackground` 用 `redisFork(CHILD_TYPE_RDB)`），父进程靠 `dismissDictBucketsMemory` 与 `dismissObject` 主动归还内存来压低写时复制的放大。**源码事实：** 格式分 opcode、长度、字符串三层，每层各自压缩。**源码事实：** AUX 字段有向前兼容契约：不认识的字段必须跳过而不是报错。**源码事实：** 版本号被限制在 1 到 17 之间，超出范围直接拒绝加载；CRC64 只在版本不小于 5 时才校验。**源码事实：** 重复键默认 panic，只有 `DEBUG RELOAD` 用的 `RDBFLAGS_ALLOW_DUP` 才放行。**源码事实：** 载入时丢弃过期键的条件被限定在「本机是主库且文件不是 AOF 前导」。**源码事实：** skiplist 编码的有序集合故意反序写出，把载入时的插入复杂度从 O(log N) 压到 O(1)。**源码事实：** 写入时按当下配置决定要不要带 LRU/LFU 信息，带了才恢复，否则恢复出来的对象淘汰起点是错的。**源码事实：** 类型字节与内存编码不是一一对应，读侧会按当前配置重新选择内存编码——写哈希表编码的集合用 `RDB_TYPE_SET`，读回来时若元素数不超过当前的 `set_max_intset_entries` 就建成整数集合。
 
 **架构推论：** 反序写出 skiplist 是用「文件里元素的顺序」换「载入时的插入成本」，代价是文件不再是分值的自然顺序，依赖顺序的外部工具读这个文件会看到倒序。**架构推论：** 用 fork + 写时复制而不是「复制一份数据集再写盘」，把快照的内存成本从 O(数据集) 降到 O(被写时触碰的页)，代价是写盘期间父进程仍在服务，写时复制带来的额外内存峰值无法完全消除。**架构推论：** 格式按「内部编码」分支写出、读回时又按当前配置重建编码，使文件格式与运行时状态之间多了一层松耦合：同一份 RDB 在不同配置下恢复出的内存布局可能不同。**架构推论：** 把「丢弃过期键」限定为主库专属，是把副本的一致性责任完全推给主库；代价是主库自身在载入路径上多了一份判定逻辑，且副本重启后必须等主库再次传播删除才能收敛。**架构推论：** 遇到重复键直接 panic 而不覆盖，是把「快照文件损坏」当成不可恢复的启动期错误；代价是运维无法自动救回，只能换文件重启动。主核若做快照恢复，更常见的做法是保留最后一份并让恢复失败可回退，而不是让整库不可用。
 
+### 为什么「类型字节 + 键 + 值」而不是为每种类型设独立区段
+
+流式写出、流式读回：读侧只看当前字节，不需要预先知道所有类型或建立全表索引。代价是同一类对象多种内存编码要收敛到少量类型字节（`ZSET_2` 同时代表 skiplist 与 btree；`LIST_QUICKLIST_2` 同时代表 quicklist 与 listpack），加载时再按数据量/阈值重选编码。另一个代价是版本演进：新类型/新 opcode 只能追加，旧版本遇到未知 opcode 要么忽略（AUX）要么报错；所以才有 `RDB_VERSION = 17` 这种随类型增加而上升的版本号。
+
+### 为什么整数/LZF 压缩与 4 级长度
+
+大多数键名很短、值往往是整数或短字符串：`rdbSaveLen` 的 6 位形态让 ≤63 的长度只占 1 字节；`rdbSaveRawString` 的整数特殊编码让「42」只占 2 字节（`ENC_INT8` + 值），而「长度 2 + 两个字节」要 3 字节。LZF 只对 >20 字节试压缩：注释说 20 字节以下连重复字符都压不动。`double2ll` 成功就用 `ll2string`、否则 `fpconv_dtoa`；`rdbSaveBinaryDoubleValue` 成 8 字节小端（RDB 8 起沿用 IEEE754 binary64）。
+
+### 原子性、CoW 与局部细节
+
+- **原子性**：写临时文件 + fsync 文件 + `rename` + fsync 目录。`rename` 替换目录项是原子操作，失败时旧文件仍在。之所以还要 `fsyncFileDir`：确保目录项本身持久化，否则掉电后可能指向旧文件或找不到新文件。
+- **CoW（写时复制）**：fork 出来的子进程共享父进程的内存页；父进程随后写某个页时才复制。子进程保存期间尽快释放自己的页引用（写完一个槽、写完一个对象后就 `dismiss*`）可以减少 CoW 的复制量；代价是子进程的页表要不断变更。incremental fsync（每 4MB sync 一次）把一次巨大的 fsync 推迟到中段、降低最后的停顿时长，代价是每 4MB 一次系统调用与 `reclaimFilePageCache` 让读盘时要从磁盘重新读。
+- **过期键不在加载时删除**：主节点 + RDB 时跳过已经过期的键，但副本与 AOF 基础快照要保留（否则副本上的过期键会先于主节点的 DEL 消失，导致主从不一致）。
+- **Lru/LFU 元数据**：只存 `delivery_time`/频率低精度版本（IDLE 秒、FREQ 1 字节）——省空间且对淘汰决策影响不大。
+- **DEBUG/DUMP**：`rdbIsDumpPayload` 让同一套序列化代码服务整库快照与单值 DUMP 两种用途，区别只在哈希模板（REF vs 自包含）。
+
 ## 源码落点
+
 
 | 路径 | 符号 | 作用 |
 |---|---|---|
 | `src/rdb.c` | `rdbSave` | 快照落盘的入口：临时文件、原子改名、目录 fsync 与保存后的记账 |
 | `src/rdb.c` | `rdbLoad` | 快照读回的入口：打开文件、载入期状态管理、解析循环与失败清理 |
 
+### 符号与文件对应
+
+- `src/rdb.c`：`rdbSaveType`、`rdbLoadType`、`rdbSaveLen`、`rdbLoadLenByRef`、`rdbLoadLen`、`rdbEncodeInteger`、`rdbTryIntegerEncoding`、`rdbSaveRawString`、`rdbSaveStringObject`、`rdbSaveLongLongAsStringObject`、`rdbSaveLzfStringObject`、`rdbGenericLoadStringObject`、`rdbLoadStringObject`、`rdbLoadEncodedStringObject`、`rdbLoadIntegerObject`、`rdbSaveDoubleValue`、`rdbLoadDoubleValue`、`rdbSaveBinaryDoubleValue`、`rdbLoadBinaryDoubleValue`、`rdbSaveObjectType`、`rdbLoadObjectType`、`rdbIsObjectType`、`rdbSaveStreamPEL`、`rdbSaveStreamConsumers`、`rdbSaveStreamIdmpEntries`、`rdbSaveObject`、`rdbSaveKeyValuePair`、`rdbSaveAuxField`、`rdbSaveInfoAuxFields`、`rdbSaveDb`、`rdbSaveRio`、`rdbSaveRioWithEOFMark`、`rdbSaveInternal`、`rdbSaveToFile`、`rdbSave`、`rdbSaveBackground`、`rdbLoadRioWithLoadingCtxInternal`、`rdbLoadRioWithLoadingCtx`、`rdbLoadRio`、`rdbLoad`、`rdbLoadObject`、`rdbResolveKeyType`、`rdbLoadHashTemplate`、`rdbFunctionLoad`、`rdbSaveModulesAux`、`rdbSaveFunctions`、`rdbSaveHashTemplates`；哈希模板的保存/加载：`hashTypeGetTemplate`、`rdbSaveHashTemplates`、`rdbLoadTemplateCtxFree`、`rdbLoadTemplateCtxRecord`。
+- `src/rdb.h`：`RDB_VERSION`（17）、长度编码常量 `RDB_6BITLEN`/`RDB_14BITLEN`/`RDB_32BITLEN`/`RDB_64BITLEN`/`RDB_ENCVAL`；特殊编码 `RDB_ENC_INT8/INT16/INT32/LZF`；opcode `RDB_OPCODE_*`；类型 `RDB_TYPE_*`（`STRING`、`LIST_QUICKLIST_2`、`SET_INTSET`、`SET_LISTPACK`、`SET_METADATA`、`ZSET_LISTPACK`、`ZSET_2`、`HASH_LISTPACK`、`HASH_METADATA`、`HASH_TMPL_*`、`STREAM_LISTPACKS_5`、`MODULE_2` 等）。
+- 相关：`src/server.h` 的 `RDBFLAGS_*`、`REDIS_AUTOSYNC_BYTES`（4MB）；`src/rio.c`（`rioWrite`/`rioRead`/`update_cksum` 钩子）；`src/cluster.c`/`asmDumpActiveImportTask`（`cluster-asm-task` AUX）；`src/t_stream.c` 的 `streamValidateListpackIntegrity`（加载时校验流块）；`src/t_zset.c` 的 `zsetConvertAfterBulkInsert`（加载后编码收敛）。
+
 ## 参考
+
 
 - [Redis 源码：rdb.c](https://github.com/redis/redis/blob/unstable/src/rdb.c) —— 快照格式的写出与读回实现。
 - [Redis 源码：rdb.h](https://github.com/redis/redis/blob/unstable/src/rdb.h) —— opcode、类型字节与版本号常量的定义。
 - [Redis 文档：持久化](https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/) —— RDB 与 AOF 两种持久化方式的定位与取舍。
 - [Redis 命令：BGSAVE](https://redis.io/docs/latest/commands/bgsave/) —— 触发后台快照的命令语义。
 - [Redis 命令：SAVE](https://redis.io/docs/latest/commands/save/) —— 同步快照的命令语义。
+
+- [Redis 源码：src/rdb.c（RDB 序列化与反序列化）](https://github.com/redis/redis/blob/unstable/src/rdb.c)
+- [Redis 源码：src/rdb.h（类型字节与 opcode 常量）](https://github.com/redis/redis/blob/unstable/src/rdb.h)
+- [Redis 文档：持久化 / RDB 快照](https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/)
+- [Redis 命令文档：SAVE / BGSAVE / LASTSAVE](https://redis.io/docs/latest/commands/save/)
+- [Redis 命令文档：DUMP / RESTORE](https://redis.io/docs/latest/commands/dump/)
 
 ## 与主核 / AI 的关系
 
